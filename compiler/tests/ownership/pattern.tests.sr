@@ -1,0 +1,65 @@
+import driver:test_helpers(checkSource);
+import ownership:test_helpers(countCode, payloadMoves);
+
+
+// Matching a view binds views; `mut` binds a writable part (02 §06.01.06).
+test "acceptsViewsThatEndBeforeThePlaceIsWritten" {
+  let diagnostics = checkSource("type Bin = \{ value: i32; }", "let read(b: Bin): i32 \{ return b.value; } let main() \{ let mut b = Bin \{ value: 1; }; let v: View<Bin> = b; read(v); let m: ViewMut<Bin> = b; m.value = 2; b.value = 3; read(b); }");
+  assert(Vec.len(diagnostics) == 0);
+}
+
+// A binding in a matched view's payload views only its field.
+let payloadBorrows(inner: str): Vec<Diagnostic> {
+  return checkSource("type Bin = \{ value: i32; } type Shape = | Circle \{ radius: Bin; width: Bin } | Empty;", "let read(value: Bin): i32 \{ return value.value; } let main() \{ let mut s: Shape = Shape.Circle \{ radius: Bin \{ value: 1 }; width: Bin \{ value: 2 }; }; let v: View<Shape> = s; match (v) \{ Circle \{ radius: r, width: _ } => \{ match (s) \{ {inner} => \{ m.value = 3; } Empty => \{} }; read(r); } Empty => \{} }; }");
+}
+
+test "rejectsAWriteToAPayloadFieldARefBindingHolds" {
+  let diagnostics = payloadBorrows("Circle \{ radius: mut m, width: _ }");
+  assert(countCode(diagnostics, "O0004") == 1);
+}
+
+test "rejectsAWriteToAnotherPayloadFieldWhileAViewOfTheWholeLives" {
+  // `v` views all of `s`, and `r` is part of `v` (02 §06.01.06).
+  let diagnostics = payloadBorrows("Circle \{ radius: _, width: mut m }");
+  assert(countCode(diagnostics, "O0004") == 1);
+}
+
+test "rejectsAWriteThroughAViewMutScrutineeWhileABindingViewsIt" {
+  let diagnostics = checkSource("type Bin = \{ value: i32; } type Shape = | Circle \{ radius: Bin; width: Bin } | Empty;", "let read(value: Bin): i32 \{ return value.value; } let main() \{ let mut s: Shape = Shape.Circle \{ radius: Bin \{ value: 1 }; width: Bin \{ value: 2 }; }; let p: ViewMut<Shape> = s; match (p) \{ Circle \{ radius: r, width: _ } => \{ p = Shape.Empty; read(r); } Empty => \{} }; }");
+  assert(countCode(diagnostics, "O0004") == 1);
+}
+
+test "rejectsMovingAPayloadFieldOutOfAScrutineeTwice" {
+  let diagnostics = payloadMoves("match (h) \{ Full \{ bin, n: _ } => \{ take(move bin); } Empty => \{} }; match (h) \{ Full \{ bin, n: _ } => \{ take(move bin); } Empty => \{} };");
+  assert(countCode(diagnostics, "O0001") == 1);
+}
+
+test "rejectsUsingAScrutineeAfterAnArmMovedItsPayload" {
+  let diagnostics = payloadMoves("match (h) \{ Full \{ bin: kept, n: _ } => \{ take(move kept); } Empty => \{} }; let again = h;");
+  assert(countCode(diagnostics, "O0001") == 1);
+}
+
+test "rejectsMovingAPayloadFieldOutThroughAReference" {
+  let diagnostics = payloadMoves("let p: View<Holder> = h; match (p) \{ Full \{ bin, n: _ } => \{ take(move bin); } Empty => \{} };");
+  assert(countCode(diagnostics, "O0010") == 1);
+}
+
+test "acceptsMatchingAScrutineeAgainAfterAnArmMovedOneField" {
+  let diagnostics = payloadMoves("match (h) \{ Full \{ bin, n: _ } => \{ take(move bin); } Empty => \{} }; match (h) \{ Full \{ bin: _, n } => \{ let m = n; } Empty => \{} };");
+  assert(Vec.len(diagnostics) == 0);
+}
+
+test "rejectsARefBindingOfAFieldAnEarlierArmMoved" {
+  let diagnostics = payloadMoves("match (h) \{ Full \{ bin, n: _ } => \{ take(move bin); } Empty => \{} }; let v: View<Holder> = h; match (v) \{ Full \{ bin: b, n: _ } => \{ read(b); } Empty => \{} };");
+  // As a view of `h.bin` after the move would be: one use of a moved
+  // value, reported once (02 §06.01.03 rule 9).
+  assert(countCode(diagnostics, "O0001") == 1);
+  assert(countCode(diagnostics, "O0004") == 0);
+}
+
+test "rejectsBindingAWholePayloadOrMovingInALoopAfterAFieldMoved" {
+  let whole = payloadMoves("match (h) \{ Full \{ bin, n: _ } => \{ take(move bin); } Empty => \{} }; match (h) \{ Full f => \{ let g = f; } Empty => \{} };");
+  assert(countCode(whole, "O0001") == 1);
+  let looped = payloadMoves("let mut i = 0; while (i < 2) \{ match (h) \{ Full \{ bin, n: _ } => \{ take(move bin); } Empty => \{} }; i = i + 1; }");
+  assert(countCode(looped, "O0001") == 1);
+}

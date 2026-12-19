@@ -1,0 +1,78 @@
+import command_line:test_helpers(cliProject, deepSource, ensureRun, exitedWith, occurrences, repoPath, struck, struckIn);
+import sai:test_helpers(call, canonicalAt, parsed, saiAt);
+
+
+// `struck check` (05 §14.01).
+
+// acceptsTheStruckCompilerCheckedAndTested: not ported, it runs `struck test --native` on `compiler/`, which is this very run.
+
+test "acceptsACleanProjectWithExit0" {
+  let root = cliProject("check-clean", "", "let main() \{ }");
+  let run = struck("check --root {root}");
+  ensureRun(exitedWith(run, 0), "a clean project", run);
+  ensureRun(run.stdout.contains("no errors"), "the summary says so", run);
+  let _ = Directory.remove(root);
+}
+
+test "acceptsCheckInTheWorkingDirectory" {
+  let root = cliProject("check-cwd", "", "let main() \{ }");
+  let run = struckIn(root, "check");
+  ensureRun(exitedWith(run, 0), "the working directory", run);
+  let _ = Directory.remove(root);
+}
+
+test "rejectsABorrowConflictWithExit1AndItsLocation" {
+  let conflict = repoPath("tests/fixtures/conformance/borrow/invalid/branch-borrow-conflict");
+  let run = struck("check --root {conflict}");
+  ensureRun(exitedWith(run, 1), "an O0001 project", run);
+  ensureRun(run.stdout.contains("src/main.sr:9:12: error[O0001]: use of moved value `owned`"), "the code, file, line and column", run);
+  ensureRun(run.stdout.contains("1 error"), "one use of a moved value is one error (02 §06.01.03 rule 9)", run);
+}
+
+test "rejectsDeeplyNestedCodeWithOneP0010AndNoCrash" {
+  let root = cliProject("check-deep", "", deepSource(0, 10000));
+  let run = struck("check --root {root}");
+  ensureRun(exitedWith(run, 1), "an error, not a crash", run);
+  ensureRun(occurrences(run.stdout, "P0010") == 1, "one P0010", run);
+  let _ = Directory.remove(root);
+}
+
+test "acceptsCheckJsonEqualToTheSaiResult" {
+  let conflict = repoPath("tests/fixtures/conformance/borrow/invalid/branch-borrow-conflict");
+  let calculator = repoPath("examples/calculator");
+  let roots: Array<str, 2> = [conflict, calculator];
+
+  for (let root in roots) {
+    let run = struck("check --json --root {root}");
+    let printed = parsed(run.stdout);
+    let answered = call(saiAt(root), "code.check", "\{}");
+
+    ensureRun(canonicalAt(printed, "")
+      == canonicalAt(answered, ""), "--json is the SAI result for {root}", run);
+  }
+}
+
+test "rejectsAMissingRootWithExit2" {
+  let run = struck("check --root /nonexistent/struck-project");
+  ensureRun(exitedWith(run, 2), "a project error", run);
+  ensureRun(run.stderr.contains("/nonexistent/struck-project"), "the message names the root", run);
+}
+
+test "acceptsTheCalculatorExampleWithNoDiagnostics" {
+  let root = repoPath("examples/calculator");
+  assert(File.exists("{root}/struck.json"));
+  let run = struck("check --root {root}");
+  ensureRun(exitedWith(run, 0), "the example checks", run);
+  ensureRun(run.stdout == "no errors\n", "no errors", run);
+}
+
+// The example that depends on `cli` and `color` by path checks clean and
+// passes its tests (05 §14.01.09).
+test "acceptsTheSwatchExampleWithItsTestsPassing" {
+  let root = repoPath("examples/swatch");
+  let checked = struck("check --root {root}");
+  ensureRun(checked.stdout == "no errors\n", "no errors", checked);
+  let tested = struck("test --root {root}");
+  ensureRun(exitedWith(tested, 0), "the tests pass", tested);
+  ensureRun(tested.stdout.endsWith("ran 3 · failed 0 · not run 0\n"), "every test passes", tested);
+}

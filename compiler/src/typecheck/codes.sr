@@ -1,0 +1,467 @@
+// Numeric codes of unions whose variants carry no data (06 §15.05 "Numeric
+// codes").
+//
+// A literal integer variant's code is its own value, a named case with
+// `= n` has `n`, and one without takes the previous code plus one (the
+// first takes 0). Codes are unique (T0032) and fit the `@repr` integer
+// type, `i32` by default (T0069). An integer `@repr` or a written code on
+// a type that can't have codes is T0070. Such unions get `toRepr` and
+// `tryFromRepr`.
+import project:prelude(preludeModule);
+import typecheck(displayType, globalReference, integerLimits, integerLiteralValue, primitiveType);
+
+
+// The integer type names `@repr` takes for codes.
+let integerReprs(): Array<str, 12> {
+  return ["i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128", "isize", "usize"];
+}
+
+// The functions a union with numeric codes gets.
+let reprFunctions(): Array<str, 2> { return ["toRepr", "tryFromRepr"]; }
+
+// The value of an integer literal code such as `-0x10` or `200_u16`, or
+// `None` when it is beyond `i128`.
+export let literalCode(raw: str): Option<i128> {
+  let mut digits = String.from(raw);
+  let mut negative = false;
+
+  let sign = String.from(raw.slice(0, 1) |> Option.unwrapOr(""));
+
+  if (sign == "-") {
+    digits = String.from(raw.slice(1, String.len(raw)) |> Option.unwrapOr(""));
+    negative = true;
+  }
+
+  let magnitude = integerLiteralValue(digits);
+
+  if (Option.isNone(magnitude)) {
+    return Option.None;
+  }
+
+  let value: u128 = Option.unwrap(move magnitude);
+
+  if (negative) {
+    // `i128` reaches one further below zero than above it.
+    if (value > 170141183460469231731687303715884105728) {
+      return Option.None;
+    }
+
+    if (value == 170141183460469231731687303715884105728) {
+      return Option.Some { value: 0 - 170141183460469231731687303715884105727 - 1 };
+    }
+
+    return Option.Some { value: 0 - i128.fromLossy(value) };
+  }
+
+  if (value > 170141183460469231731687303715884105727) {
+    return Option.None;
+  }
+
+  return Option.Some { value: i128.fromLossy(value) };
+}
+
+// The absolute value of a code, as the unsigned type that holds the limits.
+let unsignedAbs(value: i128): u128 {
+  if (value >= 0) {
+    return u128.fromLossy(value);
+  }
+
+  return u128.fromLossy(0 - (value + 1)) + 1;
+}
+
+// The code after `value`, or `None` past the largest `i128`.
+let nextCode(value: i128): Option<i128> {
+  if (value == 170141183460469231731687303715884105727) {
+    return Option.None;
+  }
+
+  return Option.Some { value: value + 1 };
+}
+
+// Whether the literal is an integer.
+let isIntegerLiteral(constant: Option<Literal>): bool {
+  if (constant is .Some(literal)) {
+    return literal is Integer { text: _ };
+  }
+
+  return false;
+}
+
+// The message of a T0070 about a union that has no codes because of
+// `blocker`.
+let noCodesMessage(what: String, name: String, blocker: String): String {
+  return "{what}, but `{name}` has no numeric codes: variant `{blocker}` is not a plain case or integer literal";
+}
+
+impl TypeChecker = {
+  // Assigns and checks the codes of every union in the project, and
+  // rejects an integer `@repr` where there are none.
+  let collectUnionCodes(mut this, project: ResolvedProject): unit {
+    let mut moduleIndex: usize = 0;
+
+    while (moduleIndex < Vec.len(project.modules)) {
+      let module: View<ResolvedModule> = project.modules[moduleIndex];
+
+      for (let declaration in module.ast.declarations) {
+        let kind: View<DeclarationKind> = declaration.kind;
+
+        if (kind is Type { declaration: typeDeclaration }) {
+          this.collectCodesOf(project, moduleIndex, declaration, typeDeclaration);
+        }
+      }
+
+      moduleIndex = moduleIndex + 1;
+    }
+  }
+
+  // The codes of one type declaration, or T0070 for an integer `@repr` on
+  // a type that is no union.
+  let collectCodesOf(mut this, project: ResolvedProject, moduleIndex: usize, declaration: Declaration, typeDeclaration: TypeDeclaration): unit {
+    let module: View<ResolvedModule> = project.modules[moduleIndex];
+    let repr = this.integerRepr(project, moduleIndex, declaration);
+
+    let key = SymbolKey {
+      module: module.modulePath.clone();
+      name: typeDeclaration.name.clone();
+      kind: SymbolKind.Type;
+    };
+
+    let definition: View<TypeDefinition> = typeDeclaration.definition;
+
+    if (definition is Union { variants: variants }) {
+      let found = this.unionCodesOf(project, moduleIndex, typeDeclaration.name.clone(), variants, repr);
+
+      if (Option.isSome(found)) {
+        OrderedMap.insert(mut this.declarations.unionCodes, move key, Option.unwrap(move found));
+      }
+    }
+    else if (repr is .Some(pair)) {
+      let (_, span) = pair.clone();
+      let name = typeDeclaration.name.clone();
+      this.noCodes(project, moduleIndex, span, "an integer `@repr` gives a union's numeric codes their type, and `{name}` is not a union");
+    }
+  }
+
+  // The integer type and span of `declaration`'s `@repr(intType)`, if it
+  // has one. `@repr(C)` is a layout request (`layout` checks it); any
+  // other argument is T0070.
+  let integerRepr(mut this, project: ResolvedProject, moduleIndex: usize, declaration: Declaration): Option<(Type, Span)> {
+    let mut at: Option<usize> = Option.None;
+    let mut index: usize = 0;
+
+    for (let attribute in declaration.attributes) {
+      if (Option.isNone(at) && attribute.name == "repr") {
+        at = Option.Some { value: index };
+      }
+
+      index = index + 1;
+    }
+
+    if (Option.isNone(at)) {
+      return Option.None;
+    }
+
+    let attribute: View<Attribute> = declaration.attributes[Option.unwrap(move at)];
+
+    if (Vec.len(attribute.arguments) != 1) {
+      return Option.None;
+    }
+
+    let argument: View<AttributeArgument> = attribute.arguments[0];
+
+    if (argument is Identifier { name: name }) {
+      if (name == "C") {
+        return Option.None;
+      }
+
+      let names = integerReprs();
+      let mut known = false;
+
+      for (let candidate in names) {
+        if (candidate == name) {
+          known = true;
+        }
+      }
+
+      if (!known) {
+        this.noCodes(project, moduleIndex, attribute.span, "`@repr({name})` is not a representation: use `@repr(C)` or an integer type such as `@repr(u8)`");
+        return Option.None;
+      }
+
+      let ty = primitiveType(name.clone());
+
+      if (Option.isSome(ty)) {
+        return Option.Some { value: (Option.unwrap(move ty), attribute.span) };
+      }
+    }
+
+    return Option.None;
+  }
+
+  // Whether a variant adopts a schema: a name that declares a type, with no
+  // payload or constant of its own.
+  let variantAdopts(this, project: ResolvedProject, moduleIndex: usize, variant: VariantDeclaration): bool {
+    let module: View<ResolvedModule> = project.modules[moduleIndex];
+
+    if (variant.isNamed() && Option.isNone(variant.fields) && Option.isNone(variant.constant)) {
+      let key = SymbolKey {
+        module: module.modulePath.clone();
+        name: variant.name.clone();
+        kind: SymbolKind.Type;
+      };
+
+      return OrderedMap.contains(this.declarations.typeDefinitions, key);
+    }
+
+    return false;
+  }
+
+  let unionCodesOf(mut this, project: ResolvedProject, moduleIndex: usize, name: String, variants: Vec<VariantDeclaration>, repr: Option<(Type, Span)>): Option<UnionCodes> {
+    let module: View<ResolvedModule> = project.modules[moduleIndex];
+
+    // A payload (an adopted schema's too), or a `bool`, `char` or string
+    // literal variant.
+    let mut blockerAt: Option<usize> = Option.None;
+    let mut index: usize = 0;
+
+    for (let variant in variants) {
+      if (Option.isNone(blockerAt)) {
+        let literalBlocks =
+          variant.form is .LiteralValue
+          && !isIntegerLiteral(variant.constant.clone());
+
+        if (Option.isSome(variant.fields) || this.variantAdopts(project, moduleIndex, variant) || literalBlocks) {
+          blockerAt = Option.Some { value: index };
+        }
+      }
+
+      index = index + 1;
+    }
+
+    if (Option.isSome(blockerAt)) {
+      let blocker: View<VariantDeclaration> = variants[Option.unwrap(move blockerAt)];
+      let blockerName = blocker.name.clone();
+
+      if (repr is .Some(pair)) {
+        let (_, span) = pair.clone();
+        this.noCodes(project, moduleIndex, span, noCodesMessage(String.from("an integer `@repr` types numeric codes"), name.clone(), blockerName.clone()));
+      }
+
+      for (let variant in variants) {
+        if (variant.form is .Named && Option.isSome(variant.constant)) {
+          let what = "variant `{variant.name}` declares a numeric code";
+          this.noCodes(project, moduleIndex, variant.span, noCodesMessage(what, name.clone(), blockerName.clone()));
+        }
+      }
+
+      return Option.None;
+    }
+
+    let mut reprType: Type = Type.Integer { signed: true; bits: 32 };
+
+    if (repr is .Some(pair)) {
+      let (ty, _) = pair.clone();
+      reprType = ty;
+    }
+
+    let limits = integerLimits(reprType.clone());
+    let (maximum, negativeLimit) = Option.unwrap(move limits);
+    let mut codes: Vec<(String, i128)> = Vec.new();
+    let mut firstAt: OrderedMap<i128, (Span, VariantForm)> = OrderedMap.new();
+    let mut next: Option<i128> = Option.Some { value: 0 };
+    // Whether the previous code failed: the implied codes after it are not
+    // reported again.
+    let mut afterFailure = false;
+
+    for (let variant in variants) {
+      if (!(Option.isNone(variant.constant) && afterFailure)) {
+        let mut code: Option<i128> = next;
+
+        if (variant.constant is .Some(literal)) {
+          if (literal is Integer { text: raw }) {
+            code = literalCode(raw);
+          }
+        }
+
+        let mut fits = false;
+
+        if (code is .Some(value)) {
+          if (value < 0) {
+            fits = unsignedAbs(value) <= negativeLimit;
+          }
+          else {
+            fits = unsignedAbs(value) <= maximum;
+          }
+        }
+
+        if (fits) {
+          let value: i128 = Option.unwrap(move code);
+          afterFailure = false;
+          let known = OrderedMap.get(firstAt, value);
+
+          if (Option.isSome(known)) {
+            let (first, form) = Option.unwrap(move known).clone();
+
+            // Two equal literal variants are reported as duplicates.
+            if (!(form is .LiteralValue && variant.form is .LiteralValue)) {
+              let mut diagnostic = Diagnostic.error("T0032", "variant `{variant.name}` has the numeric code {value}, as an earlier variant does", module.source.range(variant.span));
+
+              Vec.push(mut diagnostic.related, RelatedLocation {
+                message: String.from("first declared here");
+                range: module.source.range(first);
+              });
+
+              Vec.push(mut this.output.diagnostics, move diagnostic);
+            }
+          }
+          else {
+            OrderedMap.insert(mut firstAt, value, (variant.span, variant.form));
+          }
+
+          Vec.push(mut codes, (variant.name.clone(), value));
+          next = nextCode(value);
+        }
+        else {
+          let what = if (Option.isSome(variant.constant)) {
+            "the code of variant `{variant.name}`"
+          }
+          else {
+            "the implied code of variant `{variant.name}` (the previous code plus one)"
+          };
+
+          let shown = displayType(reprType.clone());
+          this.error("T0069", "{what} does not fit `{shown}`", module.source.range(variant.span));
+          next = Option.None;
+          afterFailure = true;
+        }
+      }
+    }
+
+    return Option.Some { value: UnionCodes { repr: reprType; codes: codes } };
+  }
+
+  let noCodes(mut this, project: ResolvedProject, moduleIndex: usize, span: Span, message: String): unit {
+    let module: View<ResolvedModule> = project.modules[moduleIndex];
+    this.error("T0070", message.clone(), module.source.range(span));
+  }
+
+  // The union `expression` names as a type qualifier, when it declares no
+  // function `name` of its own: `Status` in `Status.toRepr(s)`.
+  let namesUnionFor(this, project: ResolvedProject, moduleIndex: usize, expression: Expression, name: str): Option<SymbolKey> {
+    let names = reprFunctions();
+    let mut isRepr = false;
+
+    for (let candidate in names) {
+      if (candidate == name) {
+        isRepr = true;
+      }
+    }
+
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (!isRepr || !(kind is Name { name: _ })) {
+      return Option.None;
+    }
+
+    let module: View<ResolvedModule> = project.modules[moduleIndex];
+    let reference = this.references.get(project.referenceIndex, module.key(expression.id));
+
+    if (Option.isNone(reference)) {
+      return Option.None;
+    }
+
+    let found = globalReference(Option.unwrap(move reference));
+
+    if (Option.isNone(found)) {
+      return Option.None;
+    }
+
+    let key = Option.unwrap(move found);
+    let entry = OrderedMap.get(this.declarations.typeDefinitions, key.clone());
+
+    if (Option.isNone(entry)) {
+      return Option.None;
+    }
+
+    let mut isUnion = false;
+
+    let (entryModule, declaration) = Option.unwrap(move entry).clone();
+    let definition: View<TypeDefinition> = declaration.definition;
+    isUnion = definition is Union { variants: _ } && Vec.len(declaration.typeParameters) == 0;
+
+    if (isUnion && Option.isNone(this.methodType(project, Type.Named {
+      key: key.clone();
+      arguments: Vec.new();
+    }, String.from(name)))) {
+      return Option.Some { value: key };
+    }
+
+    return Option.None;
+  }
+
+  // `Union.toRepr(value)` or `Union.tryFromRepr(code)`.
+  let inferReprCall(mut this, project: ResolvedProject, moduleIndex: usize, call: Expression, callee: Expression, name: str, unionKey: SymbolKey, arguments: Vec<Expression>): Type {
+    let module: View<ResolvedModule> = project.modules[moduleIndex];
+    let range = module.source.range(callee.span);
+    let unionType = Type.Named { key: unionKey.clone(); arguments: Vec.new() };
+    let recorded = OrderedMap.get(this.declarations.unionCodes, unionKey.clone());
+
+    if (Option.isNone(recorded)) {
+      // A union in a module with earlier errors has no codes recorded.
+      let mut declaredInError = false;
+      let entry = OrderedMap.get(this.declarations.typeDefinitions, unionKey.clone());
+
+      if (Option.isSome(entry)) {
+        let (index, entryDeclaration) = Option.unwrap(move entry).clone();
+        declaredInError = this.moduleHasPriorErrors(project, project.modules[index]);
+      }
+
+      if (!declaredInError) {
+        let unionName = unionKey.name.clone();
+        this.error("T0070", "`{unionName}` has no numeric codes, so it has no `{name}`: only a union whose variants are plain cases or integer literals has them", move range);
+      }
+
+      for (let argument in arguments) {
+        let _ = this.inferExpression(project, moduleIndex, argument, Option.None);
+      }
+
+      return Type.Error;
+    }
+
+    let codes: View<UnionCodes> = Option.unwrap(move recorded);
+    let mut parameter: Type = unionType.clone();
+    let mut result: Type = codes.repr.clone();
+
+    if (name != "toRepr") {
+      let optionKey = SymbolKey {
+        module: Vec.from([String.from(preludeModule())]);
+        name: String.from("Option");
+        kind: SymbolKind.Type;
+      };
+
+      parameter = codes.repr.clone();
+      result = Type.Named { key: optionKey; arguments: Vec.from([unionType]) };
+    }
+
+    if (Vec.len(arguments) != 1) {
+      let count = Vec.len(arguments);
+      this.error("T0005", "function expects 1 arguments, got {count}", module.source.range(call.span));
+
+      for (let argument in arguments) {
+        let _ = this.inferExpression(project, moduleIndex, argument, Option.None);
+      }
+
+      return result;
+    }
+
+    let argument: View<Expression> = arguments[0];
+
+    let actual = this.inferExpression(project, moduleIndex, argument, Option.Some {
+      value: parameter.clone();
+    });
+
+    let argumentRange = module.source.range(argument.span);
+    this.unify(project, move parameter, move actual, move argumentRange, "argument");
+    return result;
+  }
+}

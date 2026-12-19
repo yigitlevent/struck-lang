@@ -1,0 +1,955 @@
+// Builds the control-flow graph in `ownership:cfg` from a type-checked
+// function.
+//
+// Building also reports the rules that don't depend on control flow: moves
+// out of module storage (`O0003`) or out of a reference (`O0010`),
+// unsupported reference flows (`O0004`), reference escapes (`O0005`),
+// `from` clauses (`O0011`, `O0012`) and private field access (`R0024`).
+//
+// A reference local's target is the place it borrows; a borrowed
+// parameter's target is the parameter itself. A borrow taken through a
+// reference (`&mut *r`, a field of `r`, or `r` lent to a call) is a
+// reborrow: its loan is on the target and goes `through` the reference,
+// whose own loans it doesn't conflict with.
+//
+// An expression is built for two sides. The ownership side tracks moves
+// of places named without a dereference; the borrow side checks accesses,
+// including those reached through a dereferenced reference local. Most
+// expressions build the same way for both, so `Sides` selects which side a
+// nested expression is built for.
+//
+// A method takes the context, the project and the checker's output, in that
+// order, as far as it reads them: Rust reads them from the builder.
+import ownership(fact, methodTypeKey, namedTypeKey);
+import ownership:setup(viewTypes);
+import project:prelude(preludeModule);
+import typecheck(isBox, isPreludeType, unwrapReferenceType);
+import typecheck:closures(isCopyType);
+
+
+// Both sides.
+export let bothSides(): Sides { return Sides { ownership: true; borrow: true }; }
+
+// Only the ownership side.
+export let ownershipSide(): Sides { return Sides { ownership: true; borrow: false }; }
+
+// Only the borrow side.
+export let borrowSide(): Sides { return Sides { ownership: false; borrow: true }; }
+
+// Builds the graph of `function`, a function or method of `module`;
+// `hasReceiver` is whether it declares a receiver.
+export let buildFunction(project: ResolvedProject, types: TypeCheckOutput, context: OwnershipContext, module: ResolvedModule, function: Function, hasReceiver: bool): Built {
+  let mut builder = CfgBuilder {
+    module: module.id;
+    graph: Graph { bodies: Vec.new(); loans: Vec.new(); parts: OrderedMap.new() };
+    body: 0;
+    block: 0;
+    exit: 0;
+    scopes: Vec.new();
+    references: OrderedMap.new();
+    loansOf: OrderedMap.new();
+    declaredIn: OrderedMap.new();
+    rebinding: Option.None;
+    viewedTemporary: Option.None;
+    aliases: Vec.new();
+    receiver: Option.None;
+    returnable: OrderedMap.new();
+    staticText: OrderedSet.new();
+    borrowedParameters: OrderedMap.new();
+    callbacks: OrderedSet.new();
+    capturedParameters: OrderedMap.new();
+    returnedLocals: Vec.new();
+    privateChecked: OrderedSet.new();
+    diagnostics: Vec.new();
+    nested: Vec.new();
+    lambdas: Vec.new();
+    heldToEnd: Vec.new();
+    consuming: OrderedSet.new();
+    usedSources: OrderedSet.new();
+    guarded: OrderedSet.new();
+  };
+
+  builder.function(context, project, types, module, function, hasReceiver);
+  builder.closeAliases();
+  builder.checkReturnedLocals();
+
+  return Built {
+    graph: builder.graph;
+    diagnostics: builder.diagnostics;
+    nested: builder.nested;
+    calledOnce: builder.consuming;
+    usedSources: builder.usedSources;
+  };
+}
+
+impl CfgBuilder = {
+  // Reports the error `code` at `range`.
+  let error(mut this, code: str, move message: String, move range: SourceRange): unit {
+    Vec.push(mut this.diagnostics, Diagnostic.error(code, move message, move range));
+  }
+
+  // ---- graph building ----
+
+  let newBlock(mut this): BlockId {
+    let at = this.body;
+
+    Vec.push(mut this.graph.bodies[at].blocks, BasicBlock {
+      ops: Vec.new();
+      next: Terminator.Return;
+    });
+
+    return Vec.len(this.graph.bodies[at].blocks) - 1;
+  }
+
+  let push(mut this, move op: Op): unit {
+    if (op is .Use { place: place, range: range, moving: moving }) {
+      if (moving && OrderedSet.contains(this.guarded, place.declaration)) {
+        let message = "a guard only reads: it can't move `{place.name}`; move it in the arm's block, or `copy` it";
+        this.error("O0024", move message, range.clone());
+      }
+    }
+
+    Vec.push(mut this.graph.bodies[this.body].blocks[this.block].ops, move op);
+  }
+
+  let terminate(mut this, move next: Terminator): unit {
+    this.graph.bodies[this.body].blocks[this.block].next = next;
+  }
+
+  // Lowers each of the `count` arms from the current block and joins them
+  // after: `lowerArm` is given the builder and the arm's index.
+  let branch(mut this, count: usize, lowerArm: dyn Fn(mut CfgBuilder, usize) -> unit @effects(alloc)): unit {
+    let join = this.newBlock();
+    let mut targets: Vec<BlockId> = Vec.new();
+    let start = this.block;
+    let mut index: usize = 0;
+
+    while (index < count) {
+      let target = this.newBlock();
+      Vec.push(mut targets, target);
+      this.block = target;
+      lowerArm(mut this, index);
+      this.terminate(Terminator.Goto { target: join });
+      index = index + 1;
+    }
+
+    this.block = start;
+    this.terminate(Terminator.Branch { targets: targets });
+    this.block = join;
+  }
+
+  // Lowers a loop: `head` runs before each iteration's test, `body` after.
+  let repeat(mut this, head: dyn Fn(mut CfgBuilder) -> unit @effects(alloc), body: dyn Fn(mut CfgBuilder) -> unit @effects(alloc)): unit {
+    let start = this.newBlock();
+    this.terminate(Terminator.Goto { target: start });
+    this.block = start;
+    head(mut this);
+    let tested = this.block;
+    let iteration = this.newBlock();
+    let exit = this.newBlock();
+    this.block = tested;
+    let mut targets: Vec<BlockId> = Vec.new();
+    Vec.push(mut targets, iteration);
+    Vec.push(mut targets, exit);
+    this.terminate(Terminator.Branch { targets: targets });
+    this.block = iteration;
+    body(mut this);
+    this.terminate(Terminator.Goto { target: start });
+    this.block = exit;
+  }
+
+  // A fact in the `initialized` state.
+  let fact(mut this, range: SourceRange, place: Option<View<Place>>, operation: SafetyOperation, lifetime: Option<LifetimeRegion>, related: Vec<SourceRange>): unit {
+    let initialized = OwnershipState.Initialized;
+    this.push(Op.Fact { fact: fact(range, place, operation, initialized, lifetime, related) });
+  }
+
+  let report(mut this, code: str, message: str, move range: SourceRange): unit {
+    Vec.push(mut this.diagnostics, Diagnostic.error(code, String.from(message), move range));
+  }
+
+  // ---- lookups ----
+
+  // The module this graph is built for.
+  let currentModule(this, project: ResolvedProject): View<ResolvedModule> {
+    return project.modules[usize.fromLossy(u32.from(this.module))];
+  }
+
+  let key(this, node: NodeId): NodeKey { return NodeKey { module: this.module; node: node }; }
+
+  let range(this, project: ResolvedProject, expression: Expression): SourceRange {
+    return this.currentModule(project).source.range(expression.span);
+  }
+
+  // The checked type of `expression`, if the checker recorded one.
+  let ty(this, context: OwnershipContext, expression: Expression): Option<View<Type>> {
+    if (OrderedMap.get(context.lookups.expressionTypes, this.key(expression.id)) is .Some { value: found }) {
+      return Option.Some { value: found };
+    }
+
+    return Option.None;
+  }
+
+  let isCopy(this, context: OwnershipContext, types: TypeCheckOutput, expression: Expression): bool {
+    if (this.ty(context, expression) is .Some { value: found }) {
+      return isCopyType(found.clone(), types.copyTypes);
+    }
+
+    return false;
+  }
+
+  // Whether the spread `...value` copies every field it takes: those of
+  // its record type not in `written`, each `Copy` (06 §15.03 "Records,
+  // moves and borrows"). Then it reads `value` and moves nothing.
+  let spreadCopies(this, context: OwnershipContext, types: TypeCheckOutput, value: Expression, written: Vec<String>): bool {
+    let .Some { value: found } = this.ty(context, value) else { return false; };
+    let target = unwrapReferenceType(found);
+    let .Named { key: key, arguments: _ } = target else { return false; };
+
+    let .Some { value: record } = OrderedMap.get(context.recordFields, key.clone()) else {
+      return false;
+    };
+
+    for (let entry in record.fields) {
+      if (!fieldCopies(entry, written, types)) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  // Whether `expression` is a view, through any number of views, of a
+  // `Copy` value.
+  let viewsCopy(this, context: OwnershipContext, types: TypeCheckOutput, expression: Expression): bool {
+    let .Some { value: found } = this.ty(context, expression) else { return false; };
+
+    if (!(found is .Reference { mutable: _, target: _ })) {
+      return false;
+    }
+
+    return isCopyType(unwrapReferenceType(found), types.copyTypes);
+  }
+
+  let isReference(this, context: OwnershipContext, expression: Expression): bool {
+    if (this.ty(context, expression) is .Some { value: found }) {
+      return found is .Reference { mutable: _, target: _ };
+    }
+
+    return false;
+  }
+
+  let isMutableReference(this, context: OwnershipContext, expression: Expression): bool {
+    if (this.ty(context, expression) is .Some { value: found }) {
+      if (found is .Reference { mutable: mutable, target: _ }) {
+        return mutable;
+      }
+    }
+
+    return false;
+  }
+
+  // An assignment to `target` drops its old value (03 §09.03); through
+  // `*r` it is always there, otherwise unless it was moved.
+  let oldValue(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, target: Expression): unit {
+    let .Some { value: ty } = this.ty(context, target) else { return; };
+
+    if (ty is .Reference { mutable: _, target: _ }) {
+      return;
+    }
+
+    if (this.isCopy(context, types, target)) {
+      return;
+    }
+
+    let range = this.range(project, target);
+
+    match (this.place(context, project, types, target)) {
+      | Some { value: place } => {
+          this.push(Op.DropOld { place: place; range: range; ty: ty.clone() });
+        }
+      | None => {
+          this.push(Op.DropTemporary { range: range; ty: ty.clone() });
+        }
+    };
+  }
+
+  // Drops `value` at the end of its statement if it is an owned
+  // temporary that nothing takes (03 §09.03: its destructor's effects).
+  let temporary(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, value: Expression): unit {
+    // A name that is not a place names a type, variant or function
+    // (`File.make()`), not a value.
+    let kind: View<ExpressionKind> = value.kind;
+
+    if (kind is .Name { name: _ }) {
+      return;
+    }
+
+    if (Option.isSome(this.place(context, project, types, value)) || this.isCopy(context, types, value)) {
+      return;
+    }
+
+    if (this.ty(context, value) is .Some { value: found }) {
+      if (found is .Reference { mutable: _, target: _ }) {
+        return;
+      }
+
+      this.push(Op.DropTemporary { range: this.range(project, value); ty: found.clone() });
+    }
+  }
+
+  let typeKey(this, context: OwnershipContext, expression: Expression): Option<SymbolKey> {
+    return namedTypeKey(this.ty(context, expression));
+  }
+}
+
+// Whether the spread takes the field `entry` of a record by copy: it is
+// written, or its type is `Copy`.
+let fieldCopies(entry: (String, Option<Type>, bool), written: Vec<String>, types: TypeCheckOutput): bool {
+  let (name, field, _) = entry.clone();
+
+  if (Slice.contains(written, name)) {
+    return true;
+  }
+
+  if (field is .Some { value: fieldType }) {
+    return isCopyType(fieldType.clone(), types.copyTypes);
+  }
+
+  return false;
+}
+
+// A copy of the type at `index` of `types`, if there is one.
+export let typeAt(types: Vec<Type>, index: usize): Option<Type> {
+  if (Vec.get(types, index) is .Some { value: found }) {
+    return Option.Some { value: found.clone() };
+  }
+
+  return Option.None;
+}
+
+// Whether a module path is the prelude's.
+export let isPreludeModule(path: Vec<String>): bool {
+  return Vec.len(path) == 1 && path[0] == preludeModule();
+}
+
+// Whether `key` is one of the prelude's view types (02 §07.02).
+export let isViewType(key: SymbolKey): bool {
+  let names = viewTypes();
+
+  for (let name in names) {
+    if (isPreludeType(key, name)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Whether any of `types` is or holds a view.
+let anyHoldsReference(types: Vec<Type>): bool {
+  for (let ty in types) {
+    if (typeHoldsReference(ty)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Whether `ty` is or holds a view (`View<P>`, `Option<View<P>>`, `(View<P>, i32)`);
+// a closure's captures are not counted.
+export let typeHoldsReference(ty: Type): bool {
+  if (ty is .Reference { mutable: _, target: _ }) {
+    return true;
+  }
+
+  if (ty is .Named { key: key, arguments: arguments }) {
+    if (isViewType(key)) {
+      return true;
+    }
+
+    return anyHoldsReference(arguments);
+  }
+
+  if (ty is .Tuple { elements: elements }) {
+    return anyHoldsReference(elements);
+  }
+
+  return false;
+}
+
+// Whether a value of `ty` is a box, `Vec` or `String` in an `Arena`, or
+// the `Result` that `Box.tryNewIn` gives: it keeps the borrow of its arena.
+export let holdsArena(ty: Type): bool {
+  let mut allocator: Option<Type> = Option.None;
+  let mut handled = false;
+
+  if (ty is .Named { key: key, arguments: arguments }) {
+    if (isPreludeType(key, "Vec") || isPreludeType(key, "Table")) {
+      allocator = typeAt(arguments, 1);
+      handled = true;
+    }
+    else if (isPreludeType(key, "String")) {
+      allocator = typeAt(arguments, 0);
+      handled = true;
+    }
+  }
+
+  if (!handled) {
+    if (boxArguments(ty.clone()) is .Some { value: arguments }) {
+      allocator = typeAt(arguments, 1);
+    }
+  }
+
+  if (allocator is .Some { value: found }) {
+    if (found is .Named { key: key, arguments: _ }) {
+      return isPreludeType(key, "Arena");
+    }
+  }
+
+  return false;
+}
+
+// The type arguments of a box, or of the box in the `Result` a `try`
+// constructor gives.
+export let boxArguments(ty: Type): Option<Vec<Type>> {
+  let mut inner: Type = ty.clone();
+
+  if (ty is .Named { key: key, arguments: arguments }) {
+    if (key.name == "Result" && isPreludeModule(key.module.clone())) {
+      let .Some { value: first } = typeAt(arguments.clone(), 0) else { return Option.None; };
+      inner = first;
+    }
+  }
+
+  if (inner is .Named { key: key, arguments: arguments }) {
+    if (isBox(key)) {
+      return Option.Some { value: arguments.clone() };
+    }
+  }
+
+  return Option.None;
+}
+
+// The values a conditional, `if` or `match` may give: its branches' tails.
+export let branchValues(value: Expression): Option<Vec<View<Expression>>> {
+  let kind: View<ExpressionKind> = value.kind;
+  let mut found: Vec<View<Expression>> = Vec.new();
+
+  if (kind is .If { condition: _, thenBlock: thenBlock, elseBlock: elseBlock }) {
+    let thenTail: View<Option<Box<Expression>>> = thenBlock.tail;
+    let elseTail: View<Option<Box<Expression>>> = elseBlock.tail;
+
+    if (thenTail is .Some { value: tail }) {
+      Vec.push(mut found, tail);
+    }
+
+    if (elseTail is .Some { value: tail }) {
+      Vec.push(mut found, tail);
+    }
+
+    return Option.Some { value: found };
+  }
+
+  if (kind is .Match { scrutinee: _, arms: arms }) {
+    for (let arm in arms) {
+      let tail: View<Option<Box<Expression>>> = arm.block.tail;
+
+      if (tail is .Some { value: expression }) {
+        Vec.push(mut found, expression);
+      }
+    }
+
+    return Option.Some { value: found };
+  }
+
+  return Option.None;
+}
+
+// The callee and arguments of a call, or of a pipeline stage read as the
+// call it is (03 §09.04): `x |> f(a)` is `f(x, a)`, `x |> f(a, $)` is
+// `f(a, x)` and `x |> f` is `f(x)`.
+export let callParts(expression: Expression): Option<(View<Expression>, Vec<View<Expression>>)> {
+  let kind: View<ExpressionKind> = expression.kind;
+
+  if (kind is .Call { callee: callee, arguments: arguments }) {
+    let mut parts: Vec<View<Expression>> = Vec.new();
+
+    for (let argument in arguments) {
+      Vec.push(mut parts, argument);
+    }
+
+    return Option.Some { value: (callee, parts) };
+  }
+
+  if (kind is .Binary { operator: operator, left: left, right: right }) {
+    if (operator == BinaryOperator.Pipeline) {
+      let rightKind: View<ExpressionKind> = right.kind;
+
+      if (rightKind is .Call { callee: callee, arguments: arguments }) {
+        let mut parts: Vec<View<Expression>> = Vec.new();
+        let mut slot: Option<usize> = Option.None;
+        let mut index: usize = 0;
+
+        for (let argument in arguments) {
+          let argumentKind: View<ExpressionKind> = argument.kind;
+
+          if (Option.isNone(slot) && argumentKind is .Placeholder) {
+            slot = Option.Some { value: index };
+          }
+
+          Vec.push(mut parts, argument);
+          index = index + 1;
+        }
+
+        if (slot is .Some { value: at }) {
+          parts[at] = left;
+        }
+        else {
+          Vec.insert(mut parts, 0, left);
+        }
+
+        return Option.Some { value: (callee, parts) };
+      }
+
+      let mut parts: Vec<View<Expression>> = Vec.new();
+      Vec.push(mut parts, left);
+      return Option.Some { value: (right, parts) };
+    }
+  }
+
+  return Option.None;
+}
+
+// The arguments of `expression` if it is a partial application (a call
+// with a `$` argument).
+export let partialArguments(expression: Expression): Option<View<Vec<Expression>>> {
+  let kind: View<ExpressionKind> = expression.kind;
+
+  if (kind is .Call { callee: _, arguments: arguments }) {
+    for (let argument in arguments) {
+      let argumentKind: View<ExpressionKind> = argument.kind;
+
+      if (argumentKind is .Placeholder) {
+        return Option.Some { value: arguments };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// The bindings `pattern` declares. `copied` is true under `copy`.
+export let collectBindings(pattern: Pattern, path: Option<Vec<String>>, copied: bool, mut out: Vec<PatternBinding>): unit {
+  let kind: View<PatternKind> = pattern.kind;
+  let value = bindingValue(copied);
+
+  if (kind is .Reference { mutable: mutable, name: name }) {
+    Vec.push(mut out, PatternBinding {
+      node: pattern.id;
+      span: pattern.span;
+      name: name.clone();
+      mode: BindingKind.Ref { mutable: mutable };
+      path: path.clone();
+    });
+  }
+  else if (kind is .Binding { name: name }) {
+    Vec.push(mut out, PatternBinding {
+      node: pattern.id;
+      span: pattern.span;
+      name: name.clone();
+      mode: value;
+      path: path.clone();
+    });
+  }
+  else if (kind is .Variant { path: _, payload: payload }) {
+    // `Circle c` binds the whole payload: the matched place itself.
+    if (payload is .Binding { name: name, id: node, span: span }) {
+      Vec.push(mut out, PatternBinding {
+        node: node;
+        span: span;
+        name: name.clone();
+        mode: value;
+        path: path.clone();
+      });
+    }
+    else if (payload is .Record { fields: record }) {
+      collectFieldBindings(record, path, copied, mut out);
+    }
+  }
+  else if (kind is .Record { fields: record }) {
+    collectFieldBindings(record, path, copied, mut out);
+  }
+  else if (kind is .Tuple { elements: elements }) {
+    for (let element in elements) {
+      collectBindings(element, Option.None, copied, mut out);
+    }
+  }
+  else if (kind is .Move { pattern: inner }) {
+    collectBindings(inner, path, false, mut out);
+  }
+  // Each pattern binds the same names on the same nodes (06 §15.05
+  // "Or-patterns"): the first pattern's, reaching the whole scrutinee where
+  // the patterns reach different parts.
+  else if (kind is .Or { patterns: alternatives }) {
+    let mut first: Vec<PatternBinding> = Vec.new();
+    let mut rest: Vec<PatternBinding> = Vec.new();
+    let mut index: usize = 0;
+
+    for (let alternative in alternatives) {
+      if (index == 0) {
+        collectBindings(alternative, path.clone(), copied, mut first);
+      }
+      else {
+        collectBindings(alternative, path.clone(), copied, mut rest);
+      }
+
+      index = index + 1;
+    }
+
+    for (let binding in Vec.drain(mut first)) {
+      let mut differs = false;
+
+      for (let other in rest) {
+        if (other.node == binding.node && other.path != binding.path) {
+          differs = true;
+        }
+      }
+
+      let mut resolved = binding;
+
+      if (differs) {
+        resolved.path = Option.None;
+      }
+
+      Vec.push(mut out, move resolved);
+    }
+  }
+  else if (kind is .Copy { pattern: inner }) {
+    collectBindings(inner, path, true, mut out);
+  }
+}
+
+// How a binding binds its value: copied under `copy`, moved otherwise.
+let bindingValue(copied: bool): BindingKind {
+  if (copied) {
+    return BindingKind.Copied;
+  }
+
+  return BindingKind.Value;
+}
+
+// The bindings of the fields of a record pattern; each field extends the
+// path.
+let collectFieldBindings(fields: Vec<FieldPattern>, path: Option<Vec<String>>, copied: bool, mut out: Vec<PatternBinding>): unit {
+  let value = bindingValue(copied);
+
+  for (let field in fields) {
+    let mut fieldPath: Option<Vec<String>> = Option.None;
+
+    if (path is .Some { value: steps }) {
+      let mut extended: Vec<String> = steps.clone();
+      Vec.push(mut extended, field.name.clone());
+      fieldPath = Option.Some { value: extended };
+    }
+
+    let written: View<Option<Pattern>> = field.pattern;
+
+    if (written is .Some { value: inner }) {
+      collectBindings(inner, fieldPath, copied, mut out);
+    }
+    else {
+      // `{ radius }` binds `radius` on the field's own node.
+      Vec.push(mut out, PatternBinding {
+        node: field.id;
+        span: field.span;
+        name: field.name.clone();
+        mode: value;
+        path: fieldPath;
+      });
+    }
+  }
+}
+
+// The expression a turbofish (`f::<T>`) gives arguments to, or `expression`
+// itself.
+export let withoutTurbofish(expression: Expression): View<Expression> {
+  let kind: View<ExpressionKind> = expression.kind;
+
+  if (kind is .Turbofish { value: value, arguments: _ }) {
+    return value;
+  }
+
+  return expression;
+}
+
+// The function declared inside `function`'s body whose node is `id`, if
+// there is one.
+export let nestedFunction(function: Function, id: NodeId): Option<View<Function>> {
+  let body: View<Option<Block>> = function.body;
+
+  if (body is .Some { value: block }) {
+    return nestedInBlock(block, id);
+  }
+
+  return Option.None;
+}
+
+let nestedInBlock(block: Block, id: NodeId): Option<View<Function>> {
+  let mut found: Option<View<Function>> = Option.None;
+
+  for (let statement in block.statements) {
+    if (Option.isNone(found)) {
+      found = nestedInStatement(statement, id);
+    }
+  }
+
+  let tail: View<Option<Box<Expression>>> = block.tail;
+
+  if (Option.isNone(found)) {
+    if (tail is .Some { value: expression }) {
+      found = nestedInExpression(expression, id);
+    }
+  }
+
+  return found;
+}
+
+let nestedInStatement(statement: Statement, id: NodeId): Option<View<Function>> {
+  let mut found: Option<View<Function>> = Option.None;
+
+  match (statement) {
+    | Binding { binding } => {
+        found = nestedInExpression(binding.value, id);
+      }
+    | Function { function } => {
+        if (function.id == id) {
+          found = Option.Some { value: function };
+        }
+        else {
+          found = nestedFunction(function, id);
+        }
+      }
+    | Return { value, span: _ } => {
+        if (value is .Some { value: expression }) {
+          found = nestedInExpression(expression, id);
+        }
+      }
+    | Assignment { target, value, span: _ } => {
+        found = nestedInExpression(target, id);
+
+        if (Option.isNone(found)) {
+        found = nestedInExpression(value, id);
+      }
+      }
+    | CompoundAssignment { operator: _, target, value, span: _ } => {
+        found = nestedInExpression(target, id);
+
+        if (Option.isNone(found)) {
+        found = nestedInExpression(value, id);
+      }
+      }
+    | Expression { expression, discarded: _, span: _ } => {
+        found = nestedInExpression(expression, id);
+      }
+    | Unsafe { block, span: _ } => {
+        found = nestedInBlock(block, id);
+      }
+    | If { condition, thenBlock, elseBlock, span: _ } => {
+        found = nestedInExpression(condition, id);
+
+        if (Option.isNone(found)) {
+        found = nestedInBlock(thenBlock, id);
+      }
+
+        if (Option.isNone(found)) {
+        if (elseBlock is .Some { value: other }) {
+          found = nestedInBlock(other, id);
+        }
+      }
+      }
+    | ForEach { bindingId: _, binding: _, bindingSpan: _, mutable: _, iterable, body, isParallel: _, span: _ } => {
+        found = nestedInExpression(iterable, id);
+
+        if (Option.isNone(found)) {
+        found = nestedInBlock(body, id);
+      }
+      }
+    | ForC { statement: loop } => {
+        found = nestedInLoop(loop, id);
+      }
+    | Destructure { pattern: _, value, span: _ } => {
+        found = nestedInExpression(value, id);
+      }
+    | While { condition, body, span: _ } => {
+        found = nestedInExpression(condition, id);
+
+        if (Option.isNone(found)) {
+        found = nestedInBlock(body, id);
+      }
+      }
+  };
+
+  return found;
+}
+
+// The nested function inside a `for (…; …; …)` statement.
+let nestedInLoop(loop: ForCStatement, id: NodeId): Option<View<Function>> {
+  let mut found = nestedInExpression(loop.binding.value, id);
+
+  if (Option.isNone(found)) {
+    found = nestedInExpression(loop.condition, id);
+  }
+
+  if (Option.isNone(found)) {
+    found = nestedInExpression(loop.updateTarget, id);
+  }
+
+  if (Option.isNone(found)) {
+    found = nestedInExpression(loop.updateValue, id);
+  }
+
+  if (Option.isNone(found)) {
+    found = nestedInBlock(loop.body, id);
+  }
+
+  return found;
+}
+
+let nestedInExpressions(expressions: Vec<Expression>, id: NodeId): Option<View<Function>> {
+  let mut found: Option<View<Function>> = Option.None;
+
+  for (let expression in expressions) {
+    if (Option.isNone(found)) {
+      found = nestedInExpression(expression, id);
+    }
+  }
+
+  return found;
+}
+
+let nestedInInitializers(fields: Vec<RecordInitializer>, id: NodeId): Option<View<Function>> {
+  let mut found: Option<View<Function>> = Option.None;
+
+  for (let field in fields) {
+    if (Option.isNone(found)) {
+      match (field) {
+        | Field { name: _, nameSpan: _, value } => { found = nestedInExpression(value, id); }
+        | Update { value }                      => { found = nestedInExpression(value, id); }
+      };
+    }
+  }
+
+  return found;
+}
+
+let nestedInExpression(expression: Expression, id: NodeId): Option<View<Function>> {
+  let kind: View<ExpressionKind> = expression.kind;
+  let mut found: Option<View<Function>> = Option.None;
+
+  match (kind) {
+    | Literal { literal: _ } => {}
+    | Name { name: _ } => {}
+    | Placeholder => {}
+    | ArrayLiteral { elements } => {
+        found = nestedInExpressions(elements, id);
+      }
+    | Tuple { elements } => {
+        found = nestedInExpressions(elements, id);
+      }
+    | Unary { operator: _, operand } => {
+        found = nestedInExpression(operand, id);
+      }
+    | Binary { operator: _, left, right } => {
+        found = nestedInExpression(left, id);
+
+        if (Option.isNone(found)) {
+        found = nestedInExpression(right, id);
+      }
+      }
+    | Call { callee, arguments } => {
+        found = nestedInExpression(callee, id);
+
+        if (Option.isNone(found)) {
+        found = nestedInExpressions(arguments, id);
+      }
+      }
+    | Field { value, name: _ } => {
+        found = nestedInExpression(value, id);
+      }
+    | Index { value, index } => {
+        found = nestedInExpression(value, id);
+
+        if (Option.isNone(found)) {
+        found = nestedInExpression(index, id);
+      }
+      }
+    | Range { start, end } => {
+        found = nestedInExpression(start, id);
+
+        if (Option.isNone(found)) {
+        found = nestedInExpression(end, id);
+      }
+      }
+    | Record { typePath: _, fields } => {
+        found = nestedInInitializers(fields, id);
+      }
+    | Lambda { isMove: _, parameters: _, body, parameterSpans: _ } => {
+        found = nestedInBlock(body, id);
+      }
+    | If { condition, thenBlock, elseBlock } => {
+        found = nestedInExpression(condition, id);
+
+        if (Option.isNone(found)) {
+        found = nestedInBlock(thenBlock, id);
+      }
+
+        if (Option.isNone(found)) {
+        found = nestedInBlock(elseBlock, id);
+      }
+      }
+    | Match { scrutinee, arms } => {
+        found = nestedInExpression(scrutinee, id);
+
+        if (Option.isNone(found)) {
+        found = nestedInArms(arms, id);
+      }
+      }
+    | Turbofish { value, arguments: _ } => {
+        found = nestedInExpression(value, id);
+      }
+    | Variant { name: _, payload } => {
+        match (payload) {
+          | None                     => {}
+          | Positional { arguments } => { found = nestedInExpressions(arguments, id); }
+          | Record { fields }        => { found = nestedInInitializers(fields, id); }
+        };
+      }
+    | Is { value, pattern: _ } => {
+        found = nestedInExpression(value, id);
+      }
+  };
+
+  return found;
+}
+
+let nestedInArms(arms: Vec<MatchArm>, id: NodeId): Option<View<Function>> {
+  let mut found: Option<View<Function>> = Option.None;
+
+  for (let arm in arms) {
+    if (Option.isNone(found)) {
+      let guard: View<Option<Expression>> = arm.guard;
+
+      if (guard is .Some { value: condition }) {
+        found = nestedInExpression(condition, id);
+      }
+
+      if (Option.isNone(found)) {
+        found = nestedInBlock(arm.block, id);
+      }
+    }
+  }
+
+  return found;
+}

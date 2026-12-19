@@ -56,10 +56,11 @@ let record(mut entries: Vec<Entry>, move entry: Entry) {
 
 ## Try it
 
-You need Rust (for `cargo`) and `clang`.
+You need `clang`. Each [release](https://github.com/yigitlevent/struck-lang/releases) has an archive with the `struck` binary for Linux, Windows and macOS: put `struck` on your `PATH`. Every binary is built by the compiler in [`compiler/`](./compiler/), which is written in Struck.
+To build from the repository instead, you need `clang` and `curl`: the script builds with `$STRUCK`, a `struck` on your `PATH` or `target/fixed/stage2`, else with the release that `scripts/bootstrap.json` pins, which it downloads:
 
 ```sh
-./scripts/install.sh       # builds `struck` into ~/.cargo/bin; run it again to update
+./scripts/install.sh       # builds `struck` from compiler/ into ~/.local/bin; run it again to update
 struck init hello          # creates the project folder
 cd hello
 struck check               # prints the diagnostics, or "no errors"
@@ -68,7 +69,7 @@ struck test                # runs the tests
 struck explain O0001       # says what a diagnostic code means and how to fix it
 ```
 
-Every command takes `--help`. To remove the compiler, run `cargo uninstall struck-lang`.
+Every command takes `--help`. To remove the compiler, delete `~/.local/bin/struck`.
 
 Three complete projects are in the repository:
 
@@ -97,9 +98,9 @@ The tutorial and the design documents are also a website: [yigitlevent.github.io
 
 | Folder | Holds |
 | --- | --- |
-| [`src/`](./src/) | The compiler, written in Rust: one folder per stage. |
-| [`stl/`](./stl/) | The standard library, written in Struck. |
-| [`runtime/`](./runtime/) | The small C runtime that built programs link. |
+| [`compiler/`](./compiler/) | The compiler, written in Struck: `src/` has a module per stage, `tests/` its tests. |
+| [`compiler/assets/stl/`](./compiler/assets/stl/) | The standard library, written in Struck. |
+| [`compiler/assets/runtime/`](./compiler/assets/runtime/) | The small C runtime that built programs link. |
 | [`docs/design/`](./docs/design/) | The language reference. |
 | [`docs/learn/`](./docs/learn/) | The tutorial. |
 | [`examples/`](./examples/) | The two example projects. |
@@ -109,9 +110,9 @@ The tutorial and the design documents are also a website: [yigitlevent.github.io
 ## Working on the compiler
 
 ```sh
-cargo test --all-targets   # every test
-cargo fmt -- --check       # formatting
-cargo run -- --help        # the commands, from source
+scripts/fixed-point.sh                              # builds the compiler from the pinned release: stages 1–3 in target/fixed/
+target/fixed/stage2 test --native --root compiler   # every test
+target/fixed/stage2 fmt --check --root compiler     # formatting
 ```
 
 [AGENTS.md](./AGENTS.md) has the layout, the rules and the code style, for people and for coding agents. [CONTRIBUTING.md](./CONTRIBUTING.md) says how to send a change.

@@ -1,0 +1,878 @@
+import driver:test_helpers(checkCodes, checkSource, checkSourceAllowing, codes, effectsOf, hasCode);
+import ownership:test_helpers(countCode, puts, tables);
+
+
+// Whether `diagnostics` has one with `code` whose message has `text`.
+let hasMessage(diagnostics: Vec<Diagnostic>, code: str, text: str): bool {
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.code == code && diagnostic.message.contains(text)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The one proven edit of the one diagnostic, which has `code`.
+let onlyEdit(diagnostics: Vec<Diagnostic>, code: str): TextEdit {
+  assert(codes(diagnostics) == code);
+  assert(Vec.len(diagnostics[0].repairs) == 1);
+  let repair: View<Repair> = diagnostics[0].repairs[0];
+  assert(repair.certainty == RepairCertainty.Proven && Vec.len(repair.edits) == 1);
+  return repair.edits[0].clone();
+}
+
+// A generic whose `Fn` bound states no effects (03 §09.03.03): a closure
+// passed to it that runs `call` is O0016, which lists the call's effects.
+let limited(call: str): String {
+  return "let limit<F: Fn() -> unit @effects()>(move run: F): unit \{ run(); }let check(): unit \{ limit(() => \{ {call}; }); }";
+}
+
+// The effects each O0016 lists, joined by `; `.
+let beyondLimit(diagnostics: Vec<Diagnostic>): String {
+  let mut joined = String.new();
+
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.code == "O0016") {
+      if (String.len(joined) > 0) {
+        String.push(mut joined, "; ");
+      }
+
+      let parts = diagnostic.message.split(": ");
+      let mut last = String.new();
+
+      for (let part in parts) {
+        last = String.from(part);
+      }
+
+      String.push(mut joined, last);
+    }
+  }
+
+  return joined;
+}
+
+// Asserts that running `call` has exactly `effects`, or none when it is
+// empty (03 §09.03.01).
+let assertComputed(types: str, source: str, call: str, effects: str): unit {
+  let diagnostics = checkSource(types, "{source} {limited(call)}");
+  let found = beyondLimit(diagnostics);
+
+  if (found != effects || countCode(diagnostics, "O0016") != Vec.len(diagnostics)) {
+    panic("`{call}` has `{effects}`, not `{found}`: {codes(diagnostics)}");
+  }
+}
+
+// Each chain's steps and consumer, and whether it fuses.
+let shapes(effects: EffectsResult): String {
+  let mut joined = String.new();
+
+  for (let pipeline in effects.pipelines) {
+    if (String.len(joined) > 0) {
+      String.push(mut joined, "; ");
+    }
+
+    let mut first = true;
+
+    for (let step in pipeline.steps) {
+      if (!first) {
+        String.push(mut joined, ",");
+      }
+
+      String.push(mut joined, step);
+      first = false;
+    }
+
+    String.push(mut joined, " > {pipeline.consumer} ");
+
+    String.push(mut joined, if (pipeline.fused) {
+      "fused"
+    }
+    else {
+      "unfused"
+    });
+  }
+
+  return joined;
+}
+
+// Why the chain at `index` isn't fused, or an empty text.
+let reasonAt(effects: EffectsResult, index: usize): String {
+  let reason: View<Option<String>> = effects.pipelines[index].reason;
+
+  if (reason is .Some { value: text }) {
+    return text.clone();
+  }
+
+  return String.new();
+}
+
+// The key of `name` in the module `main`.
+let mainKey(name: str, kind: SymbolKind): SymbolKey {
+  let mut path: Vec<String> = Vec.new();
+  Vec.push(mut path, String.from("main"));
+  return SymbolKey { module: path; name: String.from(name); kind: kind };
+}
+
+test "rejectsDestructorBodiesCallingRecursiveAllocatingHelpers" {
+  assert(hasCode(checkSource("type Bin = \{ value: i32; }impl Bin = \{ let drop(mut this): unit; }", "let rec spin(value: i32) \{ let b = Box.new(value); spin(value); }impl Bin = \{ let drop(mut this) \{ spin(this.value); } }"), "O0008"));
+  assert(hasCode(checkSource("type Bin = \{ value: i32; }impl Bin = \{ let drop(mut this): unit; }", "let ping(value: i32) \{ pong(value); }let pong(value: i32) \{ let b = Box.new(value); ping(value); }impl Bin = \{ let drop(mut this) \{ ping(this.value); } }"), "O0008"));
+}
+
+test "acceptsForeignDataAccessInAnUnsafeBlockOfADrop" {
+  assert(!hasCode(checkSource("type Box4 = \{ value: i32; }impl Box4 = \{ let drop(mut this): unit; }", "extern \"C\" \{ import let global_counter: i32; }impl Box4 = \{ let drop(mut this) \{ unsafe \{ let val = global_counter; } } }"), "O0008"));
+}
+
+test "rejectsForeignDataAccessOutsideUnsafeInADrop" {
+  let diagnostics = checkSource("type Box5 = \{ value: i32; }impl Box5 = \{ let drop(mut this): unit; }", "extern \"C\" \{ import let leaked_int: i32; }impl Box5 = \{ let drop(mut this) \{ let val = leaked_int; } }");
+  assert(hasCode(diagnostics, "O0008") || hasCode(diagnostics, "U0001"));
+}
+
+// Destructor effects.
+test "rejectsDestructorCallsToAnAllocatingClosure" {
+  let diagnostics = checkSource("type Bin = \{ value: i32; }impl Bin = \{ let drop(mut this): unit; }", "impl Bin = \{ let drop(mut this) \{ let callback = () => \{ let b = Box.new(1); return 1; }; callback(); } }");
+  assert(countCode(diagnostics, "O0008") == 1);
+}
+
+test "rejectsDestructorHelpersWhoseClosuresAllocate" {
+  let diagnostics = checkSource("type Bin = \{ value: i32; }impl Bin = \{ let drop(mut this): unit; }", "let helper(value: i32) \{ let callback = () => \{ let b = Box.new(1); return 1; }; callback(); }impl Bin = \{ let drop(mut this) \{ helper(this.value); } }");
+  assert(countCode(diagnostics, "O0008") == 1);
+}
+
+test "rejectsADestructorWhoseOperatorCallsABlockingImpl" {
+  let types = "type Bin = \{ value: i32; } type Num = \{ n: i32; }impl Bin = \{ let drop(mut this): unit; }impl Num = \{ when Add \{ type Output = Num; } }";
+  let spin = "{sleepFunction()} let rec spin(value: i32): i32 \{ unsafe \{ sleep(value); } return spin(value); }";
+  // `Add.add` states no effects, so the blocking impl is also O0018; the
+  // operator in `drop` still counts as a call of it.
+  let diagnostics = checkSource(types, "{spin}impl Num = \{ when Add \{ let add(this, other) \{ return Num \{ n: spin(this.n); }; } } }impl Bin = \{ let drop(mut this) \{ let total = Num \{ n: 1; } + Num \{ n: this.value; }; } }");
+  assert(countCode(diagnostics, "O0008") == 1);
+  assert(hasMessage(diagnostics, "O0008", "Bin.drop → Num.add → spin → sleep (block)"));
+
+  assert(checkCodes(types, "{spin}impl Num = \{ when Add \{ let add(this, other) \{ return Num \{ n: this.n + other.n; }; } } }impl Bin = \{ let drop(mut this) \{ let total = Num \{ n: 1; } + Num \{ n: this.value + 1; }; } }")
+    == "");
+}
+
+// A foreign function that waits, the one `block` source the tests need
+// without a thread or a lock.
+let sleepFunction(): str {
+  return "extern \"C\" \{ @effects(block) import let sleep(n: i32): i32; }";
+}
+
+test "acceptsAComputedEffectThroughAChainOfHelpers" {
+  assertComputed("", "{puts()}let log(n: i32) \{ unsafe \{ puts(n); } }let shout(n: i32) \{ log(n); }", "shout(1)", "io, unsafe");
+}
+
+test "acceptsAnExternItemWithoutEffectsAsHavingEveryEffect" {
+  assertComputed("", "extern \"C\" \{ import let raw(n: i32): i32; }let call(n: i32) \{ unsafe \{ raw(n); } }", "call(1)", "alloc, io, state, block, unsafe");
+}
+
+// Every table operation that may grow the storage is
+// `alloc`, its `try` form too.
+test "acceptsGrowingATableAsAlloc" {
+  let callForms: Array<str, 10> = [
+    "Table.insert(t, 0, move p)",
+    "Table.reserve(t, 1)",
+    "Table.extend(t, move other)",
+    "Table.extendRows(t, move rows)",
+    "Table.tryInsert(t, 0, move p)",
+    "Table.tryPush(t, move p)",
+    "Table.tryPushHandle(t, move p)",
+    "Table.tryReserve(t, 1)",
+    "Table.tryExtend(t, move other)",
+    "Table.tryExtendRows(t, move rows)",
+  ];
+
+  for (let call in callForms) {
+    assertComputed(tables(), "let f(mut t: Table<Player>, move p: Player, move other: Table<Player>, move rows: Vec<Player>) \{ let a = {call}; }", "let mut t: Table<Player> = Table.new(); let v = Vec2 \{ x: 0.0; y: 0.0; };let p = Player \{ id: 1; position: v; velocity: v; health: 1.0; name: String.new(); };f(mut t, move p, Table.new(), Vec.new())", "alloc");
+  }
+}
+
+test "acceptsAllocatingAsAlloc" {
+  assertComputed("", "let make(): Box<i32> \{ return Box.new(1); }", "make()", "alloc");
+}
+
+test "acceptsAMethodBodyWithTheEffectsOfTheMethodsItCalls" {
+  assertComputed("type Logger = \{ level: i32; }impl Logger = \{ let write(this): unit; let quiet(this): unit; }", "{puts()}impl Logger = \{let write(this) \{ unsafe \{ puts(this.level); } }let quiet(this) \{ this.write(); }}", "Logger \{ level: 1; }.quiet()", "io, unsafe");
+}
+
+test "rejectsEffectsOnAGenericFunctionAsRedundant" {
+  let project = checkSource("", "@effects(io) let id<T>(move value: T): T \{ return value; }");
+  let edit = onlyEdit(project, "W0006");
+  assert(edit.replacement == "");
+}
+
+test "acceptsTheEffectsOfABarePipelineStage" {
+  assertComputed("", "{logFunction()} let main(): i32 \{ return 1 |> log; }", "main()", "io");
+}
+
+test "rejectsAnUnknownEffectInASchemaWithoutAnUndeclaredEffect" {
+  // A parse error in the schema stops the checks, so no O0014 follows.
+  let diagnostics = checkSourceAllowing("type Logger = \{ level: i32; }impl Logger = \{ @effects(network) let write(this): unit; }", "impl Logger = \{ let write(this) \{ } }", "P0012");
+  assert(!hasCode(diagnostics, "O0014"));
+}
+
+// Effects of generic functions, closures, `Fn`
+// bounds, `dyn Fn` and trait methods.
+let logFunction(): str { return "let log(n: i32): i32 \{ print(\"log\"); return n; }"; }
+
+test "rejectsPassingAnEffectfulClosureForAnEffectFreeFnBound" {
+  assert(checkCodes("", "{logFunction()}let apply<F: Fn(i32) -> i32 @effects()>(move f: F, x: i32): i32 \{ return f(x); }let main(): i32 \{ return apply((y: i32) => \{ return log(y); }, 1); }")
+    == "O0016");
+}
+
+test "acceptsAnEffectfulClosureForAnFnBoundThatStatesItsEffects" {
+  assert(checkCodes("", "{logFunction()}let apply<F: Fn(i32) -> i32 @effects(io)>(move f: F, x: i32): i32 \{ return f(x); }let main(): i32 \{ return apply((y: i32) => \{ return log(y); }, 1); }")
+    == "");
+}
+
+test "acceptsAGenericFunctionWithTheEffectsOfItsBody" {
+  assertComputed("", "{logFunction()}let applyAll<F: Fn(i32) -> i32 @effects(io)>(move f: F, x: i32): i32 \{ return f(f(x)); }let logDouble(x: i32): i32 \{ return log(x * 2); }let main(): i32 \{ return applyAll(logDouble, 1); }", "main()", "io");
+}
+
+test "acceptsARecursiveGenericPairWithTheirEffects" {
+  assertComputed("", "{logFunction()}let ping<T>(move x: T, n: i32): i32 \{ if (n > 0) \{ return pong(move x, n - 1); } return log(n); }let pong<T>(move x: T, n: i32): i32 \{ return ping(move x, n); }let main(): i32 \{ return pong(true, 3); }", "main()", "io");
+}
+
+test "acceptsCallingAClosureLocalWithTheEffectsOfItsBody" {
+  assertComputed("", "{logFunction()}let main(): i32 \{ let f = (y: i32) => \{ return log(y); }; return f(1); }", "main()", "io");
+}
+
+test "acceptsReturningAnIoLambdaWithoutDeclaringIo" {
+  assert(checkCodes("", "{logFunction()}let make(): Box<dyn Fn(i32) -> i32 @effects(io)> \{return Box.new((x: i32) => \{ return log(x); });}")
+    == "");
+}
+
+test "acceptsCallingThroughADynFnWithItsStatedEffects" {
+  assertComputed("", "let apply(f: dyn Fn(i32) -> i32 @effects(io), x: i32): i32 \{ return f(x); }let quiet(x: i32): i32 \{ return x; }", "let q = quiet; apply(q, 1)", "io");
+}
+
+test "rejectsCoercingAnEffectfulCallableToADynFnThatDoesNotStateItsEffects" {
+  assert(checkCodes("", "{logFunction()}let apply(f: dyn Fn(i32) -> i32, x: i32): i32 \{ return f(x); }let main(): i32 \{ return apply((y: i32) => \{ return log(y); }, 1); }")
+    == "O0017");
+
+  assert(checkCodes("", "{logFunction()}let make(): Box<dyn Fn(i32) -> i32> \{ return Box.new(log); }")
+    == "O0017");
+}
+
+test "rejectsAnImplMethodDeclaringAnEffectItsTraitMethodDoesNot" {
+  assert(checkCodes("type P = \{ v: i32; }trait Echo = \{ let echo(this): i32; }impl P = \{ when Echo; }", "{logFunction()}impl P = \{ when Echo \{ let echo(this) \{ return log(this.v); } } }")
+    == "O0018");
+}
+
+test "acceptsCallingThroughATraitBoundWithTheTraitMethodEffects" {
+  assertComputed("type P = \{ v: i32; }trait Echo = \{ @effects(io) let echo(this): i32; }impl P = \{ when Echo; }", "{logFunction()}impl P = \{ when Echo \{ let echo(this) \{ return log(this.v); } } }let display<T: Echo>(move x: T): i32 \{ return x.echo(); }let main(move p: P): i32 \{ return display(move p); }", "main(P \{ v: 1; })", "io");
+}
+
+test "acceptsBoxingAFunctionAsADynFnThatStatesItsEffects" {
+  assert(checkCodes("", "{logFunction()}let double(x: i32): i32 \{ return x * 2; }let pure(): Box<dyn Fn(i32) -> i32> \{ return Box.new(double); }let logged(): Box<dyn Fn(i32) -> i32 @effects(io)> \{ return Box.new(log); }")
+    == "");
+}
+
+test "acceptsCallingABoxedCallableWithItsEffects" {
+  let bodyForms: Array<str, 3> = [
+    "let g: Box<dyn Fn(i32) -> i32 @effects(io)> = Box.new(log); return g(2);",
+    "let local = Box.new((x: i32) => \{ return log(x); }); return local(3);",
+    "let arena = Arena.new(); let local = Box.newIn((x: i32) => \{ return log(x); }, arena); return local(3);",
+  ];
+
+  for (let body in bodyForms) {
+    assertComputed("", "{logFunction()} let main(): i32 \{ {body} }", "main()", "alloc, io");
+  }
+}
+
+test "acceptsCallingThroughADynTraitWithTheTraitMethodEffects" {
+  assertComputed("type P = \{ v: i32; }@dyn trait Echo = \{ @effects(io) let echo(this): i32; }impl P = \{ when Echo; }", "{logFunction()}impl P = \{ when Echo \{ let echo(this) \{ return log(this.v); } } }let main(move p: P): i32 \{ let s: View<dyn Echo> = p; return s.echo(); }", "main(P \{ v: 1; })", "io");
+}
+
+// The codes of passing `first` for a bound with no effects and `second` for
+// one that states `io`.
+let bothCodes(first: str, second: str): String {
+  return checkCodes("", "{logFunction()}let quiet(x: i32): i32 \{ return x; }let both<F: Fn(i32) -> i32 @effects(), G: Fn(i32) -> i32 @effects(io)>(move f: F, move g: G): i32 \{ return f(1) + g(2); }let main(): i32 \{ return both({first}, {second}); }");
+}
+
+test "rejectsACallableWithAnEffectItsOwnFnBoundLacks" {
+  assert(bothCodes("quiet", "log") == "");
+  assert(bothCodes("log", "quiet") == "O0016");
+}
+
+// The codes of an impl for `i32` whose trait method has `traitEffects`.
+let builtinImplCodes(traitEffects: str): String {
+  return checkCodes("trait Echo = \{ {traitEffects} let echo(this): i32; }impl i32 = \{ when Echo \{ } }", "{logFunction()}impl i32 = \{ when Echo \{ let echo(this) \{ return log(this); } } }let main(): i32 \{ let n: i32 = 1; return n.echo(); }");
+}
+
+test "rejectsATraitImplForABuiltinTypeWithAnEffectItsTraitLacks" {
+  assert(builtinImplCodes("@effects(io)") == "");
+  assert(builtinImplCodes("") == "O0018");
+}
+
+// The destructor gate is the effect analysis,
+// restricted to `alloc` and `block`.
+let binTypes(): str {
+  return "type Bin = \{ value: i32; } impl Bin = \{ let drop(mut this): unit; }";
+}
+
+test "rejectsADestructorCallingAnAllocFunctionWithTheChain" {
+  let diagnostics = checkSource(binTypes(), "let make(): i32 \{ let b = Box.new(1); return 1; }let step(): i32 \{ return make(); }impl Bin = \{ let drop(mut this) \{ let n = step(); } }");
+  assert(codes(diagnostics) == "O0008");
+  assert(hasMessage(diagnostics, "O0008", "Bin.drop → step → make → Box.new (alloc)"));
+}
+
+test "rejectsADestructorCallingAFunctionThatBlocks" {
+  let diagnostics = checkSource(binTypes(), "{sleepFunction()} let wait() \{ unsafe \{ sleep(1); } }impl Bin = \{ let drop(mut this) \{ wait(); } }");
+  assert(codes(diagnostics) == "O0008");
+  assert(hasMessage(diagnostics, "O0008", "Bin.drop → wait → sleep (block)"));
+}
+
+test "rejectsADestructorThatAllocates" {
+  assert(checkCodes("type Bin = \{ value: i32; } impl Bin = \{ let drop(mut this): unit; }", "impl Bin = \{ let drop(mut this) \{ let b = Box.new(1); } }")
+    == "O0008");
+}
+
+test "rejectsADestructorThatGrowsADeque" {
+  assert(checkCodes(binTypes(), "impl Bin = \{ let drop(mut this) \{let mut d: Deque<i32> = Deque.new();d.pushBack(this.value);d.pushFront(this.value);} }")
+    == "O0008,O0008");
+}
+
+test "rejectsADestructorThatGrowsAHeapOrABitSet" {
+  assert(checkCodes(binTypes(), "impl Bin = \{ let drop(mut this) \{let mut q: PriorityQueue<i32> = PriorityQueue.new();q.push(this.value);let mut s = BitSet.new();let grew = s.insert(3);let t = BitSet.new();s.union(t);} }")
+    == "O0008,O0008,O0008");
+}
+
+test "acceptsADestructorWithIoItDeclares" {
+  assert(checkCodes("type Bin = \{ value: i32; } impl Bin = \{ let drop(mut this): unit; }", "{logFunction()}impl Bin = \{ let drop(mut this) \{ let n = log(this.value); } }")
+    == "");
+}
+
+test "acceptsEffectFreeRecursionAndClosuresInADestructor" {
+  assert(checkCodes(binTypes(), "let rec spin(value: i32): i32 \{ return spin(value); }impl Bin = \{ let drop(mut this) \{let n = spin(this.value);let callback = () => \{ return 1; };let m = callback();} }")
+    == "");
+}
+
+test "acceptsADestructorBuildingAVariantAndConvertingANumber" {
+  assert(checkCodes("{binTypes()} type Shape = | Circle \{ radius: i32 } | Empty;", "impl Bin = \{ let drop(mut this) \{let s = Shape.Circle \{ radius: this.value; };let wide = i64.from(this.value);} }")
+    == "");
+}
+
+test "acceptsHoldingAValueWhoseDestructorHasIoAsIo" {
+  assertComputed(journalTypes(), withFile("let main(): i32 \{ let f = Journal \{ fd: 1; }; return f.fd; }"), "main()", "io");
+  // A value moved out is dropped by its new owner.
+  assertComputed(journalTypes(), withFile("let open(): Journal \{ return Journal \{ fd: 1; }; }"), "let f = open()", "io");
+  assertComputed(journalTypes(), withFile("let open(): Journal \{ return Journal \{ fd: 1; }; }"), "open().fd", "io");
+
+  assert(checkCodes(journalTypes(), withFile("let open(): Journal \{ return Journal \{ fd: 1; }; }"))
+    == "");
+}
+
+test "acceptsBoxingAFunctionValueStoredInALocal" {
+  assert(checkCodes("", "{logFunction()}let make(): Box<dyn Fn(i32) -> i32 @effects(io)> \{ let h = log; return Box.new(h); }")
+    == "");
+}
+
+test "rejectsAForeignCallOutsideUnsafeInADestructor" {
+  assert(checkCodes("type Bin = \{ value: i32; } impl Bin = \{ let drop(mut this): unit; }", "extern \"C\" \{ @effects() import let release(handle: i32): i32; }impl Bin = \{ let drop(mut this) \{ let n = release(this.value); } }")
+    == "U0001");
+}
+
+test "acceptsALambdasDropsWhereItIsCalled" {
+  assertComputed(journalTypes(), withFile("let main(): i32 \{ let g = () => \{ let f = Journal \{ fd: 1; }; return 0; }; return 0; }"), "main()", "");
+  assertComputed(journalTypes(), withFile("let main(): i32 \{ let g = () => \{ let f = Journal \{ fd: 1; }; return 0; }; return g(); }"), "main()", "io");
+}
+
+test "rejectsADestructorNamingTheChainThroughAClosure" {
+  let diagnostics = checkSource(binTypes(), "let make(): i32 \{ let b = Box.new(1); return 1; }impl Bin = \{ let drop(mut this) \{ let f = () => \{ return make(); }; let n = f(); } }");
+  assert(Vec.len(diagnostics) == 1);
+  assert(hasMessage(diagnostics, "O0008", "Bin.drop → f → make → Box.new (alloc)"));
+}
+
+let journalTypes(): str {
+  return "type Journal = \{ fd: i32; } impl Journal = \{ let drop(mut this): unit; }";
+}
+
+let withFile(main: str): String {
+  return "{logFunction()}impl Journal = \{ let drop(mut this) \{ let n = log(this.fd); } }{main}";
+}
+
+test "acceptsCallingAGenericThatDropsAValueWithItsDestructorEffects" {
+  let generics = "let consume<T>(move x: T): unit \{ } let keep<T>(move x: T): T \{ return x; }let pass<T>(move x: T): unit \{ consume(move x); }";
+  // consume<Journal> drops a Journal.
+  assertComputed(journalTypes(), withFile("{generics} let main(): unit \{ consume(Journal \{ fd: 1; }); }"), "main()", "io");
+  // pass<Journal> drops it through consume.
+  assertComputed(journalTypes(), withFile("{generics} let main(): unit \{ pass(Journal \{ fd: 1; }); }"), "main()", "io");
+  // A generic that returns its value drops nothing.
+  assertComputed(journalTypes(), withFile("{generics} let open(): Journal \{ return keep(Journal \{ fd: 1; }); }"), "open().fd", "io");
+
+  assert(checkCodes(journalTypes(), withFile("{generics} let open(): Journal \{ return keep(Journal \{ fd: 1; }); }"))
+    == "");
+
+  assertComputed(journalTypes(), withFile("{generics} let main(): unit \{ consume(1); }"), "main()", "");
+}
+
+test "acceptsDroppingAContainerOfAValueWithADestructorWithItsEffects" {
+  // Dropping a Box<Journal> runs Journal.drop.
+  assertComputed(journalTypes(), withFile("let main(): i32 \{ let b = Box.new(Journal \{ fd: 1; }); return 0; }"), "main()", "alloc, io");
+  // Dropping an Option<Journal> runs Journal.drop.
+  assertComputed(journalTypes(), withFile("let main(): i32 \{ let o = Option.Some \{ value: Journal \{ fd: 1; }; }; return 0; }"), "main()", "io");
+  // A Box<Journal> field is dropped with its record.
+  assertComputed("{journalTypes()} type Holder = \{ f: Box<Journal>; }", withFile("let main(): i32 \{ let h = Holder \{ f: Box.new(Journal \{ fd: 1; }); }; return 0; }"), "main()", "alloc, io");
+  assertComputed(journalTypes(), withFile("let main(): i32 \{ let b = Box.new(1); return 0; }"), "main()", "alloc");
+}
+
+test "acceptsProjectingATemporaryWithADestructorWithItsEffects" {
+  // The temporary mk() is dropped.
+  assertComputed(journalTypes(), withFile("let mk(): Journal \{ return Journal \{ fd: 1; }; }let main(): i32 \{ let n = mk().fd; return n; }"), "main()", "io");
+}
+
+test "acceptsDroppingAClosureThatMovedAValueWithADestructorWithItsEffects" {
+  // Dropping g drops the Journal it moved in.
+  assertComputed(journalTypes(), withFile("let main(): i32 \{ let f = Journal \{ fd: 1; }; let g = move () => \{ return f.fd; }; return 0; }"), "main()", "io");
+  // A borrowing closure leaves the Journal to `main`.
+  assertComputed(journalTypes(), withFile("let main(): i32 \{ let f = Journal \{ fd: 1; }; let g = () => \{ return f.fd; }; return g(); }"), "main()", "io");
+
+  assert(checkCodes(journalTypes(), withFile("let main(): i32 \{ let f = Journal \{ fd: 1; }; let g = () => \{ return f.fd; }; return g(); }"))
+    == "");
+}
+
+test "acceptsAReferenceLocalWithoutItsTargetsDestructorEffects" {
+  assert(checkCodes(journalTypes(), withFile("let peek(f: Journal): i32 \{ let r = f; return r.fd; }"))
+    == "");
+}
+
+test "acceptsMatchingAnOwnedOptionOfAValueWithADestructorWithItsEffects" {
+  assertComputed(journalTypes(), withFile("let take(move o: Option<Journal>): i32 \{ return match (o) \{ Option.Some s => \{ 0 } Option.None => \{ 1 } }; }"), "take(Option.None)", "io");
+}
+
+test "acceptsAValueMovedOnOnePathOnlyWithItsDestructorEffects" {
+  // The other path drops f.
+  assertComputed(journalTypes(), withFile("let sink(move f: Journal): unit \{ } let wrap(move f: Journal): unit \{ sink(move f); }let main(flag: bool): i32 \{ let f = Journal \{ fd: 1; }; if (flag) \{ sink(move f); } return 0; }"), "main(true)", "io");
+}
+
+test "acceptsAStaticCallOnATypeWithADestructor" {
+  assert(checkCodes("{journalTypes()} impl Journal = \{ let make(): Journal; }", "{logFunction()}impl Journal = \{ let drop(mut this) \{ let n = log(this.fd); } let make(): Journal \{ return Journal \{ fd: 1; }; } }let open(): Journal \{ return Journal.make(); }")
+    == "");
+}
+
+test "acceptsAConsumingMethodOfAGenericImplWithItsValuesDropEffects" {
+  // eat drops a Holder<Journal>.
+  assertComputed("{journalTypes()} type Holder<T> = \{ item: T; } impl<T> Holder<T> = \{ let eat(move this: Self): unit; }", "{logFunction()}impl Journal = \{ let drop(mut this) \{ let n = log(this.fd); } }impl<T> Holder<T> = \{ let eat(move this: Self) \{ } }let main(): unit \{ let h = Holder \{ item: Journal \{ fd: 1; }; }; h.eat(); }", "main()", "io");
+}
+
+test "acceptsATurbofishStageIntoAGenericWithItsValuesDropEffects" {
+  assertComputed(journalTypes(), withFile("let consume<T>(move x: T): unit \{ }let main(): unit \{ Journal \{ fd: 1; } |> consume::<Journal>; }"), "main()", "io");
+}
+
+test "acceptsReplacingOrMatchingAValueWithADestructorWithItsEffects" {
+  // The assignment drops the old Journal.
+  assertComputed(journalTypes(), withFile("let open(): i32 \{ let mut g = Journal \{ fd: 1; }; g = Journal \{ fd: 2; }; let n = g.fd; return 0; }"), "open()", "io");
+  // The matched temporary is dropped.
+  assertComputed(journalTypes(), withFile("let mo(): Option<Journal> \{ return Option.None; }let main(): i32 \{ return match (mo()) \{ Option.Some s => \{ 0 } Option.None => \{ 1 } }; }"), "main()", "io");
+}
+
+// `panic`, `unwrap` and `expect` have the `panic`
+// effect, which a destructor may have (03 §09.05).
+// `panic` is computed, never required (03 §09.03).
+test "acceptsUnwrapAndPanicWithoutDeclaringPanic" {
+  assert(checkCodes("", "let get(o: Option<i32>): i32 \{ return Option.unwrap(o); }let stop(): i32 \{ return panic(\"stop\"); }")
+    == "");
+}
+
+test "acceptsADestructorCallingUnwrap" {
+  assert(checkCodes("type Slot = \{ value: i32; } impl Slot = \{ let drop(mut this): unit; }", "impl Slot = \{ let drop(mut this) \{ let n = Option.unwrap(Option.Some \{ value: this.value; }); } }")
+    == "");
+}
+
+// 03 §09.05: a panic aborts without running destructors, so a value alive at
+// `panic(…)` is not dropped there; it still is on every other path.
+test "acceptsAPanicPathWithoutItsValuesDestructorEffects" {
+  let source = withFile("let stop(): i32 \{ let f = Journal \{ fd: 1; }; panic(\"stop\"); }let pick(o: Option<i32>): i32 \{ let f = Journal \{ fd: 1; }; return match (o) \{ Option.Some s => \{ s.value } Option.None => \{ panic(\"none\") } }; }");
+  assertComputed(journalTypes(), source, "stop()", "");
+  // Only `pick`'s `Some` path drops `f`.
+  assertComputed(journalTypes(), source, "pick(Option.None)", "io");
+}
+
+// A `$` stage is the call it stands for, not a partial application.
+test "acceptsTheEffectsOfAPlaceholderStage" {
+  assertComputed("", "let log2(a: i32, n: i32): i32 \{ print(\"log\"); return n; }let main(): i32 \{ return 1 |> log2(2, $); }", "main()", "io");
+}
+
+// A `dyn` hides whose destructor runs, so it
+// states the effects that drop may have (03 §09.03, 01 §05.04).
+let showTypes(): String {
+  return "{journalTypes()} @dyn trait Echo = \{ let echo(this): i32; }impl Journal = \{ when Echo \{ } }";
+}
+
+let withShow(main: str): String {
+  return "{logFunction()}impl Journal = \{ let drop(mut this) \{ let n = log(this.fd); } }impl Journal = \{ when Echo \{ let echo(this) \{ return this.fd; } } }{main}";
+}
+
+test "rejectsCoercingAValueWhoseDropHasEffectsToADynWithoutThem" {
+  assert(checkCodes(showTypes(), withShow("let main(): unit \{ let s: Box<dyn Echo> = Box.new(Journal \{ fd: 1; }); }"))
+    == "O0019");
+
+  assert(checkCodes(journalTypes(), withFile("let main(): unit \{ let f = Journal \{ fd: 1; };let g: Box<dyn Fn() -> i32> = Box.new(move () => \{ return f.fd; }); }"))
+    == "O0019");
+}
+
+test "acceptsADynThatStatesTheDropEffectsOfWhatItHolds" {
+  assert(checkCodes(showTypes(), withShow("let main(): unit \{ let s: Box<dyn Echo @effects(io)> = Box.new(Journal \{ fd: 1; }); }let other(): unit \{ let f = Journal \{ fd: 1; };let g: Box<dyn Fn() -> i32 @effects(io)> = Box.new(move () => \{ return f.fd; }); }"))
+    == "");
+}
+
+test "acceptsDroppingADynWithItsStatedDropEffects" {
+  // Dropping `s` may run a `Journal`'s destructor.
+  assertComputed(showTypes(), withShow("let take(move s: Box<dyn Echo @effects(io)>): unit \{ }"), "take(Box.new(Journal \{ fd: 1; }))", "alloc, io");
+}
+
+test "acceptsAConsumingGenericOperatorWithItsValuesDropEffects" {
+  let types = "{journalTypes()} type Wrap<T> = \{ value: T; }impl<T> Wrap<T> = \{ when Add \{ type Output = Wrap<T>; } }";
+  let source = "{logFunction()}impl Journal = \{ let drop(mut this) \{ let n = log(this.fd); } }impl<T> Wrap<T> = \{ when Add \{ let add(this, other) \{ return this; } } }let main(move a: Wrap<Journal>, move b: Wrap<Journal>): Wrap<Journal> \{ return a + b; }";
+  // `add` drops `other`, a `Wrap<Journal>`.
+  assertComputed(types, source, "main(Wrap \{ value: Journal \{ fd: 1; }; }, Wrap \{ value: Journal \{ fd: 2; }; }).value.fd", "io");
+}
+
+// A lambda borrowed in place as `&dyn Fn` is dropped by its owner, not
+// through the `dyn`; a `dyn` owned inside its body is still checked.
+test "acceptsAMoveLambdaBorrowedInPlaceAsADynFn" {
+  assert(checkCodes(showTypes(), withShow("let take(s: dyn Fn() -> i32): i32 \{ return s(); }let mk(): i32 \{ let f = Journal \{ fd: 1; };return take((move () => \{ return f.fd; })); }"))
+    == "");
+
+  assert(checkCodes(showTypes(), withShow("let take(s: dyn Fn() -> i32 @effects(alloc, io)): i32 \{ return s(); }let mk(): i32 \{ return take(() => \{let s: Box<dyn Echo> = Box.new(Journal \{ fd: 1; }); return 1; }); }"))
+    == "O0019");
+}
+
+// A record with a `dyn` field whose drop has `effects`.
+let dynFieldTypes(effects: str): String {
+  return "{journalTypes()} type H = \{ s: Box<dyn Echo{effects}>; }@dyn trait Echo = \{ let echo(this): i32; }impl Journal = \{ when Echo \{ } }";
+}
+
+test "rejectsStoringAValueInADynFieldWithoutItsDropEffects" {
+  let source = "{logFunction()}impl Journal = \{ let drop(mut this) \{ let n = log(this.fd); } }impl Journal = \{ when Echo \{ let echo(this) \{ return this.fd; } } }let mk(): H \{ return H \{ s: Box.new(Journal \{ fd: 1; }); }; }";
+  assert(checkCodes(dynFieldTypes(""), source) == "O0019");
+  assert(checkCodes(dynFieldTypes(" @effects(io)"), source) == "");
+}
+
+// A type parameter's value made a `dyn` is
+// checked where the generic is instantiated.
+test "rejectsInstantiatingAGenericThatMakesADynOfAValueWithoutItsDropEffects" {
+  let generics = "let boxed<T: Echo>(move x: T): Box<dyn Echo> \{ return Box.new(move x); }let forward<U: Echo>(move x: U): Box<dyn Echo> \{ return boxed(move x); }";
+
+  assert(checkCodes(showTypes(), withShow("{generics} let main(): unit \{ let s = boxed(Journal \{ fd: 1; }); }"))
+    == "O0019");
+
+  assert(checkCodes(showTypes(), withShow("{generics} let main(): unit \{ let s = forward(Journal \{ fd: 1; }); }"))
+    == "O0019");
+
+  // The generic used as a value takes its `T` where it is named.
+  assert(checkCodes(showTypes(), withShow("{generics} let main(): unit \{ let f = boxed; let s = f(Journal \{ fd: 1; }); }"))
+    == "O0019");
+
+  assert(checkCodes(showTypes(), withShow("{generics} let pass<V: Echo>(move x: V): Box<dyn Echo> \{ let f = boxed; return f(move x); }let main(): unit \{ let s = pass(Journal \{ fd: 1; }); }"))
+    == "O0019");
+}
+
+test "acceptsInstantiatingAGenericThatMakesADynOfAValueItsEffectsCover" {
+  let source = withShow("impl Plain = \{ when Echo \{ let echo(this) \{ return this.n; } } }let boxed<T: Echo>(move x: T): Box<dyn Echo> \{ return Box.new(move x); }let loud<T: Echo>(move x: T): Box<dyn Echo @effects(io)> \{ return Box.new(move x); }let main(): unit \{ let s = boxed(Plain \{ n: 1; }); }let other(): unit \{ let s = loud(Journal \{ fd: 1; }); }");
+  let types = "{showTypes()} type Plain = \{ n: i32; } impl Plain = \{ when Echo \{ } }";
+  assert(checkCodes(types, source) == "");
+}
+
+// Allocating is the `alloc` effect, for every constructor; freeing is not,
+// so a destructor may free a box but not make one (02 §06.03, 03 §09.03).
+test "rejectsAllocatingInADestructorButFreesBoxesAnywhere" {
+  let types = "type Bin = \{ value: i32; }type Holder = \{ inner: Box<Bin>; }impl Holder = \{ let drop(mut this): unit; }";
+
+  let bodyForms: Array<str, 3> = [
+    "let main() \{ let b = Box.tryNew(1); }",
+    "let main() \{ let arena = Arena.new(); let b = Box.newIn(1, arena); }",
+    "let main() \{ let arena = Arena.new(); let b = Box.tryNewIn(1, arena); }",
+  ];
+
+  for (let body in bodyForms) {
+    assertComputed(types, "impl Holder = \{ let drop(mut this) \{ } } {body}", "main()", "alloc");
+  }
+
+  let destructor = checkSource(types, "impl Holder = \{ let drop(mut this) \{ let b = Box.tryNew(this.inner.value); } }");
+  assert(countCode(destructor, "O0008") == 1);
+  let frees = checkSource(types, "impl Holder = \{ let drop(mut this) \{ this.inner.value = 0; } }let release(move b: Box<Bin>) \{ }let discard(move h: Holder) \{ }");
+  assert(codes(frees) == "");
+}
+
+// The `Vec` and `String` forms of the allocation
+// rules (02 §06.03, §07.06). Growing one is the `alloc` effect; `Vec.newIn`
+// holds the arena's borrow as an arena box does.
+test "acceptsGrowingACollectionAsAlloc" {
+  let bodyForms: Array<str, 10> = [
+    "let main() \{ let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); }",
+    "let main() \{ let mut v: Vec<i32> = Vec.new(); let r = Vec.tryPush(mut v, 1); }",
+    "let main() \{ let mut v: Vec<i32> = Vec.new(); Vec.insert(mut v, 0, 1); }",
+    "let main() \{ let mut v: Vec<i32> = Vec.new(); Vec.reserve(mut v, 4); }",
+    "let main() \{ let v: Vec<i32> = Vec.withCapacity(4); }",
+    "let main() \{ let mut v: Vec<i32> = Vec.new(); let w: Vec<i32> = Vec.new(); Vec.extend(mut v, move w); }",
+    "let main() \{ let s = String.from(\"a\"); }",
+    "let main() \{ let mut s = String.new(); String.push(mut s, \"a\"); }",
+    "let main() \{ let arena = Arena.new(); let mut v: Vec<i32, Arena> = Vec.newIn(arena); Vec.push(mut v, 1); }",
+    // Through a generic helper, too.
+    "let grow<T>(mut v: Vec<T>, move x: T): unit \{ Vec.push(v, move x); } let main() \{ let mut v: Vec<i32> = Vec.new(); grow(mut v, 1); }",
+  ];
+
+  for (let body in bodyForms) {
+    assertComputed("", body, "main()", "alloc");
+  }
+
+  let reads = checkSource("", "let main(): usize \{ let mut v: Vec<i32> = Vec.new(); let n = Vec.len(v); let s = String.new(); Vec.clear(mut v); return n + String.len(s); }");
+  assert(codes(reads) == "");
+}
+
+// Guaranteed fusion (03 §09.04). The decision depends only
+// on the source: steps then a consumer or a `for`, nothing but `panic` in
+// the steps and in destroying what a consuming step drops, and no
+// intermediate bound to a name.
+
+let playerTypes(): str { return "type Player = \{ alive: bool; score: i32; }"; }
+
+let playerFunctions(): str {
+  return "let isAlive(p: Player): bool \{ return p.alive; }let calculateScore(move p: Player): i32 \{ return p.score; }let scoreOf(p: Player): i32 \{ return p.score; }";
+}
+
+test "acceptsTheGuaranteedFusionExampleAsFusedInBothNamespaces" {
+  let effects = effectsOf(playerTypes(), "{playerFunctions()}let total(move players: Vec<Player>): i32 \{return players |> Vec.filter(move $, isAlive) |> Vec.map(calculateScore) |> Vec.sum(); }let borrowed(players: Vec<Player>): i32 \{return Vec.sum(Slice.map(players, scoreOf)); }let pairs(a: Vec<i32>, b: Vec<i32>): usize \{return Slice.zip(a, b) |> Vec.enumerate() |> Vec.count(); }");
+  assert(codes(effects.diagnostics) == "");
+
+  assert(shapes(effects)
+    == "Vec.filter,Vec.map > Vec.sum fused; Slice.map > Vec.sum fused; Slice.zip,Vec.enumerate > Vec.count fused");
+}
+
+test "acceptsAChainWhoseStagesWriteThePipedValueAsFused" {
+  let effects = effectsOf("", "let isBig(n: i32): bool \{ return n > 2; }let big(v: Vec<i32>): usize \{ return v |> Slice.filter($, isBig) |> Vec.count($); }");
+  // `x |> f($, a)` is `x |> f(a)` (03 §09.04.01): the stage is still a step.
+  assert(codes(effects.diagnostics) == "");
+  assert(shapes(effects) == "Slice.filter > Vec.count fused");
+}
+
+test "acceptsAForLoopOverZipMutAsFused" {
+  let effects = effectsOf("", "let addAll(mut w: Vec<i32>, v: Vec<i32>) \{for (let (a, b) in Slice.zipMut(w, v)) \{ a = a + b; } }");
+  assert(codes(effects.diagnostics) == "");
+  assert(shapes(effects) == "Slice.zipMut > for fused");
+}
+
+test "rejectsFusingAChainWithANamedIntermediate" {
+  let effects = effectsOf("", "let double(move v: Vec<i32>): i32 \{let m: Vec<i32> = Vec.map(move v, (x: i32) => \{ return x * 2; });return Vec.sum(move m); }");
+  assert(shapes(effects) == "Vec.map > Vec.sum unfused");
+  assert(reasonAt(effects, 0).contains("`m`"));
+  // The lint names why.
+  assert(codes(effects.diagnostics) == "W0001");
+  assert(effects.diagnostics[0].severity == Severity.Warning);
+  assert(hasMessage(effects.diagnostics, "W0001", "`m`"));
+}
+
+test "rejectsFusingAChainThatDropsElementsWithIo" {
+  let effects = effectsOf("type Journal = \{ fd: i32; } impl Journal = \{ let drop(mut this): unit; }", "impl Journal = \{ let drop(this) \{ print(\"close\"); } }let fdOf(f: Journal): i32 \{ return f.fd; }let open(move files: Vec<Journal>): usize \{return files |> Vec.filter(move $, (f: Journal) => \{ return f.fd > 2; }) |> Vec.count(); }let borrowed(files: Vec<Journal>): i32 \{ return Vec.sum(Slice.map(files, fdOf)); }");
+  // Borrowed elements are never dropped.
+  assert(shapes(effects) == "Vec.filter > Vec.count unfused; Slice.map > Vec.sum fused");
+  let reason = reasonAt(effects, 0);
+  assert(reason.contains("Journal`") && reason.contains("io"));
+  assert(codes(effects.diagnostics) == "W0001");
+}
+
+// A `for` may leave early, which destroys the elements its chain built and
+// the loop never reached: their drop counts too.
+test "rejectsFusingAForLoopWhoseElementsDropWithIo" {
+  let effects = effectsOf("type Journal = \{ fd: i32; } impl Journal = \{ let drop(mut this): unit; }", "impl Journal = \{ let drop(this) \{ print(\"close\"); } }let open(fd: i32): Journal \{ return Journal \{ fd: fd; }; }let first(fds: Vec<i32>): i32 \{for (let f in Slice.map(fds, open)) \{ return f.fd; } return 0; }");
+  assert(shapes(effects) == "Slice.map > for unfused");
+  assert(codes(effects.diagnostics) == "W0001");
+}
+
+// One warning for a bound intermediate however many consumers read it, and
+// a turbofish stage is a stage.
+test "acceptsOneLintPerBoundIntermediateAndTurbofishStages" {
+  let effects = effectsOf("", "let twice(v: Vec<i32>): usize \{let m: Vec<i32> = Slice.map(v, (x: i32) => \{ return x; });return Slice.count(m) + Slice.count(m); }let typed(move v: Vec<i32>, move w: Vec<i32>): usize \{ return Vec.zip::<i32, Global>(move v, move w) |> Vec.count(); }");
+  assert(codes(effects.diagnostics) == "W0001");
+  assert(shapes(effects) == "Slice.map > Slice.count unfused; Vec.zip > Vec.count fused");
+}
+
+// A lazy step's effects count where the step is written (03 §09.04). An
+// operation that destroys elements runs their `drop` where it is called
+// (03 §09.03): a dropping consumer of a `Vec` or a sequence, `Vec.clear`, and
+// a `drain` sequence destroyed unconsumed.
+test "acceptsSequenceAndElementDropEffectsWhereTheyRun" {
+  let diagnostics = checkSource("type Journal = \{ fd: i32; } impl Journal = \{ let drop(mut this): unit; }", "impl Journal = \{ let drop(this) \{ print(\"close\"); } }let say(x: i32): i32 \{ print(\"say\"); return x; }let loud(mut v: Vec<i32>): usize \{ return Slice.sequence(v) |> Sequence.map(say) |> Sequence.count(); }let close(mut files: Vec<Journal>): usize \{ return Vec.drain(files) |> Sequence.count(); }let leave(mut files: Vec<Journal>): usize \{ let q = Vec.drain(files); return 0; }let count(mut files: Vec<Journal>): usize \{ return Vec.count(Vec.drain(files) |> Sequence.collect()); }let clear(mut files: Vec<Journal>): usize \{ Vec.clear(files); return 0; }let borrowed(mut files: Vec<Journal>): usize \{ return Slice.sequence(files) |> Sequence.count(); }let limit<T, F: Fn(mut Vec<T>) -> usize @effects()>(move run: F, mut v: Vec<T>): usize \{ return run(v); }let check(mut numbers: Vec<i32>, mut files: Vec<Journal>): usize \{return limit(loud, numbers) + limit(close, files) + limit(leave, files)+ limit(count, files) + limit(clear, files) + limit(borrowed, files); }");
+  // Every function but `borrowed` is `io`.
+  assert(beyondLimit(diagnostics) == "io; io; io; io; io");
+  assert(Vec.len(diagnostics) == 5);
+}
+
+// `print` is `io`, which a destructor may have (03 §09.03); only `alloc` and
+// `block` are O0008 there.
+test "acceptsPrintAsIoInAFunctionAndADestructor" {
+  assertComputed("", "let quiet() \{ print(\"x\"); }", "quiet()", "io");
+  let types = "type Log = \{ n: i32; } impl Log = \{ let drop(mut this): unit; }";
+  let declared = checkSource(types, "impl Log = \{ let drop(this) \{ print(\"bye\"); } }let loud() \{ print(\"x\"); }");
+  assert(codes(declared) == "");
+}
+
+// A default body is checked against its signature's
+// `@effects` once, in the trait.
+test "rejectsADefaultBodyWithAnUndeclaredEffect" {
+  let types = "trait Make = \{let size(this): i32;let boxed(this): Box<i32> \{ return Box.new(this.size()); }}";
+  let edit = onlyEdit(checkSource(types, ""), "O0014");
+  assert(edit.replacement == "@effects(alloc) ");
+  assert(edit.range.path.endsWith("main.srd"));
+
+  assert(usize.fromLossy(edit.range.startByte)
+    == String.len("trait Make = \{let size(this): i32;"));
+}
+
+// An impl that inherits a method has the effects its trait declares.
+test "acceptsTheEffectsOfAnInheritedMethod" {
+  let effects = effectsOf("type Bin = \{ v: i32; }trait Make = \{let size(this): i32;@effects(alloc) let boxed(this): Box<i32> \{ return Box.new(this.size()); }}impl Bin = \{ when Make; }", "impl Bin = \{ when Make \{ let size(this) \{ return this.v; } } }let main(): i32 \{ let b: Bin = \{ v: 1; }; let x = b.boxed(); return x; }");
+  assert(codes(effects.diagnostics) == "");
+  let key = mainKey("Bin.boxed", SymbolKind.Method);
+  let known = OrderedMap.get(effects.known, key);
+  assert(Option.isSome(known));
+
+  if (known is .Some { value: set }) {
+    assert(set.contains(Effect.Alloc));
+  }
+}
+
+test "acceptsKnowingTheEffectsOfDroppingARecordWithATextField" {
+  // `String` is `String<A = Global>`: dropping it runs `Global`'s drop,
+  // never an unknown `A` (04 §11.03.08 "Type, effects and constraints").
+  let effects = effectsOf("type Entry = \{ name: String; score: i32; }", "let makeEntry() \{ let entry = Entry \{ name: String.from(\"Ada\"); score: 1 }; }let dropText(move s: String) \{}");
+  assert(codes(effects.diagnostics) == "");
+  assert(Option.isSome(OrderedMap.get(effects.known, mainKey("makeEntry", SymbolKind.Function))));
+  assert(Option.isSome(OrderedMap.get(effects.known, mainKey("dropText", SymbolKind.Function))));
+}
+
+// The source of two `Source` impls, one whose item has a destructor with
+// `io`, with `main` after it.
+let itemSource(main: str): String {
+  return withFile("impl Files = \{ when Source \{ let take(this) \{ return Journal \{ fd: this.n; }; } } }impl Numbers = \{ when Source \{ let take(this) \{ return this.n; } } }let drain<S: Source>(mut s: S): unit \{ let item: S.Item = s.take(); }{main}");
+}
+
+test "acceptsCallingAGenericThatDropsAnAssociatedTypeWithItsDestructorEffects" {
+  let types = "{journalTypes()}trait Source = \{ type Item; let take(mut this): Self.Item; }type Files = \{ n: i32; }impl Files = \{ when Source \{ type Item = Journal; } }type Numbers = \{ n: i32; }impl Numbers = \{ when Source \{ type Item = i32; } }";
+  // drain<Files> drops a Journal.
+  assertComputed(types, itemSource("let main(): unit \{ let mut s = Files \{ n: 1; }; drain(mut s); }"), "main()", "io");
+  // outer<Files> drops a Journal through drain.
+  assertComputed(types, itemSource("let outer<S: Source>(mut s: S): unit \{ drain(s); }let main(): unit \{ let mut s = Files \{ n: 1; }; outer(mut s); }"), "main()", "io");
+  assertComputed(types, itemSource("let main(): unit \{ let mut s = Numbers \{ n: 1; }; drain(mut s); }"), "main()", "");
+}
+
+// The source of two `Source` impls, one whose item has a destructor with
+// `io`, with `main` after it.
+let dynItemSource(main: str): String {
+  return withShow("impl Files = \{ when Source \{ let take(this) \{ return Journal \{ fd: this.n; }; } } }impl Numbers = \{ when Echo \{ let echo(this) \{ return this.n; } } }impl Numbers = \{ when Source \{ let take(this) \{ return Numbers \{ n: this.n; }; } } }let boxed<S: Source>(mut s: S): Box<dyn Echo> \{ return Box.new(s.take()); }let wrap<T: Echo>(move x: T): Box<dyn Echo> \{ return Box.new(move x); }let forward<S: Source>(mut s: S): Box<dyn Echo> \{ return wrap(s.take()); }{main}");
+}
+
+test "rejectsInstantiatingAGenericThatMakesADynOfAnAssociatedTypeWithoutItsDropEffects" {
+  let types = "{showTypes()} trait Source = \{ type Item: Echo; let take(mut this): Self.Item; }type Files = \{ n: i32; }impl Files = \{ when Source \{ type Item = Journal; } }type Numbers = \{ n: i32; }impl Numbers = \{ when Echo \{ } }impl Numbers = \{ when Source \{ type Item = Numbers; } }";
+
+  assert(checkCodes(types, dynItemSource("let main(): unit \{ let mut s = Files \{ n: 1; }; let b = boxed(mut s); }"))
+    == "O0019");
+
+  assert(checkCodes(types, dynItemSource("let main(): unit \{ let mut s = Files \{ n: 1; }; let b = forward(mut s); }"))
+    == "O0019");
+
+  assert(checkCodes(types, dynItemSource("let main(): unit \{ let mut s = Numbers \{ n: 1; }; let b = boxed(mut s); }"))
+    == "");
+}
+
+// A method named as a value has its declared effects where it is named
+// (03 §09.01, §09.03).
+test "acceptsAnAllocatingOperationValueAsAllocWhereItIsCalled" {
+  assertComputed("", "let fill(mut v: Vec<i32>): unit \{ let push = Vec.push; push(v, 1); }", "let mut v: Vec<i32> = Vec.new(); fill(mut v)", "alloc");
+
+  assert(checkCodes("", "let apply<F: Fn(mut Vec<i32>, i32) -> unit @effects()>(move f: F, mut v: Vec<i32>): unit \{ f(v, 1); }let fill(mut v: Vec<i32>): unit \{ apply(Vec.push, v); }")
+    == "O0016");
+}
+
+test "acceptsAMethodValueCoercedToDynFnWithItsEffects" {
+  let types = "type P = \{ v: i32; } impl P = \{ let get(this): i32; let echo(this): i32; }";
+
+  assert(checkCodes(types, "{logFunction()}impl P = \{ let get(this) \{ return this.v; } let echo(this) \{ return log(this.v); } }let pure(): Box<dyn Fn(P) -> i32> \{ return Box.new(P.get); }let logged(): Box<dyn Fn(P) -> i32 @effects(io)> \{ return Box.new(P.echo); }")
+    == "");
+
+  assert(checkCodes(types, "{logFunction()}impl P = \{ let get(this) \{ return this.v; } let echo(this) \{ return log(this.v); } }let wrong(): Box<dyn Fn(P) -> i32> \{ return Box.new(P.echo); }")
+    == "O0017");
+}
+
+// Dropping the last owner of an `Rc<T>` destroys the `T`, so dropping an
+// `Rc<T>` has `T`'s drop effects, as dropping a `Box<T>` does (02 §06.04).
+test "acceptsTheDropEffectsOfTheValueAtAnRcDrop" {
+  let types = "type Journal = \{ fd: i32; } impl Journal = \{ let drop(mut this): unit; }";
+  let file = "impl Journal = \{ let drop(this) \{ print(\"close\"); } }";
+  // An `Rc<Journal>` drop is `io`.
+  assertComputed(types, "{file} let main(): i32 \{ let f = Rc.new(Journal \{ fd: 1; }); return f.fd; }", "main()", "alloc, io");
+  assertComputed(types, "{file} let main(): i32 \{ let f = Rc.new(Journal \{ fd: 1; }); let g = f.clone(); return g.fd; }", "main()", "alloc, io");
+}
+
+// Atomic operations never wait, so they are no effect (02 §06.04, 03 §09.03).
+test "acceptsAtomicOperationsInAFunctionWithoutEffects" {
+  let diagnostics = checkSource("", "let bump(a: AtomicU64): u64 \{a.store(a.load());let old = a.swap(5);let found = match (a.compareExchange(5, 6)) \{ Result.Ok ok => \{ ok.value } Result.Err err => \{ err.error } };let added = a.fetchAdd(1);let taken = a.fetchSub(1);let anded = a.fetchAnd(3);return a.fetchOr(4);}let main(): u64 \{ let a = AtomicU64.new(0); return bump(a); }");
+  assert(codes(diagnostics) == "");
+}
+
+// Waiting for a thread is `block` (03 §09.03); starting one is `alloc`.
+test "acceptsJoinAsBlockAndSpawnAsAlloc" {
+  assertComputed("", "let main(): i32 \{let h = Thread.spawn(move () => \{ return 1; });return JoinHandle.join(move h);}", "main()", "alloc, block");
+}
+
+test "acceptsLockAsBlock" {
+  let source = "let wait(m: Mutex<i64>, l: RwLock<i64>, which: i32) \{if (which == 0) \{ let g = m.lock(); }if (which == 1) \{ let g = l.read(); }if (which == 2) \{ let g = l.write(); } }let attempt(m: Mutex<i64>) \{ let g = m.tryLock(); }";
+  let locks = "let one: i64 = 1; let m = Mutex.new(one); let l = RwLock.new(one); ";
+  assertComputed("", source, "{locks}wait(m, l, 0)", "block");
+  assertComputed("", source, "{locks}wait(m, l, 1)", "block");
+  assertComputed("", source, "{locks}wait(m, l, 2)", "block");
+  // `tryLock` never waits.
+  assertComputed("", source, "{locks}attempt(m)", "");
+}
+
+test "rejectsLockInsideDrop" {
+  assert(hasCode(checkSource("type Bin = \{ m: Mutex<i32>; }impl Bin = \{ let drop(mut this): unit; }", "impl Bin = \{ let drop(mut this) \{ let g = this.m.lock(); } }"), "O0008"));
+}
+
+test "acceptsParallelForAsAllocAndBlock" {
+  assertComputed("", "let fill(mut out: Vec<i64>, n: usize) \{ parallel for (let i in 0..n) \{ out[i] = 1; } }", "let mut v: Vec<i64> = Vec.new(); fill(mut v, 0)", "alloc, block");
+}
+
+// `String.of` and `with` have the `alloc` of `show` (02 §07.06).
+test "acceptsStringWithAsAlloc" {
+  assertComputed("", "let label(n: i32): String \{ return String.withText(String.with(String.new(), n), \"!\"); }", "label(1)", "alloc");
+}
+
+test "rejectsLimitedCallbacksThatCallCompilerImplementedOperations" {
+  // `print` has a placeholder body (04 §11.02): its effects are the stated
+  // ones, never computed from the body.
+  let diagnostics = checkSource("", "let apply<F>(move f: F, x: i32): i32 where F: Fn(i32) -> i32 @effects() \{ return f(x); }let main(): i32 \{ return apply((value: i32) => \{ print(\"called\"); return value; }, 1); }");
+  assert(countCode(diagnostics, "O0016") == 1);
+}
+
+test "acceptsCompilerImplementedOperationsWithoutRedundantDeclarations" {
+  // Built-ins keep their `@effects`.
+  let diagnostics = checkSource("", "let main(): unit \{ }");
+  assert(!hasMessage(diagnostics, "W0006", "`panic`"));
+  assert(!hasMessage(diagnostics, "W0006", "`print`"));
+}
+
+test "rejectsFusingAChainWhoseStepPrintsWithTheLint" {
+  // 03 §09.04.02 condition 2: a step with `io` runs as written.
+  let diagnostics = checkSource("", "let total(move v: Vec<i32>): i32 \{ return Vec.map(move v, (x: i32) => \{ print(\"x\"); return x; }) |> Vec.sum(); }");
+  assert(countCode(diagnostics, "W0001") == 1);
+}
+
+test "acceptsFusingAChainWhoseStepAllocates" {
+  let diagnostics = checkSource("", "let total(move v: Vec<i32>): i32 \{ return Vec.map(move v, (x: i32) => \{ let b = Box.new(x); return x; }) |> Vec.sum(); }");
+  assert(countCode(diagnostics, "W0001") == 0);
+}
+
+test "rejectsFusingAChainWhoseStepIsAnUnstatedBoundWithTheLint" {
+  // 03 §09.04.02 "In the checker and interpreter" rule 3: the caller picks
+  // the function, so its effects aren't known where the chain is.
+  let diagnostics = checkSource("", "let total<F>(move v: Vec<i32>, move f: F): i32 where F: Fn(i32) -> i32 \{ return Vec.map(move v, move f) |> Vec.sum(); }");
+  assert(countCode(diagnostics, "W0001") == 1);
+}
+
+test "acceptsFusingAChainWhoseStepIsABoundStatingNoEffects" {
+  let diagnostics = checkSource("", "let total<F>(move v: Vec<i32>, move f: F): i32 where F: Fn(i32) -> i32 @effects() \{ return Vec.map(move v, move f) |> Vec.sum(); }");
+  assert(countCode(diagnostics, "W0001") == 0);
+}

@@ -1,0 +1,53 @@
+import sai:test_helpers(at, call, offsetOf, rangeText, saiAt, saiProject, textAt);
+
+
+// 06 §15.10 "Let-else": tools see a let-else's bindings in the rest of
+// the block, with their types.
+
+let letElseTypes(): str {
+  return "type Shape =\n  | Square \{ side: f32; }\n  | Circle \{ r: f32; }\n";
+}
+
+let letElseSource(): str {
+  return "let find(name: str): Option<Shape> \{\n  return .None;\n}\nlet area(name: str): f32 \{\n  let .Some(shape) = find(name) else \{\n    return 0.0;\n  };\n  let Shape.Square \{ side } = shape else \{\n    return 0.0;\n  };\n  return side * side;\n}\n";
+}
+
+// The target of `symbol.at` at `offset` of `src/main.sr`.
+let targetAt(sai: Sai, offset: usize): Json {
+  let found = call(sai, "symbol.at", "\{\"path\": \"src/main.sr\", \"offset\": {offset}}");
+  return at(found, "target");
+}
+
+// The byte offset of the last `needle` in `text`.
+let lastOffsetOf(text: str, needle: str): usize {
+  let mut found = offsetOf(text, needle, 0);
+  let mut more = true;
+
+  while (more) {
+    let rest = Option.unwrap(text.slice(found + 1, String.len(text)));
+
+    match (rest.find(needle)) {
+      | Some(next) => { found = found + 1 + next; }
+      | None       => { more = false; }
+    };
+  }
+
+  return found;
+}
+
+test "acceptsSymbolAtALetElseBindingAfterTheStatement" {
+  let types = letElseTypes();
+  let source = letElseSource();
+  let root = saiProject(types, source);
+  let sai = saiAt(root);
+  let useOfShape = offsetOf(source, "= shape", 0) + 2;
+  let target = targetAt(sai, useOfShape);
+  assert(textAt(target, "kind") == "local" && textAt(target, "name") == "shape");
+  assert(textAt(target, "type.name") == "Shape");
+  let declared = at(target, "declarations.0");
+  assert(rangeText(types, source, declared) == "shape");
+  let useOfSide = lastOffsetOf(source, "side");
+  let sideTarget = targetAt(sai, useOfSide);
+  assert(textAt(sideTarget, "kind") == "local" && textAt(sideTarget, "name") == "side");
+  assert(textAt(sideTarget, "type.name") == "f32");
+}

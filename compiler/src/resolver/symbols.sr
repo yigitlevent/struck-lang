@@ -1,0 +1,1953 @@
+// Name resolution inside one module (04 §11.01.03): the locals, type
+// parameters, references and lambda captures of its syntax tree.
+import project(testModule);
+import project:known(testOnly);
+import project:packages:strings(joinStrings);
+import project:prelude(preludeModule);
+import resolver:helpers(moduleId, qualifiedType, resolveNamedKey, resolveTypeKey);
+
+
+// Whether `name` is a bound the checker knows before traits exist.
+export let isBuiltinBound(name: str): bool {
+  return name == "Copy" || name == "Send" || name == "Sync";
+}
+
+// The key of `node` in `module`.
+let keyOf(module: ResolvedModule, node: NodeId): NodeKey {
+  return NodeKey { module: module.id; node: node };
+}
+
+// The path that is the one name `name`.
+let onePath(name: str): Vec<String> {
+  let mut path: Vec<String> = Vec.new();
+  Vec.push(mut path, String.from(name));
+  return path;
+}
+
+// The parts of `text` between its dots.
+let dotParts(text: str): Vec<String> {
+  let mut parts: Vec<String> = Vec.new();
+
+  for (let part in text.split(".")) {
+    Vec.push(mut parts, String.from(part));
+  }
+
+  return parts;
+}
+
+// How a lambda captures a variable, as far as the resolver can tell: a
+// `move` lambda moves every capture; otherwise it borrows. The type checker
+// refines a borrow to a copy or a mutable borrow from the captured type and
+// its uses.
+let captureKind(isMove: bool): CaptureKind {
+  if (isMove) {
+    return CaptureKind.Move;
+  }
+
+  return CaptureKind.Borrow;
+}
+
+// How a parameter's local captures: a `move` parameter is owned.
+let parameterKind(parameter: Parameter): LocalKind {
+  if (parameter.mode == ParameterMode.Move) {
+    return LocalKind.MoveParameter;
+  }
+
+  return LocalKind.Parameter;
+}
+
+// A copy of `ty`: the syntax tree implements no `Clone`.
+export let copyTypeExpression(ty: TypeExpression): TypeExpression {
+  let mut arguments: Vec<TypeExpression> = Vec.new();
+
+  for (let argument in ty.arguments) {
+    Vec.push(mut arguments, copyTypeExpression(argument));
+  }
+
+  let mut associated: Vec<AssociatedTypeArgument> = Vec.new();
+
+  for (let item in ty.associated) {
+    Vec.push(mut associated, AssociatedTypeArgument {
+      name: item.name.clone();
+      ty: copyTypeExpression(item.ty);
+      span: item.span;
+    });
+  }
+
+  let mut callable: Option<Box<CallableType>> = Option.None;
+  let source: View<Option<Box<CallableType>>> = ty.callable;
+
+  if (source is .Some(signature)) {
+    let mut parameters: Vec<TypeExpression> = Vec.new();
+
+    for (let parameter in signature.parameters) {
+      Vec.push(mut parameters, copyTypeExpression(parameter));
+    }
+
+    callable = Option.Some {
+      value: Box.new(CallableType {
+        parameters: parameters;
+        modes: signature.modes.clone();
+        result: copyTypeExpression(signature.result);
+        effects: signature.effects;
+        effectsStated: signature.effectsStated;
+      });
+    };
+  }
+
+  return TypeExpression {
+    id: ty.id;
+    path: ty.path.clone();
+    package: ty.package.clone();
+    arguments: arguments;
+    associated: associated;
+    references: ty.references.clone();
+    callable: callable;
+    dynamic: ty.dynamic;
+    effects: ty.effects;
+    capabilities: ty.capabilities;
+    constant: ty.constant;
+    tuple: ty.tuple;
+    pathSpan: ty.pathSpan;
+    span: ty.span;
+  };
+}
+
+// The names a pattern binds, each with its span and declaring node.
+let collectPatternBindings(pattern: Pattern, mut collected: Vec<(String, Span, NodeId)>): unit {
+  let kind: View<PatternKind> = pattern.kind;
+
+  match (kind) {
+    | Variant { path: _, payload } => {
+        match (payload) {
+          | None => {}
+          | Binding { name, id, span } => {
+              Vec.push(mut collected, (name.clone(), span, id));
+            }
+          | Record { fields } => {
+              collectFieldBindings(fields, mut collected);
+            }
+          | Positional { patterns } => {
+              for (let element in patterns) {
+                collectPatternBindings(element, mut collected);
+              }
+            }
+        };
+      }
+    // The alternatives bind the same names on the same nodes; the type
+    // checker reports one that differs.
+    | Or { patterns } => {
+        let mut seen: OrderedSet<NodeId> = OrderedSet.new();
+
+        for (let alternative in patterns) {
+        let mut each: Vec<(String, Span, NodeId)> = Vec.new();
+        collectPatternBindings(alternative, mut each);
+
+        for (let entry in Vec.drain(mut each)) {
+          let (name, span, node) = entry;
+
+          if (OrderedSet.insert(mut seen, node)) {
+            Vec.push(mut collected, (name, span, node));
+          }
+        }
+      }
+      }
+    | Record { fields } => {
+        collectFieldBindings(fields, mut collected);
+      }
+    | Binding { name } => {
+        Vec.push(mut collected, (name.clone(), pattern.span, pattern.id));
+      }
+    | Reference { mutable: _, name } => {
+        Vec.push(mut collected, (name.clone(), pattern.span, pattern.id));
+      }
+    | Tuple { elements } => {
+        for (let element in elements) {
+          collectPatternBindings(element, mut collected);
+        }
+      }
+    | Move { pattern: inner } => {
+        collectPatternBindings(inner, mut collected);
+      }
+    | Copy { pattern: inner } => {
+        collectPatternBindings(inner, mut collected);
+      }
+    | Literal { literal: _ } => {}
+    | Ignore => {}
+  };
+}
+
+let collectFieldBindings(fields: Vec<FieldPattern>, mut collected: Vec<(String, Span, NodeId)>): unit {
+  for (let field in fields) {
+    let inner: View<Option<Pattern>> = field.pattern;
+
+    // `{ radius }` binds `radius`.
+    if (inner is .Some(pattern)) {
+      collectPatternBindings(pattern, mut collected);
+    }
+    else {
+      Vec.push(mut collected, (field.name.clone(), field.span, field.id));
+    }
+  }
+}
+
+// Collects the lambdas that leave their function through `value` (03
+// §09.02 "How a closure captures"): itself, or one inside the box, record,
+// variant or tuple it builds. The type checker adds those given to a
+// returned call whose result can hold them.
+let escapingLambdas(value: Expression, mut escaping: OrderedSet<NodeId>): unit {
+  let kind: View<ExpressionKind> = value.kind;
+
+  match (kind) {
+    | Lambda { isMove: _, parameters: _, body: _, parameterSpans: _ } => {
+        let _ = OrderedSet.insert(mut escaping, value.id);
+      }
+    | Tuple { elements } => {
+        for (let element in elements) {
+          escapingLambdas(element, mut escaping);
+        }
+      }
+    | ArrayLiteral { elements } => {
+        for (let element in elements) {
+          escapingLambdas(element, mut escaping);
+        }
+      }
+    | Record { typePath: _, fields } => {
+        for (let field in fields) {
+          if (field is .Field { name: _, nameSpan: _, value: inner }) {
+          escapingLambdas(inner, mut escaping);
+        }
+        }
+      }
+    | Call { callee, arguments } => {
+        let calleeKind: View<ExpressionKind> = callee.kind;
+        let mut boxed = false;
+
+        if (calleeKind is .Field { value: owner, name: member }) {
+        let ownerKind: View<ExpressionKind> = owner.kind;
+
+        if (member == "new" && ownerKind is .Name { name: ownerName }) {
+          boxed = ownerName == "Box";
+        }
+      }
+
+        if (boxed) {
+        for (let argument in arguments) {
+          escapingLambdas(argument, mut escaping);
+        }
+      }
+      }
+    | Literal { literal: _ } => {}
+    | Name { name: _ } => {}
+    | Unary { operator: _, operand: _ } => {}
+    | Binary { operator: _, left: _, right: _ } => {}
+    | Field { value: _, name: _ } => {}
+    | Index { value: _, index: _ } => {}
+    | Range { start: _, end: _ } => {}
+    | If { condition: _, thenBlock: _, elseBlock: _ } => {}
+    | Match { scrutinee: _, arms: _ } => {}
+    | Placeholder => {}
+    | Turbofish { value: _, arguments: _ } => {}
+    | Variant { name: _, payload: _ } => {}
+    | Is { value: _, pattern: _ } => {}
+  };
+}
+
+// The names `condition` binds when it holds (01 §05.03 "`is`
+// expressions"): an `is` test's, and those of both sides of `&&`.
+export let conditionBindings(condition: Expression, mut collected: Vec<(String, Span, NodeId)>): unit {
+  let kind: View<ExpressionKind> = condition.kind;
+
+  if (kind is .Is { value: _, pattern }) {
+    collectPatternBindings(pattern, mut collected);
+  }
+  else if (kind is .Binary { operator, left, right }) {
+    if (operator == BinaryOperator.And) {
+      conditionBindings(left, mut collected);
+      conditionBindings(right, mut collected);
+    }
+  }
+}
+
+impl LocalKind = {
+  let describe(this): str {
+    return match (this) {
+      | Receiver      => { "receiver" }
+      | Parameter     => { "parameter" }
+      | MoveParameter => { "parameter" }
+      | Local         => { "local" }
+      | Function      => { "local function" }
+      | LoopVariable  => { "loop variable" }
+      | MatchBinding  => { "match binding" }
+    };
+  }
+}
+
+impl ModuleResolver = {
+  let new(): ModuleResolver {
+    return ModuleResolver {
+      scopes: Vec.new();
+      selfType: Option.None;
+      genericTarget: Option.None;
+      traitSelf: Option.None;
+      traitAssociated: OrderedMap.new();
+      implTraitKey: Option.None;
+      implTraitWritten: String.new();
+      lambdas: Vec.new();
+      escaping: OrderedSet.new();
+      typeParameters: Vec.new();
+      typeParameterInfo: OrderedMap.new();
+      associatedTypes: OrderedMap.new();
+      projections: OrderedMap.new();
+      associatedTypeParameters: OrderedMap.new();
+      implParameters: Vec.new();
+      blanketTarget: Option.None;
+      traitBounds: OrderedMap.new();
+      selfTypes: OrderedMap.new();
+      wherePredicates: OrderedMap.new();
+      references: Vec.new();
+      locals: Vec.new();
+      captures: OrderedMap.new();
+      openStages: OrderedSet.new();
+      diagnostics: Vec.new();
+    };
+  }
+
+  // Reports the error `code` at `range`.
+  let error(mut this, code: str, move message: String, move range: SourceRange): unit {
+    Vec.push(mut this.diagnostics, Diagnostic.error(code, move message, move range));
+  }
+
+  // Reports the error `code` at `range`, with a related location.
+  let errorRelated(mut this, code: str, move message: String, move range: SourceRange, move relatedMessage: String, move related: SourceRange): unit {
+    let mut diagnostic = Diagnostic.error(code, move message, move range);
+    Vec.push(mut diagnostic.related, RelatedLocation { message: relatedMessage; range: related });
+    Vec.push(mut this.diagnostics, move diagnostic);
+  }
+
+  let addReference(mut this, move name: String, move range: SourceRange, node: NodeKey, move target: ReferenceTarget): unit {
+    Vec.push(mut this.references, ResolvedReference {
+      name: name;
+      range: range;
+      node: node;
+      target: target;
+    });
+  }
+
+  let resolveModule(mut this, module: ResolvedModule, symbols: SymbolIndex, imports: ModuleImports, bindings: AssociatedBindings, packageScope: PackageScope): unit {
+    for (let declaration in module.ast.declarations) {
+      let kind: View<DeclarationKind> = declaration.kind;
+
+      match (kind) {
+        | Type { declaration: typeDeclaration } => {
+            this.declareTypeParameters(typeDeclaration.typeParameters, module, symbols, imports, bindings, packageScope);
+            let definition: View<TypeDefinition> = typeDeclaration.definition;
+
+            match (definition) {
+            | Record { fields } => {
+                for (let field in fields) {
+                  this.resolveType(field.ty, module, symbols, imports, bindings, packageScope);
+                }
+              }
+            | Schema { fields } => {
+                for (let field in fields) {
+                  this.resolveType(field.ty, module, symbols, imports, bindings, packageScope);
+                }
+              }
+            | Union { variants } => {
+                this.resolveVariants(variants, module, symbols, imports, bindings, packageScope);
+              }
+            | Nominal { ty } => {
+                this.resolveType(ty, module, symbols, imports, bindings, packageScope);
+              }
+            | Alias { ty } => {
+                this.resolveType(ty, module, symbols, imports, bindings, packageScope);
+              }
+          };
+
+            this.popTypeParameters();
+          }
+        | Function { function } => {
+            this.resolveFunction(function, false, false, module, symbols, imports, bindings, packageScope);
+          }
+        | Binding { binding } => {
+            let annotation: View<Option<TypeExpression>> = binding.annotation;
+
+            if (annotation is .Some(ty)) {
+            this.resolveType(ty, module, symbols, imports, bindings, packageScope);
+          }
+
+            this.resolveExpression(binding.value, module, symbols, imports, bindings, packageScope);
+          }
+        | Impl { declaration: implementation } => {
+            // `impl<T> Pair<T>`: the parameters are in scope for the target,
+            // the trait and every method.
+            this.declareTypeParameters(implementation.typeParameters, module, symbols, imports, bindings, packageScope);
+            Vec.clear(mut this.implParameters);
+
+            for (let parameter in implementation.typeParameters) {
+            Vec.push(mut this.implParameters, parameter.id);
+          }
+
+            this.resolveType(implementation.target, module, symbols, imports, bindings, packageScope);
+            this.blanketTarget = Option.None;
+
+            for (let parameter in implementation.typeParameters) {
+            if (Option.isNone(this.blanketTarget) && Vec.len(implementation.target.path) == 1 && implementation.target.path[0] == parameter.name && Vec.len(implementation.target.arguments) == 0 && Vec.len(implementation.target.references) == 0) {
+              this.blanketTarget = Option.Some { value: parameter.id };
+            }
+          }
+
+            if (Vec.len(implementation.typeParameters) > 0) {
+            this.genericTarget = Option.Some { value: implementation.target.id };
+          }
+
+            this.selfType = resolveNamedKey(module.modulePath, implementation.target, symbols, imports, packageScope);
+            let traitRef: View<Option<TypeExpression>> = implementation.traitRef;
+
+            if (traitRef is .Some(traitType)) {
+            let resolved = this.resolveTraitRef(traitType, module, symbols, imports, bindings, packageScope);
+
+            if (resolved is .Some(found)) {
+              this.implTraitKey = Option.Some { value: found.clone() };
+              this.implTraitWritten = traitType.written();
+            }
+          }
+
+            for (let associated in implementation.associatedTypes) {
+            this.resolveType(associated.ty, module, symbols, imports, bindings, packageScope);
+          }
+
+            for (let method in implementation.methods) {
+            this.resolveFunction(method, true, false, module, symbols, imports, bindings, packageScope);
+          }
+
+            this.selfType = Option.None;
+            this.genericTarget = Option.None;
+            this.implTraitKey = Option.None;
+            this.implTraitWritten = String.new();
+            Vec.clear(mut this.implParameters);
+            this.blanketTarget = Option.None;
+            this.popTypeParameters();
+          }
+        | Trait { declaration: traitDeclaration } => {
+            this.resolveTrait(traitDeclaration, module, symbols, imports, bindings, packageScope);
+          }
+        | Extern { declaration: externDeclaration } => {
+            this.resolveExtern(externDeclaration, module, symbols, imports, bindings, packageScope);
+          }
+        | Import { declaration: _ } => {}
+      };
+    }
+  }
+
+  let resolveVariants(mut this, variants: Vec<VariantDeclaration>, module: ResolvedModule, symbols: SymbolIndex, imports: ModuleImports, bindings: AssociatedBindings, packageScope: PackageScope): unit {
+    for (let variant in variants) {
+      let fields: View<Option<Vec<FieldDeclaration>>> = variant.fields;
+
+      if (fields is .Some(list)) {
+        for (let field in list) {
+          this.resolveType(field.ty, module, symbols, imports, bindings, packageScope);
+        }
+      }
+    }
+  }
+
+  let resolveFunction(mut this, function: Function, hasReceiver: bool, localRecursiveName: bool, module: ResolvedModule, symbols: SymbolIndex, imports: ModuleImports, bindings: AssociatedBindings, packageScope: PackageScope): unit {
+    this.declareTypeParameters(function.typeParameters, module, symbols, imports, bindings, packageScope);
+
+    for (let predicate in function.whereClause) {
+      this.resolveWherePredicate(function.id, predicate, module, symbols, imports, bindings, packageScope);
+    }
+
+    this.pushScope();
+    let declaredReceiver = hasReceiver && Option.isSome(function.declaredReceiver());
+
+    if (declaredReceiver) {
+      this.insertLocal(String.from("this"), LocalKind.Receiver, module.source.range(function.span), function.parameters[0].id, module, symbols, imports);
+    }
+
+    if (function.recursive && localRecursiveName) {
+      this.insertLocal(function.name.clone(), LocalKind.Function, module.source.range(function.span), function.id, module, symbols, imports);
+    }
+
+    let mut position: usize = 0;
+
+    for (let parameter in function.parameters) {
+      let ty: View<Option<TypeExpression>> = parameter.ty;
+
+      if (ty is .Some(annotation)) {
+        this.resolveType(annotation, module, symbols, imports, bindings, packageScope);
+      }
+
+      // A declared receiver is the implicit `this` local already inserted at
+      // the function head; registering the parameter again would duplicate
+      // it.
+      if (position == 0 && declaredReceiver) {
+        position = 0;
+      }
+      else if (parameter.name == "this") {
+        this.misplacedThis(parameter.span, module);
+      }
+      else {
+        this.insertLocal(parameter.name.clone(), parameterKind(parameter), module.source.range(parameter.span), parameter.id, module, symbols, imports);
+      }
+
+      position = position + 1;
+    }
+
+    let result: View<Option<TypeExpression>> = function.result;
+
+    if (result is .Some(annotation)) {
+      this.resolveType(annotation, module, symbols, imports, bindings, packageScope);
+    }
+
+    let body: View<Option<Block>> = function.body;
+    let mut end = function.span;
+
+    if (body is .Some(block)) {
+      this.resolveBlock(block, module, symbols, imports, bindings, packageScope);
+      end = block.span;
+    }
+
+    this.popScope(end, module);
+    this.popTypeParameters();
+  }
+
+  // A trait's parameters, associated types and method signatures. Inside it
+  // `Self` is the implementing type, a parameter of the trait, and
+  // `Self.Item` is another.
+  // Resolves the type annotations on every extern item, so the types they
+  // name must exist.
+  let resolveExtern(mut this, externDeclaration: ExternDeclaration, module: ResolvedModule, symbols: SymbolIndex, imports: ModuleImports, bindings: AssociatedBindings, packageScope: PackageScope): unit {
+    for (let item in externDeclaration.items) {
+      match (item) {
+        | Function { function: externFunction } => {
+            for (let parameter in externFunction.parameters) {
+            let ty: View<Option<TypeExpression>> = parameter.ty;
+
+            if (ty is .Some(annotation)) {
+              this.resolveType(annotation, module, symbols, imports, bindings, packageScope);
+            }
+          }
+
+            this.resolveType(externFunction.result, module, symbols, imports, bindings, packageScope);
+          }
+        | Data { data } => {
+            this.resolveType(data.ty, module, symbols, imports, bindings, packageScope);
+          }
+      };
+    }
+  }
+
+  let resolveTrait(mut this, traitDeclaration: TraitDeclaration, module: ResolvedModule, symbols: SymbolIndex, imports: ModuleImports, bindings: AssociatedBindings, packageScope: PackageScope): unit {
+    // A parameter's default may name `Self`: `trait Add<Rhs = Self>`.
+    this.traitSelf = Option.Some { value: traitDeclaration.id };
+    OrderedMap.clear(mut this.traitAssociated);
+    this.declareTypeParameters(traitDeclaration.typeParameters, module, symbols, imports, bindings, packageScope);
+    this.traitSelf = Option.None;
+    let mut associated: OrderedMap<String, NodeId> = OrderedMap.new();
+    let mut firstRanges: OrderedMap<String, SourceRange> = OrderedMap.new();
+
+    for (let item in traitDeclaration.associatedTypes) {
+      let range = module.source.range(item.span);
+      let mut first: Option<SourceRange> = Option.None;
+
+      if (OrderedMap.get(firstRanges, item.name.clone()) is .Some(seen)) {
+        first = Option.Some { value: seen.clone() };
+      }
+
+      if (first is .Some(original)) {
+        this.errorRelated("R0001", "duplicate declaration of `Self.{item.name}`", range.clone(), String.from("first declaration is here"), original.clone());
+      }
+      else {
+        OrderedMap.insert(mut firstRanges, item.name.clone(), move range);
+        OrderedMap.insert(mut associated, item.name.clone(), item.id);
+
+        OrderedMap.insert(mut this.typeParameterInfo, keyOf(module, item.id), TypeParameterInfo {
+          name: "Self.{item.name}";
+          bounds: Vec.new();
+        });
+
+        for (let bound in item.bounds) {
+          this.boundParameter(item.id, bound, module, symbols, imports, bindings, packageScope);
+        }
+      }
+    }
+
+    OrderedMap.insert(mut this.typeParameterInfo, keyOf(module, traitDeclaration.id), TypeParameterInfo {
+      name: String.from("Self");
+      bounds: Vec.new();
+    });
+
+    this.traitSelf = Option.Some { value: traitDeclaration.id };
+    this.traitAssociated = associated;
+    let mut methodRanges: OrderedMap<String, SourceRange> = OrderedMap.new();
+
+    for (let method in traitDeclaration.methods) {
+      let range = module.source.range(method.span);
+      let mut first: Option<SourceRange> = Option.None;
+
+      if (OrderedMap.get(methodRanges, method.name.clone()) is .Some(seen)) {
+        first = Option.Some { value: seen.clone() };
+      }
+
+      if (first is .Some(original)) {
+        this.errorRelated("R0009", "duplicate method `{traitDeclaration.name}.{method.name}`", range.clone(), String.from("first method declaration is here"), original.clone());
+      }
+      else {
+        OrderedMap.insert(mut methodRanges, method.name.clone(), move range);
+      }
+
+      this.resolveFunction(method, true, false, module, symbols, imports, bindings, packageScope);
+    }
+
+    this.traitSelf = Option.None;
+    OrderedMap.clear(mut this.traitAssociated);
+    this.popTypeParameters();
+  }
+
+  // The trait `impl Trait for Type` names; a name that is not a trait is
+  // R0020.
+  let resolveTraitRef(mut this, traitRef: TypeExpression, module: ResolvedModule, symbols: SymbolIndex, imports: ModuleImports, bindings: AssociatedBindings, packageScope: PackageScope): Option<SymbolKey> {
+    for (let argument in traitRef.arguments) {
+      this.resolveType(argument, module, symbols, imports, bindings, packageScope);
+    }
+
+    let traitPackage: View<Option<String>> = traitRef.package;
+    let mut key: Option<SymbolKey> = Option.None;
+    let mut failure: Option<String> = Option.None;
+    let mut qualified = false;
+
+    if (traitPackage is .Some(package)) {
+      if (Vec.len(traitRef.path) == 1) {
+        qualified = true;
+
+        match (qualifiedType(module.modulePath, package, traitRef.path[0], symbols, packageScope)) {
+          | Ok { value }  => { key = Option.Some { value: value }; }
+          | Err { error } => { failure = Option.Some { value: error }; }
+        };
+      }
+    }
+
+    if (!qualified) {
+      key = resolveTypeKey(module.modulePath, traitRef.path, symbols, imports, packageScope);
+    }
+
+    let joined = joinStrings(traitRef.path, ".");
+
+    let .Some(found) = key else {
+      let mut message = "trait `{joined}` is not declared";
+
+      if (failure is .Some(text)) {
+        message = text.clone();
+      }
+
+      this.error("R0007", move message, module.source.range(traitRef.pathSpan));
+      return Option.None;
+    };
+
+    if (found.kind != SymbolKind.Trait) {
+      this.error("R0020", "`{joined}` is not a trait; `when X` names a trait", module.source.range(traitRef.pathSpan));
+      return Option.None;
+    }
+
+    let mut name = joined.clone();
+
+    if (traitPackage is .Some(package)) {
+      name = "{package}:{joined}";
+    }
+
+    this.addReference(move name, module.source.range(traitRef.pathSpan), keyOf(module, traitRef.id), ReferenceTarget.Global {
+      key: found.clone();
+    });
+
+    return Option.Some { value: found };
+  }
+
+  // Closes the innermost type parameter list.
+  let popTypeParameters(mut this): unit {
+    if (Vec.len(this.typeParameters) > 0) {
+      let _ = Vec.remove(mut this.typeParameters, Vec.len(this.typeParameters) - 1);
+    }
+  }
+
+  // The innermost type parameter named `name`.
+  let findTypeParameter(this, name: str): Option<ParameterSlot> {
+    let mut depth = Vec.len(this.typeParameters);
+
+    while (depth > 0) {
+      depth = depth - 1;
+
+      if (OrderedMap.get(this.typeParameters[depth], String.from(name)) is .Some(slot)) {
+        return Option.Some { value: ParameterSlot { node: slot.node; range: slot.range.clone() } };
+      }
+    }
+
+    return Option.None;
+  }
+
+  // Opens a scope with `parameters` and resolves their bounds and defaults;
+  // the caller pops it. A parameter may not reuse a name in scope (R0010),
+  // as nothing else may.
+  let declareTypeParameters(mut this, parameters: Vec<TypeParameter>, module: ResolvedModule, symbols: SymbolIndex, imports: ModuleImports, bindings: AssociatedBindings, packageScope: PackageScope): unit {
+    let opened: OrderedMap<String, ParameterSlot> = OrderedMap.new();
+    Vec.push(mut this.typeParameters, move opened);
+
+    for (let parameter in parameters) {
+      // A default sees only the parameters before it (01 §05.06).
+      let default: View<Option<TypeExpression>> = parameter.default;
+
+      if (default is .Some(value)) {
+        this.resolveType(value, module, symbols, imports, bindings, packageScope);
+      }
+
+      let range = module.source.range(parameter.span);
+      let mut shadows = false;
+      let mut origin = String.new();
+      let mut original: Option<SourceRange> = Option.None;
+
+      if (this.findTypeParameter(parameter.name) is .Some(slot)) {
+        shadows = true;
+        origin = String.from("the type parameter");
+        original = Option.Some { value: slot.range.clone() };
+      }
+      else if (resolveTypeKey(module.modulePath, onePath(parameter.name), symbols, imports, packageScope) is .Some(key)) {
+        shadows = true;
+        origin = String.from("the type");
+
+        if (OrderedMap.get(symbols, (moduleId(key.module), Namespace.Type, key.name.clone())) is .Some(symbol)) {
+          original = symbol.declaration.clone();
+        }
+      }
+
+      if (shadows) {
+        let mut diagnostic = Diagnostic.error("R0010", "`{parameter.name}` shadows {origin} `{parameter.name}`", range.clone());
+
+        if (original is .Some(first)) {
+          Vec.push(mut diagnostic.related, RelatedLocation {
+            message: String.from("original declaration is here");
+            range: first.clone();
+          });
+        }
+
+        Vec.push(mut this.diagnostics, move diagnostic);
+      }
+      else {
+        if (Vec.len(this.typeParameters) > 0) {
+          let last = Vec.len(this.typeParameters) - 1;
+
+          OrderedMap.insert(mut this.typeParameters[last], parameter.name.clone(), ParameterSlot {
+            node: parameter.id;
+            range: range;
+          });
+        }
+
+        OrderedMap.insert(mut this.typeParameterInfo, keyOf(module, parameter.id), TypeParameterInfo {
+          name: parameter.name.clone();
+          bounds: Vec.new();
+        });
+      }
+    }
+
+    for (let parameter in parameters) {
+      for (let bound in parameter.bounds) {
+        this.boundParameter(parameter.id, bound, module, symbols, imports, bindings, packageScope);
+      }
+    }
+  }
+
+  // Adds `bound` to the type parameter declared at `node`. A bound is the
+  // prelude's `Copy`, which the checker knows, a trait, with its arguments:
+  // `From<i32>`, `Sequence<Item = E>`, or `Fn(A) -> R`. Anything else is
+  // R0018.
+  let boundParameter(mut this, node: NodeId, bound: TypeExpression, module: ResolvedModule, symbols: SymbolIndex, imports: ModuleImports, bindings: AssociatedBindings, packageScope: PackageScope): unit {
+    let .Some(traitBound) = this.resolveBound(bound, module, symbols, imports, bindings, packageScope) else {
+      return;
+    };
+
+    if (traitBound) {
+      let key = keyOf(module, node);
+      this.addBound(key, bound.written());
+
+      if (!OrderedMap.contains(this.traitBounds, key)) {
+        OrderedMap.insert(mut this.traitBounds, key, Vec.new());
+      }
+
+      if (OrderedMap.getMut(mut this.traitBounds, key) is .Some(list)) {
+        Vec.push(mut list, copyTypeExpression(bound));
+      }
+    }
+    else {
+      this.addBound(keyOf(module, node), bound.path[0]);
+    }
+  }
+
+  // Resolves the bound `bound`: `Some(true)` for a trait or an `Fn` bound,
+  // `Some(false)` for a compiler-known one (`Copy`), `None` after R0018 for
+  // anything else.
+  let resolveBound(mut this, bound: TypeExpression, module: ResolvedModule, symbols: SymbolIndex, imports: ModuleImports, bindings: AssociatedBindings, packageScope: PackageScope): Option<bool> {
+    // `Fn(A) -> R`: its types resolve like a `dyn Fn`'s.
+    if (Option.isSome(bound.callable) && !bound.dynamic && Vec.len(bound.references) == 0) {
+      this.resolveType(bound, module, symbols, imports, bindings, packageScope);
+      return Option.Some { value: true };
+    }
+
+    for (let argument in bound.arguments) {
+      this.resolveType(argument, module, symbols, imports, bindings, packageScope);
+    }
+
+    for (let argument in bound.associated) {
+      this.resolveType(argument.ty, module, symbols, imports, bindings, packageScope);
+    }
+
+    let plain = Vec.len(bound.references) == 0 && Option.isNone(bound.callable);
+
+    if (plain && Vec.len(bound.arguments) == 0 && Vec.len(bound.associated) == 0 && Vec.len(bound.path) == 1 && isBuiltinBound(bound.path[0])) {
+      return Option.Some { value: false };
+    }
+
+    let mut key: Option<SymbolKey> = Option.None;
+
+    if (plain) {
+      let named = resolveNamedKey(module.modulePath, bound, symbols, imports, packageScope);
+
+      if (named is .Some(found)) {
+        if (found.kind == SymbolKind.Trait) {
+          key = Option.Some { value: found.clone() };
+        }
+      }
+    }
+
+    let .Some(traitKey) = key else {
+      let written = bound.written();
+      this.error("R0018", "`{written}` is not a trait; a bound names a trait, or the prelude's `Copy`", module.source.range(bound.span));
+      return Option.None;
+    };
+
+    this.addReference(joinStrings(bound.path, "."), module.source.range(bound.pathSpan), keyOf(module, bound.id), ReferenceTarget.Global {
+      key: traitKey;
+    });
+
+    return Option.Some { value: true };
+  }
+
+  // Adds `bound` to the type parameter declared at `node`.
+  let addBound(mut this, node: NodeKey, bound: str): unit {
+    if (OrderedMap.getMut(mut this.typeParameterInfo, node) is .Some(info)) {
+      let mut present = false;
+
+      for (let existing in info.bounds) {
+        if (existing == bound) {
+          present = true;
+        }
+      }
+
+      if (!present) {
+        Vec.push(mut info.bounds, String.from(bound));
+        Vec.sort(mut info.bounds);
+      }
+    }
+  }
+
+  // `where T: Copy + Ord`: the bounds join the parameter's. A predicate on
+  // another type, `where Pair<T>: Show`, must mention a type parameter in
+  // scope (R0019); its bounds name traits or `Copy` (R0018), and the checker
+  // reads it from `wherePredicates`, keyed by the declaration.
+  let resolveWherePredicate(mut this, declaration: NodeId, predicate: WherePredicate, module: ResolvedModule, symbols: SymbolIndex, imports: ModuleImports, bindings: AssociatedBindings, packageScope: PackageScope): unit {
+    let ty: View<TypeExpression> = predicate.ty;
+    let mut parameter: Option<NodeId> = Option.None;
+
+    if (Vec.len(ty.path) == 1 && Vec.len(ty.references) == 0 && Vec.len(ty.arguments) == 0 && Option.isNone(ty.callable)) {
+      if (this.findTypeParameter(ty.path[0]) is .Some(slot)) {
+        parameter = Option.Some { value: slot.node };
+      }
+    }
+
+    this.resolveType(ty, module, symbols, imports, bindings, packageScope);
+
+    if (parameter is .Some(node)) {
+      for (let bound in predicate.bounds) {
+        this.boundParameter(node, bound, module, symbols, imports, bindings, packageScope);
+      }
+
+      return;
+    }
+
+    if (!this.mentionsTypeParameter(ty)) {
+      let written = ty.written();
+      this.error("R0019", "a `where` predicate constrains the declaration's type parameters, and `{written}` names none of them", module.source.range(ty.span));
+      return;
+    }
+
+    let mut kept: Vec<TypeExpression> = Vec.new();
+
+    for (let bound in predicate.bounds) {
+      if (Option.isSome(bound.callable)) {
+        let written = ty.written();
+        this.error("R0018", "an `Fn` bound belongs on a type parameter; `{written}` is not one", module.source.range(bound.span));
+      }
+      else if (Option.isSome(this.resolveBound(bound, module, symbols, imports, bindings, packageScope))) {
+        Vec.push(mut kept, copyTypeExpression(bound));
+      }
+    }
+
+    let key = keyOf(module, declaration);
+
+    if (!OrderedMap.contains(this.wherePredicates, key)) {
+      OrderedMap.insert(mut this.wherePredicates, key, Vec.new());
+    }
+
+    if (OrderedMap.getMut(mut this.wherePredicates, key) is .Some(list)) {
+      Vec.push(mut list, WherePredicate {
+        ty: copyTypeExpression(ty);
+        bounds: kept;
+        span: predicate.span;
+      });
+    }
+  }
+
+  // Whether `ty` names a type parameter in scope anywhere inside it.
+  let mentionsTypeParameter(this, ty: TypeExpression): bool {
+    // `T`, or the projection `T.Item` (01 §05.06).
+    let named =
+      (Vec.len(ty.path) == 1 || Vec.len(ty.path) == 2)
+      && Option.isSome(this.findTypeParameter(ty.path[0]));
+
+    if (named) {
+      return true;
+    }
+
+    for (let argument in ty.arguments) {
+      if (this.mentionsTypeParameter(argument)) {
+        return true;
+      }
+    }
+
+    let callable: View<Option<Box<CallableType>>> = ty.callable;
+
+    if (callable is .Some(signature)) {
+      for (let parameter in signature.parameters) {
+        if (this.mentionsTypeParameter(parameter)) {
+          return true;
+        }
+      }
+
+      return this.mentionsTypeParameter(signature.result);
+    }
+
+    return false;
+  }
+
+  let resolveBlock(mut this, block: Block, module: ResolvedModule, symbols: SymbolIndex, imports: ModuleImports, bindings: AssociatedBindings, packageScope: PackageScope): unit {
+    this.pushScope();
+
+    for (let statement in block.statements) {
+      this.resolveStatement(statement, module, symbols, imports, bindings, packageScope);
+    }
+
+    let tail: View<Option<Box<Expression>>> = block.tail;
+
+    if (tail is .Some(expression)) {
+      this.resolveExpression(expression, module, symbols, imports, bindings, packageScope);
+    }
+
+    this.popScope(block.span, module);
+  }
+
+  let resolveStatement(mut this, statement: Statement, module: ResolvedModule, symbols: SymbolIndex, imports: ModuleImports, bindings: AssociatedBindings, packageScope: PackageScope): unit {
+    match (statement) {
+      | Binding { binding } => {
+          let annotation: View<Option<TypeExpression>> = binding.annotation;
+
+          if (annotation is .Some(ty)) {
+          this.resolveType(ty, module, symbols, imports, bindings, packageScope);
+        }
+
+          this.resolveExpression(binding.value, module, symbols, imports, bindings, packageScope);
+          this.insertLocal(binding.name.clone(), LocalKind.Local, module.source.range(binding.span), binding.id, module, symbols, imports);
+        }
+      | Destructure { pattern, value, span: _ } => {
+          this.resolveExpression(value, module, symbols, imports, bindings, packageScope);
+          this.declarePatternBindings(pattern, LocalKind.Local, module, symbols, imports);
+        }
+      | Function { function } => {
+          this.resolveFunction(function, false, function.recursive, module, symbols, imports, bindings, packageScope);
+          this.insertLocal(function.name.clone(), LocalKind.Function, module.source.range(function.span), function.id, module, symbols, imports);
+        }
+      | Return { value, span: _ } => {
+          if (value is .Some(returned)) {
+            escapingLambdas(returned, mut this.escaping);
+            this.resolveExpression(returned, module, symbols, imports, bindings, packageScope);
+          }
+        }
+      | Assignment { target, value, span: _ } => {
+          this.resolveExpression(target, module, symbols, imports, bindings, packageScope);
+          this.resolveExpression(value, module, symbols, imports, bindings, packageScope);
+        }
+      | Expression { expression, discarded: _, span: _ } => {
+          this.resolveExpression(expression, module, symbols, imports, bindings, packageScope);
+        }
+      | If { condition, thenBlock, elseBlock, span: _ } => {
+          this.resolveExpression(condition, module, symbols, imports, bindings, packageScope);
+          this.resolveThenBlock(condition, thenBlock, module, symbols, imports, bindings, packageScope);
+
+          if (elseBlock is .Some(otherwise)) {
+          this.resolveBlock(otherwise, module, symbols, imports, bindings, packageScope);
+        }
+        }
+      | ForEach { bindingId, binding, bindingSpan, mutable: _, iterable, body, isParallel: _, span: _ } => {
+          this.resolveExpression(iterable, module, symbols, imports, bindings, packageScope);
+          this.pushScope();
+          this.insertLocal(binding.clone(), LocalKind.LoopVariable, module.source.range(bindingSpan), bindingId, module, symbols, imports);
+          this.resolveBlock(body, module, symbols, imports, bindings, packageScope);
+          this.popScope(body.span, module);
+        }
+      | ForC { statement: forStatement } => {
+          let annotation: View<Option<TypeExpression>> = forStatement.binding.annotation;
+
+          if (annotation is .Some(ty)) {
+          this.resolveType(ty, module, symbols, imports, bindings, packageScope);
+        }
+
+          this.resolveExpression(forStatement.binding.value, module, symbols, imports, bindings, packageScope);
+          this.pushScope();
+          this.insertLocal(forStatement.binding.name.clone(), LocalKind.LoopVariable, module.source.range(forStatement.binding.span), forStatement.binding.id, module, symbols, imports);
+          this.resolveExpression(forStatement.condition, module, symbols, imports, bindings, packageScope);
+          this.resolveExpression(forStatement.updateTarget, module, symbols, imports, bindings, packageScope);
+          this.resolveExpression(forStatement.updateValue, module, symbols, imports, bindings, packageScope);
+          this.resolveBlock(forStatement.body, module, symbols, imports, bindings, packageScope);
+          this.popScope(forStatement.body.span, module);
+        }
+      | While { condition, body, span: _ } => {
+          this.resolveExpression(condition, module, symbols, imports, bindings, packageScope);
+          this.resolveBlock(body, module, symbols, imports, bindings, packageScope);
+        }
+      | Unsafe { block, span: _ } => {
+          this.resolveBlock(block, module, symbols, imports, bindings, packageScope);
+        }
+      | CompoundAssignment { operator: _, target, value, span: _ } => {
+          this.resolveExpression(target, module, symbols, imports, bindings, packageScope);
+          this.resolveExpression(value, module, symbols, imports, bindings, packageScope);
+        }
+    };
+  }
+
+  let resolveExpression(mut this, expression: Expression, module: ResolvedModule, symbols: SymbolIndex, imports: ModuleImports, bindings: AssociatedBindings, packageScope: PackageScope): unit {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    match (kind) {
+      | Literal { literal: _ } => {}
+      | Placeholder => {}
+      | Name { name } => {
+          this.resolveValueName(name, expression.span, expression.id, module, symbols, imports);
+        }
+      | Unary { operator: _, operand } => {
+          this.resolveExpression(operand, module, symbols, imports, bindings, packageScope);
+        }
+      | Binary { operator, left, right } => {
+          if (operator == BinaryOperator.Pipeline) {
+          this.resolveExpression(left, module, symbols, imports, bindings, packageScope);
+          this.resolveStage(right, module, symbols, imports, bindings, packageScope);
+        }
+        else if (operator == BinaryOperator.And) {
+          // What an `is` on the left binds is in scope on the right (01
+          // §05.03 "`is` expressions").
+          this.resolveExpression(left, module, symbols, imports, bindings, packageScope);
+          this.pushScope();
+          this.declareCondition(left, module, symbols, imports);
+          this.resolveExpression(right, module, symbols, imports, bindings, packageScope);
+          this.popScope(right.span, module);
+        }
+        else {
+          this.resolveExpression(left, module, symbols, imports, bindings, packageScope);
+          this.resolveExpression(right, module, symbols, imports, bindings, packageScope);
+        }
+        }
+      | Is { value, pattern } => {
+          this.resolveExpression(value, module, symbols, imports, bindings, packageScope);
+          this.resolvePattern(pattern, module, symbols, imports, bindings, packageScope);
+        }
+      | Variant { name: _, payload } => {
+          match (payload) {
+            | None => {}
+            | Positional { arguments } => {
+                for (let argument in arguments) {
+                  this.resolveExpression(argument, module, symbols, imports, bindings, packageScope);
+                }
+              }
+            | Record { fields } => {
+                for (let field in fields) {
+                  this.resolveInitializer(field, module, symbols, imports, bindings, packageScope);
+                }
+              }
+          };
+        }
+      | Tuple { elements } => {
+          for (let element in elements) {
+            this.resolveExpression(element, module, symbols, imports, bindings, packageScope);
+          }
+        }
+      | ArrayLiteral { elements } => {
+          for (let element in elements) {
+            this.resolveExpression(element, module, symbols, imports, bindings, packageScope);
+          }
+        }
+      | Range { start, end } => {
+          this.resolveExpression(start, module, symbols, imports, bindings, packageScope);
+          this.resolveExpression(end, module, symbols, imports, bindings, packageScope);
+        }
+      | Call { callee, arguments } => {
+          this.resolveExpression(callee, module, symbols, imports, bindings, packageScope);
+
+          for (let argument in arguments) {
+          this.resolveExpression(argument, module, symbols, imports, bindings, packageScope);
+        }
+        }
+      | Field { value, name: _ } => {
+          this.resolveFieldBase(value, module, symbols, imports, bindings, packageScope);
+        }
+      | Turbofish { value, arguments } => {
+          this.resolveExpression(value, module, symbols, imports, bindings, packageScope);
+
+          for (let argument in arguments) {
+          this.resolveType(argument, module, symbols, imports, bindings, packageScope);
+        }
+        }
+      | Index { value, index } => {
+          this.resolveExpression(value, module, symbols, imports, bindings, packageScope);
+          this.resolveExpression(index, module, symbols, imports, bindings, packageScope);
+        }
+      | Record { typePath, fields } => {
+          if (typePath is .Some(path)) {
+          this.resolveExpressionPath(path, expression.span, expression.id, module, symbols, imports, bindings, packageScope);
+        }
+
+          // A record or variant holds no view (T0024): a lambda in a field
+          // leaves.
+          for (let field in fields) {
+          if (field is .Field { name: _, nameSpan: _, value }) {
+            escapingLambdas(value, mut this.escaping);
+          }
+        }
+
+          for (let field in fields) {
+          this.resolveInitializer(field, module, symbols, imports, bindings, packageScope);
+        }
+        }
+      | If { condition, thenBlock, elseBlock } => {
+          this.resolveExpression(condition, module, symbols, imports, bindings, packageScope);
+          this.resolveThenBlock(condition, thenBlock, module, symbols, imports, bindings, packageScope);
+          this.resolveBlock(elseBlock, module, symbols, imports, bindings, packageScope);
+        }
+      | Match { scrutinee, arms } => {
+          this.resolveMatch(scrutinee, arms, module, symbols, imports, bindings, packageScope);
+        }
+      | Lambda { isMove, parameters, body, parameterSpans: _ } => {
+          this.resolveLambda(expression, isMove, parameters, body, module, symbols, imports, bindings, packageScope);
+        }
+    };
+  }
+
+  let resolveLambda(mut this, expression: Expression, isMove: bool, parameters: Vec<Parameter>, body: Block, module: ResolvedModule, symbols: SymbolIndex, imports: ModuleImports, bindings: AssociatedBindings, packageScope: PackageScope): unit {
+    Vec.push(mut this.lambdas, OpenLambda {
+      node: expression.id;
+      depth: Vec.len(this.scopes);
+      isMove: isMove;
+      escapes: OrderedSet.contains(this.escaping, expression.id);
+    });
+
+    this.pushScope();
+
+    for (let param in parameters) {
+      if (param.name == "this") {
+        this.misplacedThis(param.span, module);
+      }
+      else {
+        let ty: View<Option<TypeExpression>> = param.ty;
+
+        if (ty is .Some(annotation)) {
+          this.resolveType(annotation, module, symbols, imports, bindings, packageScope);
+        }
+
+        this.insertLocal(param.name.clone(), parameterKind(param), module.source.range(param.span), param.id, module, symbols, imports);
+      }
+    }
+
+    this.resolveBlock(body, module, symbols, imports, bindings, packageScope);
+    let _ = Vec.remove(mut this.lambdas, Vec.len(this.lambdas) - 1);
+    this.popScope(body.span, module);
+  }
+
+  let resolveMatch(mut this, scrutinee: Expression, arms: Vec<MatchArm>, module: ResolvedModule, symbols: SymbolIndex, imports: ModuleImports, bindings: AssociatedBindings, packageScope: PackageScope): unit {
+    this.resolveExpression(scrutinee, module, symbols, imports, bindings, packageScope);
+
+    for (let arm in arms) {
+      this.resolvePattern(arm.pattern, module, symbols, imports, bindings, packageScope);
+      // Each arm has its own scope. The names its pattern binds are locals
+      // declared at their own nodes.
+      this.pushScope();
+      this.declarePatternBindings(arm.pattern, LocalKind.MatchBinding, module, symbols, imports);
+      let guard: View<Option<Expression>> = arm.guard;
+
+      if (guard is .Some(condition)) {
+        this.resolveExpression(condition, module, symbols, imports, bindings, packageScope);
+      }
+
+      this.resolveBlock(arm.block, module, symbols, imports, bindings, packageScope);
+      this.popScope(arm.block.span, module);
+    }
+  }
+
+  let resolveInitializer(mut this, initializer: RecordInitializer, module: ResolvedModule, symbols: SymbolIndex, imports: ModuleImports, bindings: AssociatedBindings, packageScope: PackageScope): unit {
+    match (initializer) {
+      | Field { name: _, nameSpan: _, value } => {
+          this.resolveExpression(value, module, symbols, imports, bindings, packageScope);
+        }
+      | Update { value } => {
+          this.resolveExpression(value, module, symbols, imports, bindings, packageScope);
+        }
+    };
+  }
+
+  let resolvePattern(mut this, pattern: Pattern, module: ResolvedModule, symbols: SymbolIndex, imports: ModuleImports, bindings: AssociatedBindings, packageScope: PackageScope): unit {
+    let kind: View<PatternKind> = pattern.kind;
+
+    match (kind) {
+      | Variant { path, payload } => {
+          // A lone name is one of the scrutinee's variants, which the type
+          // checker looks up. A qualified `Shape.Hexagon` names a variant of
+          // `Shape`.
+          if (Vec.len(path) == 2) {
+          this.addReference(joinStrings(path, "."), module.source.range(pattern.span), keyOf(module, pattern.id), ReferenceTarget.GlobalVariant {
+            module: path[0].clone();
+            variant: path[1].clone();
+          });
+        }
+
+          match (payload) {
+          | Record { fields } => {
+              this.resolveFieldPatterns(fields, module, symbols, imports, bindings, packageScope);
+            }
+          | Positional { patterns } => {
+              for (let element in patterns) {
+                this.resolvePattern(element, module, symbols, imports, bindings, packageScope);
+              }
+            }
+          | None => {}
+          | Binding { name: _, id: _, span: _ } => {}
+        };
+        }
+      | Or { patterns } => {
+          for (let alternative in patterns) {
+            this.resolvePattern(alternative, module, symbols, imports, bindings, packageScope);
+          }
+        }
+      | Record { fields } => {
+          this.resolveFieldPatterns(fields, module, symbols, imports, bindings, packageScope);
+        }
+      | Tuple { elements } => {
+          for (let element in elements) {
+            this.resolvePattern(element, module, symbols, imports, bindings, packageScope);
+          }
+        }
+      | Move { pattern: inner } => {
+          this.resolvePattern(inner, module, symbols, imports, bindings, packageScope);
+        }
+      | Copy { pattern: inner } => {
+          this.resolvePattern(inner, module, symbols, imports, bindings, packageScope);
+        }
+      | Binding { name: _ } => {}
+      | Literal { literal: _ } => {}
+      | Ignore => {}
+      | Reference { mutable: _, name: _ } => {}
+    };
+  }
+
+  let resolveFieldPatterns(mut this, fields: Vec<FieldPattern>, module: ResolvedModule, symbols: SymbolIndex, imports: ModuleImports, bindings: AssociatedBindings, packageScope: PackageScope): unit {
+    for (let field in fields) {
+      let inner: View<Option<Pattern>> = field.pattern;
+
+      if (inner is .Some(pattern)) {
+        this.resolvePattern(pattern, module, symbols, imports, bindings, packageScope);
+      }
+    }
+  }
+
+  let resolveType(mut this, ty: TypeExpression, module: ResolvedModule, symbols: SymbolIndex, imports: ModuleImports, bindings: AssociatedBindings, packageScope: PackageScope): unit {
+    let callable: View<Option<Box<CallableType>>> = ty.callable;
+
+    if (callable is .Some(signature)) {
+      for (let parameter in signature.parameters) {
+        this.resolveType(parameter, module, symbols, imports, bindings, packageScope);
+      }
+
+      this.resolveType(signature.result, module, symbols, imports, bindings, packageScope);
+      return;
+    }
+
+    // A constant argument names nothing (02 §07.03).
+    if (Option.isSome(ty.constant)) {
+      return;
+    }
+
+    // A tuple type names only its elements.
+    let package: View<Option<String>> = ty.package;
+    let mut qualified = false;
+
+    if (package is .Some(owner)) {
+      if (Vec.len(ty.path) == 1) {
+        qualified = true;
+        this.resolveQualifiedType(owner, ty.path[0], ty.pathSpan, ty.id, module, symbols, packageScope);
+      }
+    }
+
+    if (!qualified && !ty.tuple) {
+      this.resolveTypePath(ty.path, ty.pathSpan, ty.id, module, symbols, imports, bindings, packageScope);
+    }
+
+    for (let argument in ty.arguments) {
+      this.resolveType(argument, module, symbols, imports, bindings, packageScope);
+    }
+
+    for (let argument in ty.associated) {
+      this.resolveType(argument.ty, module, symbols, imports, bindings, packageScope);
+    }
+  }
+
+  // The type path at the head of an expression: `Self` in an impl is the
+  // impl's type by name, as if the name were written, and `Self.Circle` its
+  // variant (01 §05.04.01). Any other path, and `Self` in a trait or outside
+  // an impl, is a type path.
+  let resolveExpressionPath(mut this, path: Vec<String>, span: Span, node: NodeId, module: ResolvedModule, symbols: SymbolIndex, imports: ModuleImports, bindings: AssociatedBindings, packageScope: PackageScope): unit {
+    let target = this.selfType.clone();
+    let inImpl = Vec.len(path) > 0 && path[0] == "Self" && Option.isNone(this.traitSelf);
+
+    if (!inImpl) {
+      this.resolveTypePath(path, span, node, module, symbols, imports, bindings, packageScope);
+      return;
+    }
+
+    let .Some(owner) = target else {
+      this.resolveTypePath(path, span, node, module, symbols, imports, bindings, packageScope);
+      return;
+    };
+
+    let mut key: Option<SymbolKey> = Option.None;
+
+    if (Vec.len(path) == 1) {
+      key = Option.Some { value: owner.clone() };
+    }
+    else if (Vec.len(path) == 2) {
+      let member = SymbolKey.memberName(owner.name, path[1]);
+
+      if (OrderedMap.get(symbols, (moduleId(owner.module), Namespace.Variant, member)) is .Some(symbol)) {
+        key = Option.Some { value: symbol.key.clone() };
+      }
+    }
+
+    let range = module.source.range(span);
+
+    if (key is .Some(found)) {
+      this.addReference(joinStrings(path, "."), range.clone(), keyOf(module, node), ReferenceTarget.Global {
+        key: found.clone();
+      });
+    }
+    else {
+      let joined = joinStrings(path, ".");
+      this.error("R0007", "`{joined}` is not a variant of `{owner.name}`", range.clone());
+    }
+  }
+
+  // `physics2d:Body`: a type of a package the module may name (06 §15.12
+  // "Names from other packages").
+  let resolveQualifiedType(mut this, package: str, name: str, span: Span, node: NodeId, module: ResolvedModule, symbols: SymbolIndex, packageScope: PackageScope): unit {
+    let range = module.source.range(span);
+
+    match (qualifiedType(module.modulePath, package, name, symbols, packageScope)) {
+      | Ok { value } => {
+          this.addReference("{package}:{name}", range.clone(), keyOf(module, node), ReferenceTarget.Global {
+            key: value;
+          });
+        }
+      | Err { error } => {
+          this.error("R0007", move error, range.clone());
+        }
+    };
+  }
+
+  let resolveTypePath(mut this, path: Vec<String>, span: Span, node: NodeId, module: ResolvedModule, symbols: SymbolIndex, imports: ModuleImports, bindings: AssociatedBindings, packageScope: PackageScope): unit {
+    let reference = keyOf(module, node);
+    let joined = joinStrings(path, ".");
+
+    if (Vec.len(path) == 1) {
+      if (this.findTypeParameter(path[0]) is .Some(slot)) {
+        this.addReference(path[0].clone(), module.source.range(span), reference, ReferenceTarget.Local {
+          name: path[0].clone();
+          declaration: slot.range.clone();
+          node: keyOf(module, slot.node);
+        });
+
+        return;
+      }
+    }
+
+    // `S.Item`: an associated type of a bound of the type parameter `S` (01
+    // §05.06); the checker finds which bound.
+    if (Vec.len(path) == 2) {
+      if (this.findTypeParameter(path[0]) is .Some(slot)) {
+        let range = module.source.range(span);
+
+        let baseRange = SourceRange {
+          path: range.path.clone();
+          startByte: range.startByte;
+          endByte: range.startByte + u32.fromLossy(String.len(path[0]));
+        };
+
+        this.addReference(path[0].clone(), move baseRange, reference, ReferenceTarget.Local {
+          name: path[0].clone();
+          declaration: slot.range.clone();
+          node: keyOf(module, slot.node);
+        });
+
+        OrderedMap.insert(mut this.projections, reference, (keyOf(module, slot.node), path[1].clone()));
+        return;
+      }
+    }
+
+    let traitNode: Option<NodeId> = this.traitSelf;
+
+    if (traitNode is .Some(traitDeclaration)) {
+      let mut declaration: Option<NodeId> = Option.None;
+
+      if (Vec.len(path) == 1 && path[0] == "Self") {
+        declaration = Option.Some { value: traitDeclaration };
+      }
+      else if (Vec.len(path) == 2 && path[0] == "Self") {
+        if (OrderedMap.get(this.traitAssociated, path[1].clone()) is .Some(found)) {
+          declaration = Option.Some { value: found };
+        }
+      }
+
+      if (declaration is .Some(declarationNode)) {
+        this.addReference(joined.clone(), module.source.range(span), reference, ReferenceTarget.Local {
+          name: joined.clone();
+          declaration: module.source.range(span);
+          node: keyOf(module, declarationNode);
+        });
+
+        return;
+      }
+
+      if (Vec.len(path) > 0 && path[0] == "Self") {
+        this.error("R0007", "type `{joined}` is not declared; the trait declares no such associated type", module.source.range(span));
+        return;
+      }
+    }
+
+    if (Vec.len(path) == 2 && path[0] == "Self") {
+      this.resolveSelfAssociated(path[1], span, reference, module, bindings);
+      return;
+    }
+
+    if (Vec.len(path) == 1 && path[0] == "Self") {
+      let generic: Option<NodeId> = this.genericTarget;
+
+      if (generic is .Some(target)) {
+        OrderedMap.insert(mut this.selfTypes, reference, keyOf(module, target));
+        return;
+      }
+
+      let selfType = this.selfType.clone();
+
+      if (selfType is .Some(target)) {
+        this.addReference(String.from("Self"), module.source.range(span), reference, ReferenceTarget.Global {
+          key: target.clone();
+        });
+      }
+      else {
+        this.error("R0007", String.from("type `Self` is not declared"), module.source.range(span));
+      }
+
+      return;
+    }
+
+    let resolved = resolveTypeKey(module.modulePath, path, symbols, imports, packageScope);
+
+    if (resolved is .Some(symbol)) {
+      this.addReference(joined.clone(), module.source.range(span), reference, ReferenceTarget.Global {
+        key: symbol.clone();
+      });
+    }
+    else {
+      let mut message = "type `{joined}` is not declared";
+
+      // A dependency's type is written qualified (06 §15.12).
+      if (Vec.len(path) == 1) {
+        let name = path[0].clone();
+        let visible = packageScope.visible(module.modulePath);
+        let mut owner: Option<String> = Option.None;
+
+        for (let package in visible) {
+          if (Option.isNone(owner) && Result.isOk(qualifiedType(module.modulePath, package, name, symbols, packageScope))) {
+            owner = Option.Some { value: package.clone() };
+          }
+        }
+
+        if (owner is .Some(package)) {
+          message = "{message}; the dependency `{package}` has one: write `{package}:{name}`, or import it with `import {package}({name});`";
+        }
+      }
+
+      this.error("R0007", move message, module.source.range(span));
+    }
+  }
+
+  // `Self.name` where `Self` is the impl's type: the type the impl's
+  // `type name = …;` binds (01 §05.04).
+  let resolveSelfAssociated(mut this, name: str, span: Span, reference: NodeKey, module: ResolvedModule, bindings: AssociatedBindings): unit {
+    let mut binding: Option<NodeKey> = Option.None;
+    let traitKey = this.implTraitKey.clone();
+    let target = this.selfType.clone();
+
+    if (traitKey is .Some(implTrait)) {
+      if (target is .Some(selfType)) {
+        if (OrderedMap.get(bindings, (implTrait.clone(), this.implTraitWritten.clone(), selfType.clone(), String.from(name))) is .Some(found)) {
+          binding = Option.Some { value: found };
+        }
+      }
+    }
+
+    if (binding is .Some(bound)) {
+      OrderedMap.insert(mut this.associatedTypes, reference, bound);
+
+      if (Vec.len(this.implParameters) > 0) {
+        let mut parameters: Vec<NodeKey> = Vec.new();
+
+        for (let parameter in this.implParameters) {
+          Vec.push(mut parameters, keyOf(module, parameter));
+        }
+
+        OrderedMap.insert(mut this.associatedTypeParameters, reference, move parameters);
+      }
+    }
+    else if (Option.isSome(this.blanketTarget)) {
+      // In a blanket impl, `Self.Item` is `T.Item` (01 §05.04).
+      let parameter: NodeId = Option.unwrap(this.blanketTarget);
+      OrderedMap.insert(mut this.projections, reference, (keyOf(module, parameter), String.from(name)));
+    }
+    else {
+      this.error("R0007", "type `Self.{name}` is not declared", module.source.range(span));
+    }
+  }
+
+  let resolveFieldBase(mut this, value: Expression, module: ResolvedModule, symbols: SymbolIndex, imports: ModuleImports, bindings: AssociatedBindings, packageScope: PackageScope): unit {
+    let kind: View<ExpressionKind> = value.kind;
+
+    let .Name { name } = kind else {
+      this.resolveExpression(value, module, symbols, imports, bindings, packageScope);
+      return;
+    };
+
+    // `Self.from(x)`: the impl's type, or the trait's `Self` in a default
+    // body (01 §05.04.01).
+    if (name == "Self") {
+      this.resolveExpressionPath(onePath(name), value.span, value.id, module, symbols, imports, bindings, packageScope);
+      return;
+    }
+
+    if (this.hasLocal(name)) {
+      this.resolveValueName(name, value.span, value.id, module, symbols, imports);
+      return;
+    }
+
+    // `T.make(x)`: a static call through `T`'s bounds.
+    if (Option.isSome(this.findTypeParameter(name))) {
+      this.resolveTypePath(onePath(name), value.span, value.id, module, symbols, imports, bindings, packageScope);
+      return;
+    }
+
+    let hasValue =
+      OrderedMap.contains(symbols, (moduleId(module.modulePath), Namespace.Value, name.clone()))
+      || OrderedMap.contains(imports, (Namespace.Value, name.clone()));
+
+    let typeKey = resolveTypeKey(module.modulePath, onePath(name), symbols, imports, packageScope);
+
+    if (hasValue && Option.isSome(typeKey)) {
+      this.error("R0008", "qualified name `{name}` is ambiguous between type and value namespaces", module.source.range(value.span));
+      return;
+    }
+
+    if (hasValue) {
+      this.resolveValueName(name, value.span, value.id, module, symbols, imports);
+      return;
+    }
+
+    if (typeKey is .Some(key)) {
+      this.addReference(name.clone(), module.source.range(value.span), keyOf(module, value.id), ReferenceTarget.Global {
+        key: key.clone();
+      });
+    }
+    else {
+      this.resolveValueName(name, value.span, value.id, module, symbols, imports);
+    }
+  }
+
+  // Whether `name` is a local in an open scope.
+  let hasLocal(this, name: str): bool {
+    for (let scope in this.scopes) {
+      if (OrderedMap.contains(scope, String.from(name))) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  let resolveValueName(mut this, name: str, span: Span, node: NodeId, module: ResolvedModule, symbols: SymbolIndex, imports: ModuleImports): unit {
+    if (name == "Self") {
+      this.error("R0005", String.from("`Self` names a type, not a value: call one of its functions, as in `Self.from(x)`"), module.source.range(span));
+      return;
+    }
+
+    if (!this.findValueName(name, span, node, module, symbols, imports)) {
+      this.error("R0005", "name `{name}` is not declared", module.source.range(span));
+    }
+  }
+
+  // A pipeline stage: a callee that is an unqualified name found nowhere in
+  // scope is left open for the type checker (06 §15.08 "Pipeline-directed
+  // names").
+  let resolveStage(mut this, stage: Expression, module: ResolvedModule, symbols: SymbolIndex, imports: ModuleImports, bindings: AssociatedBindings, packageScope: PackageScope): unit {
+    let kind: View<ExpressionKind> = stage.kind;
+
+    if (kind is .Call { callee, arguments }) {
+      this.resolveStageCallee(callee, arguments, stage, module, symbols, imports, bindings, packageScope);
+    }
+    else {
+      let none: Vec<Expression> = Vec.new();
+      this.resolveStageCallee(stage, none, stage, module, symbols, imports, bindings, packageScope);
+    }
+  }
+
+  let resolveStageCallee(mut this, callee: Expression, arguments: Vec<Expression>, stage: Expression, module: ResolvedModule, symbols: SymbolIndex, imports: ModuleImports, bindings: AssociatedBindings, packageScope: PackageScope): unit {
+    let calleeKind: View<ExpressionKind> = callee.kind;
+
+    let .Name { name } = calleeKind else {
+      this.resolveExpression(stage, module, symbols, imports, bindings, packageScope);
+      return;
+    };
+
+    if (!this.findValueName(name, callee.span, callee.id, module, symbols, imports)) {
+      let _ = OrderedSet.insert(mut this.openStages, keyOf(module, callee.id));
+    }
+
+    for (let argument in arguments) {
+      this.resolveExpression(argument, module, symbols, imports, bindings, packageScope);
+    }
+  }
+
+  // Records the reference `name` makes when it is in scope; `false` when it
+  // is found nowhere.
+  let findValueName(mut this, name: str, span: Span, node: NodeId, module: ResolvedModule, symbols: SymbolIndex, imports: ModuleImports): bool {
+    let range = module.source.range(span);
+    let reference = keyOf(module, node);
+    let mut depth = Vec.len(this.scopes);
+    let mut foundDepth: Option<usize> = Option.None;
+
+    while (Option.isNone(foundDepth) && depth > 0) {
+      depth = depth - 1;
+
+      if (OrderedMap.contains(this.scopes[depth], String.from(name))) {
+        foundDepth = Option.Some { value: depth };
+      }
+    }
+
+    if (foundDepth is .Some(scopeDepth)) {
+      let mut localName = String.new();
+      let mut localDeclaration = range.clone();
+      let mut localNode = node;
+      let mut localKind = LocalKind.Local;
+
+      if (OrderedMap.get(this.scopes[scopeDepth], String.from(name)) is .Some(local)) {
+        localName = local.name.clone();
+        localDeclaration = local.declaration.clone();
+        localNode = local.node;
+        localKind = local.kind;
+      }
+
+      let declaration = keyOf(module, localNode);
+
+      this.addReference(String.from(name), range.clone(), reference, ReferenceTarget.Local {
+        name: localName;
+        declaration: localDeclaration;
+        node: declaration;
+      });
+
+      this.captureLocal(name, scopeDepth, range, reference, declaration, localKind, module);
+      return true;
+    }
+
+    let current = moduleId(module.modulePath);
+    let mut found: Option<SymbolKey> = Option.None;
+
+    if (OrderedMap.get(symbols, (current.clone(), Namespace.Value, String.from(name))) is .Some(symbol)) {
+      found = Option.Some { value: symbol.key.clone() };
+    }
+
+    if (Option.isNone(found)) {
+      if (OrderedMap.get(imports, (Namespace.Value, String.from(name))) is .Some(importKey)) {
+        if (OrderedMap.get(symbols, (moduleId(importKey.module), Namespace.Value, importKey.name.clone())) is .Some(symbol)) {
+          found = Option.Some { value: symbol.key.clone() };
+        }
+      }
+    }
+
+    // The prelude's exported functions (`panic`), after the module's own
+    // names and its imports.
+    if (Option.isNone(found)) {
+      if (OrderedMap.get(symbols, (String.from(preludeModule()), Namespace.Value, String.from(name))) is .Some(symbol)) {
+        let inTest = Vec.len(module.modulePath) > 0 && module.modulePath[0] == testModule();
+
+        if (symbol.exported && (!testOnly(symbol.key.name) || inTest)) {
+          found = Option.Some { value: symbol.key.clone() };
+        }
+      }
+    }
+
+    if (found is .Some(key)) {
+      this.addReference(String.from(name), move range, reference, ReferenceTarget.Global {
+        key: key.clone();
+      });
+
+      return true;
+    }
+
+    // For unqualified names, also check variants: a bare variant name like
+    // `Circle` can be used to construct a variant (`Shape.Circle`).
+    let suffix = ".{name}";
+    let mut variantName: Option<String> = Option.None;
+
+    for (let entry in OrderedMap.entries(symbols)) {
+      if (Option.isNone(variantName) && entry.value.namespace == Namespace.Variant && entry.value.key.name.endsWith(suffix) && moduleId(entry.value.key.module) == current) {
+        variantName = Option.Some { value: entry.value.key.name.clone() };
+      }
+    }
+
+    if (variantName is .Some(qualified)) {
+      // The symbol's name is `Type.Variant`: both parts go in the target.
+      let mut parts = dotParts(qualified);
+
+      if (Vec.len(parts) >= 2) {
+        let variant = Vec.remove(mut parts, Vec.len(parts) - 1);
+        let modulePart = joinStrings(parts, ".");
+
+        this.addReference(String.from(name), move range, reference, ReferenceTarget.GlobalVariant {
+          module: modulePart;
+          variant: variant;
+        });
+      }
+
+      return true;
+    }
+
+    return false;
+  }
+
+  // Every open lambda whose scopes start above the local at `depth`
+  // captures it.
+  let captureLocal(mut this, name: str, depth: usize, range: SourceRange, reference: NodeKey, declaration: NodeKey, kind: LocalKind, module: ResolvedModule): unit {
+    let mut index: usize = 0;
+
+    while (index < Vec.len(this.lambdas)) {
+      let lambdaDepth = this.lambdas[index].depth;
+      let lambdaMove = this.lambdas[index].isMove;
+      let lambdaEscapes = this.lambdas[index].escapes;
+      let lambdaKey = keyOf(module, this.lambdas[index].node);
+      index = index + 1;
+
+      if (lambdaDepth > depth) {
+        if (!OrderedMap.contains(this.captures, lambdaKey)) {
+          OrderedMap.insert(mut this.captures, lambdaKey, Vec.new());
+        }
+
+        if (OrderedMap.getMut(mut this.captures, lambdaKey) is .Some(list)) {
+          let mut already = false;
+          let mut at: usize = 0;
+
+          while (at < Vec.len(list)) {
+            if (list[at].declaration == declaration) {
+              already = true;
+            }
+
+            at = at + 1;
+          }
+
+          if (!already) {
+            let owned =
+              kind == LocalKind.Local
+              || kind == LocalKind.MoveParameter
+              || kind == LocalKind.LoopVariable
+              || kind == LocalKind.MatchBinding;
+
+            Vec.push(mut list, Capture {
+              name: String.from(name);
+              kind: captureKind(lambdaMove || (lambdaEscapes && owned));
+              range: range.clone();
+              reference: reference;
+              declaration: declaration;
+              owned: owned;
+            });
+          }
+        }
+      }
+    }
+  }
+
+  // A then-block, with the names the condition's `is` tests bind when it
+  // holds (01 §05.03 "`is` expressions").
+  let resolveThenBlock(mut this, condition: Expression, thenBlock: Block, module: ResolvedModule, symbols: SymbolIndex, imports: ModuleImports, bindings: AssociatedBindings, packageScope: PackageScope): unit {
+    this.pushScope();
+    this.declareCondition(condition, module, symbols, imports);
+    this.resolveBlock(thenBlock, module, symbols, imports, bindings, packageScope);
+    this.popScope(thenBlock.span, module);
+  }
+
+  // Declares what `condition` binds when it holds: an `is` test's names,
+  // through `&&`, and never under `!` or `||`.
+  let declareCondition(mut this, condition: Expression, module: ResolvedModule, symbols: SymbolIndex, imports: ModuleImports): unit {
+    let mut collected: Vec<(String, Span, NodeId)> = Vec.new();
+    conditionBindings(condition, mut collected);
+
+    for (let entry in Vec.drain(mut collected)) {
+      let (name, span, node) = entry;
+      this.insertLocal(move name, LocalKind.MatchBinding, module.source.range(span), node, module, symbols, imports);
+    }
+  }
+
+  // Declares the names `pattern` binds, as locals of `kind`.
+  let declarePatternBindings(mut this, pattern: Pattern, kind: LocalKind, module: ResolvedModule, symbols: SymbolIndex, imports: ModuleImports): unit {
+    let mut collected: Vec<(String, Span, NodeId)> = Vec.new();
+    collectPatternBindings(pattern, mut collected);
+
+    for (let entry in Vec.drain(mut collected)) {
+      let (name, span, node) = entry;
+      this.insertLocal(move name, kind, module.source.range(span), node, module, symbols, imports);
+    }
+  }
+
+  // R0011: `this` is valid only as a method's first parameter (06 §15.06).
+  let misplacedThis(mut this, span: Span, module: ResolvedModule): unit {
+    this.error("R0011", String.from("`this` is valid only as the first parameter of a method in an `impl` or `trait` block"), module.source.range(span));
+  }
+
+  let insertLocal(mut this, move name: String, kind: LocalKind, move declaration: SourceRange, node: NodeId, module: ResolvedModule, symbols: SymbolIndex, imports: ModuleImports): unit {
+    // Forbid shadowing across all enclosing scopes, imports, and module-level
+    // names. Check all scopes (innermost first) for duplicates within lexical
+    // scope.
+    let mut shadowed = false;
+    let mut origin = String.new();
+    let mut original: SourceRange = declaration.clone();
+    let mut depth = Vec.len(this.scopes);
+
+    while (!shadowed && depth > 0) {
+      depth = depth - 1;
+
+      if (OrderedMap.get(this.scopes[depth], name.clone()) is .Some(existing)) {
+        let described = existing.kind.describe();
+        origin = "the {described} `{name}`";
+        original = existing.declaration.clone();
+        shadowed = true;
+      }
+    }
+
+    // Check imported names: the first namespace that imports `name`.
+    if (!shadowed) {
+      let namespaces: Array<Namespace, 4> = [
+        Namespace.Type,
+        Namespace.Value,
+        Namespace.Method,
+        Namespace.Variant,
+      ];
+
+      for (let namespace in namespaces) {
+        if (!shadowed && OrderedMap.get(imports, (namespace, name.clone())) is .Some(importKey)) {
+          let importedModule = joinStrings(importKey.module, ":");
+          origin = "import from module `{importedModule}`";
+          shadowed = true;
+
+          if (OrderedMap.get(symbols, (moduleId(importKey.module), namespace, importKey.name.clone())) is .Some(symbol)) {
+            if (symbol.declaration is .Some(at)) {
+              original = at.clone();
+            }
+          }
+        }
+      }
+    }
+
+    // Check module-level declarations (type, value functions, value
+    // bindings).
+    if (!shadowed) {
+      let current = moduleId(module.modulePath);
+      let origins: Array<Namespace, 2> = [Namespace.Type, Namespace.Value];
+
+      for (let namespace in origins) {
+        if (!shadowed && OrderedMap.get(symbols, (current.clone(), namespace, name.clone())) is .Some(symbol)) {
+          shadowed = true;
+
+          if (namespace == Namespace.Type) {
+            origin = String.from("module-level type declaration");
+          }
+          else {
+            origin = String.from("module-level declaration");
+          }
+
+          if (symbol.declaration is .Some(at)) {
+            original = at.clone();
+          }
+        }
+      }
+    }
+
+    if (shadowed) {
+      this.errorRelated("R0010", "`{name}` shadows {origin}", move declaration, String.from("original declaration is here"), move original);
+      return;
+    }
+
+    if (Vec.len(this.scopes) > 0) {
+      let last = Vec.len(this.scopes) - 1;
+
+      let local = LocalSymbol {
+        name: name.clone();
+        kind: kind;
+        declaration: declaration;
+        node: node;
+      };
+
+      OrderedMap.insert(mut this.scopes[last], move name, move local);
+    }
+  }
+
+  let pushScope(mut this): unit {
+    let scope: OrderedMap<String, LocalSymbol> = OrderedMap.new();
+    Vec.push(mut this.scopes, move scope);
+  }
+
+  // Closes the innermost scope, which ends at `end`.
+  let popScope(mut this, end: Span, module: ResolvedModule): unit {
+    if (Vec.len(this.scopes) == 0) {
+      return;
+    }
+
+    let scope = Vec.remove(mut this.scopes, Vec.len(this.scopes) - 1);
+
+    for (let entry in OrderedMap.entries(scope)) {
+      Vec.push(mut this.locals, LocalBinding {
+        name: entry.value.name.clone();
+        declaration: entry.value.declaration.clone();
+        node: keyOf(module, entry.value.node);
+        scopeEnd: end.end;
+      });
+    }
+  }
+}

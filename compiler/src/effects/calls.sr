@@ -1,0 +1,556 @@
+import effects:members(referencedKey);
+import ownership(namedTypeKey);
+import ownership:build(isPreludeModule, partialArguments, withoutTurbofish);
+import project:known(knownQualified);
+import typecheck:generic_impls(matchPattern);
+
+
+// The walk over a body: its calls, the functions and lambdas in it, and the
+// values it takes. Every place that may call a function gives one fact.
+
+// The key of the module-level function, method or foreign import `callee`
+// names, if it names one.
+export let calledKey(lookups: Lookups, project: ResolvedProject, module: ResolvedModule, callee: Expression): Option<SymbolKey> {
+  let plain = withoutTurbofish(callee);
+  let kind: View<ExpressionKind> = plain.kind;
+
+  if (kind is .Name { name: _ }) {
+    if (referencedKey(project, module.key(plain.id)) is .Some { value: key }) {
+      if (key.kind == SymbolKind.Function) {
+        return Option.Some { value: key.clone() };
+      }
+    }
+  }
+
+  if (kind is .Field { value, name }) {
+    // `x.f()` through the receiver's type; `Type.f()` through the type the
+    // name refers to.
+    if (namedTypeKey(lookups.expressionType(module.id, value)) is .Some { value: target }) {
+      return Option.Some { value: target.member(name, SymbolKind.Method) };
+    }
+
+    if (referencedKey(project, module.key(value.id)) is .Some { value: target }) {
+      if (target.kind == SymbolKind.Type) {
+        return Option.Some { value: target.member(name, SymbolKind.Method) };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// Whether `callee` names a function declared inside another's body.
+let isNested(nested: OrderedSet<NodeKey>, project: ResolvedProject, module: ResolvedModule, callee: Expression): bool {
+  let kind: View<ExpressionKind> = callee.kind;
+
+  if (kind is .Name { name: _ }) {
+    if (OrderedMap.get(project.referenceIndex, module.key(callee.id)) is .Some { value: target }) {
+      if (target is .Local { name: _, declaration: _, node }) {
+        return OrderedSet.contains(nested, node);
+      }
+    }
+  }
+
+  return false;
+}
+
+// The operator trait's method behind a binary operator, if any.
+let binaryMethod(operator: BinaryOperator, assigning: bool): Option<str> {
+  let method = operator.traitMethod(assigning);
+
+  if (Option.isSome(method)) {
+    return method;
+  }
+
+  if (assigning) {
+    return Option.None;
+  }
+
+  if (operator == BinaryOperator.Equal || operator == BinaryOperator.NotEqual) {
+    return Option.Some { value: "eq" };
+  }
+
+  if (operator == BinaryOperator.Less || operator == BinaryOperator.LessEqual || operator == BinaryOperator.Greater || operator == BinaryOperator.GreaterEqual) {
+    return Option.Some { value: "cmp" };
+  }
+
+  return Option.None;
+}
+
+// `ty` without the references around it.
+let withoutReferences(ty: Type): Type {
+  if (ty is .Reference { mutable: _, target }) {
+    return withoutReferences(target);
+  }
+
+  return ty.clone();
+}
+
+// Adds the type parameters `ty` names, at any depth, to `found`.
+let typeParametersIn(ty: Type, mut found: OrderedSet<NodeKey>): unit {
+  if (ty is .Parameter { node, name: _, bounds: _ }) {
+    OrderedSet.insert(mut found, node);
+  }
+
+  if (ty is .Named { key: _, arguments }) {
+    for (let argument in arguments) {
+      typeParametersIn(argument, mut found);
+    }
+  }
+
+  if (ty is .Reference { mutable: _, target }) {
+    typeParametersIn(target, mut found);
+  }
+}
+
+impl EffectsFacts = {
+  let walkBody(mut this, lookups, project, types, module, body) {
+    Vec.push(mut this.frames, EffectsFrame { calls: Vec.new(); values: Vec.new() });
+    this.visitBlock(lookups, project, types, module, body);
+    let last = Vec.len(this.frames) - 1;
+    let frame = Vec.remove(mut this.frames, last);
+    let mut found = frame.calls;
+    let mut values = frame.values;
+
+    for (let fact in Vec.drain(mut values)) {
+      Vec.push(mut found, move fact);
+    }
+
+    return found;
+  }
+
+  let visitBlock(mut this, lookups, project, types, module, block) {
+    for (let statement in block.statements) {
+      this.visitStatement(lookups, project, types, module, statement);
+    }
+
+    if (block.tail is .Some { value: tail }) {
+      this.visitExpression(lookups, project, types, module, tail);
+    }
+  }
+
+  let visitStatement(mut this, lookups, project, types, module, statement) {
+    match (statement) {
+      | Binding { binding } => {
+          if (binding.mode == BindingMode.Value) {
+          this.bindStep(module, binding);
+
+          if (!binding.mutable) {
+            let value = this.valueOf(lookups, project, types, module, binding.value);
+
+            if (Option.isSome(value.callable) || Option.isSome(value.runs)) {
+              OrderedMap.insert(mut this.bindings, module.key(binding.id), move value);
+            }
+          }
+        }
+
+          this.visitExpression(lookups, project, types, module, binding.value);
+        }
+      | Destructure { pattern: _, value, span: _ } => {
+          this.visitExpression(lookups, project, types, module, value);
+        }
+      | Function { function } => {
+          if (function.body is .Some { value: body }) {
+            this.visitBlock(lookups, project, types, module, body);
+          }
+        }
+      | Return { value, span: _ } => {
+          if (value is .Some { value: inner }) {
+            this.visitExpression(lookups, project, types, module, inner);
+          }
+        }
+      | Assignment { target, value, span: _ } => {
+          this.visitTarget(lookups, project, types, module, target);
+          this.visitExpression(lookups, project, types, module, value);
+        }
+      | CompoundAssignment { operator, target, value, span } => {
+          if (binaryMethod(operator, true) is .Some { value: method }) {
+          this.visitOperator(lookups, project, types, module, target, method, span);
+        }
+
+          this.visitTarget(lookups, project, types, module, target);
+          this.visitExpression(lookups, project, types, module, value);
+        }
+      | Expression { expression, discarded: _, span: _ } => {
+          this.visitExpression(lookups, project, types, module, expression);
+        }
+      | Unsafe { block, span: _ } => {
+          this.visitBlock(lookups, project, types, module, block);
+        }
+      | If { condition, thenBlock, elseBlock, span: _ } => {
+          this.visitExpression(lookups, project, types, module, condition);
+          this.visitBlock(lookups, project, types, module, thenBlock);
+
+          if (elseBlock is .Some { value: otherwise }) {
+          this.visitBlock(lookups, project, types, module, otherwise);
+        }
+        }
+      | ForEach { bindingId: _, binding: _, bindingSpan: _, mutable: _, iterable, body, isParallel, span } => {
+          if (isParallel) {
+          this.addValue(parallelFact(span));
+        }
+
+          this.chainEnd(lookups, project, types, module, iterable, true);
+          this.visitExpression(lookups, project, types, module, iterable);
+          this.visitBlock(lookups, project, types, module, body);
+        }
+      | ForC { statement: forC } => {
+          this.visitExpression(lookups, project, types, module, forC.binding.value);
+          this.visitExpression(lookups, project, types, module, forC.condition);
+          this.visitExpression(lookups, project, types, module, forC.updateTarget);
+          this.visitExpression(lookups, project, types, module, forC.updateValue);
+          this.visitBlock(lookups, project, types, module, forC.body);
+        }
+      | While { condition, body, span: _ } => {
+          this.visitExpression(lookups, project, types, module, condition);
+          this.visitBlock(lookups, project, types, module, body);
+        }
+    };
+  }
+
+  let visitExpression(mut this, lookups, project, types, module, expression) {
+    let kind: View<ExpressionKind> = expression.kind;
+    this.coerce(lookups, project, types, module, expression);
+
+    if (kind is .Lambda { isMove: _, parameters: _, body, parameterSpans: _ }) {
+      this.visitLambda(lookups, project, types, module, expression, body);
+      return;
+    }
+
+    if (kind is .Call { callee, arguments }) {
+      this.visitCall(lookups, project, types, module, expression, callee, arguments);
+      return;
+    }
+
+    if (kind is .Name { name }) {
+      this.nameValue(lookups, project, types, module, expression, name);
+      return;
+    }
+
+    if (kind is .Field { value, name }) {
+      this.methodValue(lookups, project, types, module, expression, name);
+
+      if (this.namesType(project, module, value)) {
+        return;
+      }
+    }
+
+    if (kind is .Binary { operator, left, right }) {
+      if (operator == BinaryOperator.Pipeline) {
+        this.chainEnd(lookups, project, types, module, expression, false);
+        let rightKind: View<ExpressionKind> = right.kind;
+
+        if (!(rightKind is .Call { callee: _, arguments: _ })) {
+          this.visitStage(lookups, project, types, module, right, expression.span);
+
+          if (this.namesCallee(project, module, withoutTurbofish(right))) {
+            this.visitExpression(lookups, project, types, module, left);
+            return;
+          }
+        }
+      }
+      else if (binaryMethod(operator, false) is .Some { value: method }) {
+        this.visitOperator(lookups, project, types, module, left, method, expression.span);
+      }
+    }
+
+    if (kind is .Unary { operator, operand }) {
+      if (operator == UnaryOperator.Negative) {
+        this.visitOperator(lookups, project, types, module, operand, "neg", expression.span);
+      }
+
+      if (operator == UnaryOperator.Not) {
+        this.visitOperator(lookups, project, types, module, operand, "not", expression.span);
+      }
+    }
+
+    if (kind is .Index { value, index: _ }) {
+      this.visitOperator(lookups, project, types, module, value, "index", expression.span);
+    }
+
+    this.walkExpression(lookups, project, types, module, expression);
+  }
+
+  let visitEach(mut this, lookups, project, types, module, expressions) {
+    for (let expression in expressions) {
+      this.visitExpression(lookups, project, types, module, expression);
+    }
+  }
+
+  let visitInitializers(mut this, lookups, project, types, module, fields) {
+    for (let field in fields) {
+      match (field) {
+        | Field { name: _, nameSpan: _, value } => {
+            this.visitExpression(lookups, project, types, module, value);
+          }
+        | Update { value } => {
+            this.visitExpression(lookups, project, types, module, value);
+          }
+      };
+    }
+  }
+
+  let walkExpression(mut this, lookups, project, types, module, expression) {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    match (kind) {
+      | Name { name: _ } => {}
+      | Literal { literal: _ } => {}
+      | Placeholder => {}
+      // `visitExpression` walks a call and a lambda itself.
+      | Call { callee: _, arguments: _ } => {}
+      | Lambda { isMove: _, parameters: _, body: _, parameterSpans: _ } => {}
+      | Unary { operator: _, operand } => {
+          this.visitExpression(lookups, project, types, module, operand);
+        }
+      | Field { value, name: _ } => {
+          this.visitExpression(lookups, project, types, module, value);
+        }
+      | Turbofish { value, arguments: _ } => {
+          this.visitExpression(lookups, project, types, module, value);
+        }
+      | Index { value, index } => {
+          this.visitExpression(lookups, project, types, module, value);
+          this.visitExpression(lookups, project, types, module, index);
+        }
+      | Range { start, end } => {
+          this.visitExpression(lookups, project, types, module, start);
+          this.visitExpression(lookups, project, types, module, end);
+        }
+      | Binary { operator: _, left, right } => {
+          this.visitExpression(lookups, project, types, module, left);
+          this.visitExpression(lookups, project, types, module, right);
+        }
+      | Tuple { elements } => {
+          this.visitEach(lookups, project, types, module, elements);
+        }
+      | ArrayLiteral { elements } => {
+          this.visitEach(lookups, project, types, module, elements);
+        }
+      | Record { typePath: _, fields } => {
+          this.visitInitializers(lookups, project, types, module, fields);
+        }
+      | If { condition, thenBlock, elseBlock } => {
+          this.visitExpression(lookups, project, types, module, condition);
+          this.visitBlock(lookups, project, types, module, thenBlock);
+          this.visitBlock(lookups, project, types, module, elseBlock);
+        }
+      | Match { scrutinee, arms } => {
+          this.visitExpression(lookups, project, types, module, scrutinee);
+
+          for (let arm in arms) {
+          if (arm.guard is .Some { value: guard }) {
+            this.visitExpression(lookups, project, types, module, guard);
+          }
+
+          this.visitBlock(lookups, project, types, module, arm.block);
+        }
+        }
+      | Variant { name: _, payload } => {
+          if (payload is .Positional { arguments }) {
+          this.visitEach(lookups, project, types, module, arguments);
+        }
+
+          if (payload is .Record { fields }) {
+          this.visitInitializers(lookups, project, types, module, fields);
+        }
+        }
+      | Is { value, pattern: _ } => {
+          this.visitExpression(lookups, project, types, module, value);
+        }
+    };
+  }
+
+  let visitTarget(mut this, lookups, project, types, module, target) {
+    let kind: View<ExpressionKind> = target.kind;
+
+    if (kind is .Index { value, index }) {
+      this.visitOperator(lookups, project, types, module, value, "indexMut", target.span);
+      this.visitTarget(lookups, project, types, module, value);
+      this.visitExpression(lookups, project, types, module, index);
+      return;
+    }
+
+    if (kind is .Field { value, name: _ }) {
+      this.visitTarget(lookups, project, types, module, value);
+      return;
+    }
+
+    this.visitExpression(lookups, project, types, module, target);
+  }
+
+  let visitCall(mut this, lookups, project, types, module, expression, callee, arguments) {
+    let plain = withoutTurbofish(callee);
+    let key = module.key(expression.id);
+    OrderedSet.insert(mut this.callees, plain.id);
+    this.chainEnd(lookups, project, types, module, expression, false);
+    let fact = this.calleeFact(lookups, project, types, module, callee, plain, expression.span);
+    let mut makesClosure = false;
+
+    // A partial application makes a closure; it calls nothing yet. A stage's
+    // `f(a, $)` is the call itself (03 §09.04): the checker types it as the
+    // call's result.
+    if (Option.isSome(partialArguments(expression))) {
+      let closure = this.findClosure(lookups, project, types, module, expression, false);
+
+      if (fact is .Some { value: found }) {
+        Vec.push(mut this.closures[closure].facts, found.clone());
+      }
+
+      if (lookups.expressionType(module.id, expression) is .Some { value: ty }) {
+        if (ty is .Closure { lambda, parameters: _, result: _, generics: _ }) {
+          makesClosure = lambda == key;
+        }
+      }
+    }
+
+    if (!makesClosure && Option.isSome(fact)) {
+      this.addCall(Option.unwrap(move fact));
+    }
+
+    this.boundArguments(lookups, project, types, module, callee, arguments);
+
+    if (!this.namesCallee(project, module, plain)) {
+      this.visitExpression(lookups, project, types, module, callee);
+    }
+
+    this.visitEach(lookups, project, types, module, arguments);
+  }
+
+  let visitStage(mut this, lookups, project, types, module, callee, span) {
+    OrderedSet.insert(mut this.callees, withoutTurbofish(callee).id);
+    let fact = this.calleeFact(lookups, project, types, module, callee, callee, span);
+
+    if (Option.isSome(fact)) {
+      this.addCall(Option.unwrap(move fact));
+    }
+  }
+
+  let visitOperator(mut this, lookups, project, types, module, operand, method, span) {
+    let .Some { value: ty } = lookups.expressionType(module.id, operand) else { return; };
+    let .Some { value: target } = namedTypeKey(Option.Some { value: ty }) else { return; };
+
+    if (isPreludeModule(target.module)) {
+      return;
+    }
+
+    let key = target.member(method, SymbolKind.Method);
+    let function = this.functionId(key);
+    let written = this.operatorArguments(function, ty);
+    let arguments = this.argumentsOf(project, types, written);
+    let fact = this.knownFact(project, module, key, move arguments, span);
+    this.addCall(move fact);
+  }
+
+  let operatorArguments(this, function, operand) {
+    let mut found: Vec<(NodeKey, Type)> = Vec.new();
+    let declared: View<Option<Type>> = this.functions[function].receiver;
+    let .Some { value: receiver } = declared else { return found; };
+    let pattern = withoutReferences(receiver);
+    let target = withoutReferences(operand);
+    let mut parameters: OrderedSet<NodeKey> = OrderedSet.new();
+    typeParametersIn(pattern, mut parameters);
+    let mut nodes: Vec<NodeKey> = Vec.new();
+
+    for (let node in OrderedSet.items(parameters)) {
+      Vec.push(mut nodes, node);
+    }
+
+    let mut bindings: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+
+    if (matchPattern(pattern, target, nodes, mut bindings)) {
+      for (let node in nodes) {
+        if (UnorderedMap.get(bindings, node) is .Some { value: ty }) {
+          Vec.push(mut found, (node, ty.clone()));
+        }
+      }
+    }
+
+    return found;
+  }
+
+  let calleeFact(mut this, lookups, project, types, module, callee, value, span) {
+    if (calledKey(lookups, project, module, callee) is .Some { value: key }) {
+      let arguments = this.writtenArguments(project, types, module, withoutTurbofish(callee).id);
+      return Option.Some { value: this.knownFact(project, module, key, move arguments, span) };
+    }
+
+    if (isNested(this.nested, project, module, callee)) {
+      return Option.None;
+    }
+
+    return this.dynamicFact(lookups, module, value, span);
+  }
+
+  let knownFact(mut this, project, module, key, arguments, span) {
+    if (isPreludeModule(key.module) && !isPreludeModule(module.modulePath)) {
+      let mut site = ThreadSite.None;
+
+      if (knownQualified(this.catalog, key.name) is .Some { value: known }) {
+        site = known.site;
+      }
+
+      if (site != ThreadSite.None) {
+        Vec.push(mut this.sites, ThreadSiteCall {
+          range: module.source.range(span);
+          operation: key.name.clone();
+          site: site;
+        });
+      }
+    }
+
+    let function = this.functionId(key);
+
+    if (Vec.len(arguments) > 0) {
+      Vec.push(mut this.instantiations, EffectsInstantiation {
+        span: span;
+        name: key.name.clone();
+        function: Option.Some { value: function };
+        arguments: arguments.clone();
+      });
+    }
+
+    let mut fact = EffectsFact.new(span, "calls `{key.name}`", key.name);
+    fact.function = Option.Some { value: function };
+    fact.linked = true;
+    fact.passed = this.passedClosures(arguments);
+    fact.arguments = arguments;
+    return fact;
+  }
+
+  let visitLambda(mut this, lookups, project, types, module, expression, body) {
+    let closure = this.findClosure(lookups, project, types, module, expression, true);
+    let facts = this.walkBody(lookups, project, types, module, body);
+    this.closures[closure].facts = facts;
+  }
+
+  let addCall(mut this, fact) {
+    let last = Vec.len(this.frames) - 1;
+    Vec.push(mut this.frames[last].calls, move fact);
+  }
+
+  let addValue(mut this, fact) {
+    let last = Vec.len(this.frames) - 1;
+    Vec.push(mut this.frames[last].values, move fact);
+  }
+
+  let findClosure(mut this, lookups, project, types, module, expression, lambda) {
+    let id = this.closureId(module.key(expression.id));
+    this.closures[id].span = expression.span;
+    this.closures[id].found = true;
+    this.closures[id].lambda = lambda;
+    this.closures[id].skipped = lookups.skips(project, types, module.id, expression.span.start);
+    Vec.push(mut this.closureOrder, id);
+    return id;
+  }
+}
+
+// A `parallel for` joins its workers (`block`), and the first one of a run
+// starts them (`alloc`) (03 §10.02).
+let parallelFact(span: Span): EffectsFact {
+  let word = Span { start: span.start; end: span.start + 8 };
+  let mut fact = EffectsFact.new(word, String.from("runs a `parallel for`"), "parallel for");
+  let _ = fact.effects.insert(Effect.Alloc);
+  let _ = fact.effects.insert(Effect.Block);
+  return fact;
+}

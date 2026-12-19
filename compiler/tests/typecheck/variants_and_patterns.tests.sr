@@ -1,0 +1,84 @@
+import driver:test_helpers(checkCodes, codes, mainRoot, resolveRoot);
+
+
+// 01 §05.03 "Cheap variants" and "`is` expressions", 06 §15.05
+// "Or-patterns" and "Guards": the rules the conformance fixtures don't
+// pin.
+
+// The codes resolving `source` alone gives.
+let resolutionCodes(source: str): String {
+  let resolved = resolveRoot(mainRoot("", source));
+  return codes(resolved.diagnostics);
+}
+
+let shapes(): str {
+  return "type Shape = | Circle \{ r: i32 } | Square \{ side: i32 } | Label \{ text: String } | Dot;\ntype Pair = | Both \{ a: i32; b: i32 } | Neither;";
+}
+
+test "rejectsOrPatternBindingsOfDifferentTypes" {
+  let source = "let f(s: Shape): i32 \{ return match (s) \{ .Circle \{ r: x } | .Label \{ text: x } => \{ 1 } .Square \{ side: _ } | .Dot => \{ 0 } }; }";
+  assert(checkCodes(shapes(), source) == "T0087");
+}
+
+test "rejectsAPositionalPatternOnAVariantOfTwoFields" {
+  // The arm with the error covers nothing, so `Both` is missing too.
+  let source = "let f(p: Pair): i32 \{ return match (p) \{ Both(a) => \{ a } .Neither => \{ 0 } }; }";
+  assert(checkCodes(shapes(), source) == "T0025,T0093");
+}
+
+test "acceptsADotVariantAsAnArgumentAFieldAndAReturn" {
+  let types = "{shapes()}\ntype Holder = \{ shape: Shape; }";
+  let source = "let area(s: Shape): i32 \{ return 0; } let make(): Shape \{ return .Circle \{ r: 2 }; } let main(): i32 \{ let h = Holder \{ shape: .Dot }; return area(.Square \{ side: 3 }) + area(make()); }";
+  assert(checkCodes(types, source) == "");
+}
+
+test "rejectsAnIsBindingUnderNotOrAfterOr" {
+  let conditions: Array<str, 2> = ["!(o is .Some(n)) && n > 0", "o is .None || n > 0"];
+
+  for (let condition in conditions) {
+    let source = "let f(o: Option<i32>): i32 \{ if ({condition}) \{ return 1; } return 0; }";
+    assert(resolutionCodes(source) == "R0005");
+  }
+}
+
+test "rejectsAnIsBindingThatShadowsALocal" {
+  let source = "let f(o: Option<i32>): i32 \{ let n = 1; if (o is .Some(n)) \{ return n; } return 0; }";
+  assert(resolutionCodes(source) == "R0010");
+}
+
+test "acceptsTwoIsTestsInAChainWithoutTheLint" {
+  let source = "let f(o: Option<i32>): i32 \{ if (o is .Some(n)) \{ return n; } else \{ if (o is .None) \{ return 0; } } return 1; }";
+  assert(checkCodes("", source) == "");
+}
+
+// Derived `Eq` (01 §05.04.07).
+test "acceptsEqualityOnAUnionWhoseVariantsHoldValues" {
+  assert(checkCodes(shapes(), "let f(s: Shape): bool \{ return s == .Dot; }") == "");
+}
+
+// `Full` holds an `UnorderedSet`, which has no `Ord`, so `Bag` has none.
+test "rejectsOrderingAUnionWithAPartWithoutOrd" {
+  let types = "type Bag = | Full \{ items: UnorderedSet<i32> } | Empty;";
+  assert(checkCodes(types, "let f(s: Bag, t: Bag): bool \{ return s < t; }") == "T0051");
+}
+
+// 01 §05.03 "Cheap variants": a dot variant no branch can guide is one
+// diagnostic; the later `match` over the value it left reports nothing.
+test "rejectsADotVariantWithNoUnionOnce" {
+  let source = "let main(): i32 \{ let target: Option<i32> = .Some(8); let goal = match (target) \{ .Some(n) => \{ .None } .None => \{ .None } }; return match (goal) \{ .Some(n) => \{ n } .None => \{ 0 } }; }";
+  assert(checkCodes("", source) == "T0092,T0092");
+}
+
+// 01 §05.03 "Cheap variants": an arm that never ends gives a later arm no
+// type, so the one after takes the first arm's.
+test "acceptsADotVariantAfterAnArmThatNeverEnds" {
+  let source = "let pick(way: Way, v: Option<i32>): Option<i32> \{ let goal = match (way) \{ .Keep => \{ v } .Stop => \{ panic(\"stop\") } .Drop => \{ .None } }; return goal; }";
+  assert(checkCodes("type Way = | Keep | Stop | Drop;", source) == "");
+}
+
+// 01 §05.03 "Cheap variants", rule 2: an `if` branch that nothing outside
+// types takes the earlier branch's type.
+test "acceptsALaterIfBranchTypedByTheEarlierOne" {
+  let source = "let main(): i64 \{\n  let flag = true;\n  let small = if (flag) \{ 5i64 } else \{ 1 };\n  let negative = if (flag) \{ 5i64 } else \{ -1 };\n  let none = if (flag) \{ Option.Some \{ value: 3i64 } } else \{ .None };\n  return small + negative;\n}";
+  assert(checkCodes("", source) == "");
+}

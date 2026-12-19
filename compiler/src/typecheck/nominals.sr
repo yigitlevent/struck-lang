@@ -1,0 +1,457 @@
+import typecheck(displayType, primitiveType);
+import typecheck:bounds(argumentShape);
+import typecheck:generics(substitute);
+import typecheck:operators(preludeTrait);
+
+
+// The map of each of `parameters` to the argument at its position.
+export let zipArguments(parameters: Vec<NodeKey>, arguments: Vec<Type>): UnorderedMap<NodeKey, Type> {
+  let mut map: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+
+  for (let index in 0..Vec.len(parameters)) {
+    if (index < Vec.len(arguments)) {
+      UnorderedMap.insert(mut map, parameters[index], arguments[index].clone());
+    }
+  }
+
+  return map;
+}
+
+// Whether `base` is a value of the type `qualifier` names: `Vec<T>` of
+// `Vec`, `f32` of `f32`.
+let namesHead(base: Type, qualifier: SymbolKey): bool {
+  if (base is .Named { key: key, arguments: _ }) {
+    return key == qualifier;
+  }
+
+  if (Vec.len(qualifier.module) == 1 && qualifier.module[0] == "builtin") {
+    if (primitiveType(qualifier.name) is .Some { value: named }) {
+      return named == base;
+    }
+  }
+
+  return false;
+}
+
+// `ty` with each nominal type replaced by its base, all through: how a
+// value crosses `extern "C"` (04 §12.05, 01 §05.07).
+export let crossingBase(ty: Type, copyTypes: CopyTypes): Type {
+  if (ty is .Named { key: key, arguments: arguments }) {
+    if (OrderedMap.get(copyTypes.nominalBases, key.clone()) is .Some { value: found }) {
+      let (parameters, base) = found.clone();
+      return crossingBase(substitute(base, zipArguments(parameters, arguments)), copyTypes);
+    }
+
+    return ty.clone();
+  }
+
+  if (ty is .Reference { mutable: mutable, target: target }) {
+    return Type.Reference { mutable: mutable; target: Box.new(crossingBase(target, copyTypes)) };
+  }
+
+  if (ty is .Function { parameters: parameters, result: result }) {
+    let mut crossed: Vec<Type> = Vec.new();
+
+    for (let parameter in parameters) {
+      Vec.push(mut crossed, crossingBase(parameter, copyTypes));
+    }
+
+    return Type.Function { parameters: crossed; result: Box.new(crossingBase(result, copyTypes)) };
+  }
+
+  return ty.clone();
+}
+
+// The nominal types `ty` is made of, outermost first, and the type at the
+// bottom that is not nominal: `Length` over `f32` gives `([Length], f32)`.
+// A value crosses the C ABI as that bottom type (04 §12.05).
+export let nominalLayers(ty: Type, copyTypes: CopyTypes): (Vec<Type>, Type) {
+  let mut layers: Vec<Type> = Vec.new();
+  let mut current = ty.clone();
+  let mut more = true;
+
+  while (more) {
+    more = false;
+    let held = current.clone();
+
+    if (held is .Named { key: key, arguments: arguments }) {
+      if (OrderedMap.get(copyTypes.nominalBases, key.clone()) is .Some { value: found }) {
+        let (parameters, base) = found.clone();
+        current = substitute(base, zipArguments(parameters, arguments));
+        Vec.push(mut layers, held.clone());
+        more = true;
+      }
+    }
+  }
+
+  return (layers, current);
+}
+
+impl TypeChecker = {
+  // `ty`'s base type, with its arguments, when `ty` is a nominal type.
+  let nominalBase(this, ty: Type): Option<Type> {
+    if (ty is .Named { key: key, arguments: arguments }) {
+      if (OrderedMap.get(this.declarations.nominalBases, key.clone()) is .Some { value: found }) {
+        let (parameters, base) = found.clone();
+        return Option.Some { value: substitute(base, zipArguments(parameters, arguments)) };
+      }
+    }
+
+    return Option.None;
+  }
+
+  // The type `value` names as a call's qualifier: `Length` in
+  // `Length.from(x)`, `f32` in `f32.from(len)`.
+  let qualifierType(this, project: ResolvedProject, moduleIndex: usize, value: Expression): Option<SymbolKey> {
+    let kind: View<ExpressionKind> = value.kind;
+
+    if (kind is .Name { name: _ }) {
+      let module = project.modules[moduleIndex];
+
+      if (this.references.get(project.referenceIndex, module.key(value.id)) is .Some { value: target }) {
+        if (target is .Global { key: key }) {
+          if (key.kind == SymbolKind.Type) {
+            return Option.Some { value: key.clone() };
+          }
+        }
+      }
+    }
+
+    return Option.None;
+  }
+
+  // Whether `Q.name(arguments)` may be a call a nominal type answers: `Q`
+  // is a nominal type or some nominal type's base, and the call has one
+  // argument. It infers nothing.
+  let mayBeNominalCall(this, project: ResolvedProject, moduleIndex: usize, value: Expression, name: str, arguments: Vec<Expression>): bool {
+    if (OrderedMap.len(this.declarations.nominalBases) == 0 || (name != "from" && name != "view") || Vec.len(arguments) != 1) {
+      return false;
+    }
+
+    let .Some(qualifier) = this.qualifierType(project, moduleIndex, value) else { return false; };
+
+    if (name == "from" && OrderedMap.contains(this.declarations.nominalBases, qualifier.clone())) {
+      return true;
+    }
+
+    for (let entry in OrderedMap.entries(this.declarations.nominalBases)) {
+      if (entry.value is (_, base)) {
+        if (namesHead(base, qualifier)) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  // `X.from(t)`, `T.from(x)` or `B.view(x)` (01 §05.07): the call's type
+  // when a nominal type answers it, or none when the call is another,
+  // which goes on as a call of `Q`'s own method. The argument is inferred
+  // once: a call that goes on finds its type in `inferredAhead`.
+  let inferNominalCall(mut this, project: ResolvedProject, moduleIndex: usize, call: Expression, value: Expression, name: str, argument: Expression): Option<Type> {
+    let .Some(qualifier) = this.qualifierType(project, moduleIndex, value) else {
+      return Option.None;
+    };
+
+    let module = project.modules[moduleIndex];
+    let callKey = module.key(call.id);
+    let argumentKey = module.key(argument.id);
+
+    let wraps =
+      name == "from"
+      && OrderedMap.contains(this.declarations.nominalBases, qualifier.clone());
+
+    let shape = argumentShape(argument);
+
+    if (Option.isSome(shape)) {
+      // A literal or `$` is no nominal value: only `X.from` takes it.
+      if (wraps) {
+        return this.inferWrap(project, moduleIndex, call, qualifier, argument, shape);
+      }
+
+      return Option.None;
+    }
+
+    let ty = this.inferExpression(project, moduleIndex, argument, Option.None);
+    let mut held = this.resolveType(project, ty);
+    let mut more = true;
+
+    while (more) {
+      more = false;
+      let current = held.clone();
+
+      if (current is .Reference { mutable: _, target: target }) {
+        held = target.clone();
+        more = true;
+      }
+    }
+
+    let baseOption = this.nominalBase(held);
+
+    if (baseOption is .Some { value: base }) {
+      if (namesHead(base, qualifier)) {
+        if (name == "view") {
+          OrderedMap.insert(mut this.output.nominalCalls, callKey, NominalCall.View);
+
+          return Option.Some {
+            value: Type.Reference { mutable: false; target: Box.new(base.clone()) };
+          };
+        }
+
+        OrderedMap.insert(mut this.output.nominalCalls, callKey, NominalCall.Unwrap);
+        return Option.Some { value: base.clone() };
+      }
+    }
+
+    if (wraps) {
+      return this.inferWrap(project, moduleIndex, call, qualifier, argument, Option.Some {
+        value: ArgumentShape.Typed { ty: ty.clone() };
+      });
+    }
+
+    UnorderedMap.insert(mut this.state.inferredAhead, argumentKey, move ty);
+    return Option.None;
+  }
+
+  // `X.from(argument)` with `X` nominal: the given `From<T>` when the
+  // argument is a `T` and no impl of the type's own takes it too; two that
+  // take it are T0046. None when only the type's own impls take it.
+  let inferWrap(mut this, project: ResolvedProject, moduleIndex: usize, call: Expression, nominalKey: SymbolKey, argument: Expression, shape: Option<ArgumentShape>): Option<Type> {
+    let module = project.modules[moduleIndex];
+    let range = module.source.range(call.span);
+    let callKey = module.key(call.id);
+    let argumentKey = module.key(argument.id);
+    let made = this.instantiateNamed(project, nominalKey, range.clone());
+    let mut base = Type.Error;
+
+    if (this.nominalBase(made) is .Some { value: found }) {
+      base = found.clone();
+    }
+
+    // A read parameter is typed as a view; an argument fits its value's
+    // type.
+    let mut own: Vec<Candidate> = Vec.new();
+    let found = this.implCandidates(made, String.from("from"));
+
+    for (let candidate in found) {
+      let resolved = this.resolveType(project, candidate.ty);
+      let mut ty = candidate.ty.clone();
+
+      if (resolved is .Function { parameters: parameters, result: result }) {
+        let mut stripped: Vec<Type> = Vec.new();
+
+        for (let parameter in parameters) {
+          if (parameter is .Reference { mutable: _, target: target }) {
+            Vec.push(mut stripped, target.clone());
+          }
+          else {
+            Vec.push(mut stripped, parameter.clone());
+          }
+        }
+
+        ty = Type.Function { parameters: stripped; result: Box.new(result.clone()) };
+      }
+
+      Vec.push(mut own, Candidate {
+        origin: candidate.origin.clone();
+        ty: ty;
+        receiver: candidate.receiver.clone();
+        via: candidate.via;
+        arguments: candidate.arguments.clone();
+      });
+    }
+
+    if (Vec.len(own) > 0) {
+      let given = Candidate {
+        origin: "From<{displayType(base)}>";
+        ty: Type.Function { parameters: Vec.from([base.clone()]); result: Box.new(made.clone()) };
+        receiver: Option.None;
+        via: MethodVia.Impl;
+        arguments: Vec.from([base.clone()]);
+      };
+
+      let mut candidates: Vec<Candidate> = Vec.new();
+      Vec.push(mut candidates, move given);
+
+      for (let candidate in Vec.drain(mut own)) {
+        Vec.push(mut candidates, move candidate);
+      }
+
+      let mut first = ArgumentShape.Placeholder;
+
+      if (shape is .Some { value: shaped }) {
+        first = shaped.clone();
+      }
+
+      let fitting = this.fittingCandidates(project, candidates, Vec.from([first]));
+
+      if (!Slice.contains(fitting, 0)) {
+        if (shape is .Some { value: held }) {
+          if (held is .Typed { ty: ty }) {
+            UnorderedMap.insert(mut this.state.inferredAhead, argumentKey, ty.clone());
+          }
+        }
+
+        return Option.None;
+      }
+
+      if (Vec.len(fitting) > 1) {
+        let mut origins = String.new();
+
+        for (let index in 0..Vec.len(fitting)) {
+          if (index > 0) {
+            String.push(mut origins, ", ");
+          }
+
+          String.push(mut origins, "`{candidates[fitting[index]].origin}`");
+        }
+
+        this.error("T0046", "`from` from {origins} all take this argument; give the argument a type, as in `1.0f64`", move range);
+        let mut typed = false;
+
+        if (shape is .Some { value: held }) {
+          typed = held is .Typed { ty: _ };
+        }
+
+        if (!typed) {
+          this.inferExpression(project, moduleIndex, argument, Option.None);
+        }
+
+        return Option.Some { value: Type.Error };
+      }
+    }
+
+    let argumentRange = module.source.range(argument.span);
+    let mut typedArgument: Option<Type> = Option.None;
+
+    if (shape is .Some { value: held }) {
+      if (held is .Typed { ty: ty }) {
+        typedArgument = Option.Some { value: ty.clone() };
+      }
+    }
+
+    if (typedArgument is .Some { value: ty }) {
+      this.unify(project, base.clone(), ty.clone(), move argumentRange, "argument");
+    }
+    else {
+      let ty = this.inferExpression(project, moduleIndex, argument, Option.Some {
+        value: base.clone();
+      });
+
+      this.unify(project, base.clone(), move ty, move argumentRange, "argument");
+    }
+
+    OrderedMap.insert(mut this.output.nominalCalls, callKey, NominalCall.Wrap);
+    return Option.Some { value: made };
+  }
+
+  // `let w: Length = 3.0;`: a literal is no nominal value (T0002), with a
+  // repair that writes `Length.from(3.0)`. None when `expected` is not a
+  // nominal type.
+  let literalAsNominal(mut this, project: ResolvedProject, moduleIndex: usize, expression: Expression, expected: Option<Type>): Option<Type> {
+    let .Some(given) = expected else { return Option.None; };
+    let resolved = this.resolveType(project, given);
+    let shownType = displayType(resolved.clone());
+
+    if (Option.isNone(this.nominalBase(resolved))) {
+      return Option.None;
+    }
+
+    let .Named { key: key, arguments: _ } = resolved else { return Option.None; };
+    let module = project.modules[moduleIndex];
+    let range = module.source.range(expression.span);
+    let mut text = String.new();
+
+    if (module.source.slice(expression.span) is .Some { value: slice }) {
+      text = String.from(slice);
+    }
+
+    let written = "{key.name}.from({text})";
+    let mut diagnostic = Diagnostic.error("T0002", "type mismatch: expected `{shownType}`, found a literal; a literal is not a value of a nominal type: write `{written}`", range.clone());
+    let mut edits: Vec<TextEdit> = Vec.new();
+    Vec.push(mut edits, TextEdit { range: range; replacement: written.clone() });
+
+    Vec.push(mut diagnostic.repairs, Repair {
+      label: "write `{written}`";
+      certainty: RepairCertainty.Proven;
+      edits: edits;
+    });
+
+    Vec.push(mut this.output.diagnostics, move diagnostic);
+    return Option.Some { value: Type.Error };
+  }
+
+  // One impl, checked for a written `From` the compiler gives (T0047).
+  let checkGivenFromImpl(mut this, project: ResolvedProject, module: ResolvedModule, implementation: ImplDeclaration, fromKey: SymbolKey, mut reported: OrderedSet<(Type, Type)>): unit {
+    if (implementation.traitRef is .Some { value: traitRef }) {
+      let mut isFrom = false;
+
+      if (this.references.get(project.referenceIndex, module.key(traitRef.id)) is .Some { value: target }) {
+        if (target is .Global { key: key }) {
+          isFrom = key == fromKey;
+        }
+      }
+
+      if (isFrom && Vec.len(traitRef.arguments) == 1) {
+        let target = this.implTargetType(project, module, implementation.target);
+        let argument = this.typeFromExpression(project, module, traitRef.arguments[0]);
+        let mut given = false;
+
+        if (this.nominalBase(target) is .Some { value: base }) {
+          given = base == argument;
+        }
+
+        if (!given) {
+          if (this.nominalBase(argument) is .Some { value: base }) {
+            given = base == target;
+          }
+        }
+
+        if (given && !OrderedSet.contains(reported, (target.clone(), argument.clone()))) {
+          OrderedSet.insert(mut reported, (target.clone(), argument.clone()));
+          this.error("T0047", "`{displayType(target)}` has `{traitRef.written()}` with no impl written (01 §05.07); remove this one", module.source.range(traitRef.span));
+        }
+      }
+    }
+  }
+
+  // A written impl of a `From` the compiler gives (T0047): `From<T>` on
+  // `type X = nominal T;`, or `From<X>` on `T`.
+  let checkGivenFromImpls(mut this, project: ResolvedProject): unit {
+    if (OrderedMap.len(this.declarations.nominalBases) == 0) {
+      return;
+    }
+
+    let fromKey = preludeTrait("From");
+    // A schema's impl and its code's body are one impl: reported once, at
+    // the schema.
+    let mut order: Vec<usize> = Vec.new();
+
+    for (let index in 0..Vec.len(project.modules)) {
+      if (project.modules[index].kind == ModuleKind.Schema) {
+        Vec.push(mut order, index);
+      }
+    }
+
+    for (let index in 0..Vec.len(project.modules)) {
+      if (project.modules[index].kind != ModuleKind.Schema) {
+        Vec.push(mut order, index);
+      }
+    }
+
+    let mut reported: OrderedSet<(Type, Type)> = OrderedSet.new();
+
+    for (let moduleIndex in order) {
+      let module = project.modules[moduleIndex];
+
+      for (let declaration in module.ast.declarations) {
+        let kind: View<DeclarationKind> = declaration.kind;
+
+        if (kind is .Impl { declaration: implementation }) {
+          this.checkGivenFromImpl(project, module, implementation, fromKey.clone(), mut reported);
+        }
+      }
+    }
+  }
+}

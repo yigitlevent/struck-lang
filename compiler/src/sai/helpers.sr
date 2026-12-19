@@ -1,0 +1,971 @@
+import project:packages(compilerVersion);
+import project:prelude(preludeCodePath, preludePath);
+import project:scan(loadProject as loadFromDisk);
+import sai(defaultMaxBytes, defaultMaxItems, historyLength, jsonFieldsOf, jsonPut, jsonSet, jsonText, maximumMaxBytes, maximumMaxItems);
+import sai:json(copyJson);
+import verify(checkProjectProgress);
+
+
+impl SaiSession = {
+  let new(root: String, version: String, cache: Arc<CheckCache>, history: Arc<History>, pages: Arc<SaiPages>): SaiSession {
+    return SaiSession {
+      root: root.clone();
+      version: version.clone();
+      cache: cache.clone();
+      history: history.clone();
+      pages: pages.clone();
+    };
+  }
+
+  let root(this): str { return this.root; }
+
+  let keptPage(this, key: str): Option<Arc<Json>> {
+    let pages = this.pages.lock();
+    return keptIn(pages, key);
+  }
+
+  let keepPage(this, move key: String, move value: Json): Arc<Json> {
+    let mut pages = this.pages.lock();
+    let kept = Arc.new(value);
+    keepIn(mut pages, move key, kept.clone());
+    return kept;
+  }
+
+  let atLeast(this, version: str): bool {
+    return versionParts(this.version) >= versionParts(version);
+  }
+
+  let metaSnapshot(this, snapshot: str): Option<String> {
+    if (this.atLeast("1.5.0")) {
+      return Option.Some { value: String.from(snapshot) };
+    }
+
+    return Option.None;
+  }
+
+  let load(this, expected: Option<String>): Result<(Arc<CheckedProject>, String), SaiCallError> {
+    let project = this.loadProject() |> try;
+    return this.check(move project, expected);
+  }
+
+  let check(this, move project: Project, expected: Option<String>): Result<(Arc<CheckedProject>, String), SaiCallError> {
+    let (checked, current) = this.checkUnrecorded(move project, expected) |> try;
+    this.remember(current, checked.model.diagnostics);
+    return Result.Ok { value: (checked, current) };
+  }
+
+  let checkUnrecorded(this, move project: Project, expected: Option<String>): Result<(Arc<CheckedProject>, String), SaiCallError> {
+    // A project the cache keeps has its snapshot already, so the sources
+    // are hashed only for one it has not seen.
+    if (this.cache.kept(project) is .Some(found)) {
+      if (found is (checked, snapshot)) {
+        expectSnapshot(expected, snapshot) |> try;
+        return Result.Ok { value: (checked.clone(), snapshot.clone()) };
+      }
+    }
+
+    let current = projectSnapshot(project);
+    expectSnapshot(expected, current) |> try;
+    let progress = this.cache.progress.clone();
+    let work = (move given: Project) => checkProjectProgress(move given, progress.clone());
+    let checked = this.cache.check(move project, current.clone(), work);
+    return Result.Ok { value: (checked, current) };
+  }
+
+  // The snapshot of `project`, taken from the cache when it keeps it.
+  let snapshotOf(this, project: Project): String {
+    if (this.cache.kept(project) is .Some(found)) {
+      if (found is (checked, snapshot)) {
+        return snapshot.clone();
+      }
+    }
+
+    return projectSnapshot(project);
+  }
+
+  let remember(this, current: str, diagnostics: Vec<Diagnostic>): unit {
+    let mut history = this.history.lock();
+    rememberIn(mut history, current, diagnostics);
+  }
+
+  let current(this, expected: Option<String>): Result<Option<String>, SaiCallError> {
+    if (Option.isNone(expected) && !this.atLeast("1.5.0")) {
+      return Result.Ok { value: Option.None };
+    }
+
+    let mut current = String.new();
+
+    match (this.loadProject()) {
+      | Ok { value } => {
+          current = this.snapshotOf(value);
+        }
+      | Err { error } => {
+          if (Option.isNone(expected)) {
+          return Result.Ok { value: Option.None };
+        }
+
+          return Result.Err { error: error };
+        }
+    };
+
+    expectSnapshot(expected, current) |> try;
+    return Result.Ok { value: this.metaSnapshot(current) };
+  }
+
+  let query(this, move outputBudget: Option<OutputBudgetRequest>, move continuation: Option<String>, snapshot: Option<String>): QueryOptions {
+    return QueryOptions {
+      outputBudget: outputBudget;
+      continuation: continuation;
+      snapshot: snapshot.clone();
+      showSnapshot: this.atLeast("1.5.0");
+    };
+  }
+
+  let diagnosticsAt(this, snapshot: str): Option<Vec<Diagnostic>> {
+    let history = this.history.lock();
+    return rememberedIn(history, snapshot);
+  }
+
+  let loadProject(this): Result<Project, SaiCallError> {
+    if (!Path.of(this.root).isAbsolute()) {
+      let mut details: Vec<JsonField> = Vec.new();
+      jsonPut(mut details, "path", jsonText(this.root));
+      jsonPut(mut details, "reason", jsonText("project_root must be absolute"));
+
+      return Result.Err {
+        error: SaiCallError.Operation {
+          error: SaiError.new("project.invalid_source_path", Json.Object { fields: details });
+        };
+      };
+    }
+
+    match (validateProjectRoot(this.root)) {
+      | Ok { value: _ } => {}
+      | Err { error }   => { return Result.Err { error: SaiCallError.Operation { error: error } }; }
+    };
+
+    match (loadFromDisk(this.root)) {
+      | Ok { value } => {
+          return Result.Ok { value: value };
+        }
+      | Err { error } => {
+          return Result.Err { error: SaiCallError.Operation { error: projectError(error) } };
+        }
+    };
+  }
+}
+
+// The dotted numbers of a schema version; a part that isn't a number is 0.
+let versionParts(text: str): Vec<u32> {
+  let mut parts: Vec<u32> = Vec.new();
+
+  for (let part in text.split(".")) {
+    Vec.push(mut parts, Result.unwrapOr(u32.parse(part), 0u32));
+  }
+
+  return parts;
+}
+
+// The page kept under `key`, read through the lock's guard.
+let keptIn(pages: Option<(String, Arc<Json>)>, key: str): Option<Arc<Json>> {
+  if (pages is .Some(entry)) {
+    if (entry is (kept, value)) {
+      if (kept == key) {
+        return Option.Some { value: value.clone() };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+let keepIn(mut pages: Option<(String, Arc<Json>)>, move key: String, move value: Arc<Json>): unit {
+  let _ = Mem.replace(mut pages, Option.Some { value: (key, value) });
+}
+
+// Rust's `VecDeque` of remembered states: the oldest is dropped when full.
+let rememberIn(mut history: Vec<(String, Vec<Diagnostic>)>, current: str, diagnostics: Vec<Diagnostic>): unit {
+  let mut index: usize = 0;
+
+  while (index < Vec.len(history)) {
+    if (sameState(history[index], current)) {
+      let _ = Vec.remove(mut history, index);
+    }
+    else {
+      index = index + 1;
+    }
+  }
+
+  if (Vec.len(history) == historyLength()) {
+    let _ = Vec.remove(mut history, 0);
+  }
+
+  Vec.push(mut history, (String.from(current), diagnostics.clone()));
+}
+
+let sameState(entry: (String, Vec<Diagnostic>), current: str): bool {
+  if (entry is (seen, kept)) {
+    return seen == current;
+  }
+
+  return false;
+}
+
+let rememberedIn(history: Vec<(String, Vec<Diagnostic>)>, snapshot: str): Option<Vec<Diagnostic>> {
+  for (let entry in history) {
+    if (entry is (seen, diagnostics)) {
+      if (seen == snapshot) {
+        return Option.Some { value: diagnostics.clone() };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// `{ "method": method }`.
+let methodDetails(method: str): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+  jsonPut(mut fields, "method", jsonText(method));
+  return Json.Object { fields: fields };
+}
+
+let nonObject(): SaiCallError {
+  return SaiCallError.Internal {
+    message: String.from("SAI operation returned a non-object result");
+  };
+}
+
+// The bytes of `value`'s JSON text.
+let jsonBytes(value: Json): Result<usize, SaiCallError> {
+  match (value.write()) {
+    | Ok { value: text } => { return Result.Ok { value: String.len(text) }; }
+    | Err { error }      => { return Result.Err { error: internalError(error) }; }
+  };
+}
+
+export let expectSnapshot(expected: Option<String>, current: str): Result<unit, SaiCallError> {
+  if (expected is .Some(wanted)) {
+    if (wanted != current) {
+      let mut details: Vec<JsonField> = Vec.new();
+      jsonPut(mut details, "expected", jsonText(wanted));
+      jsonPut(mut details, "current", jsonText(current));
+
+      return Result.Err {
+        error: SaiCallError.Operation {
+          error: SaiError.new("snapshot.mismatch", Json.Object { fields: details });
+        };
+      };
+    }
+  }
+
+  return Result.Ok { value: () };
+}
+
+export let sessionRoot(root: str): Result<String, SaiCallError> {
+  if (!Path.of(root).isAbsolute()) {
+    return Result.Err {
+      error: SaiCallError.InvalidParams {
+        message: String.from("project_root must be an absolute path");
+      };
+    };
+  }
+
+  match (validateProjectRoot(root)) {
+    | Ok { value: _ } => {}
+    | Err { error }   => { return Result.Err { error: SaiCallError.Operation { error: error } }; }
+  };
+
+  return Result.Ok { value: canonical(root) };
+}
+
+export let canonical(root: str): String {
+  match (Path.of(root).canonical()) {
+    | Ok { value }     => { return value.text; }
+    | Err { error: _ } => { return String.from(root); }
+  };
+}
+
+export let validateProjectRoot(root: str): Result<unit, SaiError> {
+  if (Directory.exists(root)) {
+    return Result.Ok { value: () };
+  }
+
+  match (Path.of(root).canonical()) {
+    | Ok { value: _ } => {
+        return Result.Err {
+          error: SaiError.notFound("project.not_directory", "project_root", jsonText(root));
+        };
+      }
+    | Err { error } => {
+        if (error == IoError.NotFound) {
+        return Result.Err {
+          error: SaiError.notFound("project.not_found", "project_root", jsonText(root));
+        };
+      }
+
+        let mut details: Vec<JsonField> = Vec.new();
+        jsonPut(mut details, "operation", jsonText("resolve project root"));
+        jsonPut(mut details, "path", Json.Null);
+        return Result.Err { error: SaiError.new("io.failure", Json.Object { fields: details }) };
+      }
+  };
+}
+
+export let moduleExists(model: SemanticModel, module: str): bool {
+  if (module == "builtin") {
+    return true;
+  }
+
+  for (let info in model.modules) {
+    if (info.module == module) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export let projectError(error: ProjectError): SaiError {
+  let mut details: Vec<JsonField> = Vec.new();
+
+  match (error) {
+    | Io { operation, path: _, message: _ } => {
+        jsonPut(mut details, "operation", jsonText(operation));
+        jsonPut(mut details, "path", Json.Null);
+        return SaiError.new("io.failure", Json.Object { fields: details });
+      }
+    | NotDirectory { path } => {
+        return SaiError.notFound("project.not_directory", "project_root", jsonText(path));
+      }
+    | InvalidSourcePath { path, reason } => {
+        jsonPut(mut details, "path", jsonText(path));
+        jsonPut(mut details, "reason", jsonText(reason));
+        return SaiError.new("project.invalid_source_path", Json.Object { fields: details });
+      }
+    | SourceTooLarge { path } => {
+        jsonPut(mut details, "path", jsonText(path));
+        return SaiError.new("project.source_too_large", Json.Object { fields: details });
+      }
+  };
+}
+
+// Pages `data` to the request's output budget. The budget counts bytes of
+// the JSON encoding, so paging works on JSON; the caller decodes the page.
+export let outputOptions(method: str, originalParams: Json, options: QueryOptions, move data: Json): Result<Json, SaiCallError> {
+  return outputPage(method, originalParams, options, data);
+}
+
+// `outputOptions` over a result the caller keeps, such as one shared by the
+// pages of a request.
+export let outputPage(method: str, originalParams: Json, options: QueryOptions, data: Json): Result<Json, SaiCallError> {
+  let budget = resolveBudget(options.outputBudget) |> try;
+  let fingerprint = requestFingerprint(method, valueWithoutOptions(originalParams));
+  let arrayLengths = topLevelArrayLengths(data) |> try;
+  let offsets = continuationOffsets(method, fingerprint, options, arrayLengths) |> try;
+
+  // A page's size is the result with its arrays emptied, plus the bytes of
+  // the items it holds and the commas between them. Each array is encoded
+  // from the page's offset only until the budget is full, and only the page
+  // chosen is built, so a page costs its own size and not the whole
+  // result's: a client that follows every continuation pays for the result
+  // once.
+  let .Object { fields } = data else { return Result.Err { error: nonObject() }; };
+  let mut itemBytes: OrderedMap<String, Vec<usize>> = OrderedMap.new();
+  let mut skeletonFields: Vec<JsonField> = Vec.new();
+
+  for (let field in fields) {
+    let value: View<Json> = field.value;
+
+    if (value is .Array { items }) {
+      let prefix = prefixBytes(items, offsetOf(offsets, field.key), budget) |> try;
+      let _ = OrderedMap.insert(mut itemBytes, field.key.clone(), move prefix);
+      jsonPut(mut skeletonFields, field.key, Json.Array { items: Vec.new() });
+    }
+    else {
+      jsonPut(mut skeletonFields, field.key, copyJson(value));
+    }
+  }
+
+  let skeleton = Json.Object { fields: skeletonFields };
+  let mut low: usize = 0;
+  let mut high = budget.maxItems;
+  let mut chosen: Option<PagePlan> = Option.None;
+  let mut searching = true;
+
+  while (searching && low <= high) {
+    let candidateCount = low + (high - low) / 2;
+    let plan = planPage(arrayLengths, offsets, candidateCount);
+    let size = pageBytes(plan, offsets, itemBytes, skeleton, method, fingerprint, options) |> try;
+    let mut fitting = false;
+
+    if (size is .Some(bytes)) {
+      fitting = bytes <= budget.maxBytes;
+    }
+
+    if (fitting) {
+      chosen = Option.Some { value: plan };
+      low = candidateCount + 1;
+    }
+    else if (candidateCount == 0) {
+      searching = false;
+    }
+    else {
+      high = candidateCount - 1;
+    }
+  }
+
+  let .Some(plan) = chosen else {
+    return Result.Err {
+      error: SaiCallError.InvalidParams {
+        message: String.from("output budget is too small to hold the result metadata");
+      };
+    };
+  };
+
+  let selected = finishPage(pageOf(fields, plan), plan, method, fingerprint, options) |> try;
+  let mut hasMore = false;
+
+  if (selected.get("meta") is .Some(meta)) {
+    if (meta.get("truncated") is .Some(truncated)) {
+      hasMore = truncated.asBool() == Option.Some { value: true };
+    }
+  }
+
+  if (hasMore && !includesItems(selected, arrayLengths) && budget.maxItems > 0) {
+    return Result.Err {
+      error: SaiCallError.InvalidParams {
+        message: String.from("output budget is too small to include the next result item");
+      };
+    };
+  }
+
+  return Result.Ok { value: selected };
+}
+
+// The offsets a continuation token gives, checked against the request and
+// the result; none without a token.
+let continuationOffsets(method: str, fingerprint: str, options: QueryOptions, arrayLengths: OrderedMap<String, usize>): Result<OrderedMap<String, usize>, SaiCallError> {
+  if (options.continuation is .Some(token)) {
+    return tokenOffsets(token, method, fingerprint, options, arrayLengths);
+  }
+
+  return Result.Ok { value: OrderedMap.new() };
+}
+
+let tokenOffsets(token: str, method: str, fingerprint: str, options: QueryOptions, arrayLengths: OrderedMap<String, usize>): Result<OrderedMap<String, usize>, SaiCallError> {
+  let state = decodeContinuation(token, method) |> try;
+
+  if (state.method != method || state.fingerprint != fingerprint) {
+    return Result.Err { error: invalidContinuation(method) };
+  }
+
+  // A page of another project state would not fit this one's;
+  // `continuation.stale` says so from schema 1.5.0.
+  if (state.snapshot is .Some(then) && options.snapshot is .Some(now)) {
+    if (then != now) {
+      if (!options.showSnapshot) {
+        return Result.Err { error: invalidContinuation(method) };
+      }
+
+      let mut details: Vec<JsonField> = Vec.new();
+      jsonPut(mut details, "method", jsonText(method));
+      jsonPut(mut details, "snapshot", jsonText(now));
+
+      return Result.Err {
+        error: SaiCallError.Operation {
+          error: SaiError.new("continuation.stale", Json.Object { fields: details });
+        };
+      };
+    }
+  }
+
+  if (!offsetsFit(state.offsets, arrayLengths)) {
+    return Result.Err { error: invalidContinuation(method) };
+  }
+
+  return Result.Ok { value: state.offsets.clone() };
+}
+
+// Whether a token's offsets name each array of the result once, none past
+// its end.
+let offsetsFit(offsets: OrderedMap<String, usize>, arrayLengths: OrderedMap<String, usize>): bool {
+  if (OrderedMap.len(offsets) != OrderedMap.len(arrayLengths)) {
+    return false;
+  }
+
+  for (let key in OrderedMap.keys(arrayLengths)) {
+    if (!OrderedMap.contains(offsets, key)) {
+      return false;
+    }
+  }
+
+  for (let entry in OrderedMap.entries(offsets)) {
+    let .Some(length) = OrderedMap.get(arrayLengths, entry.key) else { return false; };
+
+    if (entry.value > length) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+// The running byte counts of `items` from `offset`: 0, then each item's
+// total, stopping once the total passes the budget.
+let prefixBytes(items: Vec<Json>, offset: usize, budget: EffectiveBudget): Result<Vec<usize>, SaiCallError> {
+  let mut prefix: Vec<usize> = Vec.from([0]);
+  let mut index = offset;
+  let mut end = offset;
+
+  if (offset < Vec.len(items)) {
+    end = Math.min(Vec.len(items), offset + budget.maxItems);
+  }
+
+  let mut more = true;
+
+  while (more && index < end) {
+    let total = prefix[Vec.len(prefix) - 1];
+
+    if (total > budget.maxBytes) {
+      more = false;
+    }
+    else {
+      let bytes = jsonBytes(items[index]) |> try;
+      Vec.push(mut prefix, total + bytes);
+      index = index + 1;
+    }
+  }
+
+  return Result.Ok { value: prefix };
+}
+
+// The result's fields with each array cut to the plan's items.
+let pageOf(fields: Vec<JsonField>, plan: PagePlan): Json {
+  let mut pageFields: Vec<JsonField> = Vec.new();
+
+  for (let field in fields) {
+    let value: View<Json> = field.value;
+
+    if (value is .Array { items }) {
+      let mut kept: Vec<Json> = Vec.new();
+
+      if (OrderedMap.get(plan.taken, field.key) is .Some(taken)) {
+        takeItems(items, taken, mut kept);
+      }
+
+      jsonPut(mut pageFields, field.key, Json.Array { items: kept });
+    }
+    else {
+      jsonPut(mut pageFields, field.key, copyJson(value));
+    }
+  }
+
+  return Json.Object { fields: pageFields };
+}
+
+// The plan's `(offset, count)` items of `items`, copied into `kept`.
+let takeItems(items: Vec<Json>, taken: (usize, usize), mut kept: Vec<Json>): unit {
+  if (taken is (offset, count)) {
+    for (let index in offset..offset + count) {
+      Vec.push(mut kept, copyJson(items[index]));
+    }
+  }
+}
+
+// Whether any array of the page holds an item.
+let includesItems(selected: Json, arrayLengths: OrderedMap<String, usize>): bool {
+  for (let key in OrderedMap.keys(arrayLengths)) {
+    if (selected.get(key) is .Some(value)) {
+      if (value is .Array { items } && Vec.len(items) > 0) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+let offsetOf(offsets: OrderedMap<String, usize>, key: String): usize {
+  if (OrderedMap.get(offsets, key) is .Some(offset)) {
+    return offset;
+  }
+
+  return 0;
+}
+
+// The bytes of the page `plan` makes; `None` for a page past the budget.
+let pageBytes(plan: PagePlan, offsets: OrderedMap<String, usize>, itemBytes: OrderedMap<String, Vec<usize>>, skeleton: Json, method: str, fingerprint: str, options: QueryOptions): Result<Option<usize>, SaiCallError> {
+  let mut bytes: usize = 0;
+
+  for (let entry in OrderedMap.entries(plan.taken)) {
+    let taken: View<(usize, usize)> = entry.value;
+
+    if (taken is (offset, count)) {
+      if (count > 0) {
+        // The prefix starts at the page's offset and stops past the budget:
+        // a count beyond it makes a page that can't fit.
+        let base = offsetOf(offsets, entry.key);
+
+        let .Some(prefix) = OrderedMap.get(itemBytes, entry.key) else {
+          return Result.Ok { value: Option.None };
+        };
+
+        let .Some(end) = Vec.get(prefix, offset - base + count) else {
+          return Result.Ok { value: Option.None };
+        };
+
+        bytes = bytes + (end - prefix[offset - base]) + (count - 1);
+      }
+    }
+  }
+
+  let empty = finishPage(skeleton, plan, method, fingerprint, options) |> try;
+  let emptyBytes = jsonBytes(empty) |> try;
+  return Result.Ok { value: Option.Some { value: bytes + emptyBytes } };
+}
+
+export let resolveBudget(request: Option<OutputBudgetRequest>): Result<EffectiveBudget, SaiCallError> {
+  let .Some(asked) = request else {
+    return Result.Ok {
+      value: EffectiveBudget {
+        maxBytes: usize.fromLossy(defaultMaxBytes());
+        maxItems: usize.fromLossy(defaultMaxItems());
+      };
+    };
+  };
+
+  if (Option.isNone(asked.maxBytes) && Option.isNone(asked.maxItems)) {
+    return Result.Err {
+      error: SaiCallError.InvalidParams {
+        message: String.from("output_budget must specify max_bytes, max_items, or both");
+      };
+    };
+  }
+
+  let maxBytes = Option.unwrapOr(asked.maxBytes, defaultMaxBytes());
+  let maxItems = Option.unwrapOr(asked.maxItems, defaultMaxItems());
+
+  if (maxBytes > maximumMaxBytes() || maxItems > maximumMaxItems()) {
+    return Result.Err {
+      error: SaiCallError.InvalidParams {
+        message: String.from("requested output budget exceeds the advertised maximum");
+      };
+    };
+  }
+
+  return Result.Ok {
+    value: EffectiveBudget {
+      maxBytes: usize.fromLossy(maxBytes);
+      maxItems: usize.fromLossy(maxItems);
+    };
+  };
+}
+
+export let topLevelArrayLengths(data: Json): Result<OrderedMap<String, usize>, SaiCallError> {
+  let .Object { fields } = data else { return Result.Err { error: nonObject() }; };
+  let mut lengths: OrderedMap<String, usize> = OrderedMap.new();
+
+  for (let field in fields) {
+    let value: View<Json> = field.value;
+
+    if (value is .Array { items }) {
+      let _ = OrderedMap.insert(mut lengths, field.key.clone(), Vec.len(items));
+    }
+  }
+
+  return Result.Ok { value: lengths };
+}
+
+// The page of at most `maxItems` items that starts at `offsets`, the arrays
+// filled in priority order.
+export let planPage(arrayLengths: OrderedMap<String, usize>, offsets: OrderedMap<String, usize>, maxItems: usize): PagePlan {
+  let mut taken: OrderedMap<String, (usize, usize)> = OrderedMap.new();
+  let mut nextOffsets: OrderedMap<String, usize> = OrderedMap.new();
+  let mut remaining = maxItems;
+  let mut keys: Vec<String> = Vec.new();
+
+  for (let key in OrderedMap.keys(arrayLengths)) {
+    Vec.push(mut keys, key.clone());
+  }
+
+  Vec.sortBy(mut keys, (key) => arrayPriority(key));
+
+  for (let key in keys) {
+    let length = Option.unwrap(OrderedMap.get(arrayLengths, key));
+    let offset = offsetOf(offsets, key);
+    let count = Math.min(remaining, length.saturatingSub(offset));
+    let _ = OrderedMap.insert(mut taken, key.clone(), (offset, count));
+    let _ = OrderedMap.insert(mut nextOffsets, key.clone(), offset + count);
+    remaining = remaining - count;
+  }
+
+  let mut truncated = false;
+
+  for (let entry in OrderedMap.entries(arrayLengths)) {
+    if (offsetOf(nextOffsets, entry.key) < entry.value) {
+      truncated = true;
+    }
+  }
+
+  return PagePlan { taken: taken; nextOffsets: nextOffsets; truncated: truncated };
+}
+
+// `page`, whose arrays already hold the plan's items, with its `meta`.
+// `page`, whose arrays already hold the plan's items, with its `meta`.
+export let finishPage(page: Json, plan: PagePlan, method: str, fingerprint: str, options: QueryOptions): Result<Json, SaiCallError> {
+  if (!(page is .Object { fields: _ })) {
+    return Result.Err { error: nonObject() };
+  }
+
+  let mut continuation: Json = Json.Null;
+
+  if (plan.truncated) {
+    let state = ContinuationState {
+      method: String.from(method);
+      fingerprint: String.from(fingerprint);
+      offsets: plan.nextOffsets.clone();
+      snapshot: options.snapshot.clone();
+    };
+
+    let token = encodeContinuation(state) |> try;
+    continuation = jsonText(token);
+  }
+
+  let mut meta: Vec<JsonField> = Vec.new();
+  jsonPut(mut meta, "truncated", Json.Bool { value: plan.truncated });
+  jsonPut(mut meta, "continuation", move continuation);
+
+  if (options.showSnapshot && options.snapshot is .Some(snapshot)) {
+    jsonPut(mut meta, "snapshot", jsonText(snapshot));
+  }
+
+  return Result.Ok { value: jsonSet(copyJson(page), "meta", Json.Object { fields: meta }) };
+}
+
+export let encodeContinuation(state: ContinuationState): Result<String, SaiCallError> {
+  let text = match (state.toJson().write()) {
+    | Ok { value }  => { value }
+    | Err { error } => { return Result.Err { error: internalError(error) }; }
+  };
+
+  let digits = "0123456789abcdef";
+  let mut encoded = String.new();
+
+  for (let byte in String.bytes(text)) {
+    let high = usize.from(byte >> 4);
+    let low = usize.from(byte & 15);
+    String.push(mut encoded, Option.unwrap(digits.slice(high, high + 1)));
+    String.push(mut encoded, Option.unwrap(digits.slice(low, low + 1)));
+  }
+
+  return Result.Ok { value: encoded };
+}
+
+export let decodeContinuation(token: str, method: str): Result<ContinuationState, SaiCallError> {
+  let length = String.len(token);
+
+  if (length == 0 || length > 16384 || length % 2 != 0) {
+    return Result.Err { error: invalidContinuation(method) };
+  }
+
+  let mut bytes: Vec<u8> = Vec.new();
+  let mut index: usize = 0;
+
+  while (index < length) {
+    let .Some(high) = hexValue(String.byteAt(token, index)) else {
+      return Result.Err { error: invalidContinuation(method) };
+    };
+
+    let .Some(low) = hexValue(String.byteAt(token, index + 1)) else {
+      return Result.Err { error: invalidContinuation(method) };
+    };
+
+    Vec.push(mut bytes, (high << 4) | low);
+    index = index + 2;
+  }
+
+  let .Ok(text) = String.fromUtf8(move bytes) else {
+    return Result.Err { error: invalidContinuation(method) };
+  };
+
+  let .Ok(value) = Json.parse(text) else {
+    return Result.Err { error: invalidContinuation(method) };
+  };
+
+  let .Ok(state) = ContinuationState.fromJson(value) else {
+    return Result.Err { error: invalidContinuation(method) };
+  };
+
+  return Result.Ok { value: state };
+}
+
+let hexValue(byte: u8): Option<u8> {
+  if (byte >= b'0' && byte <= b'9') {
+    return Option.Some { value: byte - b'0' };
+  }
+
+  if (byte >= b'a' && byte <= b'f') {
+    return Option.Some { value: byte - b'a' + 10 };
+  }
+
+  if (byte >= b'A' && byte <= b'F') {
+    return Option.Some { value: byte - b'A' + 10 };
+  }
+
+  return Option.None;
+}
+
+export let arrayPriority(key: str): u8 {
+  if (key == "diagnostics") {
+    return 0;
+  }
+
+  if (key == "fields" || key == "methods" || key == "repairs") {
+    return 1;
+  }
+
+  if (key == "variants") {
+    return 2;
+  }
+
+  if (key == "safety_facts") {
+    return 3;
+  }
+
+  if (key == "extern_items") {
+    return 4;
+  }
+
+  if (key == "checked_files") {
+    return 5;
+  }
+
+  if (key == "fixed") {
+    return 6;
+  }
+
+  return 7;
+}
+
+export let invalidContinuation(method: str): SaiCallError {
+  return SaiCallError.Operation {
+    error: SaiError.new("continuation.invalid", methodDetails(method));
+  };
+}
+
+// `value` without its paging options. serde_json's `remove` with
+// `preserve_order` swaps the last field into the removed one's place, and
+// the fingerprint hashes that order.
+// `value` without its paging options. serde_json's `remove` with
+// `preserve_order` swaps the last field into the removed one's place, and
+// the fingerprint hashes that order.
+export let valueWithoutOptions(value: Json): Json {
+  if (!(value is .Object { fields: _ })) {
+    return copyJson(value);
+  }
+
+  let mut kept = jsonFieldsOf(copyJson(value));
+  let names: Array<str, 3> = ["output_budget", "continuation", "expected_snapshot"];
+
+  for (let name in names) {
+    let mut found: Option<usize> = Option.None;
+
+    for (let index in 0..Vec.len(kept)) {
+      if (Option.isNone(found) && kept[index].key == name) {
+        found = Option.Some { value: index };
+      }
+    }
+
+    if (found is .Some(at)) {
+      let _ = Vec.swapRemove(mut kept, at);
+    }
+  }
+
+  return Json.Object { fields: kept };
+}
+
+export let requestFingerprint(method: str, params: Json): String {
+  let written = Result.unwrapOr(params.write(), String.new());
+  return hash("{method}:{written}");
+}
+
+// Names the state of a project: its source paths and texts and the
+// compiler version. Equal snapshots saw the same project.
+export let projectSnapshot(project: Project): String {
+  let mut first = 0xcbf29ce484222325u64;
+  let mut second = 0x84222325cbf29ce4u64;
+  // The hash runs over each text where it stands, as over their
+  // concatenation, so no copy of every source is built.
+  feed(mut first, mut second, "struck {compilerVersion()}\n");
+
+  if (project.manifest is .Some(manifest)) {
+    let text = manifest.text();
+    feed(mut first, mut second, "{manifest.path()}\n{String.len(text)}\n");
+    feed(mut first, mut second, text);
+  }
+
+  for (let module in project.modules) {
+    let text = module.source.text();
+    feed(mut first, mut second, "{module.sourcePath}\n{String.len(text)}\n");
+    feed(mut first, mut second, text);
+  }
+
+  if (project.prelude.schemaText is .Some(text)) {
+    feed(mut first, mut second, "{preludePath()}\n{String.len(text)}\n");
+    feed(mut first, mut second, text);
+  }
+
+  if (project.prelude.code is .Some(text)) {
+    feed(mut first, mut second, "{preludeCodePath()}\n{String.len(text)}\n");
+    feed(mut first, mut second, text);
+  }
+
+  return hashText(first, second);
+}
+
+// A name for `input` that is the same on every run and platform, as the
+// snapshots are.
+export let textFingerprint(input: str): String { return hash(input); }
+
+// Two FNV-1a variants side by side: stable across runs and platforms.
+let hash(input: str): String {
+  let mut first = 0xcbf29ce484222325u64;
+  let mut second = 0x84222325cbf29ce4u64;
+  feed(mut first, mut second, input);
+  return hashText(first, second);
+}
+
+// Takes the bytes of `input` into the two hashes.
+let feed(mut first: u64, mut second: u64, input: str): unit {
+  for (let byte in String.bytes(input)) {
+    first = (first ^ u64.from(byte)).wrappingMul(0x100000001b3u64);
+    second = (second ^ u64.from(byte)).wrappingMul(0x100000001b3u64);
+    second = second ^ (second >> 29u32);
+  }
+}
+
+let hashText(first: u64, second: u64): String {
+  let mut text = hexWord(first);
+  String.push(mut text, hexWord(second));
+  return text;
+}
+
+// `value` as 16 lowercase hex digits.
+let hexWord(value: u64): String {
+  let digits = "0123456789abcdef";
+  let mut text = String.new();
+  let mut shift: u32 = 64;
+
+  while (shift > 0) {
+    shift = shift - 4;
+    let digit = usize.fromLossy((value >> shift) & 15u64);
+    String.push(mut text, Option.unwrap(digits.slice(digit, digit + 1)));
+  }
+
+  return text;
+}
+
+export let internalError(error: JsonError): SaiCallError {
+  return SaiCallError.Internal { message: "{error}" };
+}

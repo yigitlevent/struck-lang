@@ -1,9 +1,93 @@
 // A method receiver's facts for the `mut this` check.
 type ReceiverFacts = {
-  node: NodeKey;
-  range: SourceRange;
+  pub node: NodeKey;
+  pub range: SourceRange;
   // The message for a receiver that is a shared reference.
-  shared: String;
+  pub shared: String;
   // Why the receiver can't be written, if it is a place.
-  placeProblem: Option<String>;
+  pub placeProblem: Option<String>;
+}
+
+// The member a type has itself, so a box or `Rc` around it isn't followed.
+// Rust passes a closure (`&dyn Fn(&SymbolKey) -> bool`); here the member is
+// data and `keepsMember` answers.
+type Keeps =
+  // No member: every box is followed.
+  | Nothing
+  // The type declares this method.
+  | Method { name: String }
+  // The record type declares this field.
+  | Field { name: String }
+
+impl ReceiverFacts = {
+  let node(this): NodeKey;
+}
+
+impl TypeChecker = {
+  // The type whose method `name` a value of `ty` calls (06 §15.06): its
+  // union's when the variant declares none.
+  let methodOwnerFor(this, ty: Type, name: str): Option<SymbolKey>;
+  let isMutablePlace(this, project: ResolvedProject, module: ResolvedModule, expression: Expression): bool;
+  // Why `expression` can't be written through, or none if it can.
+  //
+  // A place is writable if it is a mutable binding, or if a step
+  // dereferences a `&mut` reference (explicitly or automatically) and no
+  // later step goes through a `&` reference. Steps are checked from the
+  // outermost inward, so the first reference met is the latest one.
+  let placeWriteProblem(this, project: ResolvedProject, module: ResolvedModule, expression: Expression): Option<String>;
+  // The write problem of a field or index access `expression` of `value`:
+  // `field` is the field's name for a field access; `indexed` marks an
+  // index.
+  let accessWriteProblem(this, project: ResolvedProject, module: ResolvedModule, value: Expression, field: Option<String>, indexed: bool): Option<String>;
+  // How the impl method `name` of `receiver`'s type takes `this`.
+  let implReceiverMode(this, receiver: Type, name: str): Option<ReceiverMode>;
+  // Whether `receiver.name(…)` on a `String` runs the `this` method `name`
+  // of `str`: `String` has no `this` method of that name, and the `String`
+  // is read as its text (02 §07.06.15).
+  let reachesTextMethod(this, receiver: Type, name: str): bool;
+  // Reports `r.unit()` where `unit` takes no `this` (T0099, 06 §15.06 "The
+  // declaration decides the call form"); the repair writes the type in
+  // place of the receiver, proven when dropping the receiver drops nothing
+  // it runs.
+  let checkReceiverTaken(mut this, project: ResolvedProject, moduleIndex: usize, value: Expression, receiver: Type, name: str): unit;
+  // Reports a `mut this` call on a receiver that can't be written. A
+  // temporary (a call's result) may be borrowed mutably; a place must be a
+  // `mut` binding or reached through a `&mut` reference.
+  let checkMutableReceiver(mut this, project: ResolvedProject, moduleIndex: usize, value: Expression, name: str): unit;
+  // What `reportMutableReceiver` needs about `value`, taken while the
+  // expression is at hand; its type may be fixed later.
+  let receiverFacts(this, project: ResolvedProject, moduleIndex: usize, value: Expression): ReceiverFacts;
+  // T0073 when a `mut this` method's receiver can't be borrowed mutably: a
+  // shared reference, or a place that can't be written.
+  let reportMutableReceiver(mut this, project: ResolvedProject, facts: ReceiverFacts, name: str): unit;
+  // Some(mutable) if `expression` has a reference type.
+  let referenceMutability(this, project: ResolvedProject, module: ResolvedModule, expression: Expression): Option<bool>;
+  // Some(mutable) if `expression` reaches its target through a reference:
+  // its own type, or one held in a box it is followed through. A type that
+  // has the field `field` itself keeps it.
+  let pointerMutability(this, project: ResolvedProject, module: ResolvedModule, expression: Expression, field: Option<String>): Option<bool>;
+  let sharedReference(this, project: ResolvedProject, module: ResolvedModule, expression: Expression): String;
+  // Whether `expression` is a place in a global, and whether that global is
+  // `let mut`: none for any other expression.
+  let globalPlaceMutability(this, project: ResolvedProject, module: ResolvedModule, expression: Expression): Option<bool>;
+  // Whether `expression` is a place in a module-level `let` that is not
+  // `mut`: `greeting`, `config.name`. A shared borrow may take it (01
+  // §04.01); a `let mut` global is read and written by threads, so it
+  // isn't one.
+  let isImmutableGlobalPlace(this, project: ResolvedProject, module: ResolvedModule, expression: Expression): bool;
+  let isLocalPlace(this, project: ResolvedProject, module: ResolvedModule, expression: Expression): bool;
+  // Some(writable) when `expression` is a type that reads through to its
+  // value, a `Box` or an `Rc` (02 §06.04).
+  let readThroughExpression(this, project: ResolvedProject, module: ResolvedModule, expression: Expression): Option<bool>;
+  // Whether the type `key` has the member `keeps` names.
+  let unwrapPointerTypeFor(this, project: ResolvedProject, ty: Type, keeps: Keeps): Type;
+  let keepsMember(this, project: ResolvedProject, keeps: Keeps, key: SymbolKey): bool;
+  // The mutability of the reference `start` is, or that the boxes `start`
+  // is followed through hold (02 §06.02): none when no reference is
+  // reached. A type `keeps` names has the member itself, so it isn't
+  // followed.
+  let referenceThroughBoxes(this, project: ResolvedProject, start: Type, keeps: Keeps): Option<bool>;
+  // Whether `start`, followed through its boxes, is an `Rc`, whose value is
+  // shared (02 §06.04).
+  let shares(this, project: ResolvedProject, start: Type, keeps: Keeps): bool;
 }

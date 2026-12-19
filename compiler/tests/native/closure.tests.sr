@@ -1,0 +1,290 @@
+import driver(checkProject, onLargeStack);
+import driver:test_helpers(mainRoot, writeFile);
+import native(buildFor, clangAvailable);
+import native:test_helpers(aborts, joinedBy, logs, returns, returnsFixture, returnsProject);
+import project:scan(loadProject);
+
+
+let nmText(arg: str, exe: str): Option<String> {
+  let out = Command.new("nm").arg(arg).arg(exe).output();
+
+  if (out is .Ok(output)) {
+    return Option.Some { value: String.fromUtf8Lossy(output.stdout) };
+  }
+
+  return Option.None;
+}
+
+let buildProgramHere(root: String, mode: Option<NativeMode>, standalone: bool, object: bool, entry: bool, exe: String): Result<unit, String> {
+  let loaded = loadProject(root);
+
+  if (loaded is .Err(error)) {
+    return Result.Err { error: "the project loads: {error.message()}" };
+  }
+
+  let checked = checkProject(Result.unwrap(move loaded));
+  let mut options = BuildOptions.standard();
+
+  if (mode is .Some(chosen)) {
+    options = BuildOptions.forMode(chosen);
+  }
+
+  options.standalone = standalone;
+
+  if (object) {
+    options.output = NativeOutput.Object;
+  }
+
+  let name = if (entry) {
+    Option.Some { value: String.from("main") }
+  }
+  else {
+    Option.None
+  };
+
+  let built = buildFor(checked, name, options, exe);
+
+  if (built is .Err(error)) {
+    return Result.Err { error: error.text() };
+  }
+
+  return Result.Ok { value: () };
+}
+
+// Builds the project at `root` on a large stack: `Err` holds the build's own message.
+let buildProgram(root: String, mode: Option<NativeMode>, standalone: bool, object: bool, entry: bool, exe: String): Result<unit, String> {
+  let rootText = root.clone();
+  let exeText = exe.clone();
+  return onLargeStack(move () => buildProgramHere(rootText.clone(), mode, standalone, object, entry, exeText.clone()));
+}
+
+// The symbols a linked program defines and imports, by `nm`; `None`
+// without `clang` or `nm`.
+let linkedSymbols(source: str, mode: Option<NativeMode>, standalone: bool): Option<(String, String)> {
+  if (!clangAvailable()) {
+    return Option.None;
+  }
+
+  let probe = Command.new("nm").arg("--version").output();
+
+  if (probe is .Err(failure)) {
+    return Option.None;
+  }
+
+  let root = mainRoot("", source);
+  let exe = "{root}/program";
+  let built = buildProgram(root, mode, standalone, false, true, exe.clone());
+
+  if (built is .Err(why)) {
+    panic("the program builds: {why}");
+  }
+
+  let defined = Option.unwrap(nmText("--defined-only", exe));
+  let imported = Option.unwrap(nmText("-u", exe));
+  return Option.Some { value: (defined, imported) };
+}
+
+test "acceptsClosuresAndTheirEnvironmentsNatively" {
+  logs("", "let apply<F: Fn(i32) -> i32>(move f: F, x: i32): i32 \{ return f(x); }let twice<T: Copy>(x: T): (T, T) \{ let pair = () => \{ return (x, x); }; return pair(); }let main(): i32 \{let base = 10;let add = (n: i32) => \{ return n + base; };let mut total = 0;let bump = (n: i32) => \{ total += n; };bump(2);bump(3);let g = Guard \{ id: 7; };let owns = move (n: i32) => \{ return g.id + n; };let (a, b) = twice(4);return add(1) + apply(move add, 2) + total + owns(1) + apply((n: i32) => \{ return n * 3; }, 3) + a + b;}", "53", Vec.from([
+    String.from("Guard \{ id: 7 }"),
+  ]));
+}
+
+test "acceptsATupleTypedLambdaParameterAndDestructuringAnOwnedForElementNatively" {
+  logs("", "let main(): i32 \{let first = (move p: (Guard, i32)) => \{ let (g, k) = p; return g.id * 10 + k; };let mut q: Vec<(Guard, i32)> = Vec.new();Vec.push(mut q, (Guard \{ id: 1; }, 2)); Vec.push(mut q, (Guard \{ id: 3; }, 4));let mut total = first((Guard \{ id: 5; }, 6));for (let p in Vec.drain(mut q)) \{ let (g, k) = p; total = total * 100 + g.id * 10 + k; }return total;}", "561234", Vec.from([
+    String.from("Guard \{ id: 5 }"),
+    String.from("Guard \{ id: 1 }"),
+    String.from("Guard \{ id: 3 }"),
+  ]));
+}
+
+test "acceptsABorrowedLambdaAsADynFnNatively" {
+  returnsProject("", "let apply(f: dyn Fn(i32) -> i32, x: i32): i32 \{ return f(x); }\n        let main(): i32 \{\n            let base = 10;\n            return apply((x: i32) => \{ return x * x; }, 4) + apply((x: i32) => \{ return x + base; }, 1);\n        }", "27");
+}
+
+// A construct the backend can't compile yet fails with
+// a message that says so and what to do, not plan jargon.
+test "rejectsAnUnsupportedConstructWithAnActionableMessage" {
+  let error = NativeError.Lower {
+    error: LowerError {
+      range: Option.None;
+      message: String.from("a `dyn` value by value (not in the native backend yet)");
+    };
+  };
+
+  let text = error.text();
+
+  assert(text.contains("native backend can't compile")
+    && text.contains("rewrite")
+    && !text.contains("slice"));
+}
+
+// No backend message names the plan's slices: a user can't act on them.
+test "rejectsPlanJargonInBackendMessages" {
+  let mut found: Vec<String> = Vec.new();
+  let folders = Vec.from(["lower", "llvm", "native"]);
+
+  for (let folder in folders) {
+    let entries = Result.expect(Directory.list("src/{folder}"), "the folder lists");
+
+    for (let entry in entries) {
+      let name = entry.name.clone();
+
+      if (name.endsWith(".sr") && !name.endsWith(".tests.sr") && name != "test_helpers.sr") {
+        let text = Result.expect(File.readText(entry.path.text.clone()), "the file reads");
+        let mut number = 0;
+
+        for (let line in text.lines()) {
+          number += 1;
+          let parts: Vec<str> = Sequence.collect(line.split("//"));
+          let code = String.from(parts[0]);
+
+          if (code.contains("\"") && code.contains("later slice")) {
+            Vec.push(mut found, "{entry.path.text}:{number}: {line}");
+          }
+        }
+      }
+    }
+  }
+
+  let report = joinedBy(found, "\n");
+  assert(Vec.len(found) == 0);
+}
+
+// An object file of a library, with the runtime but no
+// `main`, that a C program links and calls.
+test "acceptsAnObjectFileThatACProgramLinks" {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  let root = mainRoot("", "extern \"C\" \{ export let twice(n: i32): i32; }\n        let twice(n: i32): i32 \{ return n * 2; }");
+  let object = "{root}/lib.o";
+  let built = buildProgram(root.clone(), Option.None, false, true, false, object.clone());
+
+  if (built is .Err(why)) {
+    panic("the object builds: {why}");
+  }
+
+  writeFile(root, "main.c", "#include <stdio.h>\n#include <stdint.h>\nint32_t twice(int32_t);\nint main(void) \{ printf(\"%d\\n\", twice(21)); return 0; }\n");
+  let program = "{root}/program";
+  let linkedOk = Result.expect(Command.new("clang").arg("{root}/main.c").arg(object).arg("-lm").arg("-o").arg(program.clone()).output(), "clang runs");
+  assert(linkedOk.status.success());
+  let output = Result.expect(Command.new(program).output(), "the program runs");
+  assert(String.fromUtf8Lossy(output.stdout) == "42\n");
+}
+
+// The link keeps only the runtime functions a program reaches
+// (04 §11.02.01): a program that starts no thread imports no thread
+// library function, in every build mode.
+test "acceptsAProgramWithoutThreadsLinkedWithoutTheThreadCode" {
+  let modes: Vec<NativeMode> = Vec.from([NativeMode.Debug, NativeMode.Release, NativeMode.Small]);
+
+  for (let mode in modes) {
+    let found = linkedSymbols("let main(): i32 \{ print(\"hello\"); return 0; }", Option.Some {
+      value: mode;
+    }, true);
+
+    if (found is .Some((defined, imported))) {
+      assert(!imported.contains("pthread_create") && !defined.contains("struck_thread_start"));
+      assert(!defined.contains("struck_arena_alloc"));
+    }
+  }
+}
+
+// A program that starts a thread keeps the thread code.
+test "acceptsAProgramWithAThreadLinkedWithTheThreadCode" {
+  let found = linkedSymbols("let main(): i32 \{let handle = Thread.spawn(move () => \{ return 2; });return JoinHandle.join(move handle);}", Option.None, false);
+
+  if (found is .Some((defined, imported))) {
+    assert(imported.contains("pthread_create") && defined.contains("struck_thread_start"));
+  }
+}
+
+// An executable needs an entry function; an object doesn't.
+test "rejectsAnExecutableWithoutAnEntry" {
+  let root = mainRoot("", "let helper(): i32 \{ return 1; }");
+  let built = buildProgram(root.clone(), Option.None, false, false, false, "{root}/never");
+
+  if (built is .Err(why)) {
+    assert(why.contains("entry"));
+  }
+  else {
+    panic("no entry builds");
+  }
+}
+
+// Methods named as values run as their direct calls do (03 §09.01).
+test "acceptsMethodValuesNatively" {
+  returnsFixture("closure/valid/method-values-run", "72134");
+}
+
+// A lambda in a record or variant field moves its captures, and runs after
+// its function returned (03 §09.02 "Closures that leave their scope").
+test "acceptsALambdaInARecordFieldCalledAfterItsFunctionNatively" {
+  returnsFixture("closure/valid/lambda-in-a-record-field-moves-its-captures", "12");
+}
+
+// A function value in a field is called through the field (03 §09.01).
+test "acceptsCallingABoxedClosureThroughAFieldNatively" {
+  returnsProject("type Job = \{ run: Box<dyn Fn() -> usize>; }", "let twice(j: Job): usize \{ return (j.run)() + (j.run)(); }let main(): usize \{let mut v: Vec<i32> = Vec.new();Vec.push(mut v, 1);let j = Job \{ run: Box.new(() => \{ return Vec.len(v); }) };return twice(j) * 10 + (j.run)();}", "21");
+}
+
+// A generic record holds a closure that holds no view (02 §06.01.01
+// rule 5).
+test "acceptsAGenericRecordHoldingAClosureNatively" {
+  returnsProject("type Holder<F> = \{ f: F; }", "let make(): Holder<Vec<i32>> \{ return Holder \{ f: Vec.new() }; }let main(): usize \{let mut v: Vec<i32> = Vec.new();Vec.push(mut v, 4);let h = Holder \{ f: (x: usize) => \{ return x * 10 + Vec.len(v); } };let k = make();return (h.f)(2) + Vec.len(k.f);}", "21");
+}
+
+test "acceptsAClosureCalledOnceThatMovesACaptureOut" {
+  returns("let main(): usize \{let mut v: Vec<i32> = Vec.new();Vec.push(mut v, 1);let mut kept: Vec<i32> = Vec.new();Vec.push(mut kept, 5);let c = move () => \{ let mut w = v; let k = Vec.len(kept); if (k == 1) \{ Vec.push(mut w, 2); } return w; };let back = c();return Vec.len(back);}", "2");
+}
+
+// A returned closure moves the locals it captures (02 §06.01.06 "Modes").
+test "acceptsAReturnedClosureThatMovesALocalNatively" {
+  returns("let make(): Box<dyn Fn() -> usize> \{let mut v: Vec<i32> = Vec.new();Vec.push(mut v, 4);Vec.push(mut v, 5);return Box.new(() => \{ return Vec.len(v); });}let main(): usize \{ let f = make(); return f(); }", "2");
+}
+
+// 04 §11.02.11 "Function values": an operation the compiler expands where
+// it is called, named as a value, is a function holding the expansion.
+test "acceptsCompilerExpandedOperationsAsValuesNatively" {
+  returnsProject("table Player \{ hp: i32; }", "let count<F: Fn(str) -> usize>(move f: F, s: str): usize \{ return f(s); }let size<F: Fn(Slice<i32>) -> usize>(move f: F, s: Slice<i32>): usize \{ return f(s); }let take<F: Fn(mut Vec<i32>, usize) -> i32>(move f: F, mut v: Vec<i32>): i32 \{ return f(mut v, 1); }let first<F: Fn(Table<Player>, usize) -> Row<Player>>(move f: F, t: Table<Player>): i32 \{ let r = f(t, 0); return r.hp; }let main(): usize \{let mut v: Vec<i32> = Vec.from([4, 5, 6]);let mut t: Table<Player> = Table.new();Table.push(mut t, Player \{ hp: 7 });let taken = take(Vec.remove, mut v);return count(String.len, \"abcd\") * 1000 + size(Slice.len, v) * 100 + usize.fromLossy(taken) * 10 + usize.fromLossy(first(Table.row, t));}", "4257");
+}
+
+// 04 §11.02.11 "Function values": a number conversion, `Box.new` and
+// `Array.len` named as values are functions holding their expansion.
+test "acceptsConversionsBoxNewAndArrayLenAsValuesNatively" {
+  returns("let ap<F: Fn(i32) -> i64>(move f: F, x: i32): i64 \{ return f(x); }let bx<F: Fn(i32) -> Box<i32>>(move f: F, x: i32): Box<i32> \{ return f(x); }let al<F: Fn(Array<i32, 2>) -> usize>(move f: F, a: Array<i32, 2>): usize \{ return f(a); }let main(): i64 \{let boxed = bx(Box.new, 40);let xs: Vec<f64> = Vec.from([1.5, 2.5]);let narrow = Slice.map(xs, f32.fromLossy);let small = Slice.map(Vec.from([7i64, 300i64]), u8.tryFrom);let kept: i64 = if (Option.isSome(small[1])) \{ 1000 } else \{ 100 };return ap(i64.from, 3) + i64.from(boxed + 0) + i64.fromLossy(al(Array.len, [1, 2])) + i64.fromLossy(narrow[1]) + kept;}", "147");
+}
+
+// 04 §11.02.11 "Function values": `Array.filled`, `Vec.from`,
+// `Slice.splitAt`, `String.fromUtf8Lossy` and `Row.toOwned` named as
+// values.
+test "acceptsBuildingOperationsAsValuesNatively" {
+  returnsProject("table Player \{ hp: i32; }", "let fill<F: Fn(i32) -> Array<i32, 3>>(move f: F): i32 \{ let a = f(2); return a[0] + a[2]; }let grow<F: Fn(Array<i32, 2>) -> Vec<i32>>(move f: F): usize \{ let v = f([5, 6]); return Vec.len(v); }let split<F: Fn(Slice<i32>, usize) -> (Slice<i32>, Slice<i32>)>(move f: F, s: Slice<i32>): usize \{ let (a, b) = f(s, 1); return Slice.len(a) * 10 + Slice.len(b); }let text<F: Fn(Slice<u8>) -> String>(move f: F, b: Slice<u8>): usize \{ let s = f(b); return String.len(s); }let own<F: Fn(Row<Player>) -> Player>(move f: F, t: Table<Player>): i32 \{ let p = f(Table.row(t, 0)); return p.hp; }let main(): usize \{let v: Vec<i32> = Vec.from([1, 2, 3]);let b: Vec<u8> = Vec.from([104u8, 105u8]);let mut t: Table<Player> = Table.new();Table.push(mut t, Player \{ hp: 7 });return usize.fromLossy(fill(Array.filled)) * 10000 + grow(Vec.from) * 1000 + split(Slice.splitAt, v) * 10 + text(String.fromUtf8Lossy, b) + usize.fromLossy(own(Row.toOwned, t)) * 100000;}", "742122");
+}
+
+// 04 §11.02.11 "Function values": the pointer operations other than `of`
+// named as values (02 §06.06).
+test "acceptsPointerOperationsAsValuesNatively" {
+  returns("let step<F: Fn(Pointer<i32>, isize) -> Pointer<i32>>(move f: F, p: Pointer<i32>): Pointer<i32> \{ return f(p, 1); }let get<F: Fn(Pointer<i32>) -> i32>(move f: F, p: Pointer<i32>): i32 \{ return f(p); }let put<F: Fn(PointerMut<i32>, i32) -> unit>(move f: F, p: PointerMut<i32>): unit \{ f(p, 9); }let main(): i32 \{let mut xs: Array<i32, 2> = [3, 4];unsafe \{let first = Pointer.of(xs[0]);let second = step(Pointer.offset, first);put(PointerMut.write, PointerMut.of(mut xs[0]));return get(Pointer.read, second) * 10 + xs[0];}}", "49");
+}
+
+// 04 §11.02.11 "Function values": `Arena.new` named as a value.
+test "acceptsArenaNewAsAValueNatively" {
+  returns("let make<F: Fn() -> Arena>(move f: F): i32 \{ let arena = f(); let b = Box.newIn(5, arena); return b + 1; }let main(): i32 \{ return make(Arena.new); }", "6");
+}
+
+// A value's index check aborts at the call through the value, as the
+// interpreter's does.
+test "acceptsAnIndexCheckOfAnOperationValueNatively" {
+  aborts("let take<F: Fn(mut Vec<i32>, usize) -> i32>(move f: F, mut v: Vec<i32>): i32 \{ return f(mut v, 5); }let main(): i32 \{ let mut v: Vec<i32> = Vec.from([4]); return take(Vec.remove, mut v); }", "index out of bounds at src/main.sr:1:168: index 5, length 1");
+}
+
+// 02 §06.01.07: a view of a view is a view, so `Slice.map`'s `Fn(View<T>)`
+// at `T = str` takes `String.len` and passes each `str` as it is.
+test "acceptsMappingStrsWithAStrFunctionNatively" {
+  returns("let main(): i32 \{let names: Vec<str> = Vec.from([\"ab\", \"cde\"]);let c = Slice.map(names, String.len);return i32.fromLossy(c[0] + c[1]);}", "5");
+}
+
+// acceptsRecordingTheCaptureCopyCosts: not ported, it is an ignored test that times the Rust-built and Struck-built programs and writes a baseline file under `docs/perf/baselines`.

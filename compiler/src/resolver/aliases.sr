@@ -1,0 +1,230 @@
+// Aliases that reach themselves (01 §05.08).
+
+// Reports each cycle of aliases once, on the first alias of the cycle in
+// declaration order (R0029): an alias that names itself, directly or
+// through other aliases, names no type.
+export let checkAliasCycles(mut output: ResolvedProject): unit {
+  // Each alias, in declaration order, with the aliases its type names.
+  let mut order: Vec<SymbolKey> = Vec.new();
+  let mut edges: OrderedMap<SymbolKey, Vec<SymbolKey>> = OrderedMap.new();
+  let mut places: OrderedMap<SymbolKey, AliasPlace> = OrderedMap.new();
+  let mut moduleIndex: usize = 0;
+
+  for (let module in output.modules) {
+    for (let item in module.ast.declarations) {
+      let kind: View<DeclarationKind> = item.kind;
+
+      if (kind is Type { declaration: declaration }) {
+        let definition: View<TypeDefinition> = declaration.definition;
+
+        if (definition is Alias { ty: _ }) {
+          let key = SymbolKey {
+            module: module.modulePath.clone();
+            name: declaration.name.clone();
+            kind: SymbolKind.Type;
+          };
+
+          Vec.push(mut order, key.clone());
+
+          OrderedMap.insert(mut places, move key, AliasPlace {
+            moduleIndex: moduleIndex;
+            span: declaration.span;
+          });
+        }
+      }
+    }
+
+    moduleIndex = moduleIndex + 1;
+  }
+
+  moduleIndex = 0;
+
+  for (let module in output.modules) {
+    for (let item in module.ast.declarations) {
+      let kind: View<DeclarationKind> = item.kind;
+
+      if (kind is Type { declaration: declaration }) {
+        let definition: View<TypeDefinition> = declaration.definition;
+
+        if (definition is Alias { ty: target }) {
+          let key = SymbolKey {
+            module: module.modulePath.clone();
+            name: declaration.name.clone();
+            kind: SymbolKind.Type;
+          };
+
+          let mut named: Vec<SymbolKey> = Vec.new();
+          names(output, moduleIndex, target, mut named);
+          Vec.retain(mut named, (name) => OrderedMap.contains(places, name.clone()));
+          OrderedMap.insert(mut edges, move key, move named);
+        }
+      }
+    }
+
+    moduleIndex = moduleIndex + 1;
+  }
+
+  let mut reported: Vec<SymbolKey> = Vec.new();
+
+  for (let start in order) {
+    if (!Slice.contains(reported, start.clone())) {
+      if (cycleFrom(start, edges) is .Some(path)) {
+        for (let key in path) {
+          Vec.push(mut reported, key.clone());
+        }
+
+        let place = Option.unwrap(OrderedMap.get(places, start.clone()));
+        let mut written = String.new();
+        let mut first = true;
+
+        for (let key in path) {
+          if (!first) {
+            String.push(mut written, " → ");
+          }
+
+          String.push(mut written, "`{key.name}`");
+          first = false;
+        }
+
+        String.push(mut written, " → `{start.name}`");
+        let message = "the alias `{start.name}` names itself ({written}), so it names no type; an alias names another type";
+        let range = output.modules[place.moduleIndex].source.range(place.span);
+        Vec.push(mut output.diagnostics, Diagnostic.error("R0029", move message, move range));
+      }
+    }
+  }
+}
+
+// Reports each impl whose target is an alias (R0030): the impl names the
+// type itself.
+export let checkAliasImpls(mut output: ResolvedProject): unit {
+  let mut found: Vec<Diagnostic> = Vec.new();
+
+  for (let module in output.modules) {
+    for (let item in module.ast.declarations) {
+      let kind: View<DeclarationKind> = item.kind;
+
+      if (kind is Impl { declaration: implementation }) {
+        aliasImpl(output, module, implementation, mut found);
+      }
+    }
+  }
+
+  Vec.extend(mut output.diagnostics, move found);
+}
+
+// R0030 for `implementation` when its target is an alias.
+let aliasImpl(output: ResolvedProject, module: ResolvedModule, implementation: ImplDeclaration, mut found: Vec<Diagnostic>): unit {
+  let target = implementation.target;
+  let node = NodeKey { module: module.id; node: target.id };
+
+  if (OrderedMap.get(output.referenceIndex, node) is .Some(reference)) {
+    if (reference is Global { key: key }) {
+      if (aliasTarget(output, key) is .Some(named)) {
+        let message = "`{key.name}` is an alias of `{named}`; an impl names the type itself: `impl {named}`";
+        Vec.push(mut found, Diagnostic.error("R0030", move message, module.source.range(target.span)));
+      }
+    }
+  }
+}
+
+// The type the alias `key` names, as written, if `key` is an alias.
+export let aliasTarget(output: ResolvedProject, key: SymbolKey): Option<String> {
+  for (let module in output.modules) {
+    // A module's `.srd` and `.sr` files share its path.
+    if (module.modulePath == key.module) {
+      let written = aliasIn(module, key);
+
+      if (Option.isSome(written)) {
+        return written;
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// The type the alias `key` names in `module`, as written, if it declares
+// one.
+let aliasIn(module: ResolvedModule, key: SymbolKey): Option<String> {
+  for (let item in module.ast.declarations) {
+    let kind: View<DeclarationKind> = item.kind;
+
+    if (kind is Type { declaration: declaration }) {
+      let definition: View<TypeDefinition> = declaration.definition;
+
+      if (definition is Alias { ty: target } && declaration.name == key.name) {
+        if (module.source.slice(target.span) is .Some(text)) {
+          return Option.Some { value: String.from(text) };
+        }
+
+        return Option.Some { value: String.new() };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// The aliases on a path from `start` back to `start`, `start` first, if
+// there is one.
+let cycleFrom(start: SymbolKey, edges: OrderedMap<SymbolKey, Vec<SymbolKey>>): Option<Vec<SymbolKey>> {
+  let mut path: Vec<SymbolKey> = Vec.new();
+  Vec.push(mut path, start.clone());
+  let mut seen: Vec<SymbolKey> = Vec.new();
+  Vec.push(mut seen, start.clone());
+
+  if (walk(start, edges, mut path, mut seen)) {
+    return Option.Some { value: path };
+  }
+
+  return Option.None;
+}
+
+let walk(start: SymbolKey, edges: OrderedMap<SymbolKey, Vec<SymbolKey>>, mut path: Vec<SymbolKey>, mut seen: Vec<SymbolKey>): bool {
+  let last = path[Vec.len(path) - 1].clone();
+
+  if (OrderedMap.get(edges, last) is .Some(nexts)) {
+    for (let next in nexts) {
+      if (next == start) {
+        return true;
+      }
+
+      if (!Slice.contains(seen, next.clone())) {
+        Vec.push(mut seen, next.clone());
+        Vec.push(mut path, next.clone());
+
+        if (walk(start, edges, mut path, mut seen)) {
+          return true;
+        }
+
+        Vec.remove(mut path, Vec.len(path) - 1);
+      }
+    }
+  }
+
+  return false;
+}
+
+// Every type `expression` names, its arguments' included.
+let names(output: ResolvedProject, moduleIndex: usize, expression: TypeExpression, mut found: Vec<SymbolKey>): unit {
+  let node = NodeKey { module: output.modules[moduleIndex].id; node: expression.id };
+
+  if (OrderedMap.get(output.referenceIndex, node) is .Some(target)) {
+    if (target is Global { key: key }) {
+      Vec.push(mut found, key.clone());
+    }
+  }
+
+  for (let argument in expression.arguments) {
+    names(output, moduleIndex, argument, mut found);
+  }
+
+  if (expression.callable is .Some(callable)) {
+    for (let parameter in callable.parameters) {
+      names(output, moduleIndex, parameter, mut found);
+    }
+
+    names(output, moduleIndex, callable.result, mut found);
+  }
+}

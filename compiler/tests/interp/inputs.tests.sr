@@ -1,0 +1,530 @@
+import driver:test_helpers(mainRoot);
+import interp:test_helpers(outcomeText, runProjectGiven);
+
+
+// A run's inputs (04 §11.01.06 "Run inputs"): what the `io` operations read
+// in the reference interpreter, and their defaults.
+
+// The inputs the JSON `text` gives, as a fixture's `inputs.json` does.
+let givenInputs(text: str): RunInputs {
+  let json = Result.expect(Json.parse(text), "the inputs are JSON");
+  return Result.expect(RunInputs.fromJson(json), "the inputs read");
+}
+
+// Why the JSON `text` is no run's inputs; empty when it is.
+let inputsError(text: str): String {
+  let json = Result.expect(Json.parse(text), "the inputs are JSON");
+
+  return match (RunInputs.fromJson(json)) {
+    | Ok { value: _ } => { String.new() }
+    | Err { error }   => { error }
+  };
+}
+
+// Reads the whole file `path` through a handle; `<none>` when it can't be
+// opened or isn't text.
+let readWhole(mut inputs: Inputs, path: str): String {
+  let handle = inputs.openFile(path, 0);
+
+  if (handle < 0) {
+    return String.from("<none>");
+  }
+
+  let mut bytes: Vec<u8> = Vec.new();
+  let mut more = true;
+
+  while (more) {
+    let next = inputs.readFileByte(handle);
+
+    if (u8.tryFrom(next) is .Some(byte)) {
+      Vec.push(mut bytes, byte);
+    }
+    else {
+      more = false;
+    }
+  }
+
+  let _ = inputs.closeFile(handle);
+
+  return match (String.fromUtf8(move bytes)) {
+    | Ok { value }     => { value }
+    | Err { error: _ } => { String.from("<none>") }
+  };
+}
+
+// The names the last listing kept, as text, joined with `,`.
+let keptNames(inputs: Inputs): String {
+  let mut text = String.new();
+
+  let names = inputs.names();
+
+  for (let name in names) {
+    if (String.len(text) != 0) {
+      String.push(mut text, ",");
+    }
+
+    String.push(mut text, String.fromUtf8Lossy(name));
+  }
+
+  return text;
+}
+
+// Texts joined with `,`.
+let joined(texts: Vec<String>): String {
+  let mut text = String.new();
+
+  for (let part in texts) {
+    if (String.len(text) != 0) {
+      String.push(mut text, ",");
+    }
+
+    String.push(mut text, part);
+  }
+
+  return text;
+}
+
+// Addresses as their bytes, each byte in decimal joined with `.`, the
+// addresses joined with `,`.
+let addressesText(addresses: Vec<Vec<u8>>): String {
+  let mut text = String.new();
+
+  for (let address in addresses) {
+    if (String.len(text) != 0) {
+      String.push(mut text, ",");
+    }
+
+    let mut first = true;
+
+    for (let byte in address) {
+      if (!first) {
+        String.push(mut text, ".");
+      }
+
+      String.push(mut text, "{byte}");
+      first = false;
+    }
+  }
+
+  return text;
+}
+
+// Starts the command `program` with `arguments` the way the runtime's calls
+// do, and gives the child's id.
+let startChild(mut inputs: Inputs, program: str, arguments: Vec<String>, piped: bool): i64 {
+  inputs.processBegin(program);
+
+  for (let argument in arguments) {
+    inputs.processArgument(argument);
+  }
+
+  return inputs.processStart(piped);
+}
+
+// Everything a scripted pipe holds.
+let readPipe(mut inputs: Inputs, handle: i64): String {
+  let mut bytes: Vec<u8> = Vec.new();
+  let mut more = true;
+
+  while (more) {
+    let next = inputs.pipeRead(handle);
+
+    if (u8.tryFrom(next) is .Some(byte)) {
+      Vec.push(mut bytes, byte);
+    }
+    else {
+      more = false;
+    }
+  }
+
+  return String.fromUtf8Lossy(bytes);
+}
+
+let one(text: str): Vec<String> { return Vec.from([String.from(text)]); }
+
+test "acceptsNoLinesByDefaultAsEndOfInput" {
+  let mut inputs = Inputs.new(RunInputs.empty());
+  assert(Option.isNone(inputs.readByte()));
+}
+
+test "acceptsNoFilesByDefaultAsNotFound" {
+  let mut inputs = Inputs.new(RunInputs.empty());
+  assert(inputs.openFile("data.txt", 0) == -1);
+  assert(inputs.lastFileError() == 1);
+}
+
+test "acceptsNoArgumentsAndNoVariablesByDefault" {
+  let inputs = Inputs.new(RunInputs.empty());
+  assert(Vec.len(inputs.arguments()) == 0);
+  assert(Option.isNone(inputs.variable("HOME")));
+}
+
+test "acceptsAClockFromZeroMovingAMicrosecondAReadByDefault" {
+  let mut inputs = Inputs.new(RunInputs.empty());
+  let first = inputs.clock();
+  let second = inputs.clock();
+  let third = inputs.clock();
+  assert(first == 0);
+  assert(second == 1_000);
+  assert(third == 2_000);
+}
+
+test "acceptsEntropySeedZeroByDefault" {
+  let inputs = Inputs.new(RunInputs.empty());
+  assert(inputs.entropy() == 0);
+}
+
+// Each entropy read is the next SplitMix64 output from the seed, as the C
+// runtime's harness build computes it (04 §11.01.06 "Run inputs").
+test "acceptsEntropyReadsAsSplitmixOutputsOfTheSeed" {
+  let mut inputs = Inputs.new(RunInputs.empty());
+  let first = inputs.readEntropy();
+  let second = inputs.readEntropy();
+  assert(first == 0xE220_A839_7B1D_CDAFu64);
+  assert(second == 0x6E78_9E6A_A1B9_65F4u64);
+}
+
+test "acceptsGivenInputsReadInOrder" {
+  let given = givenInputs("\{ \"lines\": [\"4\", \"quit\"], \"files\": \{ \"data/orbits.txt\": \"mercury 0.39\\n\" }, \"arguments\": [\"--fast\"], \"environment\": \{ \"HOME\": \"/home/test\" }, \"clock\": \{ \"start\": 5, \"step\": 10 }, \"entropy\": 7 }");
+  let mut inputs = Inputs.new(move given);
+  assert(inputs.buffered() == 7);
+  let mut all: Vec<u8> = Vec.new();
+  let mut more = true;
+
+  while (more) {
+    if (inputs.readByte() is .Some(byte)) {
+      Vec.push(mut all, byte);
+    }
+    else {
+      more = false;
+    }
+  }
+
+  assert(String.fromUtf8Lossy(all) == "4\nquit\n");
+  assert(readWhole(mut inputs, "data/orbits.txt") == "mercury 0.39\n");
+  assert(inputs.openFile("data", 0) == -1);
+  assert(inputs.lastFileError() == 4);
+  assert(joined(inputs.arguments()) == "--fast");
+  assert(Option.unwrapOr(inputs.variable("HOME"), String.from("<none>")) == "/home/test");
+  let first = inputs.clock();
+  let second = inputs.clock();
+  assert(first == 5);
+  assert(second == 15);
+  assert(inputs.entropy() == 7);
+}
+
+// A file written during a run goes into the same map: a later read sees it,
+// and the run lists it as changed.
+test "acceptsAWrittenFileReadBackAndListedAsChanged" {
+  let mut inputs = Inputs.new(givenInputs("\{ \"files\": \{ \"kept.txt\": \"same\" } }"));
+  let handle = inputs.openFile("out.txt", 1);
+
+  for (let byte in String.bytes("done")) {
+    assert(inputs.writeFileByte(handle, byte) == 0);
+  }
+
+  assert(inputs.closeFile(handle) == 0);
+  let kept = inputs.openFile("kept.txt", 2);
+  let _ = inputs.closeFile(kept);
+  assert(readWhole(mut inputs, "out.txt") == "done");
+  let changed = inputs.changedFiles();
+  // A file opened but left as it was is not changed.
+  assert(Vec.len(changed) == 1);
+  let entry: View<(String, String)> = changed[0];
+
+  if (entry is (path, text)) {
+    assert(path == "out.txt");
+    assert(text == "done");
+  }
+}
+
+// A folder is a path a file is below, or one the run made: it lists its
+// names sorted by bytes, and a path under `/run` is the relative one.
+test "acceptsFoldersListedSortedAndReachedThroughTheWorkingFolder" {
+  let mut inputs = Inputs.new(givenInputs("\{ \"files\": \{ \"tree/b.txt\": \"b\", \"tree/a/c.txt\": \"c\" } }"));
+  assert(inputs.makeFolder("tree/z") == 0);
+  assert(inputs.listFolder("/run/tree/./a/..") == 3);
+  assert(keptNames(inputs) == "a,b.txt,z");
+  assert(inputs.pathKind("tree/a", true) == 2);
+  assert(inputs.pathKind("tree/b.txt", false) == 1);
+  assert(inputs.pathKind("/elsewhere/tree", true) == -1);
+  // Outside `/run` is not found.
+  assert(inputs.lastFileError() == 1);
+  assert(inputs.listFolder("tree/b.txt") == -1);
+  assert(inputs.makeFolder("tree/z") == -1);
+  // Already exists.
+  assert(inputs.lastFileError() == 3);
+  assert(inputs.makeFolder("tree/missing/deeper") == -1);
+  // No parent.
+  assert(inputs.lastFileError() == 1);
+}
+
+// A folder with something in it can't be removed: `Directory.remove`
+// empties it first; a folder stays when its files are removed.
+test "acceptsAFolderRemovedOnlyWhenEmptyAndKeptWhenItsFilesGo" {
+  let mut inputs = Inputs.new(givenInputs("\{ \"files\": \{ \"tree/b.txt\": \"b\" } }"));
+  assert(inputs.removeFolder("tree") == -1);
+  // Not empty.
+  assert(inputs.lastFileError() == 1039);
+  assert(inputs.removeFile("tree") == -1);
+  // A folder.
+  assert(inputs.lastFileError() == 4);
+  assert(inputs.removeFile("tree/b.txt") == 0);
+  assert(inputs.pathKind("tree", true) == 2);
+  assert(inputs.removeFolder("tree") == 0);
+  assert(inputs.pathKind("tree", true) == -1);
+}
+
+test "acceptsTheWorkingFolderAndRealPathsBelowRun" {
+  let mut inputs = Inputs.new(givenInputs("\{ \"files\": \{ \"tree/b.txt\": \"b\" } }"));
+  assert(inputs.currentFolder() == 1);
+  assert(keptNames(inputs) == "/run");
+  assert(inputs.canonicalPath("tree/../tree/b.txt") == 1);
+  assert(keptNames(inputs) == "/run/tree/b.txt");
+  assert(inputs.canonicalPath("tree/nothing") == -1);
+  assert(inputs.lastFileError() == 1);
+  // The empty path is not found.
+  assert(inputs.canonicalPath("") == -1);
+}
+
+// A file's time is the clock's start until the run writes it, then what the
+// clock's next reading would be, taken without reading it.
+test "acceptsModificationTimesFromTheClockWithoutReadingIt" {
+  let mut inputs = Inputs.new(givenInputs("\{ \"files\": \{ \"old.txt\": \"x\" }, \"clock\": \{ \"start\": 5000, \"step\": 100 } }"));
+  assert(inputs.fileModified("old.txt") == 5000);
+  assert(inputs.clock() == 5000);
+  assert(inputs.clock() == 5100);
+  let handle = inputs.openFile("new.txt", 1);
+  let _ = inputs.closeFile(handle);
+  assert(inputs.fileModified("new.txt") == 5200);
+  // The reading was not taken.
+  assert(inputs.clock() == 5200);
+  assert(inputs.fileModified("nothing") == -0x7FFF_FFFF_FFFF_FFFFi64 - 1);
+  assert(inputs.renameFile("new.txt", "moved.txt") == 0);
+  assert(inputs.fileModified("moved.txt") == 5200);
+}
+
+test "acceptsSizesAndModesOfFilesAndRefusesAFolderSize" {
+  let mut inputs = Inputs.new(givenInputs("\{ \"files\": \{ \"tree/b.txt\": \"four\" } }"));
+  assert(inputs.fileSize("tree/b.txt") == 4);
+  assert(inputs.fileSize("tree") == -1);
+  // A folder.
+  assert(inputs.lastFileError() == 4);
+  assert(inputs.setPermissions("tree/b.txt") == 0);
+  assert(inputs.setPermissions("nothing") == -1);
+}
+
+test "rejectsAnUnknownFieldInRunInputs" {
+  let error = inputsError("\{ \"stdin\": [\"x\"] }");
+  assert(error.contains("unknown field `stdin`"));
+}
+
+// Every run uses the inputs it is given, and a run without them the
+// defaults: `main` runs the same either way when it reads nothing.
+test "acceptsARunGivenInputs" {
+  let root = mainRoot("", "let main(): i32 \{ return 3; }");
+  let mut given = RunInputs.empty();
+  given.lines = one("1");
+  let run = runProjectGiven(root, Limits.none(), given);
+  assert(outcomeText(run) == "returned 3");
+  assert(Vec.len(run.changedFiles) == 0);
+}
+
+test "acceptsNoHostsByDefaultAsNotFound" {
+  let inputs = Inputs.new(RunInputs.empty());
+  let found = inputs.lookup("example.test");
+  assert(found is .Err(.NotFound));
+}
+
+// A name's addresses come in the order the `hosts` input lists them, each as
+// its bytes: 4 for v4, 16 for v6 (04 §11.01.06 "Run inputs").
+test "acceptsAHostFromTheHostsInputInItsOrder" {
+  let inputs = Inputs.new(givenInputs("\{ \"hosts\": \{ \"example.test\": [\"192.0.2.1\", \"::1\"] } }"));
+  let found = inputs.lookup("example.test");
+
+  let text = match (found) {
+    | Ok { value }     => { addressesText(value) }
+    | Err { error: _ } => { String.from("<not found>") }
+  };
+
+  assert(text == "192.0.2.1,0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.1");
+}
+
+// A folder is renamed with what it holds, as `rename` does on disk; a folder
+// can't take the place of a file or of a folder that isn't empty.
+test "acceptsAFolderRenamedWithWhatItHolds" {
+  let mut inputs = Inputs.new(givenInputs("\{ \"files\": \{ \"tree/a/x.txt\": \"x\", \"tree/b.txt\": \"b\", \"full/y.txt\": \"y\" } }"));
+  assert(inputs.makeFolder("tree/empty") == 0);
+  assert(inputs.renameFile("tree", "full/y.txt") == -1);
+  // A folder over a file.
+  assert(inputs.lastFileError() == 1);
+  assert(inputs.renameFile("tree", "full") == -1);
+  // Over a folder that isn't empty.
+  assert(inputs.lastFileError() == 1039);
+  assert(inputs.renameFile("tree", "tree/a/inside") == -1);
+  // Into itself.
+  assert(inputs.lastFileError() == 1022);
+  assert(inputs.renameFile("tree", "moved") == 0);
+  assert(inputs.pathKind("tree", true) == -1);
+  assert(inputs.pathKind("moved/a", true) == 2);
+  assert(inputs.pathKind("moved/a/x.txt", true) == 1);
+  assert(inputs.pathKind("moved/empty", true) == 2);
+  assert(inputs.listFolder("moved") == 3);
+  assert(keptNames(inputs) == "a,b.txt,empty");
+}
+
+test "acceptsNoProcessesByDefaultAsNotFound" {
+  let mut inputs = Inputs.new(RunInputs.empty());
+  assert(startChild(mut inputs, "echo", one("hi"), true) == -1);
+  // Not found.
+  assert(inputs.lastFileError() == 1);
+}
+
+// A start takes the first unused entry with its program and arguments, and
+// gives its output, its error and how it ends (04 §11.01.06 "Run inputs").
+test "acceptsAScriptedProgramStartedWithItsOutputErrorAndExit" {
+  let mut inputs = Inputs.new(givenInputs("\{ \"processes\": [ \{ \"program\": \"echo\", \"arguments\": [\"hi\"], \"stdout\": \"hi\\n\", \"stderr\": \"warn\\n\", \"exit\": 3 } ] }"));
+  let child = startChild(mut inputs, "echo", one("hi"), true);
+  assert(child >= 0);
+  let output = inputs.processPipe(child, 1);
+  let errors = inputs.processPipe(child, 2);
+  assert(readPipe(mut inputs, output) == "hi\n");
+  assert(readPipe(mut inputs, errors) == "warn\n");
+  // The end.
+  assert(inputs.pipeRead(output) == -1);
+  assert(inputs.processWait(child) == 3);
+}
+
+test "acceptsASignalThatEndsAScriptedProgramAsMinusOneLess" {
+  let mut inputs = Inputs.new(givenInputs("\{ \"processes\": [\{ \"program\": \"sleep\", \"arguments\": [\"10\"], \"signal\": 9 }] }"));
+  let child = startChild(mut inputs, "sleep", one("10"), false);
+  // A start with the console has no pipes.
+  assert(inputs.processPipe(child, 1) == -1);
+  // A kill changes nothing.
+  assert(inputs.processKill(child) == 0);
+  assert(inputs.processWait(child) == -10);
+}
+
+// Entries are taken in order: two starts of the same program and arguments
+// take two entries, and a third finds none.
+test "acceptsEachScriptedEntryTakenOnceInOrder" {
+  let mut inputs = Inputs.new(givenInputs("\{ \"processes\": [ \{ \"program\": \"echo\", \"arguments\": [\"a\"], \"stdout\": \"first\" }, \{ \"program\": \"echo\", \"arguments\": [\"b\"], \"stdout\": \"other\" }, \{ \"program\": \"echo\", \"arguments\": [\"a\"], \"stdout\": \"second\" } ] }"));
+  let first = startChild(mut inputs, "echo", one("a"), true);
+  let second = startChild(mut inputs, "echo", one("a"), true);
+  assert(startChild(mut inputs, "echo", one("a"), true) == -1);
+  // Other arguments.
+  assert(startChild(mut inputs, "echo", Vec.new(), true) == -1);
+  let pipeOne = inputs.processPipe(first, 1);
+  let pipeTwo = inputs.processPipe(second, 1);
+  assert(readPipe(mut inputs, pipeOne) == "first");
+  assert(readPipe(mut inputs, pipeTwo) == "second");
+}
+
+// What the program writes to a scripted child's input is dropped, and the
+// output can't be written to.
+test "acceptsBytesWrittenToAScriptedInputDropped" {
+  let mut inputs = Inputs.new(givenInputs("\{ \"processes\": [\{ \"program\": \"cat\" }] }"));
+  let child = startChild(mut inputs, "cat", Vec.new(), true);
+  let input = inputs.processPipe(child, 0);
+  let output = inputs.processPipe(child, 1);
+  assert(inputs.pipeWrite(input) == 0);
+  // An input can't be read.
+  assert(inputs.pipeRead(input) == -2);
+  // An output can't be written.
+  assert(inputs.pipeWrite(output) == -1);
+  assert(inputs.pipeClose(input) == 0);
+  // No output.
+  assert(inputs.pipeRead(output) == -1);
+  assert(inputs.processWait(child) == 0);
+  // A child is waited for once.
+  assert(inputs.processWait(child) == -1);
+}
+
+test "acceptsTheProgramsOwnPathBelowRun" {
+  let mut inputs = Inputs.new(RunInputs.empty());
+  assert(inputs.executable("orbits") == 1);
+  assert(keptNames(inputs) == "/run/orbits");
+}
+
+test "rejectsAnUnknownFieldInAScriptedProcess" {
+  let error = inputsError("\{ \"processes\": [\{ \"program\": \"echo\", \"output\": \"x\" }] }");
+  assert(error.contains("unknown field `output`"));
+}
+
+// The system a run says it is on (02 §07.06.23): Linux by default, which
+// `RawFile.system` gives as 0; macOS 1 and Windows 2.
+test "acceptsLinuxAsTheSystemByDefaultAndTheSystemARunGives" {
+  assert(Inputs.new(RunInputs.empty()).system() == 0);
+  assert(Inputs.new(givenInputs("\{ \"system\": \"macos\" }")).system() == 1);
+  assert(Inputs.new(givenInputs("\{ \"system\": \"windows\" }")).system() == 2);
+  assert(Inputs.new(givenInputs("\{ \"system\": \"linux\" }")).system() == 0);
+}
+
+test "rejectsASystemThatIsNoneOfTheThree" {
+  assert(inputsError("\{ \"system\": \"plan9\" }")
+    == "unknown variant `plan9`, expected one of `linux`, `macos`, `windows`");
+}
+
+// On macOS the user's folders are below `~/Library` (02 §07.06.23), and
+// the XDG variables don't count.
+test "acceptsTheUserFoldersOfMacOs" {
+  let source = "let main(): i32 \{ let data = Result.unwrap(Directory.userData(\"app\")); let config = Result.unwrap(Directory.userConfig(\"app\")); let cache = Result.unwrap(Directory.userCache(\"app\")); if (data.text == \"/Users/a/Library/Application Support/app\" && config.text == data.text && cache.text == \"/Users/a/Library/Caches/app\") \{ return 1; } return 0; }";
+  let root = mainRoot("", source);
+  let given = givenInputs("\{ \"system\": \"macos\", \"environment\": \{ \"HOME\": \"/Users/a\", \"XDG_DATA_HOME\": \"/x\", \"XDG_CACHE_HOME\": \"/y\" } }");
+  let run = runProjectGiven(root, Limits.none(), given);
+  assert(outcomeText(run) == "returned 1");
+}
+
+// The result `main` gives in a run on Windows with `environment`.
+let onWindows(body: str, environment: str): String {
+  let root = mainRoot("", "let main(): i32 \{ {body} }");
+  let given = givenInputs("\{ \"system\": \"windows\", \"environment\": \{ {environment} } }");
+  return outcomeText(runProjectGiven(root, Limits.none(), given));
+}
+
+// On Windows `\` splits parts as `/` does, and a drive or a
+// `\\server\share` prefix makes a path absolute (02 §07.06.23).
+test "acceptsTheWindowsPathRules" {
+  let checks = Vec.from([
+    "Path.of(\"C:\\\\a\").isAbsolute()",
+    "Path.of(\"\\\\\\\\server\\\\share\\\\a\").isAbsolute()",
+    "!Path.of(\"a\\\\b\").isAbsolute()",
+    "!Path.of(\"/a\").isAbsolute()",
+    "Path.of(\"C:\\\\a\").join(\"b\").text == \"C:\\\\a\\\\b\"",
+    "Path.of(\"C:\\\\a\\\\\").join(\"b\").text == \"C:\\\\a\\\\b\"",
+    "Path.of(\"C:\\\\a\").join(\"D:\\\\x\").text == \"D:\\\\x\"",
+    "Option.unwrap(Path.of(\"C:\\\\a\\\\b\").parent()).text == \"C:\\\\a\"",
+    "Option.unwrap(Path.of(\"C:\\\\a\").parent()).text == \"C:\\\\\"",
+    "Option.isNone(Path.of(\"C:\\\\\").parent())",
+    "Option.unwrap(Path.of(\"a/b\\\\c\").parent()).text == \"a/b\"",
+    "Option.unwrap(Path.of(\"C:\\\\a\\\\b.txt\").fileName()) == \"b.txt\"",
+    "Option.isNone(Path.of(\"C:\\\\\").fileName())",
+    "Option.unwrap(Path.of(\"\\\\\\\\server\\\\share\\\\a\").parent()).text == \"\\\\\\\\server\\\\share\\\\\"",
+  ]);
+
+  for (let check in checks) {
+    assert(onWindows("if ({check}) \{ return 1; } return 0;", "") == "returned 1");
+  }
+}
+
+// On Windows the user's folders come from `%APPDATA%` and
+// `%LOCALAPPDATA%`, and the temporary folder from `%TMP%`, `%TEMP%`, then
+// `%USERPROFILE%` (02 §07.06.23).
+test "acceptsTheUserAndTemporaryFoldersOfWindows" {
+  let environment = "\"APPDATA\": \"C:\\\\Users\\\\a\\\\AppData\\\\Roaming\", \"LOCALAPPDATA\": \"C:\\\\Users\\\\a\\\\AppData\\\\Local\", \"TEMP\": \"C:\\\\T\"";
+  let body = "let data = Result.unwrap(Directory.userData(\"app\")); let config = Result.unwrap(Directory.userConfig(\"app\")); let cache = Result.unwrap(Directory.userCache(\"app\")); if (data.text == \"C:\\\\Users\\\\a\\\\AppData\\\\Roaming\\\\app\" && config.text == data.text && cache.text == \"C:\\\\Users\\\\a\\\\AppData\\\\Local\\\\app\" && Directory.temporary().text == \"C:\\\\T\") \{ return 1; } return 0;";
+  assert(onWindows(body, environment) == "returned 1");
+}
+
+// `Env.os()` names the system the run is on (02 §07.06.10).
+test "acceptsTheSystemNamedByEnvOs" {
+  let root = mainRoot("", "let main(): i32 \{ if (Env.os() == \"windows\") \{ return 2; } if (Env.os() == \"macos\") \{ return 1; } return 0; }");
+
+  assert(outcomeText(runProjectGiven(root, Limits.none(), givenInputs("\{ \"system\": \"windows\" }")))
+    == "returned 2");
+
+  assert(outcomeText(runProjectGiven(root, Limits.none(), givenInputs("\{ \"system\": \"macos\" }")))
+    == "returned 1");
+
+  assert(outcomeText(runProjectGiven(root, Limits.none(), RunInputs.empty())) == "returned 0");
+}

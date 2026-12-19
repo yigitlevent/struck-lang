@@ -1,0 +1,257 @@
+import driver(checkProject);
+import driver:test_helpers(freshRoot, writeFile);
+import project:known(privateTypes);
+import project:scan(loadProject);
+import sai:test_helpers(at, call, hasField, lenAt, saiAt, textAt as textIn);
+
+
+// `symbol.inspect` with `examples` (04 §11.03.08): a checked example, the
+// mistakes a call can make and the related symbols.
+
+let usageSchema(): str {
+  return "type Square = \{ side: i32; }\n\nimpl Square = \{\n  let scaled(this, by: i32): i32;\n}\n";
+}
+
+let usageCode(): str {
+  return "impl Square = \{\n  let scaled(this, by) \{ return this.side * by; }\n}\n\nexport let scale(x: i32, y: i32): i32 \{ return x * y; }\n\nexport let largest<T: Ord + Copy>(a: T, b: T): T \{\n  if (a > b) \{ return a; }\n  return b;\n}\n\nexport let grow(mut values: Vec<i32>, move extra: Vec<i32>) \{\n  for (let value in extra) \{ Vec.push(mut values, value); }\n}\n\nexport let viaPointer(p: Pointer<i32>): i32 \{ return 0; }\n\nlet main(): i32 \{\n  let s = Square \{ side: 2; };\n  return scale(1, 2) + s.scaled(3);\n}\n";
+}
+
+// The project of `types/main.srd` (left out when `types` is empty) and
+// `src/main.sr`, in a folder of its own for `label`.
+let projectFor(label: str, types: str, source: str): String {
+  let root = freshRoot("sai-usage-{label}");
+
+  if (String.len(types) > 0) {
+    writeFile(root, "types/main.srd", types);
+  }
+
+  writeFile(root, "src/main.sr", source);
+  return root;
+}
+
+let squares(label: str): String { return projectFor(label, usageSchema(), usageCode()); }
+
+let usage(sai: Sai, name: str, kind: str): Json {
+  let result = call(sai, "symbol.inspect", "\{\"symbol\": \{\"module\": \"main\", \"name\": \"{name}\", \"kind\": \"{kind}\"}, \"examples\": true}");
+  return at(result, "usage");
+}
+
+// The usage of the prelude method `name`.
+let preludeUsage(sai: Sai, name: str): Json {
+  let result = call(sai, "symbol.inspect", "\{\"symbol\": \{\"module\": \"core\", \"name\": \"{name}\", \"kind\": \"method\"}, \"examples\": true}");
+  return at(result, "usage");
+}
+
+// The usage's example; a usage with none fails the test.
+let exampleIn(found: Json): String {
+  return match (at(found, "example").asText()) {
+    | Some(text) => {
+        String.from(text)
+      }
+    | None => {
+        let written = Result.expect(found.write(), "the usage writes");
+        panic("no example: {written}")
+      }
+  };
+}
+
+// The mistakes' codes, each ended by `,`.
+let mistakeCodes(found: Json): String {
+  let mistakes = at(found, "mistakes");
+  assert(mistakes is .Array { items: _ });
+  let mut codes = String.new();
+  let count = lenAt(mistakes, "");
+  let mut index: usize = 0;
+
+  while (index < count) {
+    let code = textIn(mistakes, "{index}.code");
+    String.push(mut codes, "{code},");
+    index = index + 1;
+  }
+
+  return codes;
+}
+
+test "acceptsACheckedExampleForAFunction" {
+  let root = squares("acceptsACheckedExampleForAFunction");
+  let found = usage(saiAt(root), "scale", "function");
+  // The call.
+  assert(exampleIn(found).contains("scale(x, y)"));
+  assert(!hasField(found, "", "reason"));
+}
+
+test "acceptsACheckedExampleForAMethod" {
+  let root = squares("acceptsACheckedExampleForAMethod");
+  let example = exampleIn(usage(saiAt(root), "Square.scaled", "method"));
+  assert(example.contains("Square \{ side: 0; }"));
+  // The receiver form.
+  assert(example.contains(".scaled(by)"));
+}
+
+test "acceptsACheckedExampleForAGenericFunction" {
+  let root = squares("acceptsACheckedExampleForAGenericFunction");
+  let example = exampleIn(usage(saiAt(root), "largest", "function"));
+  assert(example.contains("largest(a, b)"));
+}
+
+// 04 §11.03.08: a field of a generic record gets a value of the type's
+// argument, here `f64` for `T: Float`, not the stand-in.
+test "acceptsACheckedExampleForAMethodOfAGenericRecord" {
+  let root = projectFor("acceptsACheckedExampleForAMethodOfAGenericRecord", "type Pair<T> = \{ left: T; right: T; }\n\nimpl<T: Float> Pair<T> = \{\n  let total(this): T;\n}\n", "impl<T: Float> Pair<T> = \{\n  let total(this) \{ return this.left + this.right; }\n}\n\nlet main(): i32 \{ return 0; }\n");
+  let example = exampleIn(usage(saiAt(root), "Pair.total", "method"));
+  assert(example.contains("Pair \{ left: 0.0; right: 0.0; }"));
+}
+
+// A record whose fields the example can't name is built by one of its
+// own functions: one that gives the type, or else an `Option` of it.
+test "acceptsAnExampleBuiltByAConstructorWhenTheFieldsArePrivate" {
+  let root = projectFor("acceptsAnExampleBuiltByAConstructorWhenTheFieldsArePrivate", "", "let main(): i32 \{ return 0; }\n");
+  let model = saiAt(root);
+
+  let cases: Array<(str, str), 3> = [
+    ("Duration.asMillis", "= Duration."),
+    ("Date.weekday", "= Date."),
+    ("Time.hour", "Time.of(0, 0, 0, 0) |> Option.unwrap()"),
+  ];
+
+  for (let entry in cases) {
+    if (entry is (name, built)) {
+      let example = exampleIn(preludeUsage(model, name));
+      assert(example.contains(built) && !example.contains("\{"));
+    }
+  }
+}
+
+// An array is its length of one value, and a union with no unit variant
+// is built by a variant with fields.
+test "acceptsAnExampleValueForAnArrayAndAUnionWithFields" {
+  let root = projectFor("acceptsAnExampleValueForAnArrayAndAUnionWithFields", "", "let main(): i32 \{ return 0; }\n");
+  let example = exampleIn(preludeUsage(saiAt(root), "IpAddress.isLoopback"));
+  assert(example.contains("IpAddress.V4 \{ bytes: [0, 0, 0, 0]; }"));
+}
+
+test "acceptsCallMarksInAnExample" {
+  let root = squares("acceptsCallMarksInAnExample");
+  let example = exampleIn(usage(saiAt(root), "grow", "function"));
+  assert(example.contains("let mut values"));
+  assert(example.contains("grow(mut values, move extra)"));
+}
+
+test "acceptsAnExampleLeftOutWithItsReason" {
+  let root = squares("acceptsAnExampleLeftOutWithItsReason");
+  let found = usage(saiAt(root), "viaPointer", "function");
+  assert(!hasField(found, "", "example"));
+
+  let reason = match (at(found, "reason").asText()) {
+    | Some(text) => { String.from(text) }
+    | None       => { panic("no reason") }
+  };
+
+  // It names the type.
+  assert(reason.toAsciiLower().contains("pointer"));
+}
+
+test "acceptsMistakesThatNameOwnershipCodesForAMutParameter" {
+  let root = squares("acceptsMistakesThatNameOwnershipCodesForAMutParameter");
+  let found = usage(saiAt(root), "grow", "function");
+  let codes = mistakeCodes(found);
+  let wanted: Array<str, 4> = ["T0083", "T0013", "O0004", "O0001"];
+
+  for (let code in wanted) {
+    assert(codes.contains("{code},"));
+  }
+
+  // A catalog entry.
+  let first = at(found, "mistakes.0");
+  assert(Option.isSome(at(first, "rule").asText()) && Option.isSome(at(first, "summary").asText()));
+}
+
+test "acceptsMistakesForABound" {
+  let root = squares("acceptsMistakesForABound");
+  let codes = mistakeCodes(usage(saiAt(root), "largest", "function"));
+  assert(codes.contains("T0037,"));
+  // No `mut`.
+  assert(!codes.contains("O0004,"));
+}
+
+test "acceptsRelatedSymbolsFromTheGraph" {
+  let root = squares("acceptsRelatedSymbolsFromTheGraph");
+  let found = usage(saiAt(root), "scale", "function");
+  let related = at(found, "related");
+  assert(related is .Array { items: _ });
+  let count = lenAt(related, "");
+  let mut index: usize = 0;
+  let mut caller = false;
+
+  while (index < count) {
+    if (textIn(related, "{index}.name") == "main") {
+      caller = true;
+    }
+
+    index = index + 1;
+  }
+
+  // The caller.
+  assert(caller);
+}
+
+test "acceptsNoUsageWithoutExamples" {
+  let root = squares("acceptsNoUsageWithoutExamples");
+  let result = call(saiAt(root), "symbol.inspect", "\{\"symbol\": \{\"module\": \"main\", \"name\": \"scale\", \"kind\": \"function\"}}");
+  assert(!hasField(result, "", "usage"));
+}
+
+// A method of a type only the standard library may name (R0023).
+let privateOwner(info: SymbolInfo): bool {
+  let key = SymbolKey {
+    module: Vec.new();
+    name: info.symbol.name.clone();
+    kind: SymbolKind.Method;
+  };
+
+  let names = privateTypes();
+  let mut found = false;
+
+  if (key.splitMember() is .Some((owner, member))) {
+    for (let name in names) {
+      if (name == owner) {
+        found = true;
+      }
+    }
+  }
+
+  return found;
+}
+
+test "acceptsAnExampleOrAReasonForEveryPublicPreludeFunction" {
+  let root = projectFor("acceptsAnExampleOrAReasonForEveryPublicPreludeFunction", "", "let main() \{ }\n");
+  let loaded = Result.expect(loadProject(root), "the project loads");
+  let checked = checkProject(move loaded);
+  let mut symbols: Vec<SymbolInfo> = Vec.new();
+
+  for (let info in checked.model.symbols) {
+    let prelude = info.symbol.module == "core" || info.symbol.module == "builtin";
+    let isMethod = info.symbol.kind == SemanticSymbolKind.Method;
+
+    if (prelude && Option.isSome(info.signature) && (info.exported || isMethod) && !privateOwner(info)) {
+      Vec.push(mut symbols, info.clone());
+    }
+  }
+
+  let total = Vec.len(symbols);
+  // Prelude functions.
+  assert(total > 50);
+  let found = usages(checked, symbols);
+  let mut checkedExamples: usize = 0;
+
+  for (let each in found) {
+    assert(Option.isSome(each.example) != Option.isSome(each.reason));
+
+    if (Option.isSome(each.example)) {
+      checkedExamples = checkedExamples + 1;
+    }
+  }
+
+  // Most check.
+  assert(checkedExamples * 10 >= total * 7);
+}

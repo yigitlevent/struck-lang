@@ -1,0 +1,166 @@
+import command_line:test_helpers(absolutePath, cliProject, deepShapeCount, deepSource, ensureRun, exitedWith, struckFed, textOf);
+import project:packages(compilerVersion);
+import sai:json(copyJson);
+import sai:test_helpers(at, call, canonicalAt, canonicalOf, jsonAt, jsonText, parsed, saiAt, sameJson, textAt);
+
+
+// The SAI JSON-RPC server over stdio (05 §13.04): `struck --stdio` answers
+// each line of its input with one line of output.
+
+// A project with one record and one function.
+let stdioProject(label: str): String {
+  return cliProject(label, "type Point = \{ x: i32; }", "export let value(): i32 \{ return 1; }");
+}
+
+// One request as a line of JSON text.
+let request(id: usize, method: str, params: str): String {
+  return "\{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"{method}\",\"params\":{params}}";
+}
+
+test "acceptsEveryMethodOfTheExecutableOverProtocolOnlyStdout" {
+  let root = stdioProject("stdio-methods");
+  let rootText = jsonText(root);
+
+  let requests: Array<String, 6> = [
+    request(1, "sai.initialize", "\{\"supported_schema_versions\":[\"1.0.0\"]}"),
+    request(2, "symbol.resolve", "\{\"module\":\"main\",\"name\":\"value\"}"),
+    request(3, "symbol.inspect", "\{\"symbol\":\{\"module\":\"main\",\"name\":\"value\",\"kind\":\"function\"}}"),
+    request(4, "type.inspect", "\{\"type\":\{\"module\":\"main\",\"name\":\"Point\"}}"),
+    request(5, "code.check", "\{\"project_root\":{rootText}}"),
+    request(6, "code.explain", "\{\"diagnostic_code\":\"T0002\"}"),
+  ];
+
+  let mut input = String.new();
+
+  for (let line in requests) {
+    if (String.len(input) > 0) {
+      String.push(mut input, "\n");
+    }
+
+    String.push(mut input, line);
+  }
+
+  let run = struckFed(root, "--stdio", input);
+  ensureRun(exitedWith(run, 0), "the server exits 0", run);
+  ensureRun(String.len(run.stderr) == 0, "the server writes no stderr", run);
+  let mut responses: Vec<Json> = Vec.new();
+
+  for (let line in str.lines(run.stdout)) {
+    Vec.push(mut responses, parsed(line));
+  }
+
+  assert(Vec.len(responses) == 6);
+
+  for (let index in 0..6) {
+    assert(jsonAt(responses[index], "id") == "{index + 1}");
+    assert(jsonAt(responses[index], "result") != "null");
+    assert(jsonAt(responses[index], "result.meta.truncated") == "false");
+  }
+
+  assert(textAt(responses[0], "result.schema_version") == "1.0.0");
+  assert(textAt(responses[1], "result.symbol.name") == "value");
+  assert(textAt(responses[2], "result.signature.result.name") == "i32");
+  assert(textAt(responses[3], "result.kind") == "record");
+  assert(sameJson(responses[4], "result.checked_files", "[\"src/main.sr\", \"types/main.srd\"]"));
+  assert(textAt(responses[5], "result.code") == "T0002");
+  let _ = Directory.remove(root);
+}
+
+// The fields of the object `value`, but `key`.
+let fieldsWithout(value: Json, key: str): Vec<JsonField> {
+  let mut kept: Vec<JsonField> = Vec.new();
+
+  if (value is .Object { fields }) {
+    for (let field in fields) {
+      if (field.key != key) {
+        Vec.push(mut kept, JsonField { key: field.key.clone(); value: copyJson(field.value) });
+      }
+    }
+  }
+
+  return kept;
+}
+
+test "acceptsDiskProjectFixturesThatMatchGoldenSaiResults" {
+  let names: Array<str, 2> = ["valid", "invalid"];
+  let goldens: Array<str, 2> = ["valid-check.json", "invalid-check.json"];
+
+  for (let index in 0..2) {
+    let name = String.from(names[index]);
+    let fixture = "../tests/fixtures/sai/{name}";
+    let projectRoot = absolutePath(fixture);
+    let params = "\{\"project_root\": {jsonText(projectRoot)}}";
+    let sai = saiAt(projectRoot);
+    let result = call(sai, "code.check", params);
+    // The snapshot hashes the compiler version too, so the golden leaves it
+    // out.
+    let meta = at(result, "meta");
+    let mut stripped = fieldsWithout(result, "meta");
+
+    Vec.push(mut stripped, JsonField {
+      key: String.from("meta");
+      value: Json.Object { fields: fieldsWithout(meta, "snapshot") };
+    });
+
+    assert(String.len(textAt(result, "meta.snapshot")) == 32);
+    let golden = textOf("../tests/fixtures/sai/golden/{goldens[index]}");
+    let shown = Json.Object { fields: stripped };
+    assert(canonicalAt(shown, "") == canonicalOf(golden));
+    assert(canonicalAt(result, "") == canonicalAt(call(sai, "code.check", params), ""));
+  }
+
+  let validRoot = absolutePath("../tests/fixtures/sai/valid");
+  let initialization = call(saiAt(validRoot), "sai.initialize", "\{\"supported_schema_versions\": [\"1.0.0\"]}");
+  // Each release moves the compiler version, so the golden leaves it out.
+  assert(textAt(initialization, "compiler_version") == compilerVersion());
+  let initial = Json.Object { fields: fieldsWithout(initialization, "compiler_version") };
+
+  assert(canonicalAt(initial, "")
+    == canonicalOf(textOf("../tests/fixtures/sai/golden/initialize.json")));
+}
+
+// Whether the value is an object.
+let isObject(value: Json): bool {
+  if (value is .Object { fields }) {
+    return true;
+  }
+
+  return false;
+}
+
+// Found by fuzzing SAI: deeply nested code overflowed the server's stack and
+// killed the process. Every request must get an answer, and the server must
+// keep running.
+test "acceptsDeeplyNestedCodeWithoutACrash" {
+  let root = stdioProject("stdio-deep");
+  let rootText = jsonText(root);
+  let depths: Array<usize, 2> = [250, 10000];
+  let mut input = String.new();
+  let mut id: usize = 0;
+
+  for (let depth in depths) {
+    for (let shape in 0..deepShapeCount()) {
+      let sourceText = jsonText(deepSource(shape, depth));
+
+      if (id > 0) {
+        String.push(mut input, "\n");
+      }
+
+      String.push(mut input, request(id, "code.check", "\{\"project_root\":{rootText},\"sources\":[\{\"path\":\"src/main.sr\",\"source\":{sourceText}}]}"));
+      id = id + 1;
+    }
+  }
+
+  let run = struckFed(root, "--stdio", input);
+  ensureRun(exitedWith(run, 0), "the server died", run);
+  let mut answered: usize = 0;
+
+  for (let line in str.lines(run.stdout)) {
+    if (isObject(at(parsed(line), "result"))) {
+      answered = answered + 1;
+    }
+  }
+
+  assert(answered == id);
+  let _ = Directory.remove(root);
+}

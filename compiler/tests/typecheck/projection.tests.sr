@@ -1,0 +1,202 @@
+import driver:test_helpers(checkCodes, checkSource, codes, hasCode, mainRoot, resolveRoot);
+
+
+// `S.Item`: an associated type named through a type parameter's bounds
+// (01 §05.06).
+
+let traits(): str {
+  return "type Circle = \{ radius: f32; } type Counter = \{ count: i32; } type Meters = \{ value: f32; } trait Shape2d = \{ let area(this): f32; } trait Stream = \{ type Item; let next(mut this): Option<Self.Item>; } trait Convert<T> = \{ let from(move value: T): Self; }";
+}
+
+let sources(): str { return "trait Source = \{ type Item; let take(mut this): Self.Item; }"; }
+
+// The text `diagnostic`'s range covers in `source`, the `src/main.sr` of
+// `checkSource`.
+let textAt(source: str, diagnostic: Diagnostic): String {
+  let start = usize.fromLossy(diagnostic.primary.startByte);
+  let end = usize.fromLossy(diagnostic.primary.endByte);
+  return String.from(Option.expect(source.slice(start, end), "the range is in the source"));
+}
+
+test "acceptsAProjectionInAGenericSignature" {
+  let source = "let keep<S: Stream>(move item: S.Item): S.Item \{ return item; } let borrow<S: Stream>(item: S.Item): View<S.Item> \{ return item; }";
+  assert(checkCodes(traits(), source) == "");
+}
+
+test "acceptsAProjectionEqualToItsPinnedParameter" {
+  let source = "let same<S: Stream<Item = E>, E>(move item: S.Item): E \{ return item; }";
+  assert(checkCodes(traits(), source) == "");
+}
+
+test "rejectsAProjectionNoBoundDeclares" {
+  let source = "let take<S: Shape2d>(item: S.Item): unit \{ } let bare<S>(item: S.Item): unit \{ }";
+  let diagnostics = checkSource(traits(), source);
+  assert(codes(diagnostics) == "T0074,T0074");
+  assert(textAt(source, diagnostics[0]) == "S.Item");
+  assert(diagnostics[0].message.contains("Item"));
+}
+
+test "rejectsAProjectionTwoBoundsDeclare" {
+  let source = "let take<S: Stream + Source>(item: S.Item): unit \{ }";
+  let types = "{traits()}{sources()}";
+  let diagnostics = checkSource(types, source);
+  assert(codes(diagnostics) == "T0075");
+  assert(textAt(source, diagnostics[0]) == "S.Item");
+  assert(diagnostics[0].message.contains("Stream") && diagnostics[0].message.contains("Source"));
+}
+
+test "acceptsAProjectionTwoBoundsDeclareWhenOnePinsIt" {
+  let types = "{traits()}{sources()}";
+  let source = "let take<S: Stream<Item = i32> + Source>(item: S.Item): i32 \{ return item; }";
+  assert(checkCodes(types, source) == "");
+}
+
+test "rejectsAProjectionOnAConcreteType" {
+  let root = mainRoot(traits(), "let take(item: Counter.Item): unit \{ }");
+  let resolved = resolveRoot(root);
+  assert(codes(resolved.diagnostics) == "R0007");
+}
+
+// A `Stream` over `Counter`, and a generic one over `Wrap<T>`.
+let streamImpls(): str {
+  return "type Wrap<T> = \{ value: T; } type Holder<S: Stream> = \{ item: S.Item; } impl Counter = \{ when Stream \{ type Item = i32; } } impl<T: Copy> Wrap<T> = \{ when Stream \{ type Item = T; } }";
+}
+
+let streamBodies(): str {
+  return "impl Counter = \{ when Stream \{ let next(this) \{ return Option.Some \{ value: this.count }; } } } impl<T: Copy> Wrap<T> = \{ when Stream \{ let next(this) \{ return Option.Some \{ value: this.value }; } } }";
+}
+
+let checkStreams(source: str): Vec<Diagnostic> {
+  let types = "{traits()}{streamImpls()}";
+  let bodies = streamBodies();
+  return checkSource(types, "{bodies}{source}");
+}
+
+test "acceptsACallWhoseResultIsAProjection" {
+  let diagnostics = checkStreams("let wrapItem<S: Stream>(mut s: S, move item: S.Item): Option<S.Item> \{ return Option.Some \{ value: item }; } let itemFirst<S: Stream>(move item: S.Item, mut s: S): S.Item \{ return item; } let main(): i32 \{ let mut counter: Counter = \{ count: 0; }; let next: Option<i32> = wrapItem(mut counter, 5); let inferred = wrapItem(mut counter, 6); let again: Option<i32> = inferred; return itemFirst(7, mut counter); }");
+  assert(codes(diagnostics) == "");
+}
+
+test "acceptsAProjectionThroughTwoGenericCalls" {
+  let diagnostics = checkStreams("let inner<S: Stream>(mut s: S, move item: S.Item): S.Item \{ return item; } let outer<S: Stream>(mut s: S, move item: S.Item): S.Item \{ return inner(s, move item); } let pinned<S: Stream<Item = E>, E>(mut s: S, move item: E): E \{ return inner(s, move item); } let main(): i32 \{ let mut counter: Counter = \{ count: 0; }; return outer(mut counter, 1) + pinned(mut counter, 2); }");
+  assert(codes(diagnostics) == "");
+}
+
+test "acceptsAProjectionOfAGenericImpl" {
+  let diagnostics = checkStreams("let keep<S: Stream>(mut s: S, move item: S.Item): S.Item \{ return item; } let main(): bool \{ let mut wrapped: Wrap<bool> = \{ value: true; }; let flag: bool = keep(mut wrapped, false); return flag; }");
+  assert(codes(diagnostics) == "");
+}
+
+test "rejectsAProjectionResultUsedAsTheWrongType" {
+  let diagnostics = checkStreams("let keep<S: Stream>(mut s: S, move item: S.Item): S.Item \{ return item; } let main(): unit \{ let mut counter: Counter = \{ count: 0; }; let flag: bool = keep(mut counter, 1); }");
+  assert(codes(diagnostics) == "T0002");
+  assert(diagnostics[0].message.contains("i32") && !diagnostics[0].message.contains(".Item"));
+}
+
+test "rejectsAProjectionWhoseBaseIsNeverKnown" {
+  let diagnostics = checkStreams("let keep<S: Stream>(move item: S.Item): S.Item \{ return item; } let main(): i32 \{ return keep(1); }");
+  assert(codes(diagnostics) == "T0003");
+}
+
+// A code module's generic impl names the schema impl's binding through
+// its own parameters.
+test "acceptsAGenericImplBindingAnAssociatedTypeToItsParameter" {
+  assert(codes(checkStreams("let main(): unit \{ }")) == "");
+}
+
+test "acceptsABoundMethodThatReturnsAnOpenAssociatedType" {
+  let diagnostics = checkStreams("let first<S: Stream>(mut s: S): Option<S.Item> \{ return s.next(); } let firstOr<S: Stream>(mut s: S, move fallback: S.Item): S.Item \{ return match (s.next()) \{ Option.Some some => \{ some.value } Option.None => \{ fallback } }; } let main(): i32 \{ let mut counter: Counter = \{ count: 3; }; let next: Option<i32> = first(mut counter); return firstOr(mut counter, 0); }");
+  assert(codes(diagnostics) == "");
+}
+
+test "rejectsAnOpenAssociatedTypeUsedAsAKnownType" {
+  let diagnostics = checkStreams("let first<S: Stream>(mut s: S): Option<i32> \{ return s.next(); }");
+  assert(codes(diagnostics) == "T0002");
+  assert(diagnostics[0].message.contains("S.Item"));
+}
+
+test "acceptsAnOperatorWhoseBoundLeavesOutputOpen" {
+  let source = "let sum<T: Add>(move a: T, move b: T): T.Output \{ return a + b; } let main(): i32 \{ return sum(1, 2); }";
+  assert(checkCodes("", source) == "");
+}
+
+// A blanket impl over streams, and a stream that wraps another.
+let blanket(): str {
+  return "trait Peek = \{ let peekSome(mut this): bool; } impl<T: Stream> T = \{ when Peek; } type Loud<S> = \{ inner: S; } impl<S: Stream> Loud<S> = \{ when Stream \{ type Item = S.Item; } }";
+}
+
+let blanketBodies(): str {
+  return "impl<T: Stream> T = \{ when Peek \{ let peekSome(this) \{ let item: Option<Self.Item> = this.next(); return match (item) \{ Option.Some some => \{ true } Option.None => \{ false } }; } } } impl<S: Stream> Loud<S> = \{ when Stream \{ let next(this) \{ return this.inner.next(); } } }";
+}
+
+let checkBlanket(source: str): Vec<Diagnostic> {
+  let types = "{traits()}{streamImpls()}{blanket()}";
+  let bodies = "{streamBodies()}{blanketBodies()}";
+  return checkSource(types, "{bodies}{source}");
+}
+
+test "acceptsSelfProjectionInABlanketImpl" {
+  let diagnostics = checkBlanket("let main(): bool \{ let mut counter: Counter = \{ count: 0; }; let mut wrapped: Wrap<bool> = \{ value: true; }; return counter.peekSome() && wrapped.peekSome(); }");
+  assert(codes(diagnostics) == "");
+}
+
+test "acceptsABlanketImplBindingAnAssociatedTypeToAProjection" {
+  let diagnostics = checkBlanket("let main(): i32 \{ let mut loud: Loud<Counter> = \{ inner: \{ count: 4; }; }; let next: Option<i32> = loud.next(); return match (next) \{ Option.Some some => \{ some.value } Option.None => \{ 0 } }; }");
+  assert(codes(diagnostics) == "");
+}
+
+test "rejectsSelfProjectionNoBoundDeclares" {
+  let source = "impl<T: Shape2d> T = \{ when Peek \{ let peekSome(this) \{ let item: Self.Item = this.area(); return false; } } }";
+  let types = "{traits()}trait Peek = \{ let peekSome(mut this): bool; } impl<T: Shape2d> T = \{ when Peek \{ } }";
+  let diagnostics = checkSource(types, source);
+  assert(codes(diagnostics) == "T0074");
+  assert(textAt(source, diagnostics[0]) == "Self.Item");
+}
+
+test "acceptsAProjectionInAFieldType" {
+  let diagnostics = checkStreams("let main(): i32 \{ let h: Holder<Counter> = \{ item: 3; }; return h.item; }");
+  assert(codes(diagnostics) == "");
+}
+
+// An associated type whose declaration bounds it.
+let bounded(): str {
+  return "trait Echo = \{ let echo(this): char; } trait Source = \{ type Item: Copy + Echo; let take(mut this): Self.Item; }";
+}
+
+test "rejectsASecondUseOfAMovedProjectionValue" {
+  let source = "let twice<S: Stream>(move item: S.Item): unit \{ let first = item; let second = item; }";
+  assert(checkCodes(traits(), source) == "O0001");
+}
+
+test "acceptsACopyOfAProjectionBoundedCopy" {
+  let source = "let twice<S: Source>(item: S.Item): (S.Item, S.Item) \{ let first = item; return (first, item); }";
+  assert(checkCodes(bounded(), source) == "");
+}
+
+test "acceptsAMethodOfAProjectionBoundedByItsDeclaration" {
+  let source = "let showNext<S: Source>(mut s: S): char \{ let item = s.take(); return item.echo(); }";
+  assert(checkCodes(bounded(), source) == "");
+}
+
+test "acceptsAWherePredicateOnAProjection" {
+  let types = "{traits()}trait Echo = \{ let echo(this): char; }";
+  let source = "let showItem<S: Stream>(item: S.Item): char where S.Item: Echo \{ return item.echo(); }";
+  assert(checkCodes(types, source) == "");
+}
+
+test "rejectsAMethodAProjectionHasNoBoundFor" {
+  let types = "{traits()}trait Echo = \{ let echo(this): char; }";
+  let source = "let showItem<S: Stream>(item: S.Item): char \{ return item.echo(); }";
+  assert(checkCodes(types, source) != "");
+}
+
+test "acceptsAProjectionMeetingABoundItsDeclarationGives" {
+  let source = "let display<T: Echo>(value: T): char \{ return value.echo(); } let showNext<S: Source>(mut s: S): char \{ let item = s.take(); return display(item); }";
+  assert(checkCodes(bounded(), source) == "");
+}
+
+test "rejectsAProjectionMissingABound" {
+  let types = "{traits()}{bounded()}";
+  let source = "let display<T: Echo>(value: T): char \{ return value.echo(); } let showItem<S: Stream>(item: S.Item): char \{ return display(item); }";
+  assert(checkCodes(types, source) == "T0037");
+}

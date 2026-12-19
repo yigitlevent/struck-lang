@@ -1,0 +1,274 @@
+import driver(check);
+import driver:test_helpers(checkRoot, codes);
+import project:manifest(parseManifest);
+
+
+// A fresh, empty project folder for the test `name`.
+let fresh(name: str): String {
+  let root = Directory.temporary().join("struck-project-tests-{name}").text;
+  let _ = Directory.remove(root);
+  let _ = Directory.create(root);
+  return root;
+}
+
+// Writes `text` to `path` below `root`, making the folders on the way.
+let write(root: str, path: str, text: str): unit {
+  let full = Path.of(root).join(path);
+  let parent = Option.unwrap(full.parent());
+  let _ = Directory.create(parent.text);
+  let _ = File.writeText(full.text, text);
+}
+
+let manifestText(): str { return "\{ \"name\": \"demo\", \"version\": \"0.1.0\" }"; }
+
+let cleanFile(path: str, text: str): bool {
+  let source = Result.unwrap(SourceFile.new(String.from(path), String.from(text)));
+  let output = check(source);
+  return Vec.len(output.diagnostics) == 0;
+}
+
+let hasPath(project: Project, path: str): bool {
+  let mut found = false;
+
+  for (let module in project.modules) {
+    if (module.sourcePath == path) {
+      found = true;
+    }
+  }
+
+  return found;
+}
+
+// The project root maps normalized paths to their module path components.
+test "acceptsNormalizedPathsAsCaseSensitiveModulePaths" {
+  let root = fresh("module-paths");
+  write(root, "types/user.srd", "type User = \{ name: String; }");
+  write(root, "src/user.sr", "import types/user; fn main() \{}");
+  let project = Result.unwrap(loadProject(root));
+  let mut found = false;
+
+  for (let module in project.modules) {
+    if (Vec.len(module.modulePath) == 1 && module.modulePath[0] == "user") {
+      found = true;
+    }
+  }
+
+  assert(found);
+}
+
+// Content problems are diagnostics, so loading succeeds on any readable files.
+test "acceptsProjectsWhoseSourcesHaveErrors" {
+  let root = fresh("source-errors");
+  write(root, "types/a.srd", "type User = \{ name: i32; }");
+  write(root, "types/b.srd", "type User = \{ name: i32; }");
+  write(root, "types/broken.srd", "type L = \{ v: i32 ");
+  let loaded = Result.unwrap(loadProject(root));
+  assert(Vec.len(loaded.modules) == 3);
+}
+
+// Sources are loaded deterministically.
+test "acceptsSourceFilesInDeterministicOrderWithoutBuildMetadata" {
+  let root = fresh("order");
+  write(root, "src/dir/b.sr", "fn main() \{}");
+  write(root, "src/dir/a.sr", "fn main() \{}");
+  let project = Result.unwrap(loadProject(root));
+  // Deterministic ordering: a.sr before b.sr.
+  assert(project.modules[0].sourcePath == "src/dir/a.sr");
+  assert(project.modules[1].sourcePath == "src/dir/b.sr");
+}
+
+// The files come as `src`, `tests`, then `types`; a test file ends in
+// `.tests.sr` and a dotfile is left out.
+test "acceptsTheFoldersInTheOrderOfSourcesTestsThenTypes" {
+  let root = fresh("folders");
+  write(root, "types/a.srd", "");
+  write(root, "tests/a.tests.sr", "");
+  write(root, "tests/helper.sr", "");
+  write(root, "src/.hidden.sr", "");
+  write(root, "src/a.sr", "");
+  let project = Result.unwrap(loadProject(root));
+  assert(Vec.len(project.modules) == 3);
+  assert(project.modules[0].sourcePath == "src/a.sr");
+  assert(project.modules[1].sourcePath == "tests/a.tests.sr");
+  assert(project.modules[2].sourcePath == "types/a.srd");
+}
+
+// A project root that is no folder is an error.
+test "rejectsAProjectRootThatIsNoFolder" {
+  let root = fresh("not-a-folder");
+  write(root, "file.txt", "");
+  let file = Path.of(root).join("file.txt");
+  assert(Result.isErr(loadProject(file.text)));
+}
+
+// `load_project` reads `struck.json`.
+test "acceptsAProjectWithoutAManifestAsBefore" {
+  let root = fresh("no-manifest");
+  write(root, "src/main.sr", "let helper() \{ }");
+  let loaded = Result.unwrap(loadProject(root));
+  assert(Option.isNone(loaded.manifest));
+  assert(hasPath(loaded, "src/main.sr"));
+  assert(cleanFile("src/main.sr", "let helper() \{ }"));
+}
+
+test "acceptsAManifestReadAndValidatedWithTheProject" {
+  let root = fresh("manifest");
+  write(root, "src/main.sr", "let main() \{ }");
+  write(root, "struck.json", manifestText());
+  let loaded = Result.unwrap(loadProject(root));
+  let field: View<Option<SourceFile>> = loaded.manifest;
+  let .Some { value: file } = field else { panic("the manifest is loaded"); };
+  assert(file.text() == manifestText());
+  assert(file.path() == "struck.json");
+  let manifest = Result.unwrap(parseManifest(file.text()));
+  assert(manifest.name == "demo");
+  assert(cleanFile("src/main.sr", "let main() \{ }"));
+}
+
+test "rejectsAnInvalidManifestWithItsDiagnostics" {
+  let root = fresh("bad-manifest");
+  write(root, "struck.json", "\{ \"name\": \"demo\", \"version\": \"0.1.0\", \"colour\": 1 }");
+  let loaded = Result.unwrap(loadProject(root));
+  let field: View<Option<SourceFile>> = loaded.manifest;
+  let .Some { value: file } = field else { panic("the manifest is loaded"); };
+
+  let .Err { error: diagnostics } = parseManifest(file.text()) else {
+    panic("the manifest is invalid");
+  };
+
+  assert(Vec.len(diagnostics) == 1);
+  assert(diagnostics[0].code == "M0002");
+  assert(diagnostics[0].primary.path == "struck.json");
+}
+
+// A library names its kind; its sources need no `main`.
+test "acceptsALibraryWithoutMain" {
+  let root = fresh("library");
+  write(root, "src/main.sr", "let helper() \{ }");
+  write(root, "struck.json", "\{ \"name\": \"demo\", \"version\": \"0.1.0\", \"kind\": \"library\" }");
+  let loaded = Result.unwrap(loadProject(root));
+  let field: View<Option<SourceFile>> = loaded.manifest;
+  let .Some { value: file } = field else { panic("the manifest is loaded"); };
+  let manifest = Result.unwrap(parseManifest(file.text()));
+  assert(manifest.kind == ProjectKind.Library);
+  assert(cleanFile("src/main.sr", "let helper() \{ }"));
+}
+
+// A manifest change shows in the next load, and its diagnostics change with it.
+test "acceptsAManifestChangeSeenBySai" {
+  let root = fresh("manifest-change");
+  write(root, "src/main.sr", "let main() \{ }");
+  write(root, "struck.json", manifestText());
+  let first = Result.unwrap(loadProject(root));
+  let firstField: View<Option<SourceFile>> = first.manifest;
+  let .Some { value: before } = firstField else { panic("the manifest is loaded"); };
+  assert(Result.isOk(parseManifest(before.text())));
+
+  write(root, "struck.json", "\{ \"name\": \"demo\" }");
+  let second = Result.unwrap(loadProject(root));
+  let secondField: View<Option<SourceFile>> = second.manifest;
+  let .Some { value: after } = secondField else { panic("the manifest is loaded"); };
+  assert(after.text() != before.text());
+
+  let .Err { error: diagnostics } = parseManifest(after.text()) else {
+    panic("the manifest is invalid");
+  };
+
+  assert(diagnostics[0].code == "M0003");
+}
+
+// 05 §14.01.08: an asset names a file under `assets/`; its range is the
+// path as written in the manifest.
+test "rejectsAnAssetFileThatDoesNotExist" {
+  let root = fresh("assets");
+  write(root, "src/main.sr", "let main() \{ }");
+  let manifest = "\{ \"name\": \"demo\", \"version\": \"0.1.0\", \"assets\": \{ \"font\": \"fonts/inter.ttf\" } }";
+  write(root, "struck.json", manifest);
+  let parsed = Result.unwrap(parseManifest(manifest));
+  assert(Vec.len(parsed.assets) == 1);
+  assert(parsed.assets[0].path == "fonts/inter.ttf");
+  let start = usize.fromLossy(parsed.assets[0].range.startByte);
+  let end = usize.fromLossy(parsed.assets[0].range.endByte);
+  assert(Option.unwrap(manifest.slice(start, end)) == "\"fonts/inter.ttf\"");
+
+  let base = Path.of(root);
+  let assetPath = base.join("assets/fonts/inter.ttf");
+  assert(!File.exists(assetPath.text));
+  write(root, "assets/fonts/inter.ttf", "glyphs");
+  assert(File.exists(assetPath.text));
+  // A folder is no file.
+  let folder = base.join("assets/fonts");
+  assert(!File.exists(folder.text));
+}
+
+// The resolver's and the type checker's diagnostics of the project at
+// `root`.
+let checkedAt(root: str): Vec<Diagnostic> {
+  let (_, output) = checkRoot(root);
+  return output.diagnostics;
+}
+
+// The diagnostics of `diagnostics` with `code`.
+let withCode(diagnostics: Vec<Diagnostic>, code: str): Vec<Diagnostic> {
+  let mut found: Vec<Diagnostic> = Vec.new();
+
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.code == code) {
+      Vec.push(mut found, diagnostic.clone());
+    }
+  }
+
+  return found;
+}
+
+// The text of `source` that `range` covers.
+let covered(source: str, range: SourceRange): String {
+  let start = usize.fromLossy(range.startByte);
+  let end = usize.fromLossy(range.endByte);
+  return String.from(Option.unwrap(source.slice(start, end)));
+}
+
+test "rejectsABinaryWithoutMain" {
+  let root = fresh("binary");
+  write(root, "src/main.sr", "let helper() \{ }");
+  write(root, "struck.json", manifestText());
+  // A binary needs `main`.
+  assert(codes(checkedAt(root)) == "M0006");
+  write(root, "src/main.sr", "let main(): i32 \{ return 0; }");
+  assert(codes(checkedAt(root)) == "");
+  // `main` must be in src/main.sr.
+  write(root, "src/main.sr", "let helper() \{ }");
+  write(root, "src/other.sr", "let main() \{ }");
+  assert(codes(checkedAt(root)) == "M0006");
+}
+
+test "rejectsParallelForWithoutTheConcurrentLayer" {
+  let source = "let fill(mut out: Vec<i64>, n: usize) \{\n  parallel for (let i in 0..n) \{ out[i] = 1; }\n}\nlet main(): i32 \{ return 0; }";
+  let root = fresh("layers-parallel");
+  write(root, "src/main.sr", source);
+  write(root, "struck.json", "\{ \"name\": \"demo\", \"version\": \"0.1.0\", \"stl\": [\"alloc\", \"collections\"] }");
+  let layered = withCode(checkedAt(root), "M0007");
+  assert(Vec.len(layered) == 1);
+
+  assert(layered[0].message.contains("`parallel for`")
+    && layered[0].message.contains("`concurrent`"));
+
+  assert(covered(source, layered[0].primary) == "parallel");
+  write(root, "struck.json", "\{ \"name\": \"demo\", \"version\": \"0.1.0\", \"stl\": [\"alloc\", \"collections\", \"concurrent\"] }");
+  assert(Vec.len(withCode(checkedAt(root), "M0007")) == 0);
+}
+
+test "rejectsAnInterpolatedLiteralWithoutTheCollectionsLayerOnce" {
+  let source = "let main(): i32 \{\n    let n = 1;\n    let s = \"\{n} and \{n}!\";\n    return 0;\n}";
+  let root = fresh("layers-interpolated");
+  write(root, "src/main.sr", source);
+  write(root, "struck.json", "\{ \"name\": \"demo\", \"version\": \"0.1.0\", \"stl\": [\"io\"] }");
+  let layered = withCode(checkedAt(root), "M0007");
+  // One report, at the literal.
+  assert(Vec.len(layered) == 1);
+  assert(covered(source, layered[0].primary) == "\"\{n} and \{n}!\"");
+}
+
+// acceptsTheStruckProjectLoaderEqualToThisOne and
+// acceptsTheStruckProjectLoaderWithinTime: not ported, they compare the Struck
+// loader with the Rust one from the Rust test suite.

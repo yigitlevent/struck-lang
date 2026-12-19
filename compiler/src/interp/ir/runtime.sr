@@ -1,0 +1,1474 @@
+import interp:ir(stopOf);
+import interp:ir:memory(blockLimit, word, wordFrom);
+import interp:ir:scalar(float, floatBytes, int, intBytes, unsigned);
+import runtime(abortPanic, argByte, argCount, argLength, clockMonotonic, clockSystem, consoleBuffered, consoleError, consoleFlush, consoleReadByte, consoleWaitInput, consoleWriteByte, entropy, exit, fileCanonical, fileClose, fileCurrent, fileFlush, fileKind, fileLastError, fileList, fileMakeFolder, fileModified, fileNameByte, fileNameLength, fileOpen, filePosition, fileReadByte, fileReadInto, fileRemove, fileRemoveFolder, fileRename, fileSeek, fileSetPermissions, fileSize, fileSync, fileSystem, fileWriteByte, fixedText, floatText, netAddressByte, netAddressLength, netCount, netLookup, panicValue, parallelFor, processArgument, processBegin, processDrain, processExecutable, processFolder, processKill, processPipe, processPipeBuffered, processPipeClose, processPipeMove, processPipeRead, processPipeWrite, processRelease, processStart, processVariable, processWait, sleep, threadCores, threadJoin, threadStart, varByte, varLength, wait, wake);
+
+
+// The C runtime's functions, in Struck over the interpreter's memory
+// (04 §11.01.07): the allocator and its budget, the writers, and what a
+// harness build answers from the run's inputs (04 §11.01.06 "Run
+// inputs").
+
+// The fields of the prelude's `Arena` record, as the runtime reads them:
+// its newest chunk, the bytes of it in use, its size and the allocations
+// made in it.
+let arenaChunk(): u64 { return 0; }
+let arenaSize(): u64 { return 16; }
+let arenaCount(): u64 { return 24; }
+
+// A memory access as a step: Rust's `?` on a `memory::Fault`.
+let memoryStep<T>(move result: Result<T, Fault>): Step<T> {
+  return match (result) {
+    | Ok { value }  => { Result.Ok { value: value } }
+    | Err { error } => { Result.Err { error: stopOf(move error) } }
+  };
+}
+
+let faultOf<T>(move what: String): Step<T> {
+  return Result.Err { error: Stop.Fault { what: what } };
+}
+
+let doneStep(): Step<unit> { return Result.Ok { value: () }; }
+
+// `value` as eight little-endian bytes.
+let leWord(value: u64): Vec<u8> { return intBytes(i128.from(value), IntKind.U64); }
+
+let textBytes(text: str): Vec<u8> {
+  let mut bytes: Vec<u8> = Vec.new();
+
+  for (let byte in String.bytes(text)) {
+    Vec.push(mut bytes, byte);
+  }
+
+  return bytes;
+}
+
+// A copy of a site: Rust copies its borrowed `Site`.
+let siteCopy(site: InterpSite): InterpSite {
+  return match (site) {
+    | Unknown            => { InterpSite.Unknown }
+    | Null               => { InterpSite.Null }
+    | At { loc, symbol } => { InterpSite.At { loc: loc; symbol: symbol.clone() } }
+  };
+}
+
+// Argument `at` of an extern call as a number: an integer by its kind, a
+// bool by its low bit, anything else as a word.
+let numberAt(params: Vec<IrType>, args: Vec<Vec<u8>>, at: usize): i128 {
+  if (at >= Vec.len(args)) {
+    return 0;
+  }
+
+  if (at < Vec.len(params)) {
+    let param: View<IrType> = params[at];
+
+    if (param is .Int(kind)) {
+      return int(args[at], kind);
+    }
+
+    if (param is .Bool) {
+      return i128.from(args[at][0] & 1);
+    }
+  }
+
+  return i128.from(word(args[at]));
+}
+
+// The fat pointer of argument `at`, or a null one.
+let fatAt(args: Vec<Vec<u8>>, at: usize): Vec<u8> {
+  if (at < Vec.len(args)) {
+    return args[at].clone();
+  }
+
+  let zeros: Vec<u8> = Vec.from([
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+  ]);
+
+  return zeros;
+}
+
+// Whether `data` holds `separator` at `index`.
+let holdsAt(data: Vec<u8>, index: usize, separator: Vec<u8>): bool {
+  for (let at in 0..Vec.len(separator)) {
+    if (data[index + at] != separator[at]) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+// The bytes a table of `layout`'s columns takes for `capacity` rows: each
+// column starts where the one before ends, rounded up to its alignment.
+let tableBytes(layout: Vec<(IrType, u64, u64)>, capacity: u64): Option<u64> {
+  let mut offset: u64 = 0;
+
+  for (let column in layout) {
+    if (column is (element, size, align)) {
+      let padded = offset.checkedAdd(align - 1) |> try;
+      offset = padded / align * align;
+      let bytes = capacity.checkedMul(size) |> try;
+      offset = offset.checkedAdd(bytes) |> try;
+    }
+  }
+
+  return Option.Some { value: offset };
+}
+
+// `x` without its sign bit, of a float of `kind`.
+let floatAbs(x: f64, kind: FloatKind): f64 {
+  let mut bytes = floatBytes(x, kind);
+  let last = Vec.len(bytes) - 1;
+  bytes[last] = bytes[last] & 127u8;
+  return float(bytes, kind);
+}
+
+let signNegative(x: f64): bool {
+  let bytes = floatBytes(x, FloatKind.F64);
+  return bytes[7] & 128u8 != 0;
+}
+
+let infinity(): f64 { return float(leWord(0x7FF0_0000_0000_0000), FloatKind.F64); }
+
+let mathSingle(name: str, x: f32, y: Option<f32>): Option<f32> {
+  if (name == "sqrt") {
+    return Option.Some { value: Math.sqrt(x) };
+  }
+
+  if (name == "floor") {
+    return Option.Some { value: Math.floor(x) };
+  }
+
+  if (name == "ceil") {
+    return Option.Some { value: Math.ceil(x) };
+  }
+
+  if (name == "round") {
+    return Option.Some { value: Math.round(x) };
+  }
+
+  if (name == "trunc") {
+    return Option.Some { value: Math.trunc(x) };
+  }
+
+  if (name == "fabs") {
+    return Option.Some { value: f32.fromLossy(floatAbs(f64.from(x), FloatKind.F32)) };
+  }
+
+  if (name == "pow") {
+    let other = y |> try;
+    return Option.Some { value: Math.pow(x, other) };
+  }
+
+  if (name == "exp") {
+    return Option.Some { value: Math.exp(x) };
+  }
+
+  if (name == "log") {
+    return Option.Some { value: Math.log(x) };
+  }
+
+  if (name == "log2") {
+    return Option.Some { value: Math.log2(x) };
+  }
+
+  if (name == "log10") {
+    return Option.Some { value: Math.log10(x) };
+  }
+
+  if (name == "sin") {
+    return Option.Some { value: Math.sin(x) };
+  }
+
+  if (name == "cos") {
+    return Option.Some { value: Math.cos(x) };
+  }
+
+  if (name == "tan") {
+    return Option.Some { value: Math.tan(x) };
+  }
+
+  if (name == "asin") {
+    return Option.Some { value: Math.asin(x) };
+  }
+
+  if (name == "acos") {
+    return Option.Some { value: Math.acos(x) };
+  }
+
+  if (name == "atan") {
+    return Option.Some { value: Math.atan(x) };
+  }
+
+  if (name == "atan2") {
+    let other = y |> try;
+    return Option.Some { value: Math.atan2(x, other) };
+  }
+
+  if (name == "hypot") {
+    let other = y |> try;
+    return Option.Some { value: Math.hypot(x, other) };
+  }
+
+  return Option.None;
+}
+
+let mathDouble(name: str, x: f64, y: Option<f64>): Option<f64> {
+  if (name == "sqrt") {
+    return Option.Some { value: Math.sqrt(x) };
+  }
+
+  if (name == "floor") {
+    return Option.Some { value: Math.floor(x) };
+  }
+
+  if (name == "ceil") {
+    return Option.Some { value: Math.ceil(x) };
+  }
+
+  if (name == "round") {
+    return Option.Some { value: Math.round(x) };
+  }
+
+  if (name == "trunc") {
+    return Option.Some { value: Math.trunc(x) };
+  }
+
+  if (name == "fabs") {
+    return Option.Some { value: floatAbs(x, FloatKind.F64) };
+  }
+
+  if (name == "pow") {
+    let other = y |> try;
+    return Option.Some { value: Math.pow(x, other) };
+  }
+
+  if (name == "exp") {
+    return Option.Some { value: Math.exp(x) };
+  }
+
+  if (name == "log") {
+    return Option.Some { value: Math.log(x) };
+  }
+
+  if (name == "log2") {
+    return Option.Some { value: Math.log2(x) };
+  }
+
+  if (name == "log10") {
+    return Option.Some { value: Math.log10(x) };
+  }
+
+  if (name == "sin") {
+    return Option.Some { value: Math.sin(x) };
+  }
+
+  if (name == "cos") {
+    return Option.Some { value: Math.cos(x) };
+  }
+
+  if (name == "tan") {
+    return Option.Some { value: Math.tan(x) };
+  }
+
+  if (name == "asin") {
+    return Option.Some { value: Math.asin(x) };
+  }
+
+  if (name == "acos") {
+    return Option.Some { value: Math.acos(x) };
+  }
+
+  if (name == "atan") {
+    return Option.Some { value: Math.atan(x) };
+  }
+
+  if (name == "atan2") {
+    let other = y |> try;
+    return Option.Some { value: Math.atan2(x, other) };
+  }
+
+  if (name == "hypot") {
+    let other = y |> try;
+    return Option.Some { value: Math.hypot(x, other) };
+  }
+
+  return Option.None;
+}
+
+// A C math function of `<math.h>` (02 §07.06.12), by its name: the `f`
+// forms compute in single precision.
+let math(symbol: str, params: Vec<IrType>, args: Vec<Vec<u8>>): Option<f64> {
+  if (Vec.len(params) == 0 || Vec.len(args) == 0) {
+    return Option.None;
+  }
+
+  let first: View<IrType> = params[0];
+
+  if (first is .Float(kind)) {
+    let x = float(args[0], kind);
+    let mut y: Option<f64> = Option.None;
+
+    if (Vec.len(args) > 1) {
+      y = Option.Some { value: float(args[1], kind) };
+    }
+
+    let single = symbol.endsWith("f") && symbol != "fabs" && symbol != "fabsf" || symbol == "fabsf";
+    let mut name = String.from(symbol);
+
+    if (single) {
+      name = String.from(Option.unwrap(symbol.slice(0, String.len(symbol) - 1)));
+    }
+
+    if (single) {
+      let mut ySingle: Option<f32> = Option.None;
+
+      if (y is .Some(other)) {
+        ySingle = Option.Some { value: f32.fromLossy(other) };
+      }
+
+      let value = mathSingle(name, f32.fromLossy(x), ySingle) |> try;
+      return Option.Some { value: f64.from(value) };
+    }
+
+    return mathDouble(name, x, y);
+  }
+
+  return Option.None;
+}
+
+// A float's digits in scientific form: the significant digits and the
+// decimal exponent of the first, rounded to `precision` digits after it.
+let scientific(x: f64, precision: usize): (Vec<u8>, i32) {
+  // Rust's `{x:.precision$e}`: the exact value's digits, rounded half to
+  // even, which `toFixed` gives with every digit an `f64` has.
+  let exact = x.toFixed(1074);
+  let mut all: Vec<u8> = Vec.new();
+  let mut point: usize = 0;
+  let mut seenPoint = false;
+
+  for (let byte in String.bytes(exact)) {
+    if (byte >= 48u8 && byte <= 57u8) {
+      Vec.push(mut all, byte);
+
+      if (!seenPoint) {
+        point += 1;
+      }
+    }
+    // `.`
+    else if (byte == 46u8) {
+      seenPoint = true;
+    }
+  }
+
+  let wanted = precision + 1;
+  let mut first: usize = 0;
+
+  while (first < Vec.len(all) && all[first] == 48u8) {
+    first += 1;
+  }
+
+  let mut digits: Vec<u8> = Vec.new();
+
+  if (first == Vec.len(all)) {
+    for (let at in 0..wanted) {
+      Vec.push(mut digits, 48u8);
+    }
+
+    return (digits, 0);
+  }
+
+  let mut exponent = i32.fromLossy(i64.fromLossy(point) - 1 - i64.fromLossy(first));
+
+  for (let at in first..first + wanted) {
+    if (at < Vec.len(all)) {
+      Vec.push(mut digits, all[at]);
+    }
+    else {
+      Vec.push(mut digits, 48u8);
+    }
+  }
+
+  let rest = first + wanted;
+  let mut up = false;
+
+  if (rest < Vec.len(all)) {
+    let next = all[rest];
+
+    if (next > 53u8) {
+      up = true;
+    }
+    else if (next == 53u8) {
+      let mut beyond = false;
+
+      for (let at in rest + 1..Vec.len(all)) {
+        if (all[at] != 48u8) {
+          beyond = true;
+        }
+      }
+
+      up = beyond || (digits[wanted - 1] - 48u8) % 2u8 == 1u8;
+    }
+  }
+
+  if (up) {
+    let mut carrying = true;
+    let mut at = wanted;
+
+    while (carrying && at > 0) {
+      at -= 1;
+
+      if (digits[at] == 57u8) {
+        digits[at] = 48u8;
+      }
+      else {
+        digits[at] = digits[at] + 1u8;
+        carrying = false;
+      }
+    }
+
+    if (carrying) {
+      digits[0] = 49u8;
+      exponent += 1;
+    }
+  }
+
+  return (digits, exponent);
+}
+
+let readsBack(digits: Slice<u8>, exponent: i32, x: f64, bits: u8): bool {
+  let mut bytes: Vec<u8> = Vec.new();
+  Vec.push(mut bytes, digits[0]);
+
+  // `5e3`, not `5.e3`: `f64.parse` takes no point without digits after it,
+  // and Rust's parse reads the two alike.
+  if (Slice.len(digits) > 1) {
+    // `.`
+    Vec.push(mut bytes, 46u8);
+
+    for (let at in 1..Slice.len(digits)) {
+      Vec.push(mut bytes, digits[at]);
+    }
+  }
+
+  let mut text = String.fromUtf8Lossy(bytes);
+  String.push(mut text, "e{exponent}");
+
+  if (bits == 32u8) {
+    return match (f32.parse(text)) {
+      | Ok { value }  => { value == f32.fromLossy(x) }
+      | Err { error } => { false }
+    };
+  }
+
+  return match (f64.parse(text)) {
+    | Ok { value }  => { value == x }
+    | Err { error } => { false }
+  };
+}
+
+// Moves the last digit one up (`step` 1) or down (-1), carrying; false when
+// the first digit would change the count of digits.
+let stepDigits(mut digits: Vec<u8>, step: i32): bool {
+  let mut at = Vec.len(digits);
+
+  while (at > 0) {
+    at -= 1;
+    let digit = digits[at];
+
+    if (step > 0 && digit < 57u8) {
+      digits[at] = digit + 1u8;
+      return true;
+    }
+
+    if (step < 0 && digit > 48u8) {
+      digits[at] = digit - 1u8;
+      return at != 0 || digits[at] != 48u8;
+    }
+
+    if (step > 0) {
+      digits[at] = 48u8;
+    }
+    else {
+      digits[at] = 57u8;
+    }
+  }
+
+  return false;
+}
+
+// The one ASCII digit `digit` as text. A temporary array passed where a
+// slice is asked for doesn't lower natively, so the byte goes in a local.
+let digitText(digit: u8): String {
+  let mut bytes: Vec<u8> = Vec.new();
+  Vec.push(mut bytes, digit);
+  return String.fromUtf8Lossy(bytes);
+}
+
+// `struck_float_text`: the shortest digits that read back as `x` of a float
+// of `bits` bits, plain for an exponent from -5 to 16 and `d.ddde<exponent>`
+// outside (02 §07.06). `floatText` names the runtime's symbol.
+export let floatTextOf(x: f64, bits: u8): String {
+  if (x != x) {
+    return String.from("nan");
+  }
+
+  let mut text = String.new();
+  let mut value = x;
+
+  if (signNegative(value)) {
+    String.push(mut text, "-");
+    value = -value;
+  }
+
+  if (value == infinity()) {
+    String.push(mut text, "inf");
+    return text;
+  }
+
+  let (firstDigits, firstExponent) = scientific(value, 0);
+  let mut digits = firstDigits;
+  let mut exponent = firstExponent;
+  let mut precision: usize = 0;
+  let mut searching = true;
+
+  while (searching && precision < 17) {
+    let (tried, triedExponent) = scientific(value, precision);
+    digits = tried;
+    exponent = triedExponent;
+
+    if (readsBack(digits, exponent, value, bits)) {
+      searching = false;
+    }
+    else {
+      let steps: Array<i32, 2> = [-1, 1];
+      let mut found: Option<Vec<u8>> = Option.None;
+
+      for (let step in steps) {
+        if (Option.isNone(found)) {
+          let mut other = digits.clone();
+
+          if (stepDigits(mut other, step) && readsBack(other, exponent, value, bits)) {
+            found = Option.Some { value: other };
+          }
+        }
+      }
+
+      if (Option.isSome(found)) {
+        digits = Option.unwrap(move found);
+        searching = false;
+      }
+    }
+
+    precision += 1;
+  }
+
+  while (Vec.len(digits) > 1 && digits[Vec.len(digits) - 1] == 48u8) {
+    Vec.remove(mut digits, Vec.len(digits) - 1);
+  }
+
+  if (exponent < -5 || exponent >= 17) {
+    String.push(mut text, digitText(digits[0]));
+    String.push(mut text, ".");
+
+    if (Vec.len(digits) == 1) {
+      String.push(mut text, "0");
+    }
+
+    for (let at in 1..Vec.len(digits)) {
+      String.push(mut text, digitText(digits[at]));
+    }
+
+    String.push(mut text, "e{exponent}");
+    return text;
+  }
+
+  if (exponent < 0) {
+    String.push(mut text, "0.");
+
+    for (let at in 0..usize.fromLossy(-exponent - 1)) {
+      String.push(mut text, "0");
+    }
+
+    for (let at in 0..Vec.len(digits)) {
+      String.push(mut text, digitText(digits[at]));
+    }
+
+    return text;
+  }
+
+  let whole = usize.fromLossy(exponent + 1);
+
+  for (let at in 0..whole) {
+    if (at < Vec.len(digits)) {
+      String.push(mut text, digitText(digits[at]));
+    }
+    else {
+      String.push(mut text, "0");
+    }
+  }
+
+  String.push(mut text, ".");
+
+  if (Vec.len(digits) <= whole) {
+    String.push(mut text, "0");
+  }
+
+  for (let at in whole..Vec.len(digits)) {
+    String.push(mut text, digitText(digits[at]));
+  }
+
+  return text;
+}
+
+// `struck_fixed_text`: `x` with `decimals` digits after the point, rounded
+// half to even from its exact value; zeros past 1074. `fixedText` names the
+// runtime's symbol.
+export let fixedTextOf(x: f64, decimals: u64): String {
+  if (x != x) {
+    return String.from("nan");
+  }
+
+  if (x == infinity() || x == -infinity()) {
+    if (x < 0.0) {
+      return String.from("-inf");
+    }
+
+    return String.from("inf");
+  }
+
+  let exact = Math.min(decimals, 1074u64);
+  let mut text = x.toFixed(usize.fromLossy(exact));
+
+  for (let at in 0..usize.fromLossy(decimals - exact)) {
+    String.push(mut text, "0");
+  }
+
+  return text;
+}
+
+impl Machine = {
+  let fileReadInto(mut this, handle: i64, fat: Slice<u8>): Step<i128> {
+    let length = wordFrom(fat, 8);
+    let mut bytes: Vec<u8> = Vec.new();
+    let mut more = true;
+
+    while (more && u64.fromLossy(Vec.len(bytes)) < length) {
+      let next = this.inputs.readFileByte(handle);
+
+      if (next < -1) {
+        return Result.Ok { value: -1 };
+      }
+
+      if (next == -1) {
+        more = false;
+      }
+      else {
+        Vec.push(mut bytes, u8.fromLossy(next));
+      }
+    }
+
+    memoryStep(this.memory.write(word(fat), bytes)) |> try;
+    return Result.Ok { value: i128.fromLossy(Vec.len(bytes)) };
+  }
+
+  // Whether the budget is full; the first time, it keeps how much was
+  // printed and destroyed.
+  let overBudget(mut this): bool {
+    let mut over = false;
+
+    if (!this.uncounted) {
+      let budget: Option<u64> = this.budget;
+
+      if (budget is .Some(limit)) {
+        over = this.live >= limit;
+      }
+    }
+
+    if (over && Option.isNone(this.shortOfMemory)) {
+      this.shortOfMemory = Option.Some { value: (this.printed, this.destroyed) };
+    }
+
+    return over;
+  }
+
+  let countOne(mut this): unit {
+    if (!this.uncounted) {
+      this.live = this.live.wrappingAdd(1);
+    }
+  }
+
+  let uncountOne(mut this): unit {
+    if (!this.uncounted) {
+      this.live = this.live.wrappingSub(1);
+    }
+  }
+
+  // Memory for `size` bytes, not counted: a value of no size is at its
+  // alignment.
+  let rawAlloc(mut this, size: u64, align: u64): Option<u64> {
+    if (size == 0) {
+      return Option.Some { value: align };
+    }
+
+    if (size < blockLimit()) {
+      return Option.Some { value: this.memory.allocate(size) };
+    }
+
+    return Option.None;
+  }
+
+  // `struck_alloc`: running out is an abort at `site`.
+  let alloc(mut this, module: IrModule, size: u64, align: u64, move site: InterpSite): Step<u64> {
+    let reserved: Option<(u64, u64)> = this.reserved;
+
+    if (reserved is .Some(pair)) {
+      if (pair is (memory, reservedSize)) {
+        if (reservedSize == size) {
+          this.reserved = Option.None;
+          return Result.Ok { value: memory };
+        }
+      }
+    }
+
+    let mut memory: Option<u64> = Option.None;
+
+    if (!this.overBudget()) {
+      memory = this.rawAlloc(size, align);
+    }
+
+    if (memory is .Some(address)) {
+      this.countOne();
+      return Result.Ok { value: address };
+    }
+
+    return Result.Err { error: this.outOfMemory(move site) };
+  }
+
+  // `struck_reserve`: sets a block aside for the allocation that follows,
+  // or says there is no memory.
+  let reserve(mut this, size: u64, align: u64): Step<bool> {
+    if (this.overBudget()) {
+      return Result.Ok { value: false };
+    }
+
+    let memory = this.rawAlloc(size, align);
+
+    if (memory is .Some(address)) {
+      this.countOne();
+      this.reserved = Option.Some { value: (address, size) };
+      return Result.Ok { value: true };
+    }
+
+    return Result.Ok { value: false };
+  }
+
+  let free(mut this, memory: u64, size: u64): Step<unit> {
+    this.uncountOne();
+
+    if (size != 0) {
+      memoryStep(this.memory.release(memory)) |> try;
+    }
+
+    return doneStep();
+  }
+
+  // A buffer from `old` slots of `size` bytes to `new`; `None` when there
+  // is no memory, the buffer unchanged.
+  let resize(mut this, memory: u64, old: u64, new: u64, size: u64, align: u64): Step<Option<u64>> {
+    let oldBytes = old.wrappingMul(size);
+    let product = new.checkedMul(size);
+
+    if (Option.isNone(product)) {
+      return Result.Ok { value: Option.None };
+    }
+
+    let newBytes = Option.unwrap(move product);
+
+    if (new == 0) {
+      if (old != 0) {
+        this.free(memory, oldBytes) |> try;
+      }
+
+      return Result.Ok { value: Option.Some { value: align } };
+    }
+
+    if (old == 0) {
+      let mut fresh: Option<u64> = Option.None;
+
+      if (!this.overBudget()) {
+        fresh = this.rawAlloc(newBytes, align);
+      }
+
+      if (Option.isSome(fresh)) {
+        this.countOne();
+      }
+
+      return Result.Ok { value: fresh };
+    }
+
+    if (newBytes == 0 || oldBytes == 0) {
+      if (newBytes == 0) {
+        return Result.Ok { value: Option.Some { value: align } };
+      }
+
+      return Result.Ok { value: this.rawAlloc(newBytes, align) };
+    }
+
+    let found = this.rawAlloc(newBytes, align);
+
+    if (found is .Some(moved)) {
+      memoryStep(this.memory.copyBytes(moved, memory, Math.min(oldBytes, newBytes))) |> try;
+      memoryStep(this.memory.release(memory)) |> try;
+      return Result.Ok { value: Option.Some { value: moved } };
+    }
+
+    return Result.Ok { value: Option.None };
+  }
+
+  // A value in the arena at `arena`, counted until the arena is destroyed;
+  // `None` when there is no memory.
+  let arenaAlloc(mut this, arena: u64, size: u64, align: u64): Step<Option<u64>> {
+    if (this.overBudget() || size >= blockLimit()) {
+      return Result.Ok { value: Option.None };
+    }
+
+    let memory = this.memory.allocate(size);
+    memoryStep(this.memory.setWord(arena + arenaChunk(), memory)) |> try;
+    let used = memoryStep(this.memory.word(arena + arenaSize())) |> try;
+
+    if (used == 0) {
+      memoryStep(this.memory.setWord(arena + arenaSize(), 1)) |> try;
+    }
+
+    let count = memoryStep(this.memory.word(arena + arenaCount())) |> try;
+    memoryStep(this.memory.setWord(arena + arenaCount(), count + 1)) |> try;
+    this.countOne();
+    return Result.Ok { value: Option.Some { value: memory } };
+  }
+
+  // A buffer in an arena: growing copies it to new memory there and leaves
+  // the old, counted once from its first slot.
+  let arenaResize(mut this, arena: u64, memory: u64, old: u64, new: u64, size: u64, align: u64): Step<Option<u64>> {
+    let product = new.checkedMul(size);
+
+    if (Option.isNone(product)) {
+      return Result.Ok { value: Option.None };
+    }
+
+    let newBytes = Option.unwrap(move product);
+
+    if (new == 0) {
+      return Result.Ok { value: Option.Some { value: align } };
+    }
+
+    if (old == 0) {
+      return this.arenaAlloc(arena, newBytes, align);
+    }
+
+    if (newBytes >= blockLimit()) {
+      return Result.Ok { value: Option.None };
+    }
+
+    let moved = this.memory.allocate(newBytes);
+    memoryStep(this.memory.copyBytes(moved, memory, Math.min(old.wrappingMul(size), newBytes))) |> try;
+    return Result.Ok { value: Option.Some { value: moved } };
+  }
+
+  // `struck_arena_free`: its allocations stop counting.
+  let arenaFree(mut this, arena: u64): Step<unit> {
+    let count = memoryStep(this.memory.word(arena + arenaCount())) |> try;
+    this.live = this.live.wrappingSub(count);
+    return doneStep();
+  }
+
+  // A table's memory, whose address is at `columns`, from `old` rows of
+  // capacity to `new`, keeping the first `count` rows of each column; false
+  // when there is no memory.
+  let tableResize(mut this, module: IrModule, columns: u64, arena: Option<u64>, count: u64, old: u64, new: u64, row: u32): Step<bool> {
+    let layout = this.columns(module, row) |> try;
+    let mut widest: Option<u64> = Option.None;
+
+    for (let column in layout) {
+      if (column is (element, size, columnAlign)) {
+        if (widest is .Some(known)) {
+          widest = Option.Some { value: Math.max(known, columnAlign) };
+        }
+        else {
+          widest = Option.Some { value: columnAlign };
+        }
+      }
+    }
+
+    let align = Option.unwrapOr(widest, 1u64);
+    let oldTotal = tableBytes(layout, old);
+    let newTotal = tableBytes(layout, new);
+
+    if (Option.isNone(oldTotal) || Option.isNone(newTotal)) {
+      return Result.Ok { value: false };
+    }
+
+    let oldBytes = Option.unwrap(move oldTotal);
+    let newBytes = Option.unwrap(move newTotal);
+    let mut fresh: Option<u64> = Option.None;
+
+    if (new == 0) {
+      fresh = Option.Some { value: align };
+    }
+    else if (arena is .Some(arenaAddress)) {
+      if (old == 0) {
+        fresh = this.arenaAlloc(arenaAddress, newBytes, align) |> try;
+      }
+      else if (newBytes < blockLimit()) {
+        fresh = Option.Some { value: this.memory.allocate(newBytes) };
+      }
+    }
+    else if (old == 0) {
+      if (!this.overBudget()) {
+        fresh = this.rawAlloc(newBytes, align);
+      }
+
+      if (Option.isSome(fresh)) {
+        this.countOne();
+      }
+    }
+    else {
+      fresh = this.rawAlloc(newBytes, align);
+    }
+
+    if (Option.isNone(fresh)) {
+      return Result.Ok { value: false };
+    }
+
+    let target = Option.unwrap(move fresh);
+    let memory = memoryStep(this.memory.word(columns)) |> try;
+
+    if (new != 0 && count != 0) {
+      for (let column in 0..Vec.len(layout)) {
+        let entry: View<(IrType, u64, u64)> = layout[column];
+
+        if (entry is (element, size, columnAlign)) {
+          let to = this.columnOffset(module, row, u32.fromLossy(column), new) |> try;
+          let source = this.columnOffset(module, row, u32.fromLossy(column), old) |> try;
+          memoryStep(this.memory.copyBytes(target + to, memory + source, count * size)) |> try;
+        }
+      }
+    }
+
+    if (Option.isNone(arena) && old != 0) {
+      if (oldBytes != 0) {
+        memoryStep(this.memory.release(memory)) |> try;
+      }
+
+      if (new == 0) {
+        this.uncountOne();
+      }
+    }
+
+    memoryStep(this.memory.setWord(columns, target)) |> try;
+    return Result.Ok { value: true };
+  }
+
+  // Calls the extern `index`: a runtime function, run here, or a C
+  // function, which the interpreter can't run.
+  let callExtern(mut this, module: IrModule, index: usize, move args: Vec<Vec<u8>>): Step<Vec<u8>> {
+    this.step() |> try;
+    let item: View<Extern> = module.externs[index];
+    let symbol = item.symbol.clone();
+    let params: View<Vec<IrType>> = item.signature.params;
+    let result: View<IrType> = item.signature.result;
+    let mut value: i128 = 0;
+
+    if (symbol == "struck_print") {
+      let message = this.text(args[0]) |> try;
+      this.textOut("\u{2}P\u{1}b{Vec.len(message)}:");
+
+      for (let byte in message) {
+        Vec.push(mut this.out, byte);
+      }
+
+      Vec.push(mut this.out, 3u8);
+      this.printed += 1;
+    }
+    else if (symbol == panicValue() || symbol == "struck_panic_value") {
+      let message = this.text(args[0]) |> try;
+
+      return Result.Err {
+        error: Stop.Abort {
+          kind: abortPanic();
+          site: siteCopy(this.callSite);
+          message: message;
+          index: 0;
+          length: 0;
+        };
+      };
+    }
+    else if (symbol == "struck_uncounted") {
+      this.uncounted = numberAt(params, args, 0) != 0;
+    }
+    else if (symbol == "struck_text_part") {
+      let data = this.text(args[0]) |> try;
+      let separator = this.text(args[1]) |> try;
+      let at = word(args[2]);
+      let start = usize.fromLossy(memoryStep(this.memory.word(at)) |> try);
+      let n = Vec.len(separator);
+      let end = Vec.len(data);
+      let mut found: Option<usize> = Option.None;
+      let mut position = start;
+
+      while (Option.isNone(found) && position + n <= end) {
+        if (holdsAt(data, position, separator)) {
+          found = Option.Some { value: position };
+        }
+        else {
+          position += 1;
+        }
+      }
+
+      let mut next = end + 1;
+      let mut part = end - start;
+
+      if (found is .Some(foundAt)) {
+        next = foundAt + n;
+        part = foundAt - start;
+      }
+
+      memoryStep(this.memory.setWord(at, u64.fromLossy(next))) |> try;
+      value = i128.fromLossy(part);
+    }
+    else if (symbol == "struck_text_line") {
+      let data = this.text(args[0]) |> try;
+      let at = word(args[1]);
+      let start = usize.fromLossy(memoryStep(this.memory.word(at)) |> try);
+      let end = Vec.len(data);
+      let mut part = end - start;
+      let mut next = end;
+      let mut position = start;
+      let mut searching = true;
+
+      while (searching && position < end) {
+        // `\n`
+        if (data[position] == 10u8) {
+          next = position + 1;
+
+          // `\r`
+          if (position > start && data[position - 1] == 13u8) {
+            part = position - 1 - start;
+          }
+          else {
+            part = position - start;
+          }
+
+          searching = false;
+        }
+
+        position += 1;
+      }
+
+      memoryStep(this.memory.setWord(at, u64.fromLossy(next))) |> try;
+      value = i128.fromLossy(part);
+    }
+    else if (symbol == wait()) {
+      // Every other thread has run to its end: a word still at `expected`
+      // is a lock no thread will give back.
+      let held = memoryStep(this.memory.read(word(args[0]), 4)) |> try;
+
+      if (u32.fromLossy(unsigned(held, 32)) == u32.fromLossy(numberAt(params, args, 1))) {
+        return faultOf(String.from("waits for a lock another thread holds: the interpreter runs each thread to its end when it is spawned"));
+      }
+    }
+    else if (symbol == wake() || symbol == threadJoin() || symbol == sleep() || symbol == consoleFlush()) {
+      value = 0;
+    }
+    else if (symbol == threadCores()) {
+      value = 1;
+    }
+    else if (symbol == threadStart()) {
+      let thread = word(args[0]);
+      let entry = word(args[1]);
+      let job = word(args[2]);
+      memoryStep(this.memory.setWord(thread + 8, entry)) |> try;
+      memoryStep(this.memory.setWord(thread + 16, job)) |> try;
+      memoryStep(this.memory.setWord(thread, 1)) |> try;
+      // A thread runs to its end when it starts, with state of its own.
+      let savedAlloc = Mem.replace(mut this.allocSite, InterpSite.Unknown);
+      let savedCall = Mem.replace(mut this.callSite, InterpSite.Unknown);
+      let savedUncounted = this.uncounted;
+      let savedReserved: Option<(u64, u64)> = this.reserved;
+      this.uncounted = false;
+      this.reserved = Option.None;
+      this.callAddress(module, entry, Vec.from([leWord(job)])) |> try;
+      this.allocSite = savedAlloc;
+      this.callSite = savedCall;
+      this.uncounted = savedUncounted;
+      this.reserved = savedReserved;
+    }
+    else if (symbol == parallelFor()) {
+      let body = word(args[0]);
+      let environment = leWord(word(args[1]));
+      let n = word(args[2]);
+
+      if (this.reverseParallel) {
+        let mut at = n;
+
+        while (at > 0) {
+          at -= 1;
+          let range: Vec<Vec<u8>> = Vec.from([environment.clone(), leWord(at), leWord(at + 1)]);
+          this.callAddress(module, body, move range) |> try;
+        }
+      }
+      else if (n != 0) {
+        let range: Vec<Vec<u8>> = Vec.from([environment.clone(), leWord(0), leWord(n)]);
+        this.callAddress(module, body, move range) |> try;
+      }
+    }
+    else if (symbol == floatText()) {
+      let x = float(args[1], FloatKind.F64);
+      let text = floatTextOf(x, u8.fromLossy(numberAt(params, args, 2)));
+      memoryStep(this.memory.write(word(args[0]), textBytes(text))) |> try;
+      value = i128.fromLossy(String.len(text));
+    }
+    else if (symbol == fixedText()) {
+      let x = float(args[1], FloatKind.F64);
+      let text = fixedTextOf(x, u64.fromLossy(numberAt(params, args, 2)));
+      memoryStep(this.memory.write(word(args[0]), textBytes(text))) |> try;
+      value = i128.fromLossy(String.len(text));
+    }
+    else if (symbol == consoleReadByte()) {
+      let byte = this.inputs.readByte();
+      value = -1;
+
+      if (byte is .Some(read)) {
+        value = i128.from(read);
+      }
+    }
+    else if (symbol == consoleBuffered()) {
+      value = i128.fromLossy(this.inputs.buffered());
+    }
+    else if (symbol == consoleWaitInput()) {
+      // The run's input is all there: a byte left, or the end, is read at once.
+      value = 1;
+    }
+    else if (symbol == consoleWriteByte()) {
+      this.textOut("\u{2}O{u8.fromLossy(numberAt(params, args, 0))}\u{3}");
+    }
+    else if (symbol == consoleError()) {
+      let message = this.text(args[0]) |> try;
+      this.textOut("\u{2}E\u{1}b{Vec.len(message)}:");
+
+      for (let byte in message) {
+        Vec.push(mut this.out, byte);
+      }
+
+      Vec.push(mut this.out, 3u8);
+    }
+    else if (symbol == fileOpen()) {
+      let pathBytes = this.text(fatAt(args, 0)) |> try;
+      let path = String.fromUtf8Lossy(pathBytes);
+      value = i128.from(this.inputs.openFile(path, u32.fromLossy(numberAt(params, args, 1))));
+    }
+    else if (symbol == fileReadByte()) {
+      value = i128.from(this.inputs.readFileByte(i64.fromLossy(numberAt(params, args, 0))));
+    }
+    else if (symbol == fileReadInto()) {
+      value = this.fileReadInto(i64.fromLossy(numberAt(params, args, 0)), fatAt(args, 1)) |> try;
+    }
+    else if (symbol == fileWriteByte()) {
+      value = i128.from(this.inputs.writeFileByte(i64.fromLossy(numberAt(params, args, 0)), u8.fromLossy(numberAt(params, args, 1))));
+    }
+    else if (symbol == fileSeek()) {
+      value = i128.from(this.inputs.seekFile(i64.fromLossy(numberAt(params, args, 0)), u64.fromLossy(numberAt(params, args, 1))));
+    }
+    else if (symbol == filePosition()) {
+      value = i128.from(this.inputs.filePosition(i64.fromLossy(numberAt(params, args, 0))));
+    }
+    else if (symbol == fileFlush() || symbol == fileSync()) {
+      value = i128.from(this.inputs.syncFile(i64.fromLossy(numberAt(params, args, 0))));
+    }
+    else if (symbol == fileClose()) {
+      value = i128.from(this.inputs.closeFile(i64.fromLossy(numberAt(params, args, 0))));
+    }
+    else if (symbol == fileRename()) {
+      let sourceBytes = this.text(fatAt(args, 0)) |> try;
+      let source = String.fromUtf8Lossy(sourceBytes);
+      let targetBytes = this.text(fatAt(args, 1)) |> try;
+      let target = String.fromUtf8Lossy(targetBytes);
+      value = i128.from(this.inputs.renameFile(source, target));
+    }
+    else if (symbol == fileRemove()) {
+      let pathBytes = this.text(fatAt(args, 0)) |> try;
+      let path = String.fromUtf8Lossy(pathBytes);
+      value = i128.from(this.inputs.removeFile(path));
+    }
+    else if (symbol == fileLastError()) {
+      value = i128.from(this.inputs.lastFileError());
+    }
+    else if (symbol == fileSystem()) {
+      value = i128.from(this.inputs.system());
+    }
+    else if (symbol == fileKind()) {
+      let pathBytes = this.text(fatAt(args, 0)) |> try;
+      let path = String.fromUtf8Lossy(pathBytes);
+      value = i128.from(this.inputs.pathKind(path, numberAt(params, args, 1) != 0));
+    }
+    else if (symbol == fileSize()) {
+      let pathBytes = this.text(fatAt(args, 0)) |> try;
+      let path = String.fromUtf8Lossy(pathBytes);
+      value = i128.from(this.inputs.fileSize(path));
+    }
+    else if (symbol == fileModified()) {
+      let pathBytes = this.text(fatAt(args, 0)) |> try;
+      let path = String.fromUtf8Lossy(pathBytes);
+      value = i128.from(this.inputs.fileModified(path));
+    }
+    else if (symbol == fileMakeFolder()) {
+      let pathBytes = this.text(fatAt(args, 0)) |> try;
+      let path = String.fromUtf8Lossy(pathBytes);
+      value = i128.from(this.inputs.makeFolder(path));
+    }
+    else if (symbol == fileRemoveFolder()) {
+      let pathBytes = this.text(fatAt(args, 0)) |> try;
+      let path = String.fromUtf8Lossy(pathBytes);
+      value = i128.from(this.inputs.removeFolder(path));
+    }
+    else if (symbol == fileSetPermissions()) {
+      let pathBytes = this.text(fatAt(args, 0)) |> try;
+      let path = String.fromUtf8Lossy(pathBytes);
+      value = i128.from(this.inputs.setPermissions(path));
+    }
+    else if (symbol == fileList()) {
+      let pathBytes = this.text(fatAt(args, 0)) |> try;
+      let path = String.fromUtf8Lossy(pathBytes);
+      value = i128.from(this.inputs.listFolder(path));
+    }
+    else if (symbol == fileCurrent()) {
+      value = i128.from(this.inputs.currentFolder());
+    }
+    else if (symbol == fileCanonical()) {
+      let pathBytes = this.text(fatAt(args, 0)) |> try;
+      let path = String.fromUtf8Lossy(pathBytes);
+      value = i128.from(this.inputs.canonicalPath(path));
+    }
+    else if (symbol == fileNameLength()) {
+      let names = this.inputs.names();
+      let wanted = usize.fromLossy(numberAt(params, args, 0));
+
+      if (wanted >= Vec.len(names)) {
+        return faultOf("no name {numberAt(params, args, 0)} listed");
+      }
+
+      value = i128.fromLossy(Vec.len(names[wanted]));
+    }
+    else if (symbol == fileNameByte()) {
+      let names = this.inputs.names();
+      let wanted = usize.fromLossy(numberAt(params, args, 0));
+      let at = usize.fromLossy(numberAt(params, args, 1));
+
+      if (wanted >= Vec.len(names) || at >= Vec.len(names[wanted])) {
+        return faultOf(String.from("a name byte past the name"));
+      }
+
+      value = i128.from(names[wanted][at]);
+    }
+    else if (symbol == argCount()) {
+      value = i128.fromLossy(Vec.len(this.inputs.arguments())) + 1;
+    }
+    else if (symbol == argLength()) {
+      let argument = this.argument(usize.fromLossy(numberAt(params, args, 0))) |> try;
+      value = i128.fromLossy(String.len(argument));
+    }
+    else if (symbol == argByte()) {
+      let argument = this.argument(usize.fromLossy(numberAt(params, args, 0))) |> try;
+      let at = usize.fromLossy(numberAt(params, args, 1));
+
+      if (at >= String.len(argument)) {
+        return faultOf("no byte {numberAt(params, args, 1)}");
+      }
+
+      value = i128.from(String.byteAt(argument, at));
+    }
+    else if (symbol == varLength()) {
+      let nameBytes = this.text(fatAt(args, 0)) |> try;
+      let name = String.fromUtf8Lossy(nameBytes);
+      let variable = this.inputs.variable(name);
+      value = -1;
+
+      if (variable is .Some(text)) {
+        value = i128.fromLossy(String.len(text));
+      }
+    }
+    else if (symbol == varByte()) {
+      let nameBytes = this.text(fatAt(args, 0)) |> try;
+      let name = String.fromUtf8Lossy(nameBytes);
+      let variable = this.inputs.variable(name);
+      let at = usize.fromLossy(numberAt(params, args, 1));
+      let mut byte: Option<u8> = Option.None;
+
+      if (variable is .Some(text)) {
+        if (at < String.len(text)) {
+          byte = Option.Some { value: String.byteAt(text, at) };
+        }
+      }
+
+      if (byte is .Some(read)) {
+        value = i128.from(read);
+      }
+      else {
+        return faultOf("no variable `{name}` to read");
+      }
+    }
+    else if (symbol == entropy()) {
+      value = i128.from(this.inputs.readEntropy());
+    }
+    else if (symbol == exit()) {
+      return Result.Err { error: Stop.Exit { code: i32.fromLossy(numberAt(params, args, 0)) } };
+    }
+    else if (symbol == clockMonotonic() || symbol == clockSystem()) {
+      value = i128.from(this.inputs.clock());
+    }
+    else if (symbol == netLookup()) {
+      let hostBytes = this.text(fatAt(args, 0)) |> try;
+      let host = String.fromUtf8Lossy(hostBytes);
+
+      value = match (this.inputs.resolve(host)) {
+        | Ok { value: resolved } => { 0 }
+        | Err { error }          => { 1 }
+      };
+    }
+    else if (symbol == netCount()) {
+      value = i128.fromLossy(Vec.len(this.inputs.found()));
+    }
+    else if (symbol == netAddressLength()) {
+      let found = this.inputs.found();
+      let wanted = usize.fromLossy(numberAt(params, args, 0));
+
+      if (wanted >= Vec.len(found)) {
+        return faultOf("no address {numberAt(params, args, 0)} found");
+      }
+
+      value = i128.fromLossy(Vec.len(found[wanted]));
+    }
+    else if (symbol == netAddressByte()) {
+      let found = this.inputs.found();
+      let wanted = usize.fromLossy(numberAt(params, args, 0));
+      let at = usize.fromLossy(numberAt(params, args, 1));
+
+      if (wanted >= Vec.len(found) || at >= Vec.len(found[wanted])) {
+        return faultOf(String.from("a byte past the address"));
+      }
+
+      value = i128.from(found[wanted][at]);
+    }
+    else if (symbol == processBegin()) {
+      let programBytes = this.text(fatAt(args, 0)) |> try;
+      let program = String.fromUtf8Lossy(programBytes);
+      this.inputs.processBegin(program);
+    }
+    else if (symbol == processArgument()) {
+      let argumentBytes = this.text(fatAt(args, 0)) |> try;
+      let argument = String.fromUtf8Lossy(argumentBytes);
+      this.inputs.processArgument(argument);
+    }
+    else if (symbol == processVariable() || symbol == processFolder()) {
+      value = 0;
+    }
+    else if (symbol == processStart()) {
+      value = i128.from(this.inputs.processStart(numberAt(params, args, 0) != 0));
+    }
+    else if (symbol == processPipe()) {
+      value = i128.from(this.inputs.processPipe(i64.fromLossy(numberAt(params, args, 0)), u32.fromLossy(numberAt(params, args, 1))));
+    }
+    else if (symbol == processPipeRead()) {
+      value = i128.from(this.inputs.pipeRead(i64.fromLossy(numberAt(params, args, 0))));
+    }
+    else if (symbol == processPipeBuffered()) {
+      value = i128.fromLossy(this.inputs.pipeBuffered(i64.fromLossy(numberAt(params, args, 0))));
+    }
+    else if (symbol == processPipeWrite()) {
+      value = i128.from(this.inputs.pipeWrite(i64.fromLossy(numberAt(params, args, 0))));
+    }
+    else if (symbol == processPipeClose()) {
+      value = i128.from(this.inputs.pipeClose(i64.fromLossy(numberAt(params, args, 0))));
+    }
+    else if (symbol == processPipeMove()) {
+      value = i128.from(this.inputs.pipeMove(i64.fromLossy(numberAt(params, args, 0))));
+    }
+    else if (symbol == processDrain()) {
+      value = 0;
+    }
+    else if (symbol == processWait()) {
+      value = i128.from(this.inputs.processWait(i64.fromLossy(numberAt(params, args, 0))));
+    }
+    else if (symbol == processKill()) {
+      value = i128.from(this.inputs.processKill(i64.fromLossy(numberAt(params, args, 0))));
+    }
+    else if (symbol == processRelease()) {
+      this.inputs.processRelease(i64.fromLossy(numberAt(params, args, 0)));
+    }
+    else if (symbol == processExecutable()) {
+      let name = this.programName.clone();
+      value = i128.from(this.inputs.executable(name));
+    }
+    else {
+      let computed = math(symbol, params, args);
+
+      if (computed is .Some(number)) {
+        if (result is .Float(kind)) {
+          return Result.Ok { value: floatBytes(number, kind) };
+        }
+      }
+
+      return Result.Err { error: Stop.Unsupported { what: "function `{symbol}`" } };
+    }
+
+    if (result is .Int(kind)) {
+      return Result.Ok { value: intBytes(value, kind) };
+    }
+
+    if (result is .Bool) {
+      let mut flag: u8 = 0;
+
+      if (value != 0) {
+        flag = 1;
+      }
+
+      return Result.Ok { value: Vec.from([flag]) };
+    }
+
+    if (result is .Never) {
+      return faultOf("`{symbol}` returned, but never returns");
+    }
+
+    return Result.Ok { value: Vec.new() };
+  }
+
+  // The program's argument `index`, its name first.
+  let argument(this, index: usize): Step<String> {
+    if (index == 0) {
+      return Result.Ok { value: this.programName.clone() };
+    }
+
+    let arguments = this.inputs.arguments();
+
+    if (index - 1 < Vec.len(arguments)) {
+      return Result.Ok { value: arguments[index - 1].clone() };
+    }
+
+    return faultOf("no argument {index}");
+  }
+}

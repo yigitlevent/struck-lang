@@ -1,0 +1,219 @@
+// JSON written with `'` for `"`.
+let j(text: str): String { return text.replace("'", "\""); }
+
+let jsonOf(text: str): Json { return Result.expect(Json.parse(j(text)), "the pin is JSON"); }
+
+let joined(items: Vec<String>): String {
+  let mut text = String.new();
+
+  for (let item in items) {
+    if (String.len(text) > 0) {
+      String.push(mut text, ",");
+    }
+
+    String.push(mut text, item);
+  }
+
+  return text;
+}
+
+// A minimal manifest with one valid and one invalid fixture, already in the
+// stable blessed form (2-space indent, trailing newline).
+let sampleManifest(): String {
+  let mut compact = String.new();
+  String.push(mut compact, "\{ 'schema_version': 1, 'projects': [ ");
+  String.push(mut compact, "\{ 'id': 'sample-valid', 'concern': 'run', 'mode': 'valid', ");
+  String.push(mut compact, "'source': 'tests/fixtures/conformance/run/valid/returns-value/src/main.sr', ");
+  String.push(mut compact, "'diagnostics': [], 'safety_fact_pairs': ['initialize:initialized', 'destroy:initialized'], ");
+  String.push(mut compact, "'extern_items': [], 'run': \{ 'returns': '110', 'destroyed': [] }, ");
+  String.push(mut compact, "'effects': \{ 'main.main': \{ 'status': 'known', 'names': [] }, ");
+  String.push(mut compact, "'main.sample.main': \{ 'status': 'unknown', 'names': [] } } }, ");
+  String.push(mut compact, "\{ 'id': 'sample-invalid', 'concern': 'borrow', 'mode': 'invalid', ");
+  String.push(mut compact, "'source': 'tests/fixtures/conformance/borrow/invalid/moved/src/main.sr', ");
+  String.push(mut compact, "'diagnostics': [ \{ 'code': 'O0001', 'rule': 'ownership.use_after_move', ");
+  String.push(mut compact, "'message': 'use of moved value `owned`', 'range': [151, 156], 'related': [[131, 136]], ");
+  String.push(mut compact, "'related_messages': ['the value was moved here'] } ], ");
+  String.push(mut compact, "'safety_fact_pairs': ['initialize:initialized', 'read:moved'], 'extern_items': [] } ] }");
+
+  let value = jsonOf(compact);
+  let mut text = Result.expect(value.writeIndented(2), "the sample serializes");
+  String.push(mut text, "\n");
+  return text;
+}
+
+let invalidDiagnostics(): str {
+  return "[ \{ 'code': 'O0001', 'rule': 'ownership.use_after_move', 'message': 'use of moved value `owned`', 'range': [151, 156], 'related': [[131, 136]], 'related_messages': ['the value was moved here'] } ]";
+}
+
+let noPins(): FixtureActual {
+  return FixtureActual {
+    diagnostics: Option.None;
+    safetyFactPairs: Option.None;
+    externItems: Option.None;
+    run: Option.None;
+    effects: Option.None;
+  };
+}
+
+let someJson(text: str): Option<Json> { return Option.Some { value: jsonOf(text) }; }
+
+// The pins of the sample fixtures as they already are in the manifest.
+let actualMatchingTheManifest(): OrderedMap<String, FixtureActual> {
+  let mut actual: OrderedMap<String, FixtureActual> = OrderedMap.new();
+  let mut valid = noPins();
+  valid.safetyFactPairs = someJson("['initialize:initialized', 'destroy:initialized']");
+  OrderedMap.insert(mut actual, String.from("sample-valid"), move valid);
+
+  let mut invalid = noPins();
+  invalid.diagnostics = someJson(invalidDiagnostics());
+  invalid.safetyFactPairs = someJson("['initialize:initialized', 'read:moved']");
+  OrderedMap.insert(mut actual, String.from("sample-invalid"), move invalid);
+  return actual;
+}
+
+// The text of the field `key` of the `index`th fixture of a manifest.
+let projectField(text: str, index: usize, key: str): String {
+  let parsed = Result.expect(Json.parse(text), "the manifest is JSON");
+
+  if (parsed.get("projects") is .Some(projects)) {
+    if (projects.at(index) is .Some(project)) {
+      if (project.get(key) is .Some(found)) {
+        return Result.expect(found.write(), "a pin writes");
+      }
+    }
+  }
+
+  panic("the field `{key}` of fixture {index} is missing");
+}
+
+test "acceptsBlessingAnUpToDateManifestUnchanged" {
+  let manifest = sampleManifest();
+  let blessed = bless(manifest, actualMatchingTheManifest());
+  assert(blessed == manifest);
+  assert(Vec.len(changedFixtures(manifest, blessed)) == 0);
+}
+
+test "acceptsBlessingAStaleFactList" {
+  let manifest = sampleManifest();
+  let mut actual: OrderedMap<String, FixtureActual> = OrderedMap.new();
+
+  let mut valid = noPins();
+  valid.safetyFactPairs = someJson("['initialize:initialized', 'destroy:initialized']");
+  valid.effects = someJson("\{ 'main.main': \{ 'status': 'known', 'names': [] }, 'main.sample.main': \{ 'status': 'unknown', 'names': [] } }");
+  OrderedMap.insert(mut actual, String.from("sample-valid"), move valid);
+
+  let mut invalid = noPins();
+  invalid.diagnostics = someJson(invalidDiagnostics());
+  invalid.safetyFactPairs = someJson("['initialize:initialized', 'read:moved', 'move:moved']");
+  OrderedMap.insert(mut actual, String.from("sample-invalid"), move invalid);
+
+  let blessed = bless(manifest, move actual);
+
+  assert(projectField(blessed, 0, "safety_fact_pairs")
+    == j("['initialize:initialized','destroy:initialized']"));
+
+  assert(projectField(blessed, 1, "safety_fact_pairs")
+    == j("['initialize:initialized','read:moved','move:moved']"));
+
+  assert(joined(changedFixtures(manifest, blessed)) == "sample-invalid");
+}
+
+test "acceptsBlessingARunPinFromTheInterpreter" {
+  let manifest = sampleManifest();
+  let mut actual: OrderedMap<String, FixtureActual> = OrderedMap.new();
+  let mut valid = noPins();
+  valid.run = someJson("\{ 'aborts': 'overflow at src/main.sr:6:12', 'destroyed': ['Guard \{ id: 1 }'] }");
+  OrderedMap.insert(mut actual, String.from("sample-valid"), move valid);
+
+  let blessed = bless(manifest, move actual);
+
+  assert(projectField(blessed, 0, "run")
+    == j("\{'aborts':'overflow at src/main.sr:6:12','destroyed':['Guard \{ id: 1 }']}"));
+
+  assert(joined(changedFixtures(manifest, blessed)) == "sample-valid");
+}
+
+test "acceptsBlessingAStaleEffectsPin" {
+  let manifest = sampleManifest();
+  let mut actual: OrderedMap<String, FixtureActual> = OrderedMap.new();
+  let mut valid = noPins();
+  valid.effects = someJson("\{ 'main.main': \{ 'status': 'known', 'names': ['alloc'] }, 'main.sample.main': \{ 'status': 'unknown', 'names': [] } }");
+  OrderedMap.insert(mut actual, String.from("sample-valid"), move valid);
+
+  let blessed = bless(manifest, move actual);
+
+  assert(projectField(blessed, 0, "effects")
+    == j("\{'main.main':\{'status':'known','names':['alloc']},'main.sample.main':\{'status':'unknown','names':[]}}"));
+
+  assert(projectField(blessed, 0, "run") == j("\{'returns':'110','destroyed':[]}"));
+}
+
+// rejectsBlessingAValidFixtureIntoDiagnostics: not ported, the panic of
+// `bless` can't be caught in a Struck test.
+// rejectsBlessingAnInvalidFixtureOutOfDiagnostics: not ported, same reason.
+// rejectsBlessingAFixtureTheManifestDoesNotList: not ported, same reason.
+
+// Effects pins.
+
+let sampleSource(): str {
+  return "let make(value: i32): i32 \{\n    let held = Box.new(value);\n    return value;\n};\n\nimpl Bin = \{\n    let drop(mut this) \{\n        let n = make(this.value);\n    };\n};\n\nlet apply<F>(f: F): i32 \{ return f(1); }\n\nlet main(): i32 \{\n    for (let mut i = 1; i <= 2; i = i + 1) \{\n        let x = make(i);\n    };\n    return apply(make);\n};";
+}
+
+test "acceptsTheLetNameScanForEffectsPins" {
+  assert(joined(declaredEffectsPins("main", sampleSource()))
+    == "main.make,main.Bin.drop,main.apply,main.main");
+}
+
+test "acceptsEffectsPinTargetsOfFunctionsAndMethods" {
+  let .Some { value: function } = effectsPinTarget("main.make") else {
+    panic("a function key has a target");
+  };
+
+  let (functionModule, functionName, functionKind) = function;
+  assert(functionModule == "main");
+  assert(functionName == "make");
+  assert(functionKind == "function");
+
+  let .Some { value: method } = effectsPinTarget("main.Bin.drop") else {
+    panic("a method key has a target");
+  };
+
+  let (methodModule, methodName, methodKind) = method;
+  assert(methodModule == "main");
+  assert(methodName == "Bin.drop");
+  assert(methodKind == "method");
+
+  assert(Option.isNone(effectsPinTarget("bare")));
+}
+
+test "rejectsAClosureFixtureThatLeavesOneFunctionOutOfItsPins" {
+  let source = "let apply<F>(f: F): i32 \{ return f(1); }\nlet main(): i32 \{ return apply((x: i32) => x); };";
+  let pins = jsonOf("\{ 'main.main': \{ 'status': 'known', 'names': [] } }");
+  let missing = missingEffectsPins(Option.Some { value: pins }, "main", source);
+  assert(joined(missing) == "main.apply");
+
+  let complete = jsonOf("\{ 'main.apply': \{ 'status': 'known', 'names': [] }, 'main.main': \{ 'status': 'known', 'names': [] } }");
+  assert(Vec.len(missingEffectsPins(Option.Some { value: complete }, "main", source)) == 0);
+  assert(joined(missingEffectsPins(Option.None, "main", source)) == "main.apply,main.main");
+}
+
+// rejectsAPurePinOnAFunctionThatAllocates: not ported, the Rust test reads
+// `symbol.inspect` effects through SAI, and `compiler/` has neither SAI nor
+// the effects rule that refuses an allocating callable for a pure bound.
+
+test "rejectsPinningANestedFunctionAsATopLevelOne" {
+  let source = "let main(): i32 \{\n    let twice(x: i32): i32 \{ return x * 2; }\n    return twice(1);\n};\nimpl Bin = \{\n    let drop(mut this) \{\n        let inner(): i32 \{ return 1; }\n    };\n};";
+  assert(joined(declaredEffectsPins("main", source)) == "main.main,main.Bin.drop");
+}
+
+test "acceptsTheOwnerOfAGenericImpl" {
+  let source = "impl<T> Pair<T> = \{\n    let first(this): T \{ return this.a; }\n};\nimpl<T: Show> Pair<T> = \{\n    when Show \{\n        let show(this): i32 \{ return 1; }\n    }\n};\nimpl<T> Wrap<T> where T: From<i32> = \{ let get(this): i32 \{ return 1; }; };";
+
+  assert(joined(declaredEffectsPins("main", source))
+    == "main.Pair.first,main.Pair.show,main.Wrap.get");
+}
+
+test "acceptsALetScanThatSkipsCommentsAndStrings" {
+  let source = "// let commented(): i32 \{ return 1; };\n/* let blocked(): i32 \{ return 1; }; */\nlet main(): i32 \{ return 1; }";
+  assert(joined(declaredEffectsPins("main", source)) == "main.main");
+}

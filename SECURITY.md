@@ -16,7 +16,7 @@ Struck is below 1.0. Only the latest release of each component gets security fix
 Report these in private:
 
 - The compiler, the language server (`struck --lsp`) or the SAI server (`struck --stdio`) runs code, or reads or writes files outside the project, when it only checks, formats or opens source it was given.
-- The C runtime (`runtime/struck_rt.c`) or the standard library corrupts memory in a program that the compiler accepted and that has no `unsafe` code.
+- The C runtime (`compiler/assets/runtime/struck_rt.c`) or the standard library corrupts memory in a program that the compiler accepted and that has no `unsafe` code.
 - The install scripts or the VS Code extension run or fetch something they should not.
 - A release artifact differs from what its tagged source builds.
 

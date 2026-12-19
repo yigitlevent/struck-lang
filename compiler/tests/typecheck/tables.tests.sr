@@ -1,0 +1,234 @@
+import driver:test_helpers(checkCodes, checkRoot, checkSource, codes, freshRoot, hasCode, writeFile);
+
+
+// Tables (02 §07.01, §07.02).
+let tableTypes(): str {
+  return "type Vec2 = \{ x: f32; y: f32; } impl Vec2 = \{ when Copy; } impl Vec2 = \{ let size(this): f32; } impl Vec2 = \{ when AddAssign; } type Pair = \{ a: Vec<i32>; b: i32; } @handles table Player \{ id: u32; position: Vec2; velocity: Vec2; health: f32; } table Particle \{ @flatten position: Vec2; mass: f32; } table Bag \{ @flatten pair: Pair; }";
+}
+
+let tableCode(): str {
+  return "impl Vec2 = \{ let size(this) \{ return this.x; } } impl Vec2 = \{ when AddAssign \{ let addAssign(this, other) \{ this.x += other.x; } } }";
+}
+
+let checkTable(code: str): String {
+  let types = tableTypes();
+  let prefix = tableCode();
+  return checkCodes(types, "{prefix} {code}");
+}
+
+test "acceptsTableColumnsRowsAndHandles" {
+  let code = "let main(): f32 \{ let mut t: Table<Player> = Table.new(); let v = Vec2 \{ x: 1.0; y: 2.0; }; Table.push(mut t, Player \{ id: 1; position: v; velocity: v; health: 10.0; }); let h = Table.pushHandle(mut t, Player \{ id: 2; position: v; velocity: v; health: 5.0; }); let n: usize = Table.len(t); let first: f32 = t.health[0]; t.health[0] = first + 1.0; t.position[0] = t.velocity[1]; let ps: SliceMut<Vec2> = t.position; ps[0] = v; let k: usize = Slice.len(t.velocity); let r: Row<Player> = Table.row(t, 0); let again = r; let read: f32 = again.health + r.position.x; let m: RowMut<Player> = Table.rowMut(mut t, 1); m.health = 3.0; m.position.x = 2.0; let found: Option<Row<Player>> = Table.get(t, h); let same: bool = h == h; let gone: Option<Player> = Table.removeHandle(mut t, h); for (let row in t) \{ let x: f32 = row.health; } for (let mut row in t) \{ row.health = 0.0; } return read; } let flat(): f32 \{ let mut t: Table<Particle> = Table.new(); Table.push(mut t, Particle \{ position: Vec2 \{ x: 1.0; y: 2.0; }; mass: 1.0; }); let p: Vec2 = t.position[0]; t.position[0] = p; t.position.x[0] = 3.0; t.position[0].y = 4.0; let xs: SliceMut<f32> = t.position.x; xs[0] = 1.0; let r = Table.rowMut(mut t, 0); r.position = p; r.position.x = 5.0; let whole: Vec2 = r.position; return whole.y + t.mass[0]; }";
+  assert(checkTable(code) == "");
+}
+
+test "rejectsATableRowThatIsNotARecord" {
+  assert(checkCodes("type W = \{ t: Table<i32>; }", "") == "T0063");
+  assert(checkCodes("", "let f(t: Table<Option<i32>>) \{ }") == "T0063");
+  assert(checkCodes("", "let f<T>(t: Table<T>): unit \{ }") == "T0063");
+  assert(checkCodes("", "let f(r: Row<bool>) \{ }") == "T0063");
+
+  assert(checkCodes("", "let main() \{ let mut t = Table.new(); Table.push(mut t, 5); }")
+    == "T0063");
+}
+
+test "rejectsATableRowWithADestructor" {
+  let guard = "type G = \{ a: i32; } impl G = \{ let drop(mut this): unit; }";
+  let body = "impl G = \{ let drop(this) \{ } }";
+  assert(checkCodes(guard, "{body} let f(t: Table<G>) \{ }") == "T0064");
+
+  assert(checkCodes("table P \{ a: i32; } impl P = \{ let drop(mut this): unit; }", "impl P = \{ let drop(this) \{ } }")
+    == "T0064");
+
+  // A flattened field is split into columns too: no whole `G` is stored
+  // for its `drop` to borrow.
+  assert(checkCodes("{guard} table P \{ @flatten g: G; }", body) == "T0064");
+}
+
+test "rejectsFlatteningAFieldThatIsNotARecord" {
+  assert(checkCodes("table P \{ @flatten a: i32; }", "") == "T0065");
+  assert(checkCodes("table P \{ @flatten a: Option<i32>; }", "") == "T0065");
+}
+
+// The program of each case of `rejectsAReferenceToAWholeFlattenedElement`.
+let flattenedElement(code: str): String {
+  return checkTable("let main() \{ let mut t: Table<Particle> = Table.new(); let mut b: Table<Bag> = Table.new(); {code} }");
+}
+
+test "rejectsAReferenceToAWholeFlattenedElement" {
+  assert(flattenedElement("let a: View<Vec2> = t.position[0];") == "T0066");
+  assert(flattenedElement("let a: ViewMut<Vec2> = t.position[0];") == "T0066");
+  assert(flattenedElement("let a = t.position[0].size();") == "T0066");
+  assert(flattenedElement("t.position[0] += Vec2 \{ x: 1.0; y: 1.0; };") == "T0066");
+  assert(flattenedElement("let a = t.position;") == "T0066");
+  assert(flattenedElement("let a = b.pair[0];") == "T0066");
+  assert(flattenedElement("let r = Table.row(b, 0); let a = r.pair;") == "T0066");
+  assert(flattenedElement("let a = t.mass;") == "T0061");
+  assert(flattenedElement("let a = t[0];") == "T0067");
+
+  assert(flattenedElement("let a = Table.pushHandle(mut t, Particle \{ position: Vec2 \{ x: 1.0; y: 1.0; }; mass: 1.0; });")
+    == "T0068");
+}
+
+// The program of each case of `rejectsHandleOperationsOnATableWithoutHandles`.
+let handleOperation(call: str): String {
+  return checkTable("let f(mut t: Table<Particle>, h: Handle<Particle>, move p: Particle) \{ let a = {call}; }");
+}
+
+test "rejectsHandleOperationsOnATableWithoutHandles" {
+  assert(handleOperation("Table.get(t, h)") == "T0068");
+  assert(handleOperation("Table.getMut(t, h)") == "T0068");
+  assert(handleOperation("Table.removeHandle(t, h)") == "T0068");
+  // The `try` form.
+  assert(handleOperation("Table.tryPushHandle(t, move p)") == "T0068");
+}
+
+// A table operation named as a value gets the checks a direct call
+// gets (03 §09.01, 02 §07.04).
+test "rejectsAHandleOperationValueOnATableWithoutHandles" {
+  let code = "let apply<F: Fn(mut Table<Particle>, Handle<Particle>) -> Option<Particle>>(move op: F, mut t: Table<Particle>, h: Handle<Particle>): Option<Particle> \{ return op(t, h); } let f(mut t: Table<Particle>, h: Handle<Particle>) \{ let a = apply(Table.removeHandle, t, h); }";
+  assert(checkTable(code) == "T0068");
+}
+
+test "acceptsAHandleOperationValueOnATableWithHandles" {
+  let code = "let apply<F: Fn(mut Table<Player>, Handle<Player>) -> Option<Player>>(move op: F, mut t: Table<Player>, h: Handle<Player>): Option<Player> \{ return op(t, h); } let f(mut t: Table<Player>, h: Handle<Player>) \{ let a = apply(Table.removeHandle, t, h); }";
+  assert(checkTable(code) == "");
+}
+
+test "rejectsATableOperationValueWithANonRecordRow" {
+  let code = "let apply<F: Fn(Table<i32>) -> usize>(move op: F, t: Table<i32>): usize \{ return op(t); } let f(t: Table<i32>): usize \{ return apply(Table.len, t); }";
+  let diagnostics = checkSource(tableTypes(), "{tableCode()} {code}");
+  assert(hasCode(diagnostics, "T0063"));
+}
+
+// Every operation of 02 §07.06 on every column together,
+// and the `try` forms, which give the row back.
+test "acceptsTableMutationOperations" {
+  let code = "let f(mut t: Table<Player>, move other: Table<Player>, move rows: Vec<Player>, move p: Player, move q: Player, move r: Player, move s: Player): unit \{ Table.insert(t, 0, move p); Table.reserve(t, 4); let a: Player = Table.remove(t, 0); let b: Player = Table.swapRemove(t, 0); Table.sortBy(t, (row: Row<Player>) => \{ return row.id; }); Table.retain(t, (row: Row<Player>) => \{ return row.health > 0.0; }); Table.extend(t, move other); Table.extendRows(t, move rows); let pushed: Result<unit, AllocError<Player>> = Table.tryPush(t, move q); let inserted: Result<unit, AllocError<Player>> = Table.tryInsert(t, 0, move r); let handle: Result<Handle<Player>, AllocError<Player>> = Table.tryPushHandle(t, move s); let reserved: Result<unit, AllocError<unit>> = Table.tryReserve(t, 1); let more: Table<Player> = Table.new(); let extended: Result<unit, AllocError<Table<Player>>> = Table.tryExtend(t, move more); let list: Vec<Player> = Vec.new(); let listed: Result<unit, AllocError<Vec<Player>>> = Table.tryExtendRows(t, move list); Table.clear(t); return; }";
+  assert(checkTable(code) == "");
+}
+
+test "rejectsWritingThroughASharedRowView" {
+  assert(checkTable("let f(t: Table<Player>) \{ let r = Table.row(t, 0); r.health = 1.0; }")
+    == "T0013");
+
+  assert(checkTable("let f(t: Table<Player>) \{ t.health[0] = 1.0; }") == "T0013");
+}
+
+// A table of a union: one sub-table per variant (02 §07.01).
+let shapeTable(): str {
+  return "type schema Square = \{ side: f32; } table Shape | Circle \{ radius: f32; } | Rect \{ width: f32; height: f32; } | Square | Dot;";
+}
+
+test "acceptsATableDeclarationOfAUnion" {
+  assert(checkCodes(shapeTable(), "let f(): Table<Shape> \{ return Table.new(); }") == "");
+}
+
+test "acceptsAUnionTypeAsARowType" {
+  assert(checkCodes("type Shape = | Circle \{ radius: f32; } | Dot;", "let f(): Table<Shape> \{ return Table.new(); }")
+    == "");
+}
+
+test "rejectsATableOfAUnionWithHandles" {
+  assert(checkCodes("@handles table Shape | Circle \{ radius: f32; } | Dot;", "") == "T0077");
+}
+
+test "rejectsATableOfAUnionWhoseVariantHasADestructor" {
+  let types = "table Shape | Circle \{ radius: f32; } | Dot; impl Shape = \{ let drop(mut this): unit; }";
+  assert(checkCodes(types, "impl Shape = \{ let drop(this) \{} }") == "T0064");
+}
+
+test "rejectsATableOfAUnionWithAnAnonymousVariant" {
+  let unions: Array<str, 2> = [
+    "| Circle \{ radius: f32; } | \{ side: f32; }",
+    "| Circle \{ radius: f32; } | 42;",
+  ];
+
+  for (let union in unions) {
+    assert(checkCodes("table Shape {union}", "") == "T0063");
+
+    assert(checkCodes("type Shape = {union}", "let f(): Table<Shape> \{ return Table.new(); }")
+      == "T0063");
+  }
+}
+
+test "rejectsAFlattenedVariantFieldThatIsNotARecord" {
+  let types = "type Vec2 = \{ x: f32; y: f32; } table Shape | Circle \{ @flatten centre: Vec2; radius: f32; } | Dot \{ @flatten at: f32; }";
+  assert(checkCodes(types, "") == "T0065");
+}
+
+test "acceptsATableOfAUnionOfUnitVariantsWithCodes" {
+  assert(checkCodes("table Status | Ready = 1 | Busy = 4;", "let f(): Table<Status> \{ return Table.new(); }")
+    == "");
+}
+
+// A schema's field types are resolved, so a variant that adopts the schema
+// has a laid-out payload (01 §05.03).
+test "acceptsASchemaWhoseFieldsHaveTheirDeclaredTypes" {
+  let root = freshRoot("schema-field-types");
+  writeFile(root, "types/main.srd", "type schema Square = \{ side: f64; } type Shape = | Square | Dot;");
+  writeFile(root, "src/main.sr", "let X: i32 = 0;");
+  let (resolved, out) = checkRoot(root);
+  let declared = out.declaredShapes;
+  let mut wide = false;
+
+  for (let entry in OrderedMap.entries(declared)) {
+    if (entry.key.name == "Square" && entry.value.body is .Record { fields: fields }) {
+      for (let field in fields) {
+        if (field.ty is .Float { bits: 64 }) {
+          wide = true;
+        }
+      }
+    }
+  }
+
+  assert(wide);
+}
+
+// A sub-table of a table of a union, named by its variant (02 §07.01).
+let shapeTypes(): str {
+  return "table Shape | Circle \{ radius: i32; } | Rect \{ width: i32; height: i32; } | Dot;";
+}
+
+test "acceptsASubTableNamedByItsVariant" {
+  let source = "let main(): i32 \{ let mut shapes: Table<Shape> = Table.new(); Table.push(mut shapes, Shape.Circle \{ radius: 2 }); let circles: View<Table<Shape.Circle>> = shapes.Circle; let n: usize = Table.len(circles); return shapes.Circle.radius[0] + i32.fromLossy(n); }";
+  assert(checkCodes(shapeTypes(), source) == "");
+}
+
+test "acceptsMutableBorrowsOfTwoSubTablesAtOnce" {
+  let source = "let main(): i32 \{ let mut shapes: Table<Shape> = Table.new(); let circles: ViewMut<Table<Shape.Circle, Global>> = shapes.Circle; let rects: ViewMut<Table<Shape.Rect, Global>> = shapes.Rect; Table.push(circles, Shape.Circle \{ radius: 2 }); Table.push(rects, Shape.Rect \{ width: 1; height: 3 }); return 0; }";
+  assert(checkCodes(shapeTypes(), source) == "");
+}
+
+test "rejectsTwoMutableBorrowsOfOneSubTable" {
+  let source = "let main(): i32 \{ let mut shapes: Table<Shape> = Table.new(); let a: ViewMut<Table<Shape.Circle>> = shapes.Circle; let b: ViewMut<Table<Shape.Circle>> = shapes.Circle; Table.push(a, Shape.Circle \{ radius: 2 }); Table.push(b, Shape.Circle \{ radius: 3 }); return 0; }";
+  assert(hasCode(checkSource(shapeTypes(), source), "O0004"));
+}
+
+test "rejectsRowsOfAWholeUnionTable" {
+  let source = "let main(): i32 \{ let mut shapes: Table<Shape> = Table.new(); Table.push(mut shapes, Shape.Dot); let r = Table.row(shapes, 0); return 0; }";
+  let diagnostics = checkSource(shapeTypes(), source);
+  let mut found = false;
+
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.code == "T0078" && diagnostic.message.contains("shapes.Circle")) {
+      found = true;
+    }
+  }
+
+  assert(found);
+}
+
+test "acceptsAPushOfAnyVariant" {
+  let source = "let main(): usize \{ let mut shapes: Table<Shape> = Table.new(); Table.push(mut shapes, Shape.Circle \{ radius: 2 }); Table.push(mut shapes, Shape.Rect \{ width: 1; height: 3 }); Table.push(mut shapes, Shape.Dot); let pushed = Table.tryPush(mut shapes, Shape.Dot); Table.clear(mut shapes); return Table.len(shapes); }";
+  assert(checkCodes(shapeTypes(), source) == "");
+}
+
+test "rejectsALoopOverAWholeUnionTable" {
+  let source = "let count(shapes: Table<Shape>): i32 \{ let mut n = 0; for (let row in shapes) \{ n = n + 1; } return n; }";
+  assert(checkCodes(shapeTypes(), source) == "T0078");
+}
+
+test "rejectsAnOperationValueOnAWholeUnionTable" {
+  let source = "let apply<F: Fn(Table<Shape>) -> usize>(move op: F, t: Table<Shape>): usize \{ return op(t); } let f(t: Table<Shape>): usize \{ return apply(Table.len, t); }";
+  assert(checkCodes(shapeTypes(), source) == "T0078");
+}

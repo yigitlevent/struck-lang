@@ -1,0 +1,206 @@
+impl FnLowerer = {
+  // The type a name expression names (`Shape` in `Shape.Circle`).
+  let namedType(this, checked: CheckedProject, cx: Lowerer, expression: Expression): Option<SymbolKey>;
+  // The place an expression names, and its type, without evaluating
+  // anything but a global's initializer: a local, a global, a field of
+  // a place (through references), or a dereference of a place.
+  let place(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression): Lowered<Option<(IrPlace, IrType)>>;
+  // Runs a global's initializer if it hasn't run.
+  let callInit(mut this, move symbol: String, loc: Loc): unit;
+  // Follows references and boxes down to the value they point at.
+  let derefAll(this, move place: IrPlace, move ty: IrType): (IrPlace, IrType);
+  // A record's or tuple's field named `name`, or a variant's when
+  // `base`'s type is one (`some.value` with `some: Option.Some<T>`).
+  let fieldPlace(this, checked: CheckedProject, cx: Lowerer, move place: IrPlace, ty: IrType, base: Expression, name: str, span: Span): Lowered<(IrPlace, IrType)>;
+  // The place an operand reads: its own, or a new local for a constant.
+  let operandPlace(mut this, move operand: Operand, move ty: IrType, loc: Loc): IrPlace;
+  // The place an expression names, or a temporary holding its value
+  // that lives until the statement ends; `None` when it diverged.
+  let placeOrTemporary(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, loc: Loc): Lowered<Option<(IrPlace, IrType)>>;
+  // `value.name`: a unit variant of a type, a field of a place, or a
+  // field moved out of a temporary whose rest lives until the statement
+  // ends.
+  let field(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, value: Expression, name: str, loc: Loc): Lowered<LowerValue>;
+  // The place of `value.name` where `value` is a temporary, which lives
+  // until the statement ends.
+  let temporaryFieldPlace(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, value: Expression, name: str, loc: Loc): Lowered<Option<(IrPlace, IrType)>>;
+  // A union's unit variant, typed as the checker typed `expression`.
+  let unitVariant(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, name: str, loc: Loc): Lowered<Operand>;
+  let tuple(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, elements: Vec<Expression>, loc: Loc): Lowered<LowerValue>;
+  // `[a, b, c]` (02 §07.03.01): one aggregate of `Array<T, N>`, its
+  // elements in written order.
+  let arrayLiteral(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, elements: Vec<Expression>, loc: Loc): Lowered<LowerValue>;
+  // Which variant `{ ... }` builds, if its type is a union: the one it
+  // names, or the anonymous one with its field names.
+  let recordVariant(mut this, checked: CheckedProject, cx: Lowerer, expression: Expression, ty: IrType, names: Vec<String>): Lowered<Option<u32>>;
+  // The anonymous variant of a union whose fields are `names`.
+  let anonymousVariant(this, cx: Lowerer, ty: IrType, names: Vec<String>): Option<u32>;
+  // `T { a: x; ...base }`: the written fields in the order written,
+  // then the base's other fields taken; a base that isn't copied has
+  // its replaced fields destroyed, last declared first. The value holds
+  // its fields in declaration order.
+  let record(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, fields: Vec<RecordInitializer>, loc: Loc): Lowered<LowerValue>;
+  let pushDrop(mut this, move place: IrPlace, loc: Loc): unit;
+  // `&e` or `&mut e`: a reference to a place, or to a temporary that
+  // lives until the statement ends, or until the scope closes for a
+  // borrowing `let` (`keep`).
+  let borrow(mut this, checked: CheckedProject, mut cx: Lowerer, operand: Expression, mutable: bool, keep: bool, loc: Loc): Lowered<LowerValue>;
+  // `*e` read by value.
+  let dereference(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, operand: Expression, loc: Loc): Lowered<LowerValue>;
+  // The place `*operand` names: `operand`'s own place, or a temporary
+  // holding its pointer, followed once. A dereference inside is
+  // followed the same way, so `**(&b)` reads nothing but the value.
+  let dereferenced(mut this, checked: CheckedProject, mut cx: Lowerer, operand: Expression, loc: Loc): Lowered<Option<IrPlace>>;
+  // What the failure of a `try` at `place` carries: an `Err`'s `error`, or
+  // nothing for a `None`.
+  let failedFields(mut this, checked: CheckedProject, cx: Lowerer, expression: Expression, move mut place: IrPlace, ty: IrType, bad: str, loc: Loc): Lowered<Vec<Operand>>;
+  // `value |> try`: `Some` and `Ok` give their `value`; `None` returns
+  // `None`, and `Err` returns an `Err` of the function's own result
+  // type that carries the same `error`. Every path moves the whole
+  // operand, so it is never dropped.
+  let tryExpression(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, operand: Expression, loc: Loc): Lowered<LowerValue>;
+  // `match (scrutinee) { arms }`: a place is inspected where it is, any
+  // other value is a temporary that lives until the statement ends. The
+  // first arm whose pattern matches binds in a new scope, whose
+  // bindings are destroyed after the arm's block.
+  let matchExpression(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, scrutinee: Expression, arms: Vec<MatchArm>, loc: Loc): Lowered<LowerValue>;
+  // Tests and binds an arm's patterns at `place`, and returns the block
+  // to go on in when none matches. Each pattern of an or-pattern binds
+  // into the same locals (06 §15.05 "Or-patterns"). A guard sees copies
+  // of the bindings, which take their values only once it holds
+  // ("Guards").
+  let armBindings(mut this, checked: CheckedProject, mut cx: Lowerer, pattern: Pattern, guard: Option<View<Expression>>, place: IrPlace, ty: IrType, loc: Loc): Lowered<u32>;
+  // Jumps to `then` when `condition` holds and to `otherwise` when it
+  // doesn't; `false` when it diverged. An `is` test binds on the way to
+  // `then`, so its bindings are set wherever they are seen (01 §05.03
+  // "`is` expressions").
+  let branchOn(mut this, checked: CheckedProject, mut cx: Lowerer, condition: Expression, then: u32, otherwise: u32, loc: Loc): Lowered<bool>;
+  // Branches on `condition` to two new blocks, `then` first; `None`
+  // when it diverged.
+  let branchBlocks(mut this, checked: CheckedProject, mut cx: Lowerer, condition: Expression, loc: Loc): Lowered<Option<(u32, u32)>>;
+  // A condition with an `is` test as a `bool` value.
+  let conditionValue(mut this, checked: CheckedProject, mut cx: Lowerer, condition: Expression, loc: Loc): Lowered<LowerValue>;
+  // `let pattern = value;`: the value moves into a holder the pattern
+  // binds from; what the pattern leaves is destroyed at once.
+  let destructure(mut this, checked: CheckedProject, mut cx: Lowerer, pattern: Pattern, value: Expression, span: Span): Lowered<bool>;
+  // Whether `pattern` is a literal naming a variant of the union `ty`
+  // holds, through any views (06 §15.05).
+  let isLiteralVariant(this, cx: Lowerer, pattern: Pattern, ty: IrType): bool;
+  // Whether a pattern looks through references to the value.
+  let looksThrough(pattern: Pattern): bool;
+  // Continues in a new block when the value at `place` matches
+  // `pattern`, and jumps to `fail` when it doesn't.
+  let testPattern(mut this, checked: CheckedProject, cx: Lowerer, pattern: Pattern, move place: IrPlace, move ty: IrType, fail: u32, loc: Loc): Lowered<unit>;
+  let testFields(mut this, checked: CheckedProject, cx: Lowerer, fields: Vec<FieldPattern>, place: IrPlace, ty: IrType, variant: Option<u32>, fail: u32, loc: Loc): Lowered<unit>;
+  // The place of a record pattern's field.
+  let patternField(this, checked: CheckedProject, cx: Lowerer, place: IrPlace, ty: IrType, variant: Option<u32>, field: FieldPattern): Lowered<(IrPlace, IrType)>;
+  // Jumps to `fail` unless the union at `place` holds `variant`.
+  let checkVariant(mut this, cx: Lowerer, move place: IrPlace, variant: u32, fail: u32, loc: Loc): unit;
+  let branchOrFail(mut this, move condition: Operand, fail: u32, loc: Loc): unit;
+  // Declares a matched pattern's bindings, each moved out of `place`,
+  // or copied when its type is copied or the pattern says `copy`.
+  let bind(mut this, checked: CheckedProject, cx: Lowerer, pattern: Pattern, move place: IrPlace, move ty: IrType, copied: bool, loc: Loc): Lowered<unit>;
+  let bindFields(mut this, checked: CheckedProject, cx: Lowerer, fields: Vec<FieldPattern>, place: IrPlace, ty: IrType, variant: Option<u32>, copied: bool, loc: Loc): Lowered<unit>;
+  // A pattern's binding: a new local, owned until its scope closes.
+  let bindLocal(mut this, checked: CheckedProject, cx: Lowerer, node: NodeId, name: str, move place: IrPlace, move ty: IrType, copied: bool, loc: Loc): Lowered<unit>;
+  // `receiver.name(arguments)` on a user type: the receiver is a place
+  // or a temporary, followed through references; the method takes a
+  // reference to it, or the value itself, as it declares `this`.
+  let methodCall(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, receiver: Expression, callee: Expression, name: str, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue>;
+  // `Union.toRepr(value)` and `Union.tryFromRepr(code)` (06 §15.05 "Numeric codes").
+  let reprCall(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, ty: SymbolKey, name: str, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue>;
+  // `Union.toText(value)` and `Union.tryFromText(text)` (06 §15.05.01
+  // "Text"): `toText` switches on the tag to each variant's constant
+  // text; `tryFromText` compares the text with each in declared order.
+  let textCall(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, ty: SymbolKey, name: str, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue>;
+  // Private helpers of the methods above.
+  // The type `expression` names, when it is a name.
+  let nameType(this, checked: CheckedProject, expression: Expression): Option<SymbolKey>;
+  // A name's place: a local, a captured variable or a global.
+  let placeOfName(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression): Lowered<Option<(IrPlace, IrType)>>;
+  // A global's place, after running its initializer if it hasn't run.
+  let placeOfGlobal(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, symbol: SymbolKey): Lowered<Option<(IrPlace, IrType)>>;
+  // `value.name` as a place.
+  let placeOfField(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, value: Expression, name: str): Lowered<Option<(IrPlace, IrType)>>;
+  // `*operand` as a place.
+  let placeOfDereference(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, operand: Expression): Lowered<Option<(IrPlace, IrType)>>;
+  // `...base` of a record: the base's fields the literal doesn't write are
+  // taken, and a base that isn't copied has the replaced ones destroyed,
+  // last declared first. `false` when the base diverged.
+  let recordUpdate(mut this, checked: CheckedProject, mut cx: Lowerer, base: Expression, ty: IrType, variant: Option<u32>, declared: Vec<String>, names: Vec<String>, mut values: Vec<(String, Operand)>, loc: Loc): Lowered<bool>;
+  // The place `&operand` borrows: its own, or a temporary's.
+  let borrowPlace(mut this, checked: CheckedProject, mut cx: Lowerer, operand: Expression, keep: bool, loc: Loc): Lowered<Option<IrPlace>>;
+  // Marks the innermost owner of `local` on the scope stack as living
+  // until its scope closes.
+  let keepOwned(mut this, local: u32): unit;
+  // A borrow of a place that holds a reference the checker types as the
+  // value it points at: the reference itself, or a shared view of a `mut`
+  // one. `None` for any other place.
+  let borrowReference(mut this, checked: CheckedProject, mut cx: Lowerer, operand: Expression, mutable: bool, place: IrPlace, pointer: IrType, loc: Loc): Lowered<Option<Operand>>;
+  // A shared borrow of a `View<str>`-like place: the view itself.
+  let borrowUnsizedView(mut this, checked: CheckedProject, cx: Lowerer, operand: Expression, mutable: bool, place: IrPlace, pointer: IrType, loc: Loc): Option<Operand>;
+  // A borrow of an unsized place made through the view it comes from: its
+  // pointer's place, whose length is read and whose start is its first
+  // element.
+  let borrowSlice(mut this, cx: Lowerer, mutable: bool, place: IrPlace, loc: Loc): Option<Operand>;
+  // What `*operand` dereferences: `operand`'s place, the place of the
+  // dereference inside it, or a temporary holding its value.
+  let dereferencedBase(mut this, checked: CheckedProject, mut cx: Lowerer, operand: Expression, loc: Loc): Lowered<Option<IrPlace>>;
+  // Drops the scope stack's entries above `mark`, without destroying
+  // anything.
+  let truncateStack(mut this, mark: usize): unit;
+  // One pattern of an arm: tested into a new fail block, bound, and its
+  // guard checked; with an or-pattern's `body`, the bindings move on into
+  // the locals the alternatives share. Gives the block it failed to.
+  let armAlternative(mut this, checked: CheckedProject, mut cx: Lowerer, alternative: Pattern, guard: Option<View<Expression>>, place: IrPlace, ty: IrType, body: Option<u32>, mut shared: Vec<(NodeKey, u32)>, loc: Loc): Lowered<u32>;
+  // Once a guard holds, each binding it saw a copy of takes its value.
+  let takeGuarded(mut this, cx: Lowerer, log: Vec<(NodeKey, u32, Option<IrPlace>)>, loc: Loc): unit;
+  // Moves each binding of an or-pattern's alternative into the local all
+  // the alternatives share, made the first time.
+  let shareBindings(mut this, cx: Lowerer, log: Vec<(NodeKey, u32, Option<IrPlace>)>, mut shared: Vec<(NodeKey, u32)>, loc: Loc): unit;
+  // A literal pattern that is not a variant: its value compared with the
+  // one at `place`.
+  let testLiteral(mut this, checked: CheckedProject, cx: Lowerer, pattern: Pattern, literal: Literal, place: IrPlace, ty: IrType, fail: u32, loc: Loc): Lowered<unit>;
+  // The bindings of a variant pattern's payload.
+  let bindVariant(mut this, checked: CheckedProject, cx: Lowerer, pattern: Pattern, path: Vec<String>, payload: VariantPayload, move place: IrPlace, move ty: IrType, copied: bool, loc: Loc): Lowered<unit>;
+  // Records a binding in the log of the pattern being bound, if one is
+  // kept.
+  let logBinding(mut this, move key: NodeKey, local: u32, move origin: Option<IrPlace>): unit;
+  // A method with a body, called on `receiver`: `chosen` is the type that
+  // owns the method and the type arguments of its impl.
+  let userMethodCall(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, receiver: Expression, callee: Expression, receiverType: Type, checkedReceiver: Option<Type>, chosen: (SymbolKey, Vec<Type>), name: str, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue>;
+  // `methodSymbol` of the impl a call picked, with an error placed at
+  // `span`.
+  let implSymbolAt(mut this, checked: CheckedProject, mut cx: Lowerer, ty: SymbolKey, name: str, arguments: Vec<Type>, wanted: Option<Vec<Type>>, span: Span): Lowered<String>;
+  // A `String` receiver of a `this` method of `str`.
+  let textReceiverCall(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, receiver: Expression, name: str, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue>;
+  // A derived method of a record, a union or a tuple: it takes the
+  // receiver by shared reference.
+  let derivedMethodCall(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, receiver: Expression, receiverType: Type, name: str, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue>;
+  // The receiver's place as the method takes it: through the references
+  // (and boxes and `Rc`s) it has, but only the references for a method of
+  // the box itself.
+  let receiverPlace(mut this, cx: Lowerer, move place: IrPlace, move placeType: IrType, ownBox: bool, declared: Option<Type>, name: str, loc: Loc): (IrPlace, IrType);
+  // `str` and `Slice<T>` are never places by value: a shared receiver of
+  // one is the view's pointer itself (`impl T for &str`).
+  let receiverView(this, cx: Lowerer, place: IrPlace, ty: IrType): Option<(IrPlace, IrType)>;
+  // `this` as the method declares it: the view's pointer, a reference to
+  // the place, or the value.
+  let receiverArgument(mut this, cx: Lowerer, mode: ReceiverMode, view: Option<(IrPlace, IrType)>, move place: IrPlace, move placeType: IrType, loc: Loc): Operand;
+  // The IR type of the union `ty`, with an error placed at the call.
+  let unionIrType(this, checked: CheckedProject, mut cx: Lowerer, call: Expression, ty: SymbolKey): Lowered<IrType>;
+  // `toRepr`: the integer is the code, or the tag is switched on to each
+  // variant's code.
+  let reprToRepr(mut this, checked: CheckedProject, cx: Lowerer, call: Expression, codes: Vec<(String, i128)>, move value: Operand, argumentType: IrType, resultType: IrType, unionType: IrType, resultLocal: u32, joined: u32, fallback: u32, loc: Loc): Lowered<unit>;
+  // `tryFromRepr`: the code is switched on, each case making the `Some` of
+  // its variant, and anything else `None`.
+  let reprTryFrom(mut this, checked: CheckedProject, cx: Lowerer, call: Expression, codes: Vec<(String, i128)>, move value: Operand, resultType: IrType, unionType: IrType, resultLocal: u32, joined: u32, fallback: u32, loc: Loc): Lowered<unit>;
+  // Stores `Some(variant)` of the union in `resultLocal`, the variant
+  // made in a local of its own.
+  let storeFound(mut this, move unionType: IrType, unionIndex: u32, variant: u32, option: u32, some: u32, resultLocal: u32, loc: Loc): unit;
+  // `toText`: the tag is switched on to each variant's constant text.
+  let textToText(mut this, cx: Lowerer, variants: Vec<(String, String)>, move value: Operand, argumentType: IrType, unionType: IrType, resultLocal: u32, joined: u32, loc: Loc): unit;
+  // `tryFromText`: the text is compared with each variant's in declared
+  // order, the first that is equal making the `Some`.
+  let textTryFrom(mut this, checked: CheckedProject, cx: Lowerer, call: Expression, variants: Vec<(String, String)>, value: Operand, resultType: IrType, unionType: IrType, resultLocal: u32, joined: u32, loc: Loc): Lowered<unit>;
+}

@@ -1,0 +1,78 @@
+// `struck fix`: applies each proven repair through SAI `code.fix` (04
+// §11.03.10), round after round, until none is left.
+
+import command_line(projectRoot, usageError, writeLine);
+import sai(jsonObject, saiError);
+
+
+// How many times `code.fix` runs at most: a repair whose edits overlap
+// another's waits for the next round.
+let fixRounds(): usize { return 8; }
+
+export let runFix(root: Option<String>): i32 {
+  let checked = match (projectRoot(root, "fix")) {
+    | Ok { value }  => { value }
+    | Err { error } => { return error; }
+  };
+
+  let sai = Sai.new(checked);
+  let mut fixed: usize = 0;
+  let mut files: Vec<String> = Vec.new();
+  let mut left: usize = 0;
+  let mut round: usize = 0;
+  let mut more = true;
+
+  while (more && round < fixRounds()) {
+    round = round + 1;
+
+    let answer = match (sai.dispatch("code.fix", jsonObject(Vec.new()))) {
+      | Ok { value } => {
+          value
+        }
+      | Err { error } => {
+          Console.error("struck fix: {saiError(error)}");
+          return usageError();
+        }
+    };
+
+    let result = match (CodeFixResult.fromJson(answer)) {
+      | Ok { value } => {
+          value
+        }
+      | Err { error } => {
+          Console.error("struck fix: {error}");
+          return usageError();
+        }
+    };
+
+    fixed = fixed + Vec.len(result.fixed);
+    left = Vec.len(result.diagnostics);
+    more = Vec.len(result.edits) > 0;
+
+    for (let edit in result.edits) {
+      addSorted(mut files, edit.range.path.clone());
+    }
+  }
+
+  for (let path in files) {
+    writeLine("{path}: fixed");
+  }
+
+  writeLine("{fixed} fixed, {left} left");
+  return 0;
+}
+
+// Puts `path` into `files`, in order, when it is not there.
+let addSorted(mut files: Vec<String>, path: String): unit {
+  let mut at: usize = 0;
+
+  while (at < Vec.len(files) && files[at].clone() < path.clone()) {
+    at = at + 1;
+  }
+
+  if (at < Vec.len(files) && files[at] == path) {
+    return;
+  }
+
+  Vec.insert(mut files, at, path.clone());
+}

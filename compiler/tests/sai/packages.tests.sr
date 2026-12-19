@@ -1,0 +1,66 @@
+import project:packages:strings(joinPath, parentPath);
+import sai:test_helpers(call, hasField, initializeAt, lenAt, saiAt, textAt);
+
+
+// A folder of its own holding the project `app/` and, beside it, its
+// packages.
+let workspace(name: str): String {
+  let temporary = Directory.temporary();
+  let folder = joinPath(temporary.text, "struck-test-sai-packages-{name}");
+  let removed = Directory.remove(folder);
+  Result.expect(Directory.create(folder), "the folder is made");
+  return folder;
+}
+
+let write(folder: str, path: str, text: str): unit {
+  let file = joinPath(folder, path);
+  Result.expect(Directory.create(parentPath(file)), "the folder is made");
+  Result.expect(File.writeText(file, text), "the file is written");
+}
+
+// A library `name` in the folder `name/`, requiring `needs` by path.
+let library(folder: str, name: str, needs: str): unit {
+  let field = if (String.len(needs) == 0) {
+    String.new()
+  }
+  else {
+    ", \"dependencies\": \{ \"{needs}\": \{ \"path\": \"../{needs}\" } }"
+  };
+
+  write(folder, "{name}/struck.json", "\{ \"name\": \"{name}\", \"version\": \"0.1.0\", \"kind\": \"library\"{field} }");
+  write(folder, "{name}/src/lib.sr", "export let {name}Value(): i32 \{ return 1; }\n");
+}
+
+// `code.check` names the folder of each package of the graph, a package's
+// own packages included, and whether a `path` requirement gave it
+// (04 §11.03).
+test "acceptsCodeCheckListingThePackagesOfAProjectThroughPathDependencies" {
+  let folder = workspace("both");
+  library(folder, "app", "mid");
+  library(folder, "mid", "leaf");
+  library(folder, "leaf", "");
+  let root = joinPath(folder, "app");
+  let sai = saiAt(root);
+  initializeAt(sai, "1.49.0");
+  let result = call(sai, "code.check", "\{\"project_root\": \"{root}\"}");
+  assert(lenAt(result, "packages") == 2);
+  assert(textAt(result, "packages.0.name") == "leaf");
+  assert(textAt(result, "packages.1.name") == "mid");
+  assert(textAt(result, "packages.0.source") == "path");
+  assert(textAt(result, "packages.1.source") == "path");
+  let leaf = textAt(result, "packages.0.folder");
+  let mid = textAt(result, "packages.1.folder");
+  assert(leaf.startsWith("/") && leaf.endsWith("/leaf"));
+  assert(mid.startsWith("/") && mid.endsWith("/mid"));
+}
+
+test "acceptsCodeCheckListingNoPackagesForAProjectWithNone" {
+  let folder = workspace("none");
+  library(folder, "app", "");
+  let root = joinPath(folder, "app");
+  let sai = saiAt(root);
+  initializeAt(sai, "1.49.0");
+  let result = call(sai, "code.check", "\{\"project_root\": \"{root}\"}");
+  assert(hasField(result, "", "packages"));
+  assert(lenAt(result, "packages") == 0);
+}

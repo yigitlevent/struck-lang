@@ -1,0 +1,506 @@
+// Tables across the C ABI in lowering (04 §12.06): the columns record a table
+// or row view crosses as, built on the stack at each call of an imported
+// function and passed by address.
+
+import layout:c_columns(cTable);
+import lower:common(placeDeref, placeField, usizeConstant, usizeType);
+import project:prelude(preludeModule);
+import typecheck(crossingTable);
+
+
+let preludeKey(name: str): SymbolKey {
+  return SymbolKey {
+    module: Vec.from([String.from(preludeModule())]);
+    name: String.from(name);
+    kind: SymbolKind.Type;
+  };
+}
+
+// The position of the column called `name` in `columns`.
+let columnPosition(columns: Vec<TableColumn>, name: String): Option<usize> {
+  for (let position in 0..Vec.len(columns)) {
+    let candidate: View<TableColumn> = columns[position];
+
+    if (candidate.name == name) {
+      return Option.Some { value: position };
+    }
+  }
+
+  return Option.None;
+}
+
+// The position of the variant `name` in `variants`.
+let variantPosition(variants: Vec<Variant>, name: str): Option<u32> {
+  for (let position in 0..Vec.len(variants)) {
+    let candidate: View<Variant> = variants[position];
+
+    if (candidate.name == name) {
+      return Option.Some { value: u32.fromLossy(position) };
+    }
+  }
+
+  return Option.None;
+}
+
+// The IR types of the sub-tables of a table of a union, in order.
+let subtableTypes(cx: Lowerer, source: u32): Option<Vec<IrType>> {
+  let definition: View<TypeDef> = cx.module.types[usize.fromLossy(source)];
+  let kind: View<TypeDefKind> = definition.kind;
+
+  if (kind is .Record { fields }) {
+    let mut types: Vec<IrType> = Vec.new();
+
+    for (let entry in fields) {
+      Vec.push(mut types, entry.ty.clone());
+    }
+
+    return Option.Some { value: types };
+  }
+
+  return Option.None;
+}
+
+// The name of the variant `at` of a table of a union's columns.
+let variantNameAt(variants: Vec<(String, CColumns)>, at: usize): String {
+  let entry: View<(String, CColumns)> = variants[at];
+
+  if (entry is (variantName, columns)) {
+    return variantName.clone();
+  }
+
+  panic("a variant without its name");
+}
+
+impl Lowerer = {
+  let foreignParameter(mut this, checked: CheckedProject, ty: Type): Result<(IrType, Option<TableArgument>), String> {
+    let mut isMutable = false;
+    let mut held: Option<(TableCrossing, Type, Type)> = Option.None;
+
+    if (ty is .Reference { mutable, target }) {
+      isMutable = mutable;
+
+      let inner: View<Type> = target;
+
+      if (crossingTable(inner) is .Some(found)) {
+        if (found is (crossing, rowType)) {
+          held = Option.Some { value: (crossing, rowType.clone(), inner.clone()) };
+        }
+      }
+    }
+
+    let .Some(plan) = held else {
+      let plain = this.irType(checked, ty) |> try;
+
+      return Result.Ok { value: (plain, Option.None) };
+    };
+
+    let (crossing, row, target) = plan;
+    let targetType = this.irType(checked, target) |> try;
+    let mut source: u32 = 0;
+
+    if (targetType is .Named { index }) {
+      source = index;
+    }
+    else {
+      return Result.Err { error: String.from("a table that isn't a record") };
+    }
+
+    let record = this.columnsRecord(checked, source, crossing, row) |> try;
+    let mutable = isMutable || crossing == TableCrossing.RowMut;
+    let recordType = record.ty;
+
+    let pointer = IrType.Ptr {
+      mutable: mutable;
+      target: Box.new(IrType.Named { index: recordType });
+    };
+
+    let argument = TableArgument { crossing: crossing; mutable: mutable; record: record };
+
+    return Result.Ok { value: (pointer, Option.Some { value: argument }) };
+  }
+
+  let columnsRecord(mut this, checked: CheckedProject, source: u32, crossing: TableCrossing, row: Type): Result<ColumnsRecord, String> {
+    let found = cTable(row, this.layoutTable);
+
+    return match (found) {
+      | Ok { value: laidOut } => {
+          match (laidOut) {
+            | Rows { record } => {
+                this.singleColumns(checked, source, crossing, row, record)
+              }
+            | Variants { name, variants } => {
+                this.variantColumns(checked, source, row, name, variants)
+              }
+          }
+        }
+      | Err { error } => {
+          Result.Err { error: error.reason.clone() }
+        }
+    };
+  }
+
+  // The columns record of a table or row view of one row type.
+  let singleColumns(mut this, checked: CheckedProject, source: u32, crossing: TableCrossing, row: Type, c: CColumns): Result<ColumnsRecord, String> {
+    let mut irRow: Option<u32> = Option.None;
+
+    if (crossing == TableCrossing.Table) {
+      irRow = this.tableRow(IrType.Named { index: source });
+    }
+    else if (UnorderedMap.get(this.rowViews, source) is .Some(found)) {
+      irRow = Option.Some { value: found };
+    }
+
+    let .Some(rowIndex) = irRow else {
+      return Result.Err { error: String.from("a table without its row record") };
+    };
+
+    let rows = this.rows(checked, c, rowIndex, row) |> try;
+    let ty = rows.ty;
+
+    return Result.Ok { value: ColumnsRecord { ty: ty; shape: Shape.Rows { rows: rows } } };
+  }
+
+  // The columns record of a table of a union: one per variant, each from
+  // the sub-table in the same field.
+  let variantColumns(mut this, checked: CheckedProject, source: u32, row: Type, name: String, variants: Vec<(String, CColumns)>): Result<ColumnsRecord, String> {
+    let .Some(subtables) = subtableTypes(this, source) else {
+      return Result.Err { error: String.from("a table of a union that isn't a record") };
+    };
+
+    let mut count = Vec.len(variants);
+
+    if (Vec.len(subtables) < count) {
+      count = Vec.len(subtables);
+    }
+
+    let mut all: Vec<Rows> = Vec.new();
+
+    for (let at in 0..count) {
+      let entry: View<(String, CColumns)> = variants[at];
+
+      if (entry is (variantName, c)) {
+        let .Some(irRow) = this.tableRow(subtables[at]) else {
+          return Result.Err { error: String.from("a sub-table without its row record") };
+        };
+
+        let rows = this.rows(checked, c, irRow, row) |> try;
+
+        Vec.push(mut all, move rows);
+      }
+    }
+
+    let mut fields: Vec<Field> = Vec.new();
+
+    for (let at in 0..Vec.len(all)) {
+      let variantName = variantNameAt(variants, at);
+
+      Vec.push(mut fields, Field { name: variantName; ty: IrType.Named { index: all[at].ty } });
+    }
+
+    let ty = this.columnsType(name, move fields);
+
+    return Result.Ok { value: ColumnsRecord { ty: ty; shape: Shape.Variants { rows: all } } };
+  }
+
+  let rows(mut this, checked: CheckedProject, c: CColumns, row: u32, rowType: Type): Result<Rows, String> {
+    let columns = this.tableColumns(row);
+    let mut indices: Vec<u32> = Vec.new();
+    let mut fields: Vec<Field> = Vec.new();
+
+    for (let column in c.columns) {
+      let cType: View<Option<String>> = column.cType;
+
+      if (Option.isSome(cType)) {
+        let .Some(index) = columnPosition(columns, column.name.clone()) else {
+          return Result.Err { error: "no column `{column.name}` to pass to C" };
+        };
+
+        Vec.push(mut indices, u32.fromLossy(index));
+
+        Vec.push(mut fields, Field {
+          name: column.cName.clone();
+          ty: IrType.Buffer { element: Box.new(columns[index].ty.clone()) };
+        });
+      }
+    }
+
+    Vec.push(mut fields, Field { name: String.from("count"); ty: usizeType() });
+
+    let mut handles: Option<(u32, u32, u32)> = Option.None;
+
+    if (c.handles) {
+      let pointerArguments: Vec<Type> = Vec.from([
+        Type.Named { key: preludeKey("RawHandles"); arguments: Vec.from([rowType.clone()]) },
+      ]);
+
+      let pointer = Type.Named { key: preludeKey("Pointer"); arguments: pointerArguments };
+      let optionArguments: Vec<Type> = Vec.from([pointer]);
+      let option = Type.Named { key: preludeKey("Option"); arguments: optionArguments };
+      let optionType = this.irType(checked, option) |> try;
+      let mut optionIndex: u32 = 0;
+
+      if (optionType is .Named { index }) {
+        optionIndex = index;
+      }
+      else {
+        return Result.Err { error: String.from("an `Option` that isn't a union") };
+      }
+
+      let (some, none) = this.optionVariants(optionIndex) |> try;
+
+      Vec.push(mut fields, Field {
+        name: String.from("handles");
+        ty: IrType.Named { index: optionIndex };
+      });
+
+      handles = Option.Some { value: (optionIndex, some, none) };
+    }
+
+    let ty = this.columnsType(c.name, move fields);
+
+    return Result.Ok { value: Rows { ty: ty; row: row; columns: indices; handles: handles } };
+  }
+
+  // The `Some` and `None` variants of the `Option` union `option`.
+  let optionVariants(this, option: u32): Result<(u32, u32), String> {
+    let definition: View<TypeDef> = this.module.types[usize.fromLossy(option)];
+    let kind: View<TypeDefKind> = definition.kind;
+
+    if (kind is .Union { variants }) {
+      let some = variantPosition(variants, "Some");
+      let none = variantPosition(variants, "None");
+
+      if (some is .Some(someAt)) {
+        if (none is .Some(noneAt)) {
+          return Result.Ok { value: (someAt, noneAt) };
+        }
+      }
+
+      return Result.Err { error: String.from("an `Option` without its variants") };
+    }
+
+    return Result.Err { error: String.from("an `Option` that isn't a union") };
+  }
+
+  let columnsType(mut this, name: str, move fields: Vec<Field>): u32 {
+    let typeName = "c.{name}";
+
+    for (let position in 0..Vec.len(this.module.types)) {
+      if (this.module.types[position].name == typeName) {
+        return u32.fromLossy(position);
+      }
+    }
+
+    let index = u32.fromLossy(Vec.len(this.module.types));
+
+    Vec.push(mut this.module.types, TypeDef {
+      name: typeName;
+      repr: Repr.C;
+      align: Option.None;
+      flatten: Vec.new();
+      kind: TypeDefKind.Record { fields: fields };
+      drop: Option.None;
+      collection: Option.None;
+    });
+
+    UnorderedSet.insert(mut this.copyTypes, index);
+
+    return index;
+  }
+}
+
+impl FnLowerer = {
+  let columnsArguments(mut this, cx: Lowerer, callee: Callee, move mut args: Vec<Operand>, loc: Loc): Vec<Operand> {
+    if (callee is .Direct { symbol }) {
+      if (UnorderedMap.get(cx.foreignTables, symbol.clone()) is .Some(plan)) {
+        let mut converted: Vec<Operand> = Vec.new();
+        let mut position: usize = 0;
+
+        for (let arg in Vec.drain(mut args)) {
+          let mut planned: Option<TableArgument> = Option.None;
+
+          if (position < Vec.len(plan)) {
+            let entry: View<Option<TableArgument>> = plan[position];
+
+            if (entry is .Some(found)) {
+              planned = Option.Some { value: found.clone() };
+            }
+          }
+
+          if (planned is .Some(argumentPlan)) {
+            Vec.push(mut converted, this.columnsArgument(cx, move arg, argumentPlan, loc));
+          }
+          else {
+            Vec.push(mut converted, move arg);
+          }
+
+          position = position + 1;
+        }
+
+        return converted;
+      }
+    }
+
+    return args;
+  }
+
+  let columnsArgument(mut this, cx: Lowerer, move arg: Operand, plan: TableArgument, loc: Loc): Operand {
+    let mut sourcePlace: Option<IrPlace> = Option.None;
+
+    if (arg is .Copy { place }) {
+      sourcePlace = Option.Some { value: place.clone() };
+    }
+    else if (arg is .Move { place: moved }) {
+      sourcePlace = Option.Some { value: moved.clone() };
+    }
+
+    let .Some(source) = sourcePlace else { return arg; };
+    let pointerType = this.placeType(cx, source.clone());
+    let pointer = this.local(move pointerType, Option.None);
+
+    this.assign(IrPlace.ofLocal(pointer), Rvalue.Use {
+      operand: Operand.Copy { place: source };
+    }, loc);
+
+    let target = placeDeref(IrPlace.ofLocal(pointer));
+    let shape: View<Shape> = plan.record.shape;
+
+    let record = match (shape) {
+      | Rows { rows }               => { this.rowsRecord(cx, target, plan, rows, loc) }
+      | Variants { rows: variants } => { this.variantsRecord(cx, target, plan, variants, loc) }
+    };
+
+    if (record is .Copy { place: recordPlace }) {
+      let addressType = IrType.Ptr {
+        mutable: plan.mutable;
+        target: Box.new(IrType.Named { index: plan.record.ty });
+      };
+
+      let address = this.local(move addressType, Option.None);
+
+      this.assign(IrPlace.ofLocal(address), Rvalue.Ref {
+        mutable: plan.mutable;
+        place: recordPlace.clone();
+      }, loc);
+
+      return Operand.Copy { place: IrPlace.ofLocal(address) };
+    }
+
+    return record;
+  }
+
+  // The columns record of one table or row view.
+  let rowsRecord(mut this, cx: Lowerer, target: IrPlace, plan: TableArgument, rows: Rows, loc: Loc): Operand {
+    if (plan.crossing == TableCrossing.Table) {
+      return this.tableRecord(cx, target, rows, loc);
+    }
+
+    return this.viewRecord(cx, target, rows, plan.mutable, loc);
+  }
+
+  // The columns record of a table of a union: each sub-table's, in a record.
+  let variantsRecord(mut this, cx: Lowerer, target: IrPlace, plan: TableArgument, variants: Vec<Rows>, loc: Loc): Operand {
+    let mut parts: Vec<Operand> = Vec.new();
+
+    for (let at in 0..Vec.len(variants)) {
+      let subtable = placeField(target, u32.fromLossy(at));
+
+      Vec.push(mut parts, this.tableRecord(cx, subtable, variants[at], loc));
+    }
+
+    return this.recordOf(plan.record.ty, move parts, loc);
+  }
+
+  let recordOf(mut this, ty: u32, move parts: Vec<Operand>, loc: Loc): Operand {
+    let local = this.local(IrType.Named { index: ty }, Option.None);
+
+    this.assign(IrPlace.ofLocal(local), Rvalue.Aggregate {
+      kind: AggregateKind.Record { ty: ty };
+      operands: parts;
+    }, loc);
+
+    return Operand.Copy { place: IrPlace.ofLocal(local) };
+  }
+
+  let tableRecord(mut this, cx: Lowerer, tableArgument: IrPlace, rows: Rows, loc: Loc): Operand {
+    let mut parts: Vec<Operand> = Vec.new();
+
+    for (let columnIndex in rows.columns) {
+      let buffer = this.column(cx, tableArgument, rows.row, columnIndex, loc);
+
+      Vec.push(mut parts, Operand.Copy { place: buffer });
+    }
+
+    Vec.push(mut parts, Operand.Copy { place: placeField(tableArgument, 1) });
+
+    let held: View<Option<(u32, u32, u32)>> = rows.handles;
+
+    if (held is .Some(triple)) {
+      if (triple is (option, some, none)) {
+        let handles = placeField(tableArgument, 3);
+        let handlesType = this.placeType(cx, handles.clone());
+        let pointer = this.local(IrType.pointer(false, move handlesType), Option.None);
+
+        this.assign(IrPlace.ofLocal(pointer), Rvalue.Ref { mutable: false; place: handles }, loc);
+
+        let wrapped = this.variantOf(option, some, Vec.from([
+          Operand.Copy { place: IrPlace.ofLocal(pointer) },
+        ]), loc);
+
+        Vec.push(mut parts, move wrapped);
+      }
+    }
+
+    return this.recordOf(rows.ty, move parts, loc);
+  }
+
+  let viewRecord(mut this, cx: Lowerer, view: IrPlace, rows: Rows, mutable: bool, loc: Loc): Operand {
+    let mut parts: Vec<Operand> = Vec.new();
+
+    for (let columnIndex in rows.columns) {
+      let (slot, element) = this.viewSlot(cx, view, rows.row, columnIndex, loc);
+
+      let cell = this.local(IrType.Ptr {
+        mutable: mutable;
+        target: Box.new(element.clone());
+      }, Option.None);
+
+      this.assign(IrPlace.ofLocal(cell), Rvalue.Ref { mutable: mutable; place: slot }, loc);
+
+      let buffer = this.local(IrType.Buffer { element: Box.new(element.clone()) }, Option.None);
+
+      this.assign(IrPlace.ofLocal(buffer), Rvalue.Cast {
+        kind: CastKind.Address;
+        operand: Operand.Copy { place: IrPlace.ofLocal(cell) };
+        target: IrType.Buffer { element: Box.new(move element) };
+      }, loc);
+
+      Vec.push(mut parts, Operand.Copy { place: IrPlace.ofLocal(buffer) });
+    }
+
+    Vec.push(mut parts, usizeConstant(1));
+
+    let held: View<Option<(u32, u32, u32)>> = rows.handles;
+
+    if (held is .Some(triple)) {
+      if (triple is (option, some, none)) {
+        let absent = this.variantOf(option, none, Vec.new(), loc);
+
+        Vec.push(mut parts, move absent);
+      }
+    }
+
+    return this.recordOf(rows.ty, move parts, loc);
+  }
+
+  let variantOf(mut this, ty: u32, variant: u32, move parts: Vec<Operand>, loc: Loc): Operand {
+    let local = this.local(IrType.Named { index: ty }, Option.None);
+
+    this.assign(IrPlace.ofLocal(local), Rvalue.Aggregate {
+      kind: AggregateKind.Variant { ty: ty; variant: variant };
+      operands: parts;
+    }, loc);
+
+    return Operand.Copy { place: IrPlace.ofLocal(local) };
+  }
+}

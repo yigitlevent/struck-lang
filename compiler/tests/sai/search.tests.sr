@@ -1,0 +1,130 @@
+import driver:test_helpers(freshRoot, writeFile);
+import sai:test_helpers(at, call, lenAt, saiAt, sameJson, textAt);
+
+
+// `symbol.search` (04 §11.03.15).
+
+// Two modules, `main` and `geo`, each declaring a `Circle`, in a folder of
+// its own for `label`.
+let circles(label: str): String {
+  let root = freshRoot("sai-search-{label}");
+  writeFile(root, "types/main.srd", "type Circle = \{ radius: f64; }\nimpl Circle = \{ let area(this): f64; }\n");
+  writeFile(root, "src/main.sr", "impl Circle = \{ let area(this) \{ return this.radius; } }\nlet circleArea(r: f64): f64 \{ return r; }\nlet makeCircle(): Circle \{ return Circle \{ radius: 1.0 }; }\nlet main(): i32 \{ return 0; }\n");
+  writeFile(root, "types/geo.srd", "type Circle = \{ r: f64; }\n");
+  return root;
+}
+
+let search(sai: Sai, query: str): Json {
+  return call(sai, "symbol.search", "\{\"query\": \"{query}\"}");
+}
+
+let searchUpTo(sai: Sai, query: str, limit: u32): Json {
+  return call(sai, "symbol.search", "\{\"query\": \"{query}\", \"limit\": {limit}}");
+}
+
+// Each symbol as `name path` lines.
+let found(result: Json): String {
+  let mut text = String.new();
+  let count = lenAt(result, "symbols");
+  let mut index: usize = 0;
+
+  while (index < count) {
+    let name = textAt(result, "symbols.{index}.name");
+    let path = textAt(result, "symbols.{index}.range.path");
+    String.push(mut text, "{name} {path}\n");
+    index = index + 1;
+  }
+
+  return text;
+}
+
+// Whether a symbol named `name` is in the result.
+let hasSymbol(result: Json, name: str): bool {
+  let count = lenAt(result, "symbols");
+  let mut index: usize = 0;
+  let mut seen = false;
+
+  while (index < count) {
+    if (textAt(result, "symbols.{index}.name") == name) {
+      seen = true;
+    }
+
+    index = index + 1;
+  }
+
+  return seen;
+}
+
+// The exact name first, then a prefix, then the rest; each group by name,
+// then by path (04 §11.03.15).
+test "acceptsSearchRankedExactThenPrefixThenTheRest" {
+  let root = circles("acceptsSearchRankedExactThenPrefixThenTheRest");
+  let sai = saiAt(root);
+  let result = search(sai, "circle");
+
+  assert(found(result)
+    == "Circle types/geo.srd\nCircle types/main.srd\ncircleArea src/main.sr\nmakeCircle src/main.sr\n");
+
+  assert(at(result, "meta.truncated").asBool() == Option.Some(false));
+  // Two runs give the same bytes.
+  let again = search(sai, "circle");
+
+  assert(Result.expect(result.writeCanonical(), "writes")
+    == Result.expect(again.writeCanonical(), "writes"));
+}
+
+// The query's letters match in order, case ignored, and a method names its
+// impl's type as its container.
+test "acceptsSearchOfLettersInOrder" {
+  let root = circles("acceptsSearchOfLettersInOrder");
+  let sai = saiAt(root);
+  let result = search(sai, "AR");
+  let count = lenAt(result, "symbols");
+  let mut index: usize = 0;
+  let mut area = false;
+
+  while (index < count) {
+    if (!area && textAt(result, "symbols.{index}.name") == "area") {
+      area = true;
+
+      assert(textAt(result, "symbols.{index}.kind") == "method"
+        && textAt(result, "symbols.{index}.container") == "Circle");
+    }
+
+    index = index + 1;
+  }
+
+  // `area` matches `AR`.
+  assert(area);
+  // `circleArea` has `a` then `r`.
+  assert(hasSymbol(result, "circleArea"));
+  // `main` has no `r`.
+  assert(!hasSymbol(result, "main"));
+}
+
+// The prelude's declarations are searched after the project's.
+test "acceptsSearchOfAPreludeName" {
+  let root = circles("acceptsSearchOfAPreludeName");
+  let sai = saiAt(root);
+  let result = search(sai, "Vec");
+
+  assert(textAt(result, "symbols.0.name") == "Vec"
+    && textAt(result, "symbols.0.kind") == "type"
+    && textAt(result, "symbols.0.range.path").startsWith("<core>/"));
+}
+
+test "acceptsSearchBoundedByItsLimit" {
+  let root = circles("acceptsSearchBoundedByItsLimit");
+  let sai = saiAt(root);
+  let result = searchUpTo(sai, "circle", 2);
+  assert(lenAt(result, "symbols") == 2);
+  assert(at(result, "meta.truncated").asBool() == Option.Some(true));
+}
+
+test "acceptsAnEmptySearchGivingNothing" {
+  let root = circles("acceptsAnEmptySearchGivingNothing");
+  let sai = saiAt(root);
+  let result = search(sai, "");
+  assert(sameJson(result, "symbols", "[]"));
+  assert(at(result, "meta.truncated").asBool() == Option.Some(false));
+}

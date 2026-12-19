@@ -1,0 +1,1496 @@
+// The dataflow pass over a function's control-flow graph.
+//
+// Liveness runs first, backward, over the locals: a loan is live at a point
+// while a reference that holds it is used later. Then one forward pass runs
+// to a fixpoint over the moved places and the issued loans, joining states
+// where control flow meets. A last pass visits each reachable block once
+// from its fixpoint state and reports diagnostics and safety facts.
+
+import ownership(borrowDiagnostic, fact);
+import ownership:borrow_ops(isProjectionPrefix, placePath, placesOverlap);
+import ownership:indexes(proverCompare, proverIsIndexPlace);
+
+
+// Whether `outer` holds all of `inner`: an argument's mark and its place.
+let covers(outer: SourceRange, inner: SourceRange): bool {
+  return
+    outer.path == inner.path
+    && outer.startByte <= inner.startByte
+    && inner.endByte <= outer.endByte;
+}
+
+// Whether one range holds the other.
+let nests(a: SourceRange, b: SourceRange): bool {
+  return
+    a.path == b.path
+    && ((a.startByte <= b.startByte && b.endByte <= a.endByte)
+      || (b.startByte <= a.startByte && a.endByte <= b.endByte));
+}
+
+// Whether `moved` is a move of `place` itself or of what contains it.
+let movedWithin(outer: Place, inner: Place): bool {
+  return
+    outer.declaration == inner.declaration
+    && isProjectionPrefix(outer.projections, inner.projections);
+}
+
+let emptyState(): FlowState {
+  return FlowState { moved: OrderedMap.new(); loans: OrderedMap.new(); refused: OrderedSet.new() };
+}
+
+let emptyLoops(): FlowLoops { return FlowLoops { loops: Vec.new(); issued: OrderedMap.new() }; }
+
+let loanActive(loans: OrderedMap<LoanId, bool>, loan: LoanId): bool {
+  if (OrderedMap.get(loans, loan) is .Some { value: active }) {
+    return active;
+  }
+
+  return false;
+}
+
+let hasSymbol(values: Vec<SymbolKey>, key: SymbolKey): bool {
+  let mut found = false;
+
+  for (let item in values) {
+    if (item == key) {
+      found = true;
+    }
+  }
+
+  return found;
+}
+
+let sameSet(a: OrderedSet<NodeKey>, b: OrderedSet<NodeKey>): bool {
+  return OrderedSet.len(a) == OrderedSet.len(b) && OrderedSet.isSubset(a, b);
+}
+
+let vecHas(values: Vec<usize>, value: usize): bool {
+  let mut found = false;
+
+  for (let item in values) {
+    if (item == value) {
+      found = true;
+    }
+  }
+
+  return found;
+}
+
+// Whether any of `holders` is in `live`.
+let holdsAny(holders: OrderedSet<NodeKey>, live: OrderedSet<NodeKey>): bool {
+  let mut found = false;
+
+  for (let holder in OrderedSet.items(holders)) {
+    if (OrderedSet.contains(live, holder)) {
+      found = true;
+    }
+  }
+
+  return found;
+}
+
+// Whether `through` is one of `holders`.
+let heldThrough(holders: OrderedSet<NodeKey>, through: Option<NodeKey>): bool {
+  if (through is .Some { value: holder }) {
+    return OrderedSet.contains(holders, holder);
+  }
+
+  return false;
+}
+
+// Whether `loan` is live: pinned, held by no reference (a call argument's),
+// or held by a reference that is live.
+let isLive(graph: Graph, loan: LoanId, live: OrderedSet<NodeKey>, pinned: OrderedSet<LoanId>): bool {
+  let holders: View<OrderedSet<NodeKey>> = graph.loans[loan].holders;
+
+  return
+    OrderedSet.contains(pinned, loan)
+    || OrderedSet.len(holders) == 0
+    || holdsAny(holders, live);
+}
+
+let borrowedState(mutable: bool): OwnershipState {
+  if (mutable) {
+    return OwnershipState.BorrowedMutable;
+  }
+
+  return OwnershipState.BorrowedShared;
+}
+
+let borrowKind(mutable: bool): String {
+  if (mutable) {
+    return String.from("mutable");
+  }
+
+  return String.from("shared");
+}
+
+// The first moved place that overlaps `place`, with where it was moved.
+let firstOverlap(moved: OrderedMap<Place, SourceRange>, place: Place): Option<(Place, SourceRange)> {
+  let mut found: Option<(Place, SourceRange)> = Option.None;
+
+  for (let entry in OrderedMap.entries(moved)) {
+    if (Option.isNone(found) && placesOverlap(entry.key, place)) {
+      found = Option.Some { value: (entry.key.clone(), entry.value.clone()) };
+    }
+  }
+
+  return found;
+}
+
+// Whether `notes` holds a location equal to `note`.
+let relatedHas(notes: Vec<RelatedLocation>, note: RelatedLocation): bool {
+  let mut found = false;
+
+  for (let other in notes) {
+    if (other.message == note.message && other.range == note.range) {
+      found = true;
+    }
+  }
+
+  return found;
+}
+
+let sameRelated(a: Vec<RelatedLocation>, b: Vec<RelatedLocation>): bool {
+  if (Vec.len(a) != Vec.len(b)) {
+    return false;
+  }
+
+  let mut same = true;
+
+  for (let at in 0..Vec.len(a)) {
+    if (a[at].message != b[at].message || a[at].range != b[at].range) {
+      same = false;
+    }
+  }
+
+  return same;
+}
+
+let conflictedAt(conflicted: OrderedMap<(NodeKey, LoanId), SourceRange>, key: (NodeKey, LoanId)): Option<SourceRange> {
+  if (OrderedMap.get(conflicted, key) is .Some { value: found }) {
+    return Option.Some { value: found.clone() };
+  }
+
+  return Option.None;
+}
+
+// The note of the `let` whose view is the loan at `borrowed`: an error that
+// follows from the choice names it (02 §06.01.04 "A `let` from a place"
+// rule 6).
+let viewNote(types: TypeCheckOutput, borrowed: SourceRange): Option<RelatedLocation> {
+  for (let choice in OrderedMap.values(types.letChoices)) {
+    if (Option.isNone(choice.movesBecause) && choice.value == borrowed) {
+      return Option.Some { value: choice.note() };
+    }
+  }
+
+  return Option.None;
+}
+
+// The note of the `let` that made the move at `movedAt` (rule 6).
+let moveNote(types: TypeCheckOutput, movedAt: SourceRange): Option<RelatedLocation> {
+  for (let choice in OrderedMap.values(types.letChoices)) {
+    if (Option.isSome(choice.movesBecause) && choice.value == movedAt) {
+      return Option.Some { value: choice.note() };
+    }
+  }
+
+  return Option.None;
+}
+
+// Whether `loan` is carried by `found` and a loop of it holds `block` or a
+// block that issues the loan.
+let carriedIn(found: Loop, issued: OrderedMap<LoanId, OrderedSet<BlockId>>, loan: LoanId, block: BlockId): bool {
+  if (!OrderedSet.contains(found.carried, loan)) {
+    return false;
+  }
+
+  if (OrderedSet.contains(found.blocks, block)) {
+    return true;
+  }
+
+  if (OrderedMap.get(issued, loan) is .Some { value: at }) {
+    for (let issuedAt in OrderedSet.items(at)) {
+      if (OrderedSet.contains(found.blocks, issuedAt)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+// Whether one of `loans` is carried to the next iteration of a loop around
+// `block` or around the block that issued it.
+let isCarried(loops: FlowLoops, loans: Vec<Option<LoanId>>, block: BlockId): bool {
+  for (let entry in loans) {
+    if (entry is .Some { value: loan }) {
+      for (let found in loops.loops) {
+        if (carriedIn(found, loops.issued, loan, block)) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+impl FlowState = {
+  let join(mut this, other: FlowState): bool {
+    let mut changed = false;
+
+    for (let entry in OrderedMap.entries(other.moved)) {
+      if (!OrderedMap.contains(this.moved, entry.key.clone())) {
+        OrderedMap.insert(mut this.moved, entry.key.clone(), entry.value.clone());
+        changed = true;
+      }
+    }
+
+    for (let entry in OrderedMap.entries(other.loans)) {
+      if (OrderedMap.contains(this.loans, entry.key)) {
+        let was = loanActive(this.loans, entry.key);
+
+        if (was && !entry.value) {
+          OrderedMap.insert(mut this.loans, entry.key, false);
+          changed = true;
+        }
+      }
+      else {
+        OrderedMap.insert(mut this.loans, entry.key, entry.value);
+        changed = true;
+      }
+    }
+
+    for (let loan in OrderedSet.items(other.refused)) {
+      if (OrderedSet.insert(mut this.refused, loan)) {
+        changed = true;
+      }
+    }
+
+    return changed;
+  }
+}
+
+// The locals live around each op (`[block][op]`), and at each block's start.
+let liveness(graph: Graph, body: BodyId): (Vec<Vec<Live>>, Vec<OrderedSet<NodeKey>>) {
+  let blocks: View<Vec<BasicBlock>> = graph.bodies[body].blocks;
+  let count = Vec.len(blocks);
+  let mut liveIn: Vec<OrderedSet<NodeKey>> = Vec.new();
+  let mut pointsOf: Vec<Vec<Live>> = Vec.new();
+
+  for (let at in 0..count) {
+    Vec.push(mut liveIn, OrderedSet.new());
+    Vec.push(mut pointsOf, Vec.new());
+  }
+
+  let mut changed = true;
+
+  while (changed) {
+    changed = false;
+    let mut index = count;
+
+    while (index > 0) {
+      index -= 1;
+      let mut live: OrderedSet<NodeKey> = OrderedSet.new();
+      let successors = blocks[index].next.successors();
+
+      for (let successor in successors) {
+        for (let local in OrderedSet.items(liveIn[successor])) {
+          OrderedSet.insert(mut live, local);
+        }
+      }
+
+      let ops: View<Vec<Op>> = blocks[index].ops;
+      let mut points: Vec<Live> = Vec.new();
+
+      for (let at in 0..Vec.len(ops)) {
+        Vec.push(mut points, Live { before: OrderedSet.new(); after: OrderedSet.new() });
+      }
+
+      let mut point = Vec.len(ops);
+
+      while (point > 0) {
+        point -= 1;
+        points[point].after = live.clone();
+        let defined = ops[point].defines();
+
+        if (defined is .Some { value: local }) {
+          OrderedSet.remove(mut live, local);
+        }
+
+        ops[point].uses(graph.loans, mut live);
+        points[point].before = live.clone();
+      }
+
+      if (!sameSet(live, liveIn[index])) {
+        liveIn[index] = live;
+        changed = true;
+      }
+
+      pointsOf[index] = points;
+    }
+  }
+
+  return (pointsOf, liveIn);
+}
+
+// The loops of `body` from its fixpoint: each edge back to a block on the
+// depth-first path is a loop's back edge, and the loop is its header with
+// every block that reaches the edge without passing the header. A loan is
+// carried when it is in effect at the back edge and a reference that holds
+// it is live at the header.
+let findLoops(graph: Graph, body: BodyId, ends: Vec<Option<FlowState>>, liveIn: Vec<OrderedSet<NodeKey>>): FlowLoops {
+  let blocks: View<Vec<BasicBlock>> = graph.bodies[body].blocks;
+  let mut found = emptyLoops();
+
+  for (let index in 0..Vec.len(blocks)) {
+    for (let op in blocks[index].ops) {
+      if (op is .Borrow { loan: loan }) {
+        if (!OrderedMap.contains(found.issued, loan)) {
+          OrderedMap.insert(mut found.issued, loan, OrderedSet.new());
+        }
+
+        if (OrderedMap.getMut(mut found.issued, loan) is .Some(at)) {
+          OrderedSet.insert(mut at, index);
+        }
+      }
+    }
+  }
+
+  let mut predecessors: Vec<Vec<usize>> = Vec.new();
+
+  for (let at in 0..Vec.len(blocks)) {
+    Vec.push(mut predecessors, Vec.new());
+  }
+
+  for (let index in 0..Vec.len(blocks)) {
+    let successors = blocks[index].next.successors();
+
+    for (let successor in successors) {
+      Vec.push(mut predecessors[successor], index);
+    }
+  }
+
+  // Depth-first, without recursion: `onPath` marks the current path, and
+  // `cursor` is the next successor of each block on it to visit.
+  let mut visited: Vec<bool> = Vec.new();
+  let mut onPath: Vec<bool> = Vec.new();
+  let mut cursor: Vec<usize> = Vec.new();
+
+  for (let at in 0..Vec.len(blocks)) {
+    Vec.push(mut visited, false);
+    Vec.push(mut onPath, false);
+    Vec.push(mut cursor, 0);
+  }
+
+  let mut backEdges: Vec<(usize, usize)> = Vec.new();
+  let mut stack: Vec<usize> = Vec.new();
+
+  if (Vec.len(blocks) > 0) {
+    visited[0] = true;
+    onPath[0] = true;
+    Vec.push(mut stack, 0);
+  }
+
+  while (Vec.len(stack) > 0) {
+    let block = stack[Vec.len(stack) - 1];
+    let successors = blocks[block].next.successors();
+
+    if (cursor[block] < Vec.len(successors)) {
+      let successor = successors[cursor[block]];
+      cursor[block] += 1;
+
+      if (onPath[successor]) {
+        Vec.push(mut backEdges, (block, successor));
+      }
+      else if (!visited[successor]) {
+        visited[successor] = true;
+        onPath[successor] = true;
+        Vec.push(mut stack, successor);
+      }
+    }
+    else {
+      onPath[block] = false;
+      Vec.remove(mut stack, Vec.len(stack) - 1);
+    }
+  }
+
+  for (let edge in backEdges) {
+    let (latch, header) = edge.clone();
+    let mut members: OrderedSet<BlockId> = OrderedSet.new();
+    OrderedSet.insert(mut members, header);
+    let mut pending: Vec<usize> = Vec.from([latch]);
+
+    while (Vec.len(pending) > 0) {
+      let block = Vec.remove(mut pending, Vec.len(pending) - 1);
+
+      if (OrderedSet.insert(mut members, block)) {
+        for (let before in predecessors[block]) {
+          Vec.push(mut pending, before);
+        }
+      }
+    }
+
+    let mut carried: OrderedSet<LoanId> = OrderedSet.new();
+    let end: View<Option<FlowState>> = ends[latch];
+
+    if (end is .Some { value: state }) {
+      for (let loan in OrderedMap.keys(state.loans)) {
+        let holders: View<OrderedSet<NodeKey>> = graph.loans[loan].holders;
+
+        if (OrderedSet.len(holders) == 0 || holdsAny(holders, liveIn[header])) {
+          OrderedSet.insert(mut carried, loan);
+        }
+      }
+    }
+
+    Vec.push(mut found.loops, Loop { blocks: members; carried: carried });
+  }
+
+  return found;
+}
+
+impl Analyzer = {
+  let new(hasProver: bool): Analyzer {
+    return Analyzer {
+      diagnostics: Vec.new();
+      facts: Vec.new();
+      dropped: Vec.new();
+      localDrops: Vec.new();
+      lastUsed: OrderedSet.new();
+      conflicted: OrderedMap.new();
+      scopeEnds: Vec.new();
+      hasProver: hasProver;
+      compared: OrderedMap.new();
+      indexPlaces: OrderedMap.new();
+      indexFacts: Vec.new();
+    };
+  }
+
+  let runFunction(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, graph: Graph, module: ResolvedModule, function: Function): unit {
+    this.run(context, project, types, graph, module, function, 0, emptyState(), OrderedSet.new());
+    let mut ends = Mem.replace(mut this.scopeEnds, Vec.new());
+
+    for (let pending in Vec.drain(mut ends)) {
+      let (loan, endFact) = pending;
+
+      if (!OrderedSet.contains(this.lastUsed, loan)) {
+        Vec.push(mut this.facts, move endFact);
+      }
+    }
+  }
+
+  let run(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, graph: Graph, module: ResolvedModule, function: Function, body: BodyId, move entry: FlowState, pinned: OrderedSet<LoanId>): unit {
+    let blocks: View<Vec<BasicBlock>> = graph.bodies[body].blocks;
+    let (live, liveIn) = liveness(graph, body);
+    // A lambda's body ends none of the loans it starts with: they are the
+    // enclosing function's, ended there.
+    let mut outer: OrderedSet<LoanId> = OrderedSet.new();
+
+    for (let loan in OrderedMap.keys(entry.loans)) {
+      OrderedSet.insert(mut outer, loan);
+    }
+
+    let mut states: Vec<Option<FlowState>> = Vec.new();
+    let mut ends: Vec<Option<FlowState>> = Vec.new();
+
+    for (let at in 0..Vec.len(blocks)) {
+      Vec.push(mut states, Option.None);
+      Vec.push(mut ends, Option.None);
+    }
+
+    states[0] = Option.Some { value: entry };
+    let mut queue: Vec<usize> = Vec.new();
+    Vec.push(mut queue, 0);
+    let noLoops = emptyLoops();
+
+    while (Vec.len(queue) > 0) {
+      let index = Vec.remove(mut queue, 0);
+      let mut state = emptyState();
+      let current: View<Option<FlowState>> = states[index];
+
+      if (current is .Some { value: found }) {
+        state = found.clone();
+      }
+
+      let ops: View<Vec<Op>> = blocks[index].ops;
+
+      for (let at in 0..Vec.len(ops)) {
+        let point = Point {
+          report: false;
+          body: body;
+          block: index;
+          live: live[index][at].clone();
+          pinned: pinned.clone();
+          hasLoops: false;
+        };
+
+        this.step(context, project, types, graph, module, function, ops[at], mut state, point, noLoops);
+      }
+
+      ends[index] = Option.Some { value: state.clone() };
+      let successors = blocks[index].next.successors();
+
+      for (let successor in successors) {
+        let mut changed = false;
+        let taken = Mem.replace(mut states[successor], Option.None);
+
+        match (taken) {
+          | Some { value } => {
+              let mut joined = value;
+              changed = joined.join(state);
+              states[successor] = Option.Some { value: joined };
+            }
+          | None => {
+              states[successor] = Option.Some { value: state.clone() };
+              changed = true;
+            }
+        };
+
+        if (changed && !vecHas(queue, successor)) {
+          Vec.push(mut queue, successor);
+        }
+      }
+    }
+
+    let foundLoops = findLoops(graph, body, ends, liveIn);
+
+    // Report once per reachable block, from its fixpoint state.
+    for (let index in 0..Vec.len(blocks)) {
+      let start: View<Option<FlowState>> = states[index];
+
+      if (start is .Some { value: first }) {
+        let mut state = first.clone();
+        let ops: View<Vec<Op>> = blocks[index].ops;
+
+        for (let at in 0..Vec.len(ops)) {
+          let point = Point {
+            report: true;
+            body: body;
+            block: index;
+            live: live[index][at].clone();
+            pinned: pinned.clone();
+            hasLoops: true;
+          };
+
+          this.step(context, project, types, graph, module, function, ops[at], mut state, point, foundLoops);
+          this.endAtLastUse(graph, ops[at], state, live[index][at], outer);
+        }
+      }
+    }
+  }
+
+  let endAtLastUse(mut this, graph: Graph, op: Op, state: FlowState, live: Live, outer: OrderedSet<LoanId>): unit {
+    let found = op.useRange(graph.loans);
+
+    if (found is .Some { value: range }) {
+      for (let loan in OrderedMap.keys(state.loans)) {
+        let data: View<LoanData> = graph.loans[loan];
+
+        let held =
+          OrderedSet.len(data.holders) > 0
+          && holdsAny(data.holders, live.before)
+          && !holdsAny(data.holders, live.after);
+
+        if (held && !OrderedSet.contains(outer, loan)) {
+          OrderedSet.insert(mut this.lastUsed, loan);
+
+          Vec.push(mut this.facts, fact(range.clone(), Option.Some(data.place), SafetyOperation.EndBorrow, borrowedState(data.mutable), Option.Some {
+            value: LifetimeRegion.LastUse { range: range.clone() };
+          }, Vec.from([data.range.clone()])));
+        }
+      }
+    }
+  }
+
+  let step(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, graph: Graph, module: ResolvedModule, function: Function, op: Op, mut state: FlowState, point: Point, loops: FlowLoops): unit {
+    match (op) {
+      | Use { place, range, moving } => {
+          this.usePlace(types, mut state, point, place, range, moving);
+        }
+      | Inspect { place, range } => {
+          this.inspect(types, mut state, point, place, range);
+        }
+      | Access { place, range, access, through } => {
+          this.checkAccess(context, project, types, graph, module, function, state, point, loops, place, access, access, through, range);
+        }
+      | Borrow { loan } => {
+          this.borrow(context, project, types, graph, module, function, mut state, point, loops, loan);
+        }
+      | Activate { loans } => {
+          for (let index in 0..Vec.len(loans)) {
+          let loan: LoanId = loans[index];
+
+          if (OrderedMap.contains(state.loans, loan)) {
+            if (point.report) {
+              // A later loan of the same call reports the conflict when it
+              // is activated.
+              let mut later: Vec<LoanId> = Vec.new();
+
+              for (let rest in (index + 1)..Vec.len(loans)) {
+                Vec.push(mut later, loans[rest]);
+              }
+
+              this.reportActivationConflict(context, project, types, graph, module, function, state, point, loops, loan, later);
+            }
+
+            OrderedMap.insert(mut state.loans, loan, true);
+          }
+        }
+        }
+      | EndLoans { loans, range, scope } => {
+          for (let loan in loans) {
+          let removed = Option.isSome(OrderedMap.remove(mut state.loans, loan));
+
+          if (removed && point.report) {
+            let data: View<LoanData> = graph.loans[loan];
+            let mut region: LifetimeRegion = LifetimeRegion.Call { range: range.clone() };
+
+            if (scope) {
+              region = LifetimeRegion.LexicalScope { range: range.clone() };
+            }
+
+            let end = fact(range.clone(), Option.Some(data.place), SafetyOperation.EndBorrow, borrowedState(data.mutable), Option.Some {
+              value: region;
+            }, Vec.from([data.range.clone()]));
+
+            // A reference's last use ends its loan earlier, if it has
+            // one: decided once every block is reported.
+            if (scope && OrderedSet.len(data.holders) > 0) {
+              Vec.push(mut this.scopeEnds, (loan, end));
+            }
+            else {
+              Vec.push(mut this.facts, move end);
+            }
+          }
+        }
+        }
+      | Reinit { place, range } => {
+          this.reinitialize(mut state, point, place, range);
+        }
+      | Drop { place, range, ty } => {
+          if (point.report) {
+            this.droppedWhileBorrowed(graph, state, point, place, range);
+            this.localDrop(state, place);
+
+            if (!OrderedMap.contains(state.moved, place.clone())) {
+            let mut visiting: Vec<SymbolKey> = Vec.new();
+            this.teardown(context, types, place, range, ty.clone(), state, mut visiting, false);
+          }
+          }
+        }
+      | DropOld { place, range, ty } => {
+          if (point.report) {
+            this.localDrop(state, place);
+
+            if (!OrderedMap.contains(state.moved, place.clone())) {
+            Vec.push(mut this.dropped, (Dropped.Value { ty: ty.clone() }, range.clone()));
+          }
+          }
+        }
+      | DropTemporary { range, ty } => {
+          if (point.report) {
+            Vec.push(mut this.dropped, (Dropped.Value { ty: ty.clone() }, range.clone()));
+          }
+        }
+      | Fact { fact: safetyFact } => {
+          if (point.report) {
+            Vec.push(mut this.facts, safetyFact.clone());
+          }
+        }
+      // A declaration starts a fresh value: a loop body's local moved on one
+      // iteration is new on the next.
+      | Bind { local } => {
+          let old = Mem.replace(mut state.moved, OrderedMap.new());
+
+          for (let entry in OrderedMap.entries(old)) {
+          if (entry.key.declaration != local) {
+            OrderedMap.insert(mut state.moved, entry.key.clone(), entry.value.clone());
+          }
+        }
+        }
+      | Rebind { local, keep } => {
+          let old = Mem.replace(mut state.loans, OrderedMap.new());
+
+          for (let entry in OrderedMap.entries(old)) {
+          let loan: LoanId = entry.key;
+          let holders: View<OrderedSet<NodeKey>> = graph.loans[loan].holders;
+          let mut other = false;
+
+          for (let holder in OrderedSet.items(holders)) {
+            if (holder != local && OrderedSet.contains(point.live.after, holder)) {
+              other = true;
+            }
+          }
+
+          if (!OrderedSet.contains(holders, local) || vecHas(keep, loan) || OrderedSet.contains(point.pinned, loan) || other) {
+            OrderedMap.insert(mut state.loans, loan, entry.value);
+          }
+        }
+        }
+      | Touch { local: _, range: _ } => {}
+      | Closure { body } => {
+          if (point.report) {
+            let mut inherited: OrderedSet<LoanId> = OrderedSet.new();
+
+            for (let loan in OrderedMap.keys(state.loans)) {
+            if (isLive(graph, loan, point.live.before, point.pinned)) {
+              OrderedSet.insert(mut inherited, loan);
+            }
+          }
+
+            this.run(context, project, types, graph, module, function, body, state.clone(), inherited);
+          }
+        }
+    };
+  }
+
+  let inspect(mut this, types: TypeCheckOutput, mut state: FlowState, point: Point, place: Place, range: SourceRange): unit {
+    // Only a move of the place itself or of what contains it takes its case
+    // away.
+    let mut takenAway = false;
+    let mut partly = false;
+
+    for (let key in OrderedMap.keys(state.moved)) {
+      if (movedWithin(key, place)) {
+        takenAway = true;
+      }
+
+      if (movedWithin(place, key)) {
+        partly = true;
+      }
+    }
+
+    if (takenAway) {
+      this.usePlace(types, mut state, point, place, range, false);
+    }
+    else if (point.report) {
+      let mut caseState: OwnershipState = OwnershipState.Initialized;
+
+      if (partly) {
+        caseState = OwnershipState.PartiallyMoved;
+      }
+
+      Vec.push(mut this.facts, fact(range.clone(), Option.Some(place), SafetyOperation.Read, caseState, Option.None, Vec.new()));
+    }
+  }
+
+  let indexDisjoint(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, graph: Graph, module: ResolvedModule, function: Function, loan: LoanId, range: SourceRange, through: Option<NodeKey>, point: Point, loops: FlowLoops): bool {
+    if (!this.hasProver) {
+      return false;
+    }
+
+    let data: View<LoanData> = graph.loans[loan];
+
+    let left = this.origins(context, project, types, graph, module, function, data.range, data.through, Option.Some {
+      value: loan;
+    });
+
+    let right = this.origins(context, project, types, graph, module, function, range, through, Option.None);
+
+    if (Vec.len(left) == 0 || Vec.len(right) == 0) {
+      return false;
+    }
+
+    let mut proven = true;
+
+    for (let first in left) {
+      let (other, otherLoan) = first.clone();
+
+      for (let second in right) {
+        let (later, laterLoan) = second.clone();
+        let comparison = this.compare(context, project, types, module, function, other, later);
+
+        if (Option.isNone(comparison)) {
+          return false;
+        }
+
+        let loans: Vec<Option<LoanId>> = Vec.from([otherLoan, laterLoan]);
+        let disjoint = this.decide(Option.unwrap(move comparison), later, other, loans, point, loops);
+
+        if (disjoint.proof != Proof.Proven) {
+          proven = false;
+        }
+
+        let mut known = false;
+
+        for (let seen in this.indexFacts) {
+          if ((seen.range == disjoint.range && seen.other == disjoint.other) || (seen.range == disjoint.other && seen.other == disjoint.range)) {
+            known = true;
+          }
+        }
+
+        if (point.report && !known) {
+          Vec.push(mut this.indexFacts, move disjoint);
+        }
+      }
+    }
+
+    return proven;
+  }
+
+  let origins(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, graph: Graph, module: ResolvedModule, function: Function, range: SourceRange, through: Option<NodeKey>, own: Option<LoanId>): Vec<(SourceRange, Option<LoanId>)> {
+    let mut found: Vec<(SourceRange, Option<LoanId>)> = Vec.new();
+    let mut pending: Vec<(SourceRange, Option<NodeKey>, Option<LoanId>)> = Vec.new();
+    Vec.push(mut pending, (range.clone(), through, own));
+    let mut seen: OrderedSet<(u32, u32)> = OrderedSet.new();
+
+    while (Vec.len(pending) > 0) {
+      let (at, via, ownLoan) = Vec.remove(mut pending, Vec.len(pending) - 1);
+      let fresh = OrderedSet.insert(mut seen, (at.startByte, at.endByte));
+
+      if (fresh && OrderedSet.len(seen) <= 16) {
+        if (this.isIndexPlace(context, project, types, module, function, at)) {
+          Vec.push(mut found, (at.clone(), ownLoan));
+        }
+        else if (via is .Some { value: holder }) {
+          for (let id in 0..Vec.len(graph.loans)) {
+            if (OrderedSet.contains(graph.loans[id].holders, holder)) {
+              Vec.push(mut pending, (graph.loans[id].range.clone(), graph.loans[id].through, Option.Some {
+                value: id;
+              }));
+            }
+          }
+        }
+        else {
+          return Vec.new();
+        }
+      }
+    }
+
+    return found;
+  }
+
+  let isIndexPlace(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, function: Function, range: SourceRange): bool {
+    if (!this.hasProver) {
+      return false;
+    }
+
+    let key = (range.startByte, range.endByte);
+
+    if (OrderedMap.get(this.indexPlaces, key) is .Some { value: known }) {
+      return known;
+    }
+
+    let found = proverIsIndexPlace(context, project, types, module, function, range);
+    OrderedMap.insert(mut this.indexPlaces, key, found);
+    return found;
+  }
+
+  let compare(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, function: Function, other: SourceRange, later: SourceRange): Option<Comparison> {
+    if (!this.hasProver) {
+      return Option.None;
+    }
+
+    let key = (other.startByte, other.endByte, later.startByte, later.endByte);
+
+    if (OrderedMap.get(this.compared, key) is .Some { value: known }) {
+      return known.clone();
+    }
+
+    let found = proverCompare(context, project, types, module, function, other, later);
+    OrderedMap.insert(mut this.compared, key, found.clone());
+    return found;
+  }
+
+  let decide(this, comparison: Comparison, later: SourceRange, other: SourceRange, loans: Vec<Option<LoanId>>, point: Point, loops: FlowLoops): DisjointnessFact {
+    let mut disjoint = DisjointnessFact {
+      range: later.clone();
+      other: other.clone();
+      proof: comparison.proof;
+      pattern: comparison.pattern;
+      evidence: comparison.evidence.clone();
+    };
+
+    if (comparison.proof == Proof.Proven && comparison.perIteration) {
+      let mut refused: Option<String> = Option.None;
+
+      if (point.body != 0) {
+        refused = Option.Some {
+          value: String.from("a variable the indexes use may have another value at another call of the lambda");
+        };
+      }
+      else if (point.hasLoops && isCarried(loops, loans, point.block)) {
+        refused = Option.Some {
+          value: String.from("a borrow is still live where a loop around it starts its next iteration, which may give the variable another value");
+        };
+      }
+
+      if (refused is .Some { value: reason }) {
+        disjoint.proof = Proof.Unknown;
+        disjoint.pattern = Option.None;
+        disjoint.evidence = reason.clone();
+      }
+    }
+
+    return disjoint;
+  }
+
+  let localDrop(mut this, state: FlowState, place: Place): unit {
+    if (Vec.len(place.projections) > 0) {
+      return;
+    }
+
+    let mut sawMoved = false;
+    let mut sawPartial = false;
+
+    for (let moved in OrderedMap.keys(state.moved)) {
+      if (moved.declaration == place.declaration && moved.name == place.name) {
+        if (Vec.len(moved.projections) == 0) {
+          sawMoved = true;
+        }
+        else {
+          sawPartial = true;
+        }
+      }
+    }
+
+    let mut found: DropState = DropState.Whole;
+
+    if (sawMoved) {
+      found = DropState.Moved;
+    }
+    else if (sawPartial) {
+      found = DropState.Partial;
+    }
+
+    Vec.push(mut this.localDrops, FlowLocalDrop {
+      name: place.name.clone();
+      declaration: place.declaration;
+      declaredAt: place.declaredAt.clone();
+      state: found;
+    });
+  }
+
+  let usePlace(mut this, types: TypeCheckOutput, mut state: FlowState, point: Point, place: Place, range: SourceRange, moving: bool): unit {
+    let mut operation: SafetyOperation = SafetyOperation.Read;
+
+    if (moving) {
+      operation = SafetyOperation.Move;
+    }
+
+    let overlap = firstOverlap(state.moved, place);
+
+    if (overlap is .Some { value: pair }) {
+      let (movedPlace, movedAt) = pair.clone();
+
+      if (point.report) {
+        Vec.push(mut this.facts, fact(range.clone(), Option.Some(place), operation, OwnershipState.Moved, Option.None, Vec.from([
+          movedAt.clone(),
+        ])));
+
+        let mut diagnostic = Diagnostic.error("O0001", "use of moved value `{place.name}`", range.clone());
+        let mut message = String.from("the value was moved here");
+
+        if (Vec.len(movedPlace.projections) > 0) {
+          message = "the value was moved here (at `{placePath(movedPlace)}`)";
+        }
+
+        Vec.push(mut diagnostic.related, RelatedLocation {
+          message: message;
+          range: movedAt.clone();
+        });
+
+        let note = moveNote(types, movedAt);
+
+        if (note is .Some { value: found }) {
+          Vec.push(mut diagnostic.related, found.clone());
+        }
+
+        // A loan of the same moved value at this argument (`mut x`) is the
+        // same conflict, reported once (02 §06.01.03 rule 9).
+        let mut old = Mem.replace(mut this.diagnostics, Vec.new());
+
+        for (let seen in Vec.drain(mut old)) {
+          let mut sameMove = false;
+
+          for (let related in seen.related) {
+            if (related.range == movedAt) {
+              sameMove = true;
+            }
+          }
+
+          let redundant =
+            seen.message == "cannot borrow a moved value"
+            && covers(seen.primary, range)
+            && sameMove;
+
+          if (!redundant) {
+            Vec.push(mut this.diagnostics, move seen);
+          }
+        }
+
+        Vec.push(mut this.diagnostics, move diagnostic);
+      }
+
+      return;
+    }
+
+    if (moving) {
+      OrderedMap.insert(mut state.moved, place.clone(), range.clone());
+    }
+
+    if (point.report) {
+      let mut useState: OwnershipState = OwnershipState.Initialized;
+
+      if (moving) {
+        useState = OwnershipState.Moved;
+      }
+
+      Vec.push(mut this.facts, fact(range.clone(), Option.Some(place), operation, useState, Option.None, Vec.new()));
+    }
+  }
+
+  let checkAccess(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, graph: Graph, module: ResolvedModule, function: Function, state: FlowState, point: Point, loops: FlowLoops, place: Place, conflictsAs: BorrowAccess, reportedAs: BorrowAccess, through: Option<NodeKey>, range: SourceRange): bool {
+    let mut refusedThrough = false;
+
+    if (through is .Some { value: holder }) {
+      for (let refused in OrderedSet.items(state.refused)) {
+        if (OrderedSet.contains(graph.loans[refused].holders, holder)) {
+          refusedThrough = true;
+        }
+      }
+    }
+
+    let mut blocking: Vec<LoanId> = Vec.new();
+
+    for (let entry in OrderedMap.entries(state.loans)) {
+      let loan: LoanId = entry.key;
+      let active: bool = entry.value;
+      let data: View<LoanData> = graph.loans[loan];
+      let mut counts = true;
+
+      if (conflictsAs == BorrowAccess.Read || conflictsAs == BorrowAccess.SharedBorrow) {
+        counts = data.mutable && active;
+      }
+
+      if (counts && isLive(graph, loan, point.live.before, point.pinned) && placesOverlap(data.place, place) && !heldThrough(data.holders, through) && !graph.disjointParts(through, data.through)) {
+        Vec.push(mut blocking, loan);
+      }
+    }
+
+    let mut conflicting: Option<LoanId> = Option.None;
+
+    for (let candidate in blocking) {
+      if (Option.isNone(conflicting) && !this.indexDisjoint(context, project, types, graph, module, function, candidate, range, through, point, loops)) {
+        conflicting = Option.Some { value: candidate };
+      }
+    }
+
+    let hasConflict = Option.isSome(conflicting);
+
+    if (!point.report || (hasConflict && refusedThrough)) {
+      return hasConflict;
+    }
+
+    let operation = reportedAs.operation();
+
+    if (conflicting is .Some { value: id }) {
+      // Nested ranges are one use, which `pushConflict` keeps at the outer
+      // range.
+      let key = (place.declaration, id);
+      let first = conflictedAt(this.conflicted, key);
+
+      if (first is .Some { value: firstRange }) {
+        if (!nests(firstRange, range)) {
+          return true;
+        }
+      }
+      else {
+        OrderedMap.insert(mut this.conflicted, key, range.clone());
+      }
+
+      let loan: View<LoanData> = graph.loans[id];
+
+      let mut diagnostic = borrowDiagnostic("O0004", "cannot {reportedAs.verb()} `{place.name}` while it is borrowed", range.clone(), Option.Some {
+        value: RelatedLocation {
+          message: "{borrowKind(loan.mutable)} borrow begins here";
+          range: loan.range.clone();
+        };
+      });
+
+      let note = viewNote(types, loan.range);
+
+      if (note is .Some { value: found }) {
+        Vec.push(mut diagnostic.related, found.clone());
+      }
+
+      // A borrow re-issued for the local that holds a call's result (`let q
+      // = pass(mut b)`) conflicts again at the same range, and `read(p)`
+      // reads `p` before borrowing it: one conflict with one loan is
+      // reported once, at the outer range.
+      this.pushConflict(move diagnostic);
+
+      Vec.push(mut this.facts, fact(range.clone(), Option.Some(place), operation, OwnershipState.Conflicted, Option.None, Vec.from([
+        loan.range.clone(),
+      ])));
+
+      return true;
+    }
+
+    let mut factState: OwnershipState = OwnershipState.Initialized;
+
+    if (reportedAs == BorrowAccess.Move) {
+      factState = OwnershipState.Moved;
+    }
+    else if (reportedAs == BorrowAccess.SharedBorrow) {
+      factState = OwnershipState.BorrowedShared;
+    }
+    else if (reportedAs == BorrowAccess.MutableBorrow) {
+      factState = OwnershipState.BorrowedMutable;
+    }
+
+    Vec.push(mut this.facts, fact(range.clone(), Option.Some(place), operation, factState, Option.None, Vec.new()));
+    return false;
+  }
+
+  let pushConflict(mut this, move diagnostic: Diagnostic): unit {
+    let mut covered = false;
+
+    for (let other in this.diagnostics) {
+      if (other.code == diagnostic.code && sameRelated(other.related, diagnostic.related) && covers(other.primary, diagnostic.primary)) {
+        covered = true;
+      }
+    }
+
+    if (covered) {
+      return;
+    }
+
+    let mut old = Mem.replace(mut this.diagnostics, Vec.new());
+
+    for (let other in Vec.drain(mut old)) {
+      let replaced =
+        other.code == diagnostic.code
+        && sameRelated(other.related, diagnostic.related)
+        && covers(diagnostic.primary, other.primary);
+
+      if (!replaced) {
+        Vec.push(mut this.diagnostics, move other);
+      }
+    }
+
+    Vec.push(mut this.diagnostics, move diagnostic);
+  }
+
+  let droppedWhileBorrowed(mut this, graph: Graph, state: FlowState, point: Point, place: Place, range: SourceRange): unit {
+    let mut borrowed: Option<SourceRange> = Option.None;
+
+    for (let loan in OrderedMap.keys(state.loans)) {
+      let data: View<LoanData> = graph.loans[loan];
+
+      if (Option.isNone(borrowed) && OrderedSet.len(data.holders) > 0 && data.place.declaration == place.declaration && isLive(graph, loan, point.live.before, point.pinned)) {
+        borrowed = Option.Some { value: data.range.clone() };
+      }
+    }
+
+    if (borrowed is .Some { value: at }) {
+      this.pushConflict(borrowDiagnostic("O0004", "`{place.name}` is destroyed here, at the end of its block, while it is still borrowed", range.clone(), Option.Some {
+        value: RelatedLocation { message: String.from("borrow begins here"); range: at.clone() };
+      }));
+    }
+  }
+
+  let reportActivationConflict(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, graph: Graph, module: ResolvedModule, function: Function, state: FlowState, point: Point, loops: FlowLoops, loan: LoanId, later: Vec<LoanId>): unit {
+    let data: View<LoanData> = graph.loans[loan];
+    let mut blocking: Vec<LoanId> = Vec.new();
+
+    for (let other in OrderedMap.keys(state.loans)) {
+      let otherData: View<LoanData> = graph.loans[other];
+
+      if (other != loan && !vecHas(later, other) && !heldThrough(otherData.holders, data.through) && !graph.disjointParts(data.through, otherData.through) && isLive(graph, other, point.live.before, point.pinned) && placesOverlap(otherData.place, data.place)) {
+        Vec.push(mut blocking, other);
+      }
+    }
+
+    let mut found: Option<LoanId> = Option.None;
+
+    for (let candidate in blocking) {
+      if (Option.isNone(found) && !this.indexDisjoint(context, project, types, graph, module, function, candidate, data.range, data.through, point, loops)) {
+        found = Option.Some { value: candidate };
+      }
+    }
+
+    let .Some { value: otherId } = found else { return; };
+
+    let other: View<LoanData> = graph.loans[otherId];
+    let mutableBorrow = BorrowAccess.MutableBorrow;
+
+    let mut diagnostic = borrowDiagnostic("O0004", "cannot {mutableBorrow.verb()} `{data.place.name}` while it is borrowed", data.range.clone(), Option.Some {
+      value: RelatedLocation {
+        message: "{borrowKind(other.mutable)} borrow begins here";
+        range: other.range.clone();
+      };
+    });
+
+    let note = viewNote(types, other.range);
+
+    if (note is .Some { value: extra }) {
+      Vec.push(mut diagnostic.related, extra.clone());
+    }
+
+    Vec.push(mut this.diagnostics, move diagnostic);
+
+    Vec.push(mut this.facts, fact(data.range.clone(), Option.Some(data.place), SafetyOperation.BorrowMutable, OwnershipState.Conflicted, Option.None, Vec.from([
+      other.range.clone(),
+    ])));
+
+    this.annotate(graph, loan);
+  }
+
+  let annotate(mut this, graph: Graph, loan: LoanId): unit {
+    let data: View<LoanData> = graph.loans[loan];
+    let note: View<Option<(String, RelatedLocation)>> = data.note;
+
+    if (note is .Some { value: pair }) {
+      let (message, used) = pair.clone();
+      let mut found: Option<usize> = Option.None;
+      let mut at = Vec.len(this.diagnostics);
+
+      while (at > 0) {
+        at -= 1;
+
+        if (Option.isNone(found) && this.diagnostics[at].code == "O0004" && this.diagnostics[at].primary == data.range) {
+          found = Option.Some { value: at };
+        }
+      }
+
+      if (found is .Some { value: index }) {
+        this.diagnostics[index].message = message;
+
+        if (!relatedHas(this.diagnostics[index].related, used)) {
+          Vec.push(mut this.diagnostics[index].related, used.clone());
+        }
+      }
+    }
+  }
+
+  let borrow(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, graph: Graph, module: ResolvedModule, function: Function, mut state: FlowState, point: Point, loops: FlowLoops, loan: LoanId): unit {
+    let data: View<LoanData> = graph.loans[loan];
+    let mut access: BorrowAccess = BorrowAccess.SharedBorrow;
+
+    if (data.mutable) {
+      access = BorrowAccess.MutableBorrow;
+    }
+
+    // A reborrow's target may be rooted at a reference that was moved (`let
+    // q = p;`): the ownership side checks the reference instead.
+    let mut movedAt: Option<SourceRange> = Option.None;
+
+    if (Option.isNone(data.through)) {
+      let overlap = firstOverlap(state.moved, data.place);
+
+      if (overlap is .Some { value: pair }) {
+        let (_, at) = pair.clone();
+        movedAt = Option.Some { value: at };
+      }
+    }
+
+    if (movedAt is .Some { value: at }) {
+      if (point.report) {
+        Vec.push(mut this.facts, fact(data.range.clone(), Option.Some(data.place), access.operation(), OwnershipState.Conflicted, Option.None, Vec.from([
+          at.clone(),
+        ])));
+
+        // A use that already gave O0001 is one conflict, reported once
+        // (02 §06.01.03 rule 9).
+        let mut used = false;
+
+        for (let seen in this.diagnostics) {
+          if (seen.code == "O0001" && covers(data.range, seen.primary)) {
+            used = true;
+          }
+        }
+
+        if (!used) {
+          Vec.push(mut this.diagnostics, borrowDiagnostic("O0004", String.from("cannot borrow a moved value"), data.range.clone(), Option.Some {
+            value: RelatedLocation {
+              message: String.from("the value was moved here");
+              range: at.clone();
+            };
+          }));
+        }
+      }
+
+      return;
+    }
+
+    // A two-phase loan is only reserved here: it conflicts like a shared
+    // borrow until its call activates it.
+    let mut conflictsAs = access;
+
+    if (data.twoPhase) {
+      conflictsAs = BorrowAccess.SharedBorrow;
+    }
+
+    if (this.checkAccess(context, project, types, graph, module, function, state, point, loops, data.place, conflictsAs, access, data.through, data.range)) {
+      if (point.report) {
+        this.annotate(graph, loan);
+      }
+
+      OrderedSet.insert(mut state.refused, loan);
+      return;
+    }
+
+    OrderedMap.insert(mut state.loans, loan, !data.twoPhase);
+  }
+
+  let reinitialize(mut this, mut state: FlowState, point: Point, place: Place, range: SourceRange): unit {
+    let mut movedAt: Option<SourceRange> = Option.None;
+
+    for (let entry in OrderedMap.entries(state.moved)) {
+      if (Option.isNone(movedAt) && entry.key.declaration == place.declaration && Vec.len(entry.key.projections) < Vec.len(place.projections) && isProjectionPrefix(entry.key.projections, place.projections)) {
+        movedAt = Option.Some { value: entry.value.clone() };
+      }
+    }
+
+    if (movedAt is .Some { value: at }) {
+      if (point.report) {
+        Vec.push(mut this.facts, fact(range.clone(), Option.Some(place), SafetyOperation.Reinitialize, OwnershipState.PartiallyMoved, Option.None, Vec.from([
+          at.clone(),
+        ])));
+
+        let mut diagnostic = Diagnostic.error("O0002", "cannot reinitialize `{place.name}` field-by-field after moving the whole value", range.clone());
+
+        Vec.push(mut diagnostic.related, RelatedLocation {
+          message: String.from("the containing value was moved here");
+          range: at.clone();
+        });
+
+        Vec.push(mut this.diagnostics, move diagnostic);
+      }
+
+      return;
+    }
+
+    let old = Mem.replace(mut state.moved, OrderedMap.new());
+
+    for (let entry in OrderedMap.entries(old)) {
+      if (entry.key.declaration != place.declaration || !isProjectionPrefix(place.projections, entry.key.projections)) {
+        OrderedMap.insert(mut state.moved, entry.key.clone(), entry.value.clone());
+      }
+    }
+
+    if (point.report) {
+      Vec.push(mut this.facts, fact(range.clone(), Option.Some(place), SafetyOperation.Reinitialize, OwnershipState.Initialized, Option.None, Vec.new()));
+    }
+  }
+
+  let teardown(mut this, context: OwnershipContext, types: TypeCheckOutput, place: Place, range: SourceRange, ty: Option<Type>, state: FlowState, mut visiting: Vec<SymbolKey>, counted: bool): unit {
+    // The named type, when it is a record that isn't being torn down
+    // already.
+    let mut named: Option<(SymbolKey, Vec<Type>)> = Option.None;
+
+    if (ty is .Some { value: found }) {
+      if (found is .Named { key: key, arguments: arguments }) {
+        if (key.kind == SymbolKind.Type && !hasSymbol(visiting, key) && OrderedMap.contains(context.recordFields, key.clone())) {
+          named = Option.Some { value: (key.clone(), arguments.clone()) };
+        }
+      }
+    }
+
+    let .Some { value: pair } = named else {
+      if (!counted) {
+        if (ty is .Some { value: whole }) {
+          Vec.push(mut this.dropped, (Dropped.Value { ty: whole.clone() }, range.clone()));
+        }
+      }
+
+      return;
+    };
+
+    let (key, arguments) = pair;
+    let record: View<RecordFields> = Option.unwrap(OrderedMap.get(context.recordFields, key.clone()));
+    let whole = Type.Named { key: key.clone(); arguments: arguments.clone() };
+
+    // The fields of `Holder<Bin>` are torn down as `Bin`, not `T`.
+    let mut argumentMap: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+
+    for (let at in 0..Vec.len(record.parameters)) {
+      if (at < Vec.len(arguments)) {
+        UnorderedMap.insert(mut argumentMap, record.parameters[at], arguments[at].clone());
+      }
+    }
+
+    let mut partiallyMoved = false;
+
+    for (let moved in OrderedMap.keys(state.moved)) {
+      if (moved.declaration == place.declaration && isProjectionPrefix(place.projections, moved.projections) && Vec.len(moved.projections) > Vec.len(place.projections)) {
+        partiallyMoved = true;
+      }
+    }
+
+    let mut dropRange: Vec<SourceRange> = Vec.new();
+
+    if (OrderedMap.get(context.lookups.destructors, key.clone()) is .Some { value: found }) {
+      Vec.push(mut dropRange, found.clone());
+    }
+
+    if (!counted) {
+      if (!partiallyMoved) {
+        Vec.push(mut this.dropped, (Dropped.Value { ty: whole.clone() }, range.clone()));
+      }
+      else if (Vec.len(dropRange) > 0) {
+        Vec.push(mut this.dropped, (Dropped.Destructor { key: key.clone() }, range.clone()));
+      }
+    }
+
+    let nowCounted = counted || !partiallyMoved;
+    let mut destroyState: OwnershipState = OwnershipState.Initialized;
+
+    if (partiallyMoved) {
+      destroyState = OwnershipState.PartiallyMoved;
+    }
+
+    Vec.push(mut this.facts, fact(range.clone(), Option.Some(place), SafetyOperation.Destroy, destroyState, Option.None, dropRange));
+    let mut at = Vec.len(record.fields);
+
+    while (at > 0) {
+      at -= 1;
+      let (fieldName, rawType, _) = record.fields[at].clone();
+      let mut fieldPlace = place.clone();
+      Vec.push(mut fieldPlace.projections, Projection.Field { name: fieldName });
+
+      if (!OrderedMap.contains(state.moved, fieldPlace.clone())) {
+        this.teardownField(context, types, key, argumentMap, fieldPlace, rawType, range, state, mut visiting, nowCounted);
+      }
+    }
+  }
+
+  // One field of a record being torn down: a record is torn down in turn,
+  // anything else is a single destroy obligation.
+  let teardownField(mut this, context: OwnershipContext, types: TypeCheckOutput, owner: SymbolKey, argumentMap: UnorderedMap<NodeKey, Type>, fieldPlace: Place, rawType: Option<Type>, range: SourceRange, state: FlowState, mut visiting: Vec<SymbolKey>, counted: bool): unit {
+    let mut fieldType: Option<Type> = Option.None;
+
+    if (rawType is .Some { value: raw }) {
+      fieldType = Option.Some { value: types.instantiate(raw, argumentMap) };
+    }
+
+    let mut isRecord = false;
+
+    if (fieldType is .Some { value: resolved }) {
+      if (resolved is .Named { key: fieldKey, arguments: _ }) {
+        isRecord = OrderedMap.contains(context.recordFields, fieldKey.clone());
+      }
+    }
+
+    if (isRecord) {
+      Vec.push(mut visiting, owner.clone());
+      this.teardown(context, types, fieldPlace, range, fieldType, state, mut visiting, counted);
+      Vec.remove(mut visiting, Vec.len(visiting) - 1);
+      return;
+    }
+
+    if (!counted) {
+      if (fieldType is .Some { value: resolved }) {
+        Vec.push(mut this.dropped, (Dropped.Value { ty: resolved.clone() }, range.clone()));
+      }
+    }
+
+    // A scalar or unresolvable field is a single destroy obligation of its
+    // own.
+    Vec.push(mut this.facts, fact(range.clone(), Option.Some(fieldPlace), SafetyOperation.Destroy, OwnershipState.Initialized, Option.None, Vec.new()));
+  }
+}

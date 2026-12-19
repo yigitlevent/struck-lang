@@ -1,0 +1,463 @@
+import ast(joinTexts);
+import sai(jsonCheck, jsonDiagnostics, jsonFieldsOf, jsonFlag, jsonInvalidType, jsonItemsOf, jsonObject, jsonOptional, jsonPut, jsonPutOptText, jsonReadBudget, jsonReadDiagnostics, jsonReadFlagOr, jsonReadItems, jsonReadMeta, jsonReadOptText, jsonReadOverlays, jsonReadText, jsonReadTexts, jsonReadU32, jsonReadUsize, jsonText, jsonTexts, jsonU64);
+import sai:changes(loadBase, reachingTests, wantedSymbols);
+import sai:handlers(applyOverlays, decodeResult);
+import sai:helpers(outputOptions);
+import sai:json(copyJson);
+import verify(projectTests);
+
+
+// `test.run` and `test.list`: the project's tests, all of them, those named,
+// those under a path, or those that reach some symbols or a change
+// (05 §13.08). `test.run` gives `struck test --json`'s report.
+
+impl TestFilter = {
+  let keeps(this, candidate: Test): bool {
+    if (this.path is .Some(only)) {
+      if (!(candidate.range.path == only || candidate.range.path.startsWith("{only}/"))) {
+        return false;
+      }
+    }
+
+    if (this.names is .Some(names)) {
+      let mut named = false;
+
+      for (let name in names) {
+        if (name == candidate.name) {
+          named = true;
+        }
+      }
+
+      if (!named) {
+        return false;
+      }
+    }
+
+    if (this.reaching is .Some(reaching)) {
+      return OrderedSet.contains(reaching, (joinTexts(candidate.key.module, ":"), candidate.name.clone()));
+    }
+
+    return true;
+  }
+}
+
+impl TestRunResult = {
+  // The report alone, as `struck test --json` prints it.
+  let report(move this): TestReport {
+    return TestReport {
+      diagnostics: this.diagnostics;
+      tests: this.tests;
+      ran: this.ran;
+      failed: this.failed;
+      notRun: this.notRun;
+    };
+  }
+
+  let toJson(this): Json {
+    let mut fields = reportFields(this.diagnostics, this.tests, this.ran, this.failed, this.notRun);
+    jsonPut(mut fields, "meta", this.meta.toJson());
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<TestRunResult, String> {
+    if (!(value is .Object { fields: _ })) {
+      return Result.Err { error: jsonInvalidType(value, "struct TestRunResult") };
+    }
+
+    let mut items = jsonReadItems(value, "tests", true) |> try;
+    let diagnostics = jsonReadDiagnostics(value, "diagnostics", true) |> try;
+    let mut tests: Vec<TestResult> = Vec.new();
+
+    for (let item in Vec.drain(mut items)) {
+      Vec.push(mut tests, TestResult.fromJson(item) |> try);
+    }
+
+    return Result.Ok {
+      value: TestRunResult {
+        diagnostics: diagnostics;
+        tests: tests;
+        ran: jsonReadUsize(value, "ran") |> try;
+        failed: jsonReadUsize(value, "failed") |> try;
+        notRun: jsonReadUsize(value, "not_run") |> try;
+        meta: jsonReadMeta(value) |> try;
+      };
+    };
+  }
+}
+
+// A `TestReport`'s fields, as serde writes them.
+let reportFields(diagnostics: Vec<Diagnostic>, tests: Vec<TestResult>, ran: usize, failed: usize, notRun: usize): Vec<JsonField> {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let result in tests) {
+    Vec.push(mut items, result.toJson());
+  }
+
+  let mut fields: Vec<JsonField> = Vec.new();
+  jsonPut(mut fields, "diagnostics", jsonDiagnostics(diagnostics));
+  jsonPut(mut fields, "tests", Json.Array { items: items });
+  jsonPut(mut fields, "ran", jsonU64(u64.fromLossy(ran)));
+  jsonPut(mut fields, "failed", jsonU64(u64.fromLossy(failed)));
+  jsonPut(mut fields, "not_run", jsonU64(u64.fromLossy(notRun)));
+  return fields;
+}
+
+impl TestSelection = {
+  let toJson(this): Json { return jsonObject(selectionFields(this)); }
+
+  let fromJson(value: Json): Result<TestSelection, String> {
+    jsonCheck(value, "struct TestSelection", "path tests symbols base") |> try;
+    let mut tests: Option<Vec<String>> = Option.None;
+
+    if (jsonOptional(value, "tests") is .Some(found)) {
+      let mut items = jsonItemsOf(found) |> try;
+      let mut names: Vec<String> = Vec.new();
+
+      for (let item in Vec.drain(mut items)) {
+        let .Some(text) = item.asText() else {
+          return Result.Err { error: jsonInvalidType(item, "a string") };
+        };
+
+        Vec.push(mut names, String.from(text));
+      }
+
+      tests = Option.Some { value: names };
+    }
+
+    let mut symbols: Option<Vec<SymbolRef>> = Option.None;
+
+    if (jsonOptional(value, "symbols") is .Some(found)) {
+      let mut items = jsonItemsOf(found) |> try;
+      let mut refs: Vec<SymbolRef> = Vec.new();
+
+      for (let item in Vec.drain(mut items)) {
+        Vec.push(mut refs, SymbolRef.fromJson(item) |> try);
+      }
+
+      symbols = Option.Some { value: refs };
+    }
+
+    let mut base: Option<ChangeBase> = Option.None;
+
+    if (jsonOptional(value, "base") is .Some(found)) {
+      base = Option.Some { value: ChangeBase.fromJson(found) |> try };
+    }
+
+    return Result.Ok {
+      value: TestSelection {
+        path: jsonReadOptText(value, "path") |> try;
+        tests: tests;
+        symbols: symbols;
+        base: base;
+      };
+    };
+  }
+}
+
+// A selection's fields, each left out when it is not given.
+let selectionFields(selection: TestSelection): Vec<JsonField> {
+  let mut fields: Vec<JsonField> = Vec.new();
+  jsonPutOptText(mut fields, "path", selection.path);
+
+  if (selection.tests is .Some(tests)) {
+    jsonPut(mut fields, "tests", jsonTexts(tests));
+  }
+
+  if (selection.symbols is .Some(symbols)) {
+    let mut items: Vec<Json> = Vec.new();
+
+    for (let symbol in symbols) {
+      Vec.push(mut items, symbol.toJson());
+    }
+
+    jsonPut(mut fields, "symbols", Json.Array { items: items });
+  }
+
+  if (selection.base is .Some(base)) {
+    jsonPut(mut fields, "base", base.toJson());
+  }
+
+  return fields;
+}
+
+impl TestRunParams = {
+  let toJson(this): Json {
+    // The selection's fields come first, in place (`#[serde(flatten)]`).
+    let mut fields = selectionFields(this.selection);
+
+    if (this.sources is .Some(sources)) {
+      let mut items: Vec<Json> = Vec.new();
+
+      for (let overlay in sources) {
+        Vec.push(mut items, overlay.toJson());
+      }
+
+      jsonPut(mut fields, "sources", Json.Array { items: items });
+    }
+
+    if (this.outputBudget is .Some(budget)) {
+      jsonPut(mut fields, "output_budget", budget.toJson());
+    }
+
+    jsonPutOptText(mut fields, "continuation", this.continuation);
+    jsonPutOptText(mut fields, "expected_snapshot", this.expectedSnapshot);
+
+    if (this.native) {
+      jsonPut(mut fields, "native", jsonFlag(true));
+    }
+
+    if (Vec.len(this.link) > 0) {
+      jsonPut(mut fields, "link", jsonTexts(this.link));
+    }
+
+    if (Vec.len(this.libraries) > 0) {
+      jsonPut(mut fields, "libraries", jsonTexts(this.libraries));
+    }
+
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<TestRunParams, String> {
+    if (!(value is .Object { fields: _ })) {
+      return Result.Err { error: jsonInvalidType(value, "struct TestRunParams") };
+    }
+
+    // The fields that aren't the params' own go to the flattened selection,
+    // which rejects any it doesn't know.
+    let own: Array<str, 7> = [
+      "sources",
+      "output_budget",
+      "continuation",
+      "expected_snapshot",
+      "native",
+      "link",
+      "libraries",
+    ];
+
+    let mut rest: Vec<JsonField> = Vec.new();
+
+    let mut given = jsonFieldsOf(copyJson(value));
+
+    for (let field in Vec.drain(mut given)) {
+      let mut mine = false;
+
+      for (let name in own) {
+        if (field.key == name) {
+          mine = true;
+        }
+      }
+
+      if (!mine) {
+        Vec.push(mut rest, move field);
+      }
+    }
+
+    // serde names no expected fields for a struct with a flattened one.
+    let selectionNames: Array<str, 4> = ["path", "tests", "symbols", "base"];
+
+    for (let field in rest) {
+      let mut known = false;
+
+      for (let name in selectionNames) {
+        if (field.key == name) {
+          known = true;
+        }
+      }
+
+      if (!known) {
+        return Result.Err { error: "unknown field `{field.key}`" };
+      }
+    }
+
+    let selection = TestSelection.fromJson(jsonObject(move rest)) |> try;
+
+    return Result.Ok {
+      value: TestRunParams {
+        selection: selection;
+        sources: jsonReadOverlays(value) |> try;
+        outputBudget: jsonReadBudget(value) |> try;
+        continuation: jsonReadOptText(value, "continuation") |> try;
+        expectedSnapshot: jsonReadOptText(value, "expected_snapshot") |> try;
+        native: jsonReadFlagOr(value, "native") |> try;
+        link: jsonReadTexts(value, "link", false) |> try;
+        libraries: jsonReadTexts(value, "libraries", false) |> try;
+      };
+    };
+  }
+}
+
+impl ListedTest = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "module", jsonText(this.module));
+    jsonPut(mut fields, "name", jsonText(this.name));
+    jsonPut(mut fields, "path", jsonText(this.path));
+    jsonPut(mut fields, "line", jsonU64(u64.from(this.line)));
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<ListedTest, String> {
+    jsonCheck(value, "struct ListedTest", "module name path line") |> try;
+
+    return Result.Ok {
+      value: ListedTest {
+        module: jsonReadText(value, "module") |> try;
+        name: jsonReadText(value, "name") |> try;
+        path: jsonReadText(value, "path") |> try;
+        line: jsonReadU32(value, "line") |> try;
+      };
+    };
+  }
+}
+
+impl TestListResult = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "tests", listedJson(this.tests));
+    jsonPut(mut fields, "meta", this.meta.toJson());
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<TestListResult, String> {
+    jsonCheck(value, "struct TestListResult", "tests meta") |> try;
+    let mut items = jsonReadItems(value, "tests", true) |> try;
+    let mut tests: Vec<ListedTest> = Vec.new();
+
+    for (let item in Vec.drain(mut items)) {
+      Vec.push(mut tests, ListedTest.fromJson(item) |> try);
+    }
+
+    return Result.Ok { value: TestListResult { tests: tests; meta: jsonReadMeta(value) |> try } };
+  }
+}
+
+let listedJson(tests: Vec<ListedTest>): Json {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let result in tests) {
+    Vec.push(mut items, result.toJson());
+  }
+
+  return Json.Array { items: items };
+}
+
+export let testRun(session: SaiSession, move params: TestRunParams): Result<TestRunResult, SaiCallError> {
+  let original = params.toJson();
+  let (checked, snapshot) = checkedProject(session, params) |> try;
+  let filter = testFilter(session, checked, params.selection) |> try;
+  let mut files: Vec<String> = Vec.new();
+
+  for (let file in params.link) {
+    Vec.push(mut files, Path.of(checked.project.root).join(file).text);
+  }
+
+  let options = RunOptions {
+    native: params.native;
+    link: Link { files: files; libraries: params.libraries.clone() };
+  };
+
+  // The tests run in this process, as Rust's run does.
+  let report = TestReport.of(checked, (candidate) => filter.keeps(candidate), options);
+  let data = jsonObject(reportFields(report.diagnostics, report.tests, report.ran, report.failed, report.notRun));
+
+  let query = session.query(params.outputBudget.clone(), params.continuation.clone(), Option.Some {
+    value: snapshot;
+  });
+
+  let page = outputOptions("test.run", original, query, move data) |> try;
+  return decodeResult(TestRunResult.fromJson(page));
+}
+
+export let testList(session: SaiSession, move params: TestListParams): Result<TestListResult, SaiCallError> {
+  let original = params.toJson();
+  let (checked, snapshot) = checkedProject(session, params) |> try;
+  let filter = testFilter(session, checked, params.selection) |> try;
+
+  let sources = match (checked.project.sourceMap()) {
+    | Ok { value }     => { value }
+    | Err { error: _ } => { SourceMap.new() }
+  };
+
+  let mut tests: Vec<ListedTest> = Vec.new();
+  let found = projectTests(checked);
+
+  for (let one in found) {
+    if (filter.keeps(one)) {
+      let mut line: u32 = 0;
+
+      if (sources.lineColumn(one.range) is .Some(place)) {
+        line = place.line;
+      }
+
+      Vec.push(mut tests, ListedTest {
+        module: joinTexts(one.key.module, ":");
+        name: one.name.clone();
+        path: one.range.path.clone();
+        line: line;
+      });
+    }
+  }
+
+  let mut fields: Vec<JsonField> = Vec.new();
+  jsonPut(mut fields, "tests", listedJson(tests));
+
+  let query = session.query(params.outputBudget.clone(), params.continuation.clone(), Option.Some {
+    value: snapshot;
+  });
+
+  let page = outputOptions("test.list", original, query, jsonObject(move fields)) |> try;
+  return decodeResult(TestListResult.fromJson(page));
+}
+
+let checkedProject(session: SaiSession, params: TestRunParams): Result<(Arc<CheckedProject>, String), SaiCallError> {
+  let mut project = session.loadProject() |> try;
+
+  if (params.sources is .Some(overlays)) {
+    applyOverlays(mut project, overlays.clone()) |> try;
+  }
+
+  return session.checkUnrecorded(move project, params.expectedSnapshot);
+}
+
+// Which tests `selection` keeps.
+let testFilter(session: SaiSession, checked: CheckedProject, selection: TestSelection): Result<TestFilter, SaiCallError> {
+  let mut reaching: Option<OrderedSet<(String, String)>> = Option.None;
+
+  if (Option.isSome(selection.symbols) || Option.isSome(selection.base)) {
+    let mut symbols: Vec<SymbolRef> = Vec.new();
+
+    if (selection.symbols is .Some(listed)) {
+      symbols = listed.clone();
+    }
+
+    let wanted = wantedSymbols(checked, symbols) |> try;
+
+    if (selection.base is .Some(base)) {
+      let loaded = loadBase(session, base) |> try;
+      let baseView: View<CheckedProject> = loaded;
+
+      reaching = Option.Some {
+        value: reachingTests(checked, Option.Some { value: baseView }, move wanted);
+      };
+    }
+    else {
+      reaching = Option.Some { value: reachingTests(checked, Option.None, move wanted) };
+    }
+  }
+
+  let mut path: Option<String> = Option.None;
+
+  if (selection.path is .Some(written)) {
+    let mut trimmed = String.from(written);
+
+    while (trimmed.endsWith("/")) {
+      trimmed = String.from(Option.unwrapOr(trimmed.slice(0, String.len(trimmed) - 1), ""));
+    }
+
+    path = Option.Some { value: trimmed };
+  }
+
+  return Result.Ok {
+    value: TestFilter { path: path; names: selection.tests.clone(); reaching: reaching };
+  };
+}

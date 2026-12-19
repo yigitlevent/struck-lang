@@ -1,0 +1,226 @@
+// The sizes of the primitives, and the `@repr` and `@align` attributes of a
+// declaration (02 §07.05).
+
+import typecheck(primitiveType);
+
+
+export let alignUp(value: u64, alignment: u64): Option<u64> {
+  if (alignment == 0) {
+    return Option.None;
+  }
+
+  let remainder = value % alignment;
+
+  if (remainder == 0) {
+    return Option.Some { value: value };
+  }
+
+  return value.checkedAdd(alignment - remainder);
+}
+
+// The size and alignment of the primitive `name`, in bytes.
+export let primitiveLayout(name: str, entry: TargetEntry): Option<(u64, u64)> {
+  if (name == "u8" || name == "i8" || name == "bool") {
+    return Option.Some { value: (1, 1) };
+  }
+
+  if (name == "u16" || name == "i16" || name == "f16") {
+    return Option.Some { value: (2, 2) };
+  }
+
+  if (name == "u32" || name == "i32" || name == "f32" || name == "char") {
+    return Option.Some { value: (4, 4) };
+  }
+
+  if (name == "u64" || name == "i64" || name == "f64") {
+    return Option.Some { value: (8, 8) };
+  }
+
+  if (name == "isize" || name == "usize") {
+    return Option.Some { value: (entry.pointerSize, entry.pointerSize) };
+  }
+
+  if (name == "u128" || name == "i128") {
+    return Option.Some { value: (16, entry.int128Alignment) };
+  }
+
+  if (name == "str") {
+    return Option.Some { value: (entry.pointerSize * 2, entry.pointerSize) };
+  }
+
+  return Option.None;
+}
+
+// The representation one `@repr` argument asks for. `@repr(u16)` types a
+// union's numeric codes; the checker allows it only there (T0070), and the
+// union is laid out as that integer.
+let representationOf(argument: AttributeArgument): Option<Representation> {
+  if (argument is .Identifier { name }) {
+    if (name == "C") {
+      return Option.Some { value: Representation.C };
+    }
+
+    if (primitiveType(name) is .Some(ty)) {
+      if (ty is .Integer { signed: _, bits: _ } || ty == Type.Isize || ty == Type.Usize) {
+        return Option.Some { value: Representation.Struck };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+export let parseRepr(attributes: Vec<Attribute>): Result<Representation, LayoutError> {
+  let mut found: Option<Representation> = Option.None;
+
+  for (let attribute in attributes) {
+    if (attribute.name == "repr") {
+      if (Vec.len(attribute.arguments) == 0) {
+        return Result.Err {
+          error: LayoutError.unsupported("`@repr` requires an argument; `@repr(C)` requests C-compatible layout");
+        };
+      }
+
+      let representation = representationOf(attribute.arguments[0]);
+
+      if (Option.isNone(representation)) {
+        return Result.Err {
+          error: LayoutError.unsupported("`@repr` takes `C` or an integer type");
+        };
+      }
+
+      if (Option.isSome(found)) {
+        return Result.Err {
+          error: LayoutError.unsupported("a type may declare only one `@repr` attribute");
+        };
+      }
+
+      found = representation;
+    }
+  }
+
+  return Result.Ok { value: Option.unwrapOr(move found, Representation.Struck) };
+}
+
+let isPowerOfTwo(value: u64): bool {
+  let mut power: u64 = 1;
+
+  while (power < value && power < 9223372036854775808) {
+    power = power * 2;
+  }
+
+  return power == value;
+}
+
+// The text of an `@align` attribute's one integer literal.
+let alignmentText(attribute: Attribute): Option<String> {
+  if (Vec.len(attribute.arguments) != 1) {
+    return Option.None;
+  }
+
+  let argument: View<AttributeArgument> = attribute.arguments[0];
+
+  if (argument is .Literal { literal }) {
+    if (literal is .Integer { text }) {
+      return Option.Some { value: text.clone() };
+    }
+  }
+
+  return Option.None;
+}
+
+// The alignment the declaration's `@align` asks for.
+export let parseAlignment(attributes: Vec<Attribute>, entry: TargetEntry): Result<Option<u64>, LayoutError> {
+  let mut alignment: Option<u64> = Option.None;
+
+  for (let attribute in attributes) {
+    if (attribute.name == "align") {
+      let .Some(text) = alignmentText(attribute) else {
+        return Result.Err {
+          error: LayoutError.invalidAlignment("`@align` takes a single integer literal argument");
+        };
+      };
+
+      let .Some(requested) = literalAlignment(text) else {
+        return Result.Err {
+          error: LayoutError.invalidAlignment("`@align` takes a single non-negative integer literal argument with a supported size suffix");
+        };
+      };
+
+      if (!isPowerOfTwo(requested)) {
+        return Result.Err {
+          error: LayoutError.invalidAlignment("alignment {requested} is not a power of two");
+        };
+      }
+
+      if (requested > entry.maxAlignment) {
+        return Result.Err {
+          error: LayoutError.invalidAlignment("alignment {requested} exceeds the target's maximum alignment");
+        };
+      }
+
+      if (Option.isSome(alignment)) {
+        return Result.Err {
+          error: LayoutError.invalidAlignment("a type may declare only one `@align` attribute");
+        };
+      }
+
+      alignment = Option.Some { value: requested };
+    }
+  }
+
+  return Result.Ok { value: alignment };
+}
+
+let digitsOnly(text: str): Option<u64> {
+  if (String.len(text) == 0) {
+    return Option.None;
+  }
+
+  let characters = String.bytes(text);
+
+  for (let character in characters) {
+    if (!(character >= b'0' && character <= b'9')) {
+      return Option.None;
+    }
+  }
+
+  if (u64.parse(text) is .Ok(value)) {
+    return Option.Some { value: value };
+  }
+
+  return Option.None;
+}
+
+// The value of an integer literal with an optional suffix of 8, 16, 32, 64
+// or 128 bits.
+export let literalAlignment(text: str): Option<u64> {
+  let clean: String = text.replace("_", "");
+  let mut suffix: usize = String.len(clean);
+
+  if (clean.find("u") is .Some(position)) {
+    suffix = position;
+  }
+
+  if (clean.find("i") is .Some(position)) {
+    if (position < suffix) {
+      suffix = position;
+    }
+  }
+
+  if (suffix == String.len(clean)) {
+    return digitsOnly(clean);
+  }
+
+  let widths: Array<str, 5> = ["8", "16", "32", "64", "128"];
+  let .Some(width) = clean.slice(suffix + 1, String.len(clean)) else { return Option.None; };
+  let .Some(digits) = clean.slice(0, suffix) else { return Option.None; };
+
+  for (let supported in widths) {
+    if (supported == width) {
+      return digitsOnly(digits);
+    }
+  }
+
+  return Option.None;
+}

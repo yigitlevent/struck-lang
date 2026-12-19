@@ -1,0 +1,352 @@
+import ir:print(typeText);
+
+
+// The bytes of IR values (02 §07.05): the backend stores every record, union
+// and tuple as bytes at the offsets `layout` gives the source type, so a
+// value's size, alignment, field offsets, tag and niche are the ones
+// `layout.inspect` reports. A test checks the two agree.
+
+let alignUp(value: u64, align: u64): u64 {
+  let rest = value % align;
+
+  if (rest == 0) {
+    return value;
+  }
+
+  return value + (align - rest);
+}
+
+let leaf(size: u64, align: u64, niche: bool): Layout {
+  let mut at: Option<u64> = Option.None;
+
+  if (niche) {
+    at = Option.Some { value: 0 };
+  }
+
+  return Layout { size: size; align: align; niche: at; shape: LayoutShape.Leaf };
+}
+
+let okLeaf(size: u64, align: u64, niche: bool): Result<Layout, String> {
+  return Result.Ok { value: leaf(size, align, niche) };
+}
+
+// The layout of a value of type `ty`.
+export let irLayout(module: IrModule, ty: IrType): Result<Layout, String> {
+  return match (ty) {
+    | Unit                       => { okLeaf(0, 1, false) }
+    | Bool                       => { okLeaf(1, 1, false) }
+    | Char                       => { okLeaf(4, 4, false) }
+    | Int { kind }               => { intLayout(kind) }
+    | Float { kind }             => { floatLayout(kind) }
+    | Ptr { mutable: _, target } => { pointerLayout(target) }
+    | Box { value }              => { boxLayout(value) }
+    | ArenaBox { value }         => { boxLayout(value) }
+    // A buffer's address, then its arena's.
+    | ArenaBuffer { element: _ } => { okLeaf(16, 8, false) }
+    // As `src/layout` lays a `Vec` out: its buffer gives no niche.
+    | Buffer { element: _ }      => { okLeaf(8, 8, false) }
+    | Fn { signature: _ }        => { okLeaf(8, 8, true) }
+    | Tuple { elements }         => { recordLayout(module, elements) }
+    // `N` elements, each at a multiple of the element's size.
+    | Array { element, length }  => { arrayLayout(module, element, length) }
+    | Named { index }            => { namedLayout(module, index) }
+    | Never                      => { Result.Err { error: String.from("a value of type `never`") } }
+    | Slice { element: _ }       => { unsupportedLayout(module, ty) }
+    | Str                        => { unsupportedLayout(module, ty) }
+    | Dyn { index: _ }           => { unsupportedLayout(module, ty) }
+  };
+}
+
+let unsupportedLayout(module: IrModule, ty: IrType): Result<Layout, String> {
+  let text = typeText(module, ty);
+
+  return Result.Err { error: "the layout of `{text}` (not in the native backend yet)" };
+}
+
+let intLayout(kind: IntKind): Result<Layout, String> {
+  let bytes = u64.fromLossy(kind.bits() / 8);
+
+  return okLeaf(bytes, bytes, false);
+}
+
+let floatLayout(kind: FloatKind): Result<Layout, String> {
+  let bytes = u64.fromLossy(kind.bits() / 8);
+
+  return okLeaf(bytes, bytes, false);
+}
+
+let pointerLayout(target: IrType): Result<Layout, String> {
+  if (target.isSized()) {
+    return okLeaf(8, 8, true);
+  }
+
+  return okLeaf(16, 8, true);
+}
+
+// A box of a `dyn` value: its address, then its vtable's.
+let boxLayout(target: IrType): Result<Layout, String> {
+  if (!target.isSized()) {
+    return okLeaf(16, 8, true);
+  }
+
+  return okLeaf(8, 8, true);
+}
+
+let arrayLayout(module: IrModule, element: IrType, length: u64): Result<Layout, String> {
+  let inner = irLayout(module, element) |> try;
+  let size = inner.size.checkedMul(length);
+
+  if (Option.isNone(size)) {
+    return Result.Err { error: String.from("an array too large for memory") };
+  }
+
+  return okLeaf(Option.unwrap(move size), inner.align, false);
+}
+
+let namedLayout(module: IrModule, index: u32): Result<Layout, String> {
+  let found = Vec.get(module.types, usize.fromLossy(index));
+
+  if (found is .Some(definition)) {
+    return definitionLayout(module, definition);
+  }
+
+  return Result.Err { error: "no type %{index}" };
+}
+
+let definitionLayout(module: IrModule, definition: TypeDef): Result<Layout, String> {
+  let kind: View<TypeDefKind> = definition.kind;
+
+  return match (kind) {
+    | Record { fields }  => { recordDefinitionLayout(module, definition, fields) }
+    | Union { variants } => { unionDefinitionLayout(module, definition, variants) }
+  };
+}
+
+// The types of `fields`, in order.
+let fieldTypes(fields: Vec<Field>): Vec<IrType> {
+  let mut types: Vec<IrType> = Vec.new();
+
+  for (let field in fields) {
+    Vec.push(mut types, field.ty.clone());
+  }
+
+  return types;
+}
+
+let recordDefinitionLayout(module: IrModule, definition: TypeDef, fields: Vec<Field>): Result<Layout, String> {
+  let types = fieldTypes(fields);
+  let mut result = recordLayout(module, types) |> try;
+  let align: View<Option<u64>> = definition.align;
+
+  if (align is .Some(bytes)) {
+    if (bytes > result.align) {
+      result.align = bytes;
+      result.size = alignUp(result.size, bytes);
+    }
+  }
+
+  // A handle's generation is never 0, so its eight bytes are never all zero
+  // (02 §07.05).
+  let collection: View<Option<Collection>> = definition.collection;
+
+  if (collection is .Some(held)) {
+    if (held is .Handle) {
+      result.niche = Option.Some { value: 0 };
+    }
+  }
+
+  return Result.Ok { value: result };
+}
+
+let unionDefinitionLayout(module: IrModule, definition: TypeDef, variants: Vec<Variant>): Result<Layout, String> {
+  let mut payloads: Vec<Layout> = Vec.new();
+
+  for (let variant in variants) {
+    let types = fieldTypes(variant.fields);
+    Vec.push(mut payloads, recordLayout(module, types) |> try);
+  }
+
+  let mut withPayload: Vec<usize> = Vec.new();
+
+  for (let index in 0..Vec.len(variants)) {
+    if (Vec.len(variants[index].fields) > 0) {
+      Vec.push(mut withPayload, index);
+    }
+  }
+
+  let mut payloadSize: u64 = 0;
+  let mut payloadAlign: u64 = 1;
+
+  for (let payload in payloads) {
+    payloadSize = Math.max(payloadSize, payload.size);
+    payloadAlign = Math.max(payloadAlign, payload.align);
+  }
+
+  let repr: Repr = definition.repr;
+  let niche = unionNiche(repr, variants, withPayload, payloads);
+  let (tag, tagSize) = unionTag(repr, niche, variants);
+  let payloadOffset = alignUp(tagSize, payloadAlign);
+  let align = Math.max(Math.max(tagSize, 1u64), payloadAlign);
+  let size = alignUp(payloadOffset + payloadSize, align);
+  let placed = shiftNiche(tag, payloadOffset);
+  let mut offsets: Vec<Vec<u64>> = Vec.new();
+
+  for (let payload in payloads) {
+    Vec.push(mut offsets, payloadOffsets(payload));
+  }
+
+  return Result.Ok {
+    value: Layout {
+      size: size;
+      align: align;
+      niche: Option.None;
+      shape: LayoutShape.Union {
+        layout: UnionLayout { tag: placed; payloadOffset: payloadOffset; variants: offsets };
+      };
+    };
+  };
+}
+
+// The one variant with a payload, and its pointer's offset, when a union of
+// two variants with the default repr can say which it holds by that
+// pointer's being null.
+let unionNiche(repr: Repr, variants: Vec<Variant>, withPayload: Vec<usize>, payloads: Vec<Layout>): Option<(usize, u64)> {
+  let mut codes = false;
+
+  if (repr is .Int { kind: _ }) {
+    codes = true;
+  }
+
+  let isDefault = repr == Repr.Default;
+
+  if (Vec.len(withPayload) == 1 && isDefault && !codes && Vec.len(variants) == 2) {
+    let full = withPayload[0];
+    let found: View<Option<u64>> = payloads[full].niche;
+
+    if (found is .Some(offset)) {
+      return Option.Some { value: (full, offset) };
+    }
+  }
+
+  return Option.None;
+}
+
+// How a union says which variant it holds, and the tag's size in bytes.
+let unionTag(repr: Repr, niche: Option<(usize, u64)>, variants: Vec<Variant>): (Tag, u64) {
+  if (niche is .Some(pair)) {
+    let (full, offset) = pair;
+    let fullIndex = u32.fromLossy(full);
+
+    return (Tag.Niche { offset: offset; empty: 1u32 - fullIndex; full: fullIndex }, 0u64);
+  }
+
+  if (repr is .Int { kind }) {
+    return (Tag.Int {
+      kind: kind;
+      codes: Option.Some { value: variantCodes(variants) };
+    }, u64.fromLossy(kind.bits() / 8));
+  }
+
+  if (repr == Repr.C) {
+    return (Tag.Int { kind: IntKind.I32; codes: Option.None }, 4u64);
+  }
+
+  return countedTag(Vec.len(variants));
+}
+
+// Each variant's code, 0 for one with none.
+let variantCodes(variants: Vec<Variant>): Vec<i128> {
+  let mut codes: Vec<i128> = Vec.new();
+
+  for (let variant in variants) {
+    let code: View<Option<i128>> = variant.code;
+    let mut value: i128 = 0;
+
+    if (code is .Some(held)) {
+      value = held;
+    }
+
+    Vec.push(mut codes, value);
+  }
+
+  return codes;
+}
+
+// The tag of a union with the default repr: the smallest integer that
+// counts the variants.
+let countedTag(count: usize): (Tag, u64) {
+  if (count <= 1) {
+    return (Tag.None, 0u64);
+  }
+
+  if (count <= 256) {
+    return (Tag.Int { kind: IntKind.U8; codes: Option.None }, 1u64);
+  }
+
+  if (count <= 65536) {
+    return (Tag.Int { kind: IntKind.U16; codes: Option.None }, 2u64);
+  }
+
+  return (Tag.Int { kind: IntKind.U32; codes: Option.None }, 4u64);
+}
+
+// A niche tag's offset is in the payload; the union's, from its start.
+let shiftNiche(tag: Tag, payloadOffset: u64): Tag {
+  return match (tag) {
+    | None => {
+        Tag.None
+      }
+    | Int { kind, codes } => {
+        Tag.Int { kind: kind; codes: codes.clone() }
+      }
+    | Niche { offset, empty, full } => {
+        Tag.Niche { offset: payloadOffset + offset; empty: empty; full: full }
+      }
+  };
+}
+
+// A variant's field offsets from its payload's layout.
+let payloadOffsets(payload: Layout): Vec<u64> {
+  let shape: View<LayoutShape> = payload.shape;
+
+  if (shape is .Fields { offsets }) {
+    return offsets.clone();
+  }
+
+  return Vec.new();
+}
+
+// Fields in declaration order, each at its alignment; the end padded to the
+// largest.
+let recordLayout(module: IrModule, fields: Vec<IrType>): Result<Layout, String> {
+  let mut offsets: Vec<u64> = Vec.new();
+  let mut offset: u64 = 0;
+  let mut align: u64 = 1;
+  let mut niche: Option<u64> = Option.None;
+
+  for (let field in fields) {
+    let inner = irLayout(module, field) |> try;
+    let start = alignUp(offset, inner.align);
+
+    if (Option.isNone(niche)) {
+      let at: View<Option<u64>> = inner.niche;
+
+      if (at is .Some(found)) {
+        niche = Option.Some { value: start + found };
+      }
+    }
+
+    Vec.push(mut offsets, start);
+    offset = start + inner.size;
+    align = Math.max(align, inner.align);
+  }
+
+  return Result.Ok {
+    value: Layout {
+      size: alignUp(offset, align);
+      align: align;
+      niche: niche;
+      shape: LayoutShape.Fields { offsets: offsets };
+    };
+  };
+}

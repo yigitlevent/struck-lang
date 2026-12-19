@@ -1,0 +1,2526 @@
+// The language server: an LSP adapter over SAI, started by `struck
+// --lsp`. It translates LSP messages into SAI calls and SAI results into
+// LSP messages; it holds no model of its own. Anything an editor shows that
+// SAI can't answer is added to SAI first.
+
+import driver(analysisStackBytes, onLargeStack);
+import lsp:cache(answerKey, cachedAnswer, loadCache, saveCache, savedDiagnostics, wordStarts);
+import lsp:diagnostics(convert, fileOf, isPreludeFolder, preludeParts, preludePlace, projectRoot, watchArea);
+import lsp:inlay_hints(encode as encodeHints);
+import lsp:navigate(definition, hover);
+import lsp:position(offsetOf, positionOf);
+import lsp:protocol(copyDiagnostic, copyJson, lspArray, lspFlag, lspNumber, lspObject, lspPut, lspText);
+import lsp:semantic_tokens(encode as encodeTokens, legend);
+import lsp:transport(copyRequestId, sendTo);
+import lsp:uri(filePath, fileUri);
+import progress(phaseLoading);
+import project:packages(compilerVersion);
+import sai(saiError);
+import sai:at(targetIn, targetsIn);
+import sai:handlers(checkWithOverlays, snapshotWithOverlays);
+import sai:rename(invalidName);
+import workers(checkThreads, inParallel);
+
+
+// A copy of a document's place.
+let copyPlace(place: Option<(String, String)>): Option<(String, String)> {
+  if (place is .Some(pair)) {
+    if (pair is (root, path)) {
+      return Option.Some { value: (root.clone(), path.clone()) };
+    }
+  }
+
+  return Option.None;
+}
+
+// The JSON array of the items' `toJson`.
+let locationsJson(locations: Vec<LspLocation>): Json {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let location in locations) {
+    Vec.push(mut items, location.toJson());
+  }
+
+  return lspArray(move items);
+}
+
+let editsJson(edits: Vec<LspTextEdit>): Json {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let edit in edits) {
+    Vec.push(mut items, edit.toJson());
+  }
+
+  return lspArray(move items);
+}
+
+// `edit` added to the edits of `uri`.
+let addEdit(mut changes: OrderedMap<String, Vec<LspTextEdit>>, uri: str, move edit: LspTextEdit): unit {
+  let mut edits = OrderedMap.remove(mut changes, String.from(uri)) |> Option.unwrapOr(Vec.new());
+  Vec.push(mut edits, move edit);
+  OrderedMap.insert(mut changes, String.from(uri), move edits);
+}
+
+// The edit of `range` to `replacement`, when the texts can place it.
+let addRangeEdit(mut changes: OrderedMap<String, Vec<LspTextEdit>>, mut texts: Texts, range: SourceRange, replacement: str, encoding: Encoding): unit {
+  let .Some(found) = texts.range(range, encoding) else { return; };
+
+  let (uri, place) = found;
+  addEdit(mut changes, uri, LspTextEdit { range: place; newText: String.from(replacement) });
+}
+
+// The locations of `ranges` the texts can place.
+let locationsAt(mut texts: Texts, ranges: Vec<SourceRange>, encoding: Encoding): Vec<LspLocation> {
+  let mut locations: Vec<LspLocation> = Vec.new();
+
+  for (let range in ranges) {
+    if (texts.range(range, encoding) is .Some(found)) {
+      if (found is (uri, place)) {
+        Vec.push(mut locations, LspLocation { uri: uri.clone(); range: place });
+      }
+    }
+  }
+
+  return locations;
+}
+
+// The URI of the file at `path` in the project at `root`: the client's, for
+// an open file.
+let uriOf(uris: OrderedMap<String, String>, root: str, path: str): String {
+  if (OrderedMap.get(uris, String.from(path)) is .Some(known)) {
+    return known.clone();
+  }
+
+  return fileUri(fileOf(root, path));
+}
+
+// The edits of a repair, by URI.
+let repairEdit(repair: Repair, mut texts: Texts, uris: OrderedMap<String, String>, root: str, encoding: Encoding): LspWorkspaceEdit {
+  let mut changes: OrderedMap<String, Vec<LspTextEdit>> = OrderedMap.new();
+
+  for (let edit in repair.edits) {
+    if (texts.located(edit.range, encoding) is .Some(found)) {
+      if (found is (file, range)) {
+        let uri = uriOf(uris, root, file);
+        addEdit(mut changes, uri, LspTextEdit { range: range; newText: edit.replacement.clone() });
+      }
+    }
+  }
+
+  return LspWorkspaceEdit { changes: changes };
+}
+
+// One quick fix for each proven repair of `diagnostic`, when it is in the
+// file at `path` and meets `range` (05 §14.01.06).
+let addActions(mut actions: Vec<Json>, diagnostic: Diagnostic, mut texts: Texts, uris: OrderedMap<String, String>, root: str, path: str, range: LspRange, encoding: Encoding): unit {
+  let mut proven: usize = 0;
+
+  for (let repair in diagnostic.repairs) {
+    if (repair.certainty is .Proven) {
+      proven = proven + 1;
+    }
+  }
+
+  if (proven == 0) {
+    return;
+  }
+
+  let .Some(converted) = convert(diagnostic, mut texts, encoding) else { return; };
+
+  let (found, lsp) = converted;
+
+  if (found != path || !meets(lsp.range, range)) {
+    return;
+  }
+
+  for (let repair in diagnostic.repairs) {
+    if (repair.certainty is .Proven) {
+      let mut diagnostics: Vec<LspDiagnostic> = Vec.new();
+      Vec.push(mut diagnostics, copyDiagnostic(lsp));
+
+      let action = LspCodeAction {
+        title: repair.label.clone();
+        kind: Option.Some { value: String.from("quickfix") };
+        diagnostics: Option.Some { value: diagnostics };
+        edit: Option.Some { value: repairEdit(repair, mut texts, uris, root, encoding) };
+        isPreferred: Option.Some { value: proven == 1 };
+      };
+
+      Vec.push(mut actions, action.toJson());
+    }
+  }
+}
+
+// The answer to a hover or a definition request for `target`.
+let navigateJson(answer: NavigateAnswer, target: SymbolAt, mut texts: Texts, encoding: Encoding): Json {
+  match (answer) {
+    | Hover => {
+        return hover(target, mut texts, encoding).toJson();
+      }
+    | Definition => {
+        if (definition(target, mut texts, encoding) is .Some(locations)) {
+        return locationsJson(locations);
+      }
+
+        return Json.Null;
+      }
+  };
+}
+
+// How long the text of a project must be quiet before it is checked.
+let quietMillis(): i64 { return 300; }
+
+// How often a request waiting for a check looks again.
+let pollMillis(): i64 { return 25; }
+
+// How long the files changed outside the editor must be quiet before their
+// projects are checked (05 §14.01.06).
+let watchQuietMillis(): u64 { return 200; }
+
+// How long after the first change the check is due at the latest.
+let watchLimitMillis(): u64 { return 2000; }
+
+// Whether `path` is `folder` or a path under it.
+let holdsPath(folder: str, path: str): bool {
+  if (path == folder) {
+    return true;
+  }
+
+  if (folder.endsWith("/")) {
+    return path.startsWith(folder);
+  }
+
+  let prefix = "{folder}/";
+  return path.startsWith(prefix);
+}
+
+// Whether a change of `kind` (1 created, 2 changed, 3 deleted) to `path` is
+// one the server asks the client to report.
+let watchedPath(path: str, kind: i64): bool {
+  if (path.endsWith(".sr") || path.endsWith(".srd") || path.endsWith("/struck.json") || path.endsWith("/struck-lock.json")) {
+    return true;
+  }
+
+  if (kind == 3) {
+    for (let part in String.split(path, "/")) {
+      if (part == "src" || part == "types" || part == "tests") {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+// Whether the file at `path` is open in the editor as part of the project at
+// `root`.
+let isOpenIn(server: Server, root: str, path: str): bool {
+  for (let entry in OrderedMap.entries(server.documents)) {
+    if (copyPlace(entry.value.place) is .Some(place)) {
+      if (place is (documentRoot, relative)) {
+        if (documentRoot == root && fileOf(documentRoot, relative) == path) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+// The path of one change of `didChangeWatchedFiles`, when it is one the
+// server asks for.
+let changeOf(item: Json): Option<String> {
+  let uriJson = item.get("uri") |> try;
+  let uri = uriJson.asText() |> try;
+  let path = filePath(uri) |> try;
+  let mut kind: i64 = 2;
+
+  if (item.get("type") is .Some(typeJson)) {
+    if (typeJson.asI64() is .Some(number)) {
+      kind = number;
+    }
+  }
+
+  if (!watchedPath(path, kind)) {
+    return Option.None;
+  }
+
+  return Option.Some { value: path };
+}
+
+// Notes the projects a change to the file at `path` reaches (05 §14.01.06):
+// its owner, the session whose area is the longest that holds it, unless the
+// file is open there, and each session whose packages' folders hold it.
+// `areas` holds each session's root and area.
+let noteChange(mut server: Server, areas: Vec<(String, String)>, path: str, now: u64): unit {
+  let mut owner = String.new();
+  let mut found = false;
+  let mut best: usize = 0;
+
+  for (let entry in areas) {
+    if (entry is (root, area)) {
+      if (holdsPath(area, path) && (!found || String.len(area) > best)) {
+        owner = root.clone();
+        best = String.len(area);
+        found = true;
+      }
+    }
+  }
+
+  if (found && !isOpenIn(server, owner, path)) {
+    server.waiting.add(owner, now);
+  }
+
+  for (let entry in areas) {
+    if (entry is (root, area)) {
+      if (!(found && root == owner)) {
+        let folders = server.foldersOf(root);
+        let mut reached = false;
+
+        for (let folder in folders) {
+          if (holdsPath(folder, path)) {
+            reached = true;
+          }
+        }
+
+        if (reached) {
+          server.waiting.add(root, now);
+        }
+      }
+    }
+  }
+}
+
+// The `client/registerCapability` request that has the client report changes
+// to the files a check reads (05 §14.01.06).
+let watchRegistration(): LspRequest {
+  let patterns: Array<str, 3> = ["**/*.\{sr,srd}", "**/struck.json", "**/struck-lock.json"];
+  let mut watchers: Vec<Json> = Vec.new();
+
+  for (let pattern in patterns) {
+    let mut watcher: Vec<JsonField> = Vec.new();
+    lspPut(mut watcher, "globPattern", lspText(pattern));
+    Vec.push(mut watchers, lspObject(move watcher));
+  }
+
+  // A deleted folder may be reported as itself, with no file in it.
+  let mut folders: Vec<JsonField> = Vec.new();
+  lspPut(mut folders, "globPattern", lspText("**/\{src,types,tests}/**"));
+  lspPut(mut folders, "kind", lspNumber(4));
+  Vec.push(mut watchers, lspObject(move folders));
+
+  let mut options: Vec<JsonField> = Vec.new();
+  lspPut(mut options, "watchers", lspArray(move watchers));
+
+  let mut registration: Vec<JsonField> = Vec.new();
+  lspPut(mut registration, "id", lspText("struck-watched-files"));
+  lspPut(mut registration, "method", lspText("workspace/didChangeWatchedFiles"));
+  lspPut(mut registration, "registerOptions", lspObject(move options));
+
+  let mut registrations: Vec<Json> = Vec.new();
+  Vec.push(mut registrations, lspObject(move registration));
+  let mut fields: Vec<JsonField> = Vec.new();
+  lspPut(mut fields, "registrations", lspArray(move registrations));
+  let id = LspRequestId.Text { value: String.from("struck-watched-files-register") };
+  return LspRequest.new(move id, String.from("client/registerCapability"), lspObject(move fields));
+}
+
+// The folders of the packages a check read.
+let packageFolders(checked: CheckedProject): Vec<String> {
+  let mut folders: Vec<String> = Vec.new();
+
+  for (let package in checked.project.packages.packages) {
+    Vec.push(mut folders, package.folder.clone());
+  }
+
+  return folders;
+}
+
+impl Waiting = {
+  let new(): Waiting { return Waiting { roots: OrderedSet.new(); first: 0; last: 0 }; }
+
+  let add(mut this, root: str, now: u64): unit {
+    if (OrderedSet.len(this.roots) == 0) {
+      this.first = now;
+    }
+
+    this.last = now;
+    OrderedSet.insert(mut this.roots, String.from(root));
+  }
+
+  let due(this): Option<u64> {
+    if (OrderedSet.len(this.roots) == 0) {
+      return Option.None;
+    }
+
+    let quiet = this.last + watchQuietMillis();
+    let limit = this.first + watchLimitMillis();
+
+    if (quiet < limit) {
+      return Option.Some { value: quiet };
+    }
+
+    return Option.Some { value: limit };
+  }
+
+  let take(mut this): OrderedSet<String> { return Mem.replace(mut this.roots, OrderedSet.new()); }
+}
+
+// Checks the project at `root` with the open files' text and converts what
+// it finds to LSP messages: one `publishDiagnostics` per checked file, and
+// one clearing each URI of `previous` that no longer has any.
+let checkOpen(session: SaiSession, root: str, open: Open, encoding: Encoding, previous: OrderedSet<String>): CheckOutcome {
+  let mut sent: Vec<LspNotification> = Vec.new();
+
+  let ran = checkWithOverlays(session.clone(), overlays(open.texts));
+
+  let found: (Arc<CheckedProject>, String) = match (ran) {
+    | Ok { value } => {
+        value
+      }
+    | Err { error } => {
+        Vec.push(mut sent, log(LspMessageType.Error, "checking {root} failed: {saiError(error)}"));
+        return CheckOutcome { sent: sent; done: Option.None };
+      }
+  };
+
+  let (checked, snapshot) = found;
+  let diagnostics: View<Vec<Diagnostic>> = checked.model.diagnostics;
+
+  // One check shows this many diagnostics, as `code.check` pages them.
+  let shown: usize = if (Vec.len(diagnostics) > 2000) {
+    2000
+  }
+  else {
+    Vec.len(diagnostics)
+  };
+
+  if (shown < Vec.len(diagnostics)) {
+    Vec.push(mut sent, log(LspMessageType.Warning, "{root} has more diagnostics than one check returns; some aren't shown"));
+  }
+
+  let files = checkedFiles(checked);
+  let now = publishFiles(root, open, encoding, previous, files, checked.model.diagnostics, shown, mut sent);
+
+  let folders = packageFolders(checked);
+
+  let last = LastCheck {
+    checked: checked;
+    snapshot: snapshot;
+    texts: open.texts.clone();
+    folders: folders;
+  };
+
+  return CheckOutcome { sent: sent; done: Option.Some { value: (now, last) } };
+}
+
+// The project's files, sorted: the modules and the manifest.
+let checkedFiles(checked: CheckedProject): Vec<String> {
+  let mut files: Vec<String> = Vec.new();
+
+  for (let module in checked.project.modules) {
+    Vec.push(mut files, module.sourcePath.clone());
+  }
+
+  if (checked.project.manifest is .Some(manifest)) {
+    Vec.push(mut files, String.from(manifest.path()));
+  }
+
+  Vec.sort(mut files);
+  return files;
+}
+
+// One `publishDiagnostics` per file of `files` and of the prelude's layer
+// files, with the first `shown` of `diagnostics`, and one clearing each URI
+// of `previous` that no longer has any; the URIs published to.
+let publishFiles(root: str, open: Open, encoding: Encoding, previous: OrderedSet<String>, files: Vec<String>, diagnostics: Vec<Diagnostic>, shown: usize, mut sent: Vec<LspNotification>): OrderedSet<String> {
+  let mut byPath: OrderedMap<String, Vec<LspDiagnostic>> = OrderedMap.new();
+
+  for (let path in files) {
+    if (!path.startsWith("<")) {
+      OrderedMap.insert(mut byPath, path.clone(), Vec.new());
+    }
+  }
+
+  // Every layer file of the prelude is checked when one is open here.
+  let layers = open.parts.files();
+
+  for (let path in layers) {
+    if (!OrderedMap.contains(byPath, path.clone())) {
+      OrderedMap.insert(mut byPath, path.clone(), Vec.new());
+    }
+  }
+
+  let mut texts = Texts.new(String.from(root), open.texts, open.parts);
+
+  for (let index in 0..shown) {
+    let diagnostic: View<Diagnostic> = diagnostics[index];
+
+    if (convert(diagnostic, mut texts, encoding) is .Some(pair)) {
+      if (pair is (path, converted)) {
+        let mut list = OrderedMap.remove(mut byPath, path.clone()) |> Option.unwrapOr(Vec.new());
+        Vec.push(mut list, copyDiagnostic(converted));
+        OrderedMap.insert(mut byPath, path.clone(), move list);
+      }
+    }
+  }
+
+  let mut now: OrderedSet<String> = OrderedSet.new();
+
+  while (OrderedMap.len(byPath) > 0) {
+    let path = Option.unwrap(OrderedMap.first(byPath)).key.clone();
+    let list = Option.unwrap(OrderedMap.remove(mut byPath, path.clone()));
+    let uri = uriOf(open.uris, root, path);
+    Vec.push(mut sent, publish(uri, move list));
+    OrderedSet.insert(mut now, move uri);
+  }
+
+  for (let uri in OrderedSet.items(previous)) {
+    if (!OrderedSet.contains(now, uri.clone())) {
+      Vec.push(mut sent, publish(uri, Vec.new()));
+    }
+  }
+
+  return now;
+}
+
+// Whether two sets of open files' text are the same.
+let sameTexts(left: OrderedMap<String, String>, right: OrderedMap<String, String>): bool {
+  if (OrderedMap.len(left) != OrderedMap.len(right)) {
+    return false;
+  }
+
+  for (let entry in OrderedMap.entries(left)) {
+    if (OrderedMap.get(right, entry.key.clone()) is .Some(other)) {
+      if (other != entry.value) {
+        return false;
+      }
+    }
+    else {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+// How many bytes the two texts begin with in common.
+let commonPrefix(left: str, right: str): usize {
+  let limit = if (String.len(left) < String.len(right)) {
+    String.len(left)
+  }
+  else {
+    String.len(right)
+  };
+
+  let mut at: usize = 0;
+
+  while (at < limit && String.byteAt(left, at) == String.byteAt(right, at)) {
+    at = at + 1;
+  }
+
+  return at;
+}
+
+// Where in the text `last` checked the cursor's offset is, when the file
+// has changed only after it: a word a check read the same as it is now.
+let reusable(last: LastCheck, cursor: Cursor): Option<usize> {
+  let mut before: Option<String> = Option.None;
+
+  for (let module in last.checked.project.modules) {
+    if (module.sourcePath == cursor.path) {
+      before = Option.Some { value: String.from(module.source.text()) };
+    }
+  }
+
+  let .Some(old) = before else { return Option.None; };
+  let .Some(now) = OrderedMap.get(cursor.open, cursor.path.clone()) else { return Option.None; };
+
+  if (old == now) {
+    return Option.Some { value: cursor.offset };
+  }
+
+  // A hovered word and the text round it lie inside the part that is the
+  // same, with room to spare.
+  if (cursor.offset + 128 <= commonPrefix(old, now)) {
+    return Option.Some { value: cursor.offset };
+  }
+
+  return Option.None;
+}
+
+let lastOf(shared: Arc<CheckShared>, root: str): Option<LastCheck> {
+  let held = shared.state.lock();
+
+  if (OrderedMap.get(held.last, String.from(root)) is .Some(found)) {
+    return Option.Some { value: found.clone() };
+  }
+
+  return Option.None;
+}
+
+// Whether a check of the project at `root` is waiting or running.
+let checkWaiting(shared: Arc<CheckShared>, root: str): bool {
+  let held = shared.state.lock();
+
+  return
+    OrderedMap.contains(held.jobs, String.from(root))
+    || OrderedSet.contains(held.running, String.from(root));
+}
+
+let stampOf(shared: Arc<CheckShared>): u64 {
+  let held = shared.state.lock();
+  return held.stamp;
+}
+
+// Puts `job` in, in place of any older one of its project.
+let putJob(shared: Arc<CheckShared>, move job: CheckJob): unit {
+  let mut held = shared.state.lock();
+  held.stamp = held.stamp + 1;
+  let _ = OrderedMap.remove(mut held.jobs, job.root.clone());
+  OrderedMap.insert(mut held.jobs, job.root.clone(), move job);
+}
+
+// Whether the caller is to start the worker: one is not running yet.
+let claimWorker(shared: Arc<CheckShared>): bool {
+  let mut held = shared.state.lock();
+
+  if (held.busy) {
+    return false;
+  }
+
+  held.busy = true;
+  return true;
+}
+
+// Ends the worker when no job is waiting; whether it ended.
+let finishWorker(shared: Arc<CheckShared>): bool {
+  let mut held = shared.state.lock();
+
+  if (OrderedMap.len(held.jobs) == 0) {
+    held.busy = false;
+    return true;
+  }
+
+  return false;
+}
+
+// Every job waiting, each marked running.
+let takeJobs(shared: Arc<CheckShared>): Vec<CheckJob> {
+  let mut held = shared.state.lock();
+  let mut waiting = Mem.replace(mut held.jobs, OrderedMap.new());
+  let mut taken: Vec<CheckJob> = Vec.new();
+
+  while (OrderedMap.len(waiting) > 0) {
+    let root = Option.unwrap(OrderedMap.first(waiting)).key.clone();
+    let job = Option.unwrap(OrderedMap.remove(mut waiting, root.clone()));
+    OrderedSet.insert(mut held.running, move root);
+    Vec.push(mut taken, move job);
+  }
+
+  return taken;
+}
+
+let previousOf(shared: Arc<CheckShared>, root: str): OrderedSet<String> {
+  let held = shared.state.lock();
+
+  if (OrderedMap.get(held.published, String.from(root)) is .Some(found)) {
+    return found.clone();
+  }
+
+  return OrderedSet.new();
+}
+
+// Keeps what a check of `root` found and marks it no longer running.
+let finishRun(shared: Arc<CheckShared>, root: str, done: Option<(OrderedSet<String>, LastCheck)>): unit {
+  let mut held = shared.state.lock();
+
+  if (done is .Some(found)) {
+    if (found is (now, last)) {
+      let _ = OrderedMap.remove(mut held.published, String.from(root));
+      OrderedMap.insert(mut held.published, String.from(root), now.clone());
+      let _ = OrderedMap.remove(mut held.last, String.from(root));
+      OrderedMap.insert(mut held.last, String.from(root), last.clone());
+    }
+  }
+
+  let _ = OrderedSet.remove(mut held.running, String.from(root));
+}
+
+// The check's first words in the status bar come after this long, so a check
+// that is quick shows none.
+let progressDelayMillis(): i64 { return 500; }
+
+// How often the status bar's text is sent.
+let progressEveryMillis(): i64 { return 250; }
+
+// How long, in all, one check may spend looking up the symbol under every word
+// of the open files, to save them.
+let prewarmMillis(): i64 { return 15000; }
+
+// The words one thread looks up in a round.
+let prewarmChunk(): usize { return 25; }
+
+// A `$/progress` notification of `kind` (`begin`, `report` or `end`) for
+// `token`. `begin` carries the title.
+export let progressNotification(token: str, kind: str, message: str, percent: u32): LspNotification {
+  let mut value: Vec<JsonField> = Vec.new();
+  lspPut(mut value, "kind", lspText(kind));
+
+  if (kind == "begin") {
+    lspPut(mut value, "title", lspText("Struck"));
+    lspPut(mut value, "cancellable", lspFlag(false));
+  }
+
+  if (kind != "end") {
+    lspPut(mut value, "percentage", lspNumber(percent));
+  }
+
+  lspPut(mut value, "message", lspText(message));
+  let mut fields: Vec<JsonField> = Vec.new();
+  lspPut(mut fields, "token", lspText(token));
+  lspPut(mut fields, "value", lspObject(move value));
+  return LspNotification.new(String.from("$/progress"), lspObject(move fields));
+}
+
+// The request that makes `token` known to the client.
+export let progressCreate(token: str): LspRequest {
+  let mut fields: Vec<JsonField> = Vec.new();
+  lspPut(mut fields, "token", lspText(token));
+  let id = LspRequestId.Text { value: "{token}-create" };
+  return LspRequest.new(move id, String.from("window/workDoneProgress/create"), lspObject(move fields));
+}
+
+// The thread that shows `progress` to the client while a check runs: after
+// `progressDelayMillis` it asks for a progress under `token`, begins it, sends
+// its text every `progressEveryMillis`, and ends it when the check has.
+let watchProgress(output: Arc<Mutex<unit>>, progress: Arc<CheckProgress>, token: String): unit {
+  let mut waited: i64 = 0;
+  let mut begun = false;
+
+  while (!progress.isFinished()) {
+    Thread.sleep(Duration.fromMillis(50));
+    waited = waited + 50;
+
+    let due =
+      waited >= progressDelayMillis()
+      && (waited - progressDelayMillis()) % progressEveryMillis() == 0;
+
+    if (due && !progress.isFinished()) {
+      let message = progress.message();
+      let percent = progress.percent();
+
+      if (begun) {
+        let note = progressNotification(token, "report", message, percent);
+        let _ = sendTo(output.clone(), LspMessage.Notification { notification: note });
+      }
+      else {
+        let _ = sendTo(output.clone(), LspMessage.Request { request: progressCreate(token) });
+        let note = progressNotification(token, "begin", message, percent);
+        let _ = sendTo(output.clone(), LspMessage.Notification { notification: note });
+        begun = true;
+      }
+    }
+  }
+
+  if (begun) {
+    let note = progressNotification(token, "end", "done", 100);
+    let _ = sendTo(output.clone(), LspMessage.Notification { notification: note });
+  }
+}
+
+// Starts `watchProgress` when the client shows progress.
+let startWatch(shared: Arc<CheckShared>, progress: Arc<CheckProgress>): Option<JoinHandle<unit>> {
+  if (!shared.workDone) {
+    return Option.None;
+  }
+
+  let number = shared.tokens.fetchAdd(1);
+  let token = "struck-check-{number}";
+  let output = shared.output.clone();
+  let watched = progress.clone();
+
+  return Option.Some {
+    value: Thread.spawn(move () => {
+      watchProgress(output.clone(), watched.clone(), token.clone());
+    });
+  };
+}
+
+// Whether a check of any project waits for its quiet period.
+let jobWaiting(shared: Arc<CheckShared>): bool {
+  let held = shared.state.lock();
+  return OrderedMap.len(held.jobs) > 0;
+}
+
+// Whether the saved check of `root` was not looked for before; marks it so.
+let firstTry(shared: Arc<CheckShared>, root: str): bool {
+  let mut held = shared.state.lock();
+
+  if (OrderedSet.contains(held.tried, String.from(root))) {
+    return false;
+  }
+
+  OrderedSet.insert(mut held.tried, String.from(root));
+  return true;
+}
+
+// Keeps `cache` as the saved check of `root`.
+let keepSaved(shared: Arc<CheckShared>, root: str, move cache: LspCache): unit {
+  let mut held = shared.state.lock();
+  let _ = OrderedMap.remove(mut held.saved, String.from(root));
+  OrderedMap.insert(mut held.saved, String.from(root), move cache);
+}
+
+// What the saved check of the cursor's project says of the word at the
+// cursor, when it was made of the text now open.
+let savedAnswer(shared: Arc<CheckShared>, cursor: Cursor): Option<(Option<SymbolAt>, Texts)> {
+  let held = shared.state.lock();
+  let cache = OrderedMap.get(held.saved, cursor.root.clone()) |> try;
+
+  if (!sameTexts(cache.texts, cursor.open)) {
+    return Option.None;
+  }
+
+  let text = OrderedMap.get(cursor.open, cursor.path.clone()) |> try;
+  let found = cachedAnswer(cache, cursor.path, text, cursor.offset) |> try;
+
+  return Option.Some {
+    value: (found.clone(), Texts.new(cursor.root.clone(), cache.texts.clone(), Parts.empty()));
+  };
+}
+
+// Notes the URIs a project's diagnostics were published to.
+let markPublished(shared: Arc<CheckShared>, root: str, move now: OrderedSet<String>): unit {
+  let mut held = shared.state.lock();
+  let _ = OrderedMap.remove(mut held.published, String.from(root));
+  OrderedMap.insert(mut held.published, String.from(root), move now);
+}
+
+// At the first check of a project in this process: when what the last
+// process saved of it was made of these sources, publishes its diagnostics at
+// once and keeps it to answer hovers, until the check that follows ends.
+let loadSaved(shared: Arc<CheckShared>, job: CheckJob): unit {
+  if (!firstTry(shared, job.root)) {
+    return;
+  }
+
+  // The prelude's layer files are checked joined, as no project is.
+  if (Vec.len(job.open.parts.files()) > 0) {
+    return;
+  }
+
+  let .Ok(snapshot) = snapshotWithOverlays(job.session.clone(), overlays(job.open.texts)) else {
+    return;
+  };
+
+  let .Some(cache) = loadCache(job.root, snapshot, job.open.texts) else { return; };
+
+  let mut sent: Vec<LspNotification> = Vec.new();
+  let previous = previousOf(shared, job.root);
+  let now = publishFiles(job.root, job.open, shared.encoding, previous, cache.files, cache.diagnostics, Vec.len(cache.diagnostics), mut sent);
+
+  markPublished(shared, job.root, move now);
+  keepSaved(shared, job.root, move cache);
+
+  for (let note in sent) {
+    let resent = LspNotification.new(note.method.clone(), copyJson(note.params));
+    let _ = sendTo(shared.output.clone(), LspMessage.Notification { notification: resent });
+  }
+}
+
+// Looks up the symbol under every word of the file `path`, whose text is
+// `text`, and adds the ones that have one to `answers`; whether it reached the
+// last word. The words go to the threads of the check in rounds, so newer text
+// that waits is noticed between rounds.
+let lookUpFile(shared: Arc<CheckShared>, job: CheckJob, last: LastCheck, path: str, text: str, started: Instant, mut answers: OrderedMap<String, SymbolAt>): bool {
+  let starts = wordStarts(text);
+  let threads = checkThreads();
+  let mut at: usize = 0;
+  let mut finished = true;
+
+  while (finished && at < Vec.len(starts)) {
+    if (jobWaiting(shared) || started.elapsed().asMillis() > prewarmMillis()) {
+      finished = false;
+    }
+    else {
+      let mut chunks: Vec<Vec<u32>> = Vec.new();
+
+      for (let part in 0..threads) {
+        let mut chunk: Vec<u32> = Vec.new();
+
+        for (let index in at..Vec.len(starts)) {
+          if (Vec.len(chunk) < prewarmChunk()) {
+            Vec.push(mut chunk, starts[index]);
+          }
+        }
+
+        at = at + Vec.len(chunk);
+
+        if (Vec.len(chunk) > 0) {
+          Vec.push(mut chunks, move chunk);
+        }
+      }
+
+      let session = job.session.clone();
+      let checked = last.checked.clone();
+
+      let found = inParallel(threads, Vec.len(chunks), (index: usize) => {
+        return lookUpWords(session.clone(), checked.clone(), path, chunks[index].clone());
+      });
+
+      for (let index in 0..Vec.len(found)) {
+        finished = finished && storeWords(found[index], chunks[index], path, mut answers);
+      }
+    }
+  }
+
+  return finished;
+}
+
+// The symbols at the words that start at `chunk`; none when the file can't
+// be read.
+let lookUpWords(session: SaiSession, checked: Arc<CheckedProject>, path: str, chunk: Vec<u32>): Vec<Option<SymbolAt>> {
+  match (targetsIn(session, checked, path, chunk)) {
+    | Ok { value }  => { return value; }
+    | Err { error } => { return Vec.new(); }
+  };
+}
+
+// Adds to `answers` the symbols `found` for the words of `chunk`; whether the
+// file could be read.
+let storeWords(found: Vec<Option<SymbolAt>>, chunk: Vec<u32>, path: str, mut answers: OrderedMap<String, SymbolAt>): bool {
+  if (Vec.len(found) != Vec.len(chunk)) {
+    return false;
+  }
+
+  for (let index in 0..Vec.len(found)) {
+    if (found[index] is .Some(target)) {
+      OrderedMap.insert(mut answers, answerKey(path, usize.fromLossy(chunk[index])), target.clone());
+    }
+  }
+
+  return true;
+}
+
+// After a check: looks up the symbol under every word of the open files, and
+// saves it with the diagnostics, so a start with the same sources answers from
+// the file. It stops when newer text waits or the time is up; a file it didn't
+// finish is left out of the answers' completeness.
+let saveCheck(shared: Arc<CheckShared>, job: CheckJob, last: LastCheck): unit {
+  if (Vec.len(job.open.parts.files()) > 0) {
+    return;
+  }
+
+  let started = Instant.now();
+  let mut answers: OrderedMap<String, SymbolAt> = OrderedMap.new();
+  let mut complete: OrderedSet<String> = OrderedSet.new();
+
+  for (let entry in OrderedMap.entries(job.open.texts)) {
+    if (lookUpFile(shared, job, last, entry.key, entry.value, started, mut answers)) {
+      OrderedSet.insert(mut complete, entry.key.clone());
+    }
+  }
+
+  let all: View<Vec<Diagnostic>> = last.checked.model.diagnostics;
+  let mut diagnostics: Vec<Diagnostic> = Vec.new();
+
+  for (let index in 0..Vec.len(all)) {
+    if (index < savedDiagnostics()) {
+      Vec.push(mut diagnostics, all[index].clone());
+    }
+  }
+
+  let cache = LspCache {
+    snapshot: last.snapshot.clone();
+    texts: job.open.texts.clone();
+    files: checkedFiles(last.checked);
+    diagnostics: diagnostics;
+    answers: answers;
+    complete: complete;
+  };
+
+  saveCache(job.root, cache);
+  keepSaved(shared, job.root, move cache);
+}
+
+let runJob(shared: Arc<CheckShared>, job: CheckJob): unit {
+  let kept = job.session.cache.clone();
+  let progress = kept.progress.clone();
+  progress.begin(phaseLoading(), 0);
+  let watcher = startWatch(shared, progress.clone());
+  loadSaved(shared, job);
+  let previous = previousOf(shared, job.root);
+  let outcome = checkOpen(job.session, job.root, job.open, shared.encoding, previous);
+  finishRun(shared, job.root, outcome.done);
+  progress.finish();
+  let times = progress.timesReport();
+
+  if (String.len(times) > 0) {
+    Console.error(times);
+  }
+
+  if (Option.isSome(watcher)) {
+    let handle = Option.unwrap(move watcher);
+    let _ = JoinHandle.join(move handle);
+  }
+
+  for (let note in outcome.sent) {
+    let resent = LspNotification.new(note.method.clone(), copyJson(note.params));
+    let _ = sendTo(shared.output.clone(), LspMessage.Notification { notification: resent });
+  }
+
+  if (outcome.done is .Some(found)) {
+    if (found is (now, last)) {
+      saveCheck(shared, job, last.clone());
+    }
+  }
+}
+
+// The worker thread: after the text of a project has been quiet for
+// `quietMillis` it checks the newest text, then looks again for newer text
+// that came while it checked; it ends when none is waiting.
+let runWorker(shared: Arc<CheckShared>): unit {
+  let mut more = true;
+
+  while (more) {
+    let seen = stampOf(shared);
+    Thread.sleep(Duration.fromMillis(quietMillis()));
+
+    if (stampOf(shared) == seen) {
+      let jobs = takeJobs(shared);
+
+      if (Vec.len(jobs) == 0) {
+        more = !finishWorker(shared);
+      }
+      else {
+        for (let job in jobs) {
+          runJob(shared, job);
+        }
+      }
+    }
+  }
+}
+
+impl Server = {
+  let new(encoding: Encoding): Server {
+    return Server {
+      encoding: encoding;
+      documents: OrderedMap.new();
+      sessions: OrderedMap.new();
+      dirty: OrderedSet.new();
+      published: OrderedMap.new();
+      logs: Vec.new();
+      checks: 0;
+      hintSettings: HintSettings.defaultSettings();
+      hintsChanged: false;
+      shared: Option.None;
+      workDone: false;
+      folders: OrderedMap.new();
+      waiting: Waiting.new();
+      clock: 0;
+    };
+  }
+
+  let text(this, uri: str): Option<String> {
+    if (OrderedMap.get(this.documents, String.from(uri)) is .Some(document)) {
+      return Option.Some { value: document.text.clone() };
+    }
+
+    return Option.None;
+  }
+
+  let checks(this): usize { return this.checks; }
+
+  let request(mut this, move request: LspRequest): LspResponse {
+    let id = copyRequestId(request.id);
+    let method = request.method.clone();
+    let params = copyJson(request.params);
+
+    let answer: Result<Json, String> = if (method == "textDocument/hover") {
+      this.navigate(move params, NavigateAnswer.Hover)
+    }
+    else if (method == "textDocument/definition") {
+      this.navigate(move params, NavigateAnswer.Definition)
+    }
+    else if (method == "textDocument/references") {
+      this.references(move params)
+    }
+    else if (method == "textDocument/implementation") {
+      this.implementations(move params)
+    }
+    else if (method == "textDocument/rename") {
+      this.rename(move params)
+    }
+    else if (method == "textDocument/formatting") {
+      this.formatting(move params)
+    }
+    else if (method == "textDocument/completion") {
+      this.completion(move params)
+    }
+    else if (method == "textDocument/signatureHelp") {
+      this.signatureHelp(move params)
+    }
+    else if (method == "textDocument/documentSymbol") {
+      this.documentSymbols(move params)
+    }
+    else if (method == "textDocument/semanticTokens/full") {
+      this.semanticTokens(move params)
+    }
+    else if (method == "textDocument/inlayHint") {
+      this.inlayHints(move params)
+    }
+    else if (method == "workspace/symbol") {
+      this.workspaceSymbols(move params)
+    }
+    else if (method == "textDocument/codeAction") {
+      this.codeActions(move params)
+    }
+    else {
+      return LspResponse.err(move id, LspErrorCode.MethodNotFound.code(), "`{method}` isn't supported");
+    };
+
+    match (answer) {
+      | Ok { value } => {
+          return LspResponse.ok(move id, move value);
+        }
+      | Err { error } => {
+          return LspResponse.err(move id, LspErrorCode.InvalidParams.code(), move error);
+        }
+    };
+  }
+
+  let navigate(mut this, move params: Json, answer: NavigateAnswer): Result<Json, String> {
+    let position = LspTextDocumentPositionParams.fromJson(params) |> try;
+
+    let .Some(cursor) = this.cursor(position) else { return Result.Ok(Json.Null); };
+
+    // The last finished check answers when the text it read still holds
+    // where the cursor is; nothing is read from disk then.
+    if (this.fastTarget(cursor) is .Some(fast)) {
+      if (fast is (found, placed)) {
+        let .Some(target) = found else { return Result.Ok(Json.Null); };
+
+        let mut texts = placed.clone();
+        return Result.Ok(navigateJson(answer, target, mut texts, this.encoding));
+      }
+    }
+
+    let .Some(target) = this.target(cursor) else { return Result.Ok(Json.Null); };
+
+    let mut texts = cursor.texts();
+    return Result.Ok(navigateJson(answer, target, mut texts, this.encoding));
+  }
+
+  let completion(mut this, move params: Json): Result<Json, String> {
+    let position = LspTextDocumentPositionParams.fromJson(params) |> try;
+
+    let .Some(cursor) = this.cursor(position) else { return Result.Ok(Json.Null); };
+
+    let request = SaiRequest.ScopeNames {
+      params: ScopeNamesParams {
+        path: cursor.path.clone();
+        offset: u32.fromLossy(cursor.offset);
+        sources: Option.Some { value: overlays(cursor.open) };
+      };
+    };
+
+    let .Ok(response) = this.callSai(cursor.root, move request) else {
+      return Result.Ok(Json.Null);
+    };
+
+    let .ScopeNames { result } = response else { return Result.Ok(Json.Null); };
+
+    let mut items: Vec<Json> = Vec.new();
+
+    for (let name in result.names) {
+      let kind: LspCompletionItemKind = match (name.kind) {
+        | Local    => { LspCompletionItemKind.Variable }
+        | Field    => { LspCompletionItemKind.Field }
+        | Method   => { LspCompletionItemKind.Method }
+        | Function => { LspCompletionItemKind.Function }
+        | Type     => { LspCompletionItemKind.Struct }
+        | Trait    => { LspCompletionItemKind.Interface }
+        | Value    => { LspCompletionItemKind.Constant }
+        | Variant  => { LspCompletionItemKind.EnumMember }
+        | Test     => { LspCompletionItemKind.Function }
+      };
+
+      let item = LspCompletionItem {
+        label: name.name.clone();
+        kind: Option.Some { value: kind };
+        detail: name.detail.clone();
+      };
+
+      Vec.push(mut items, item.toJson());
+    }
+
+    return Result.Ok(lspArray(move items));
+  }
+
+  let signatureHelp(mut this, move params: Json): Result<Json, String> {
+    let position = LspTextDocumentPositionParams.fromJson(params) |> try;
+
+    let .Some(cursor) = this.cursor(position) else { return Result.Ok(Json.Null); };
+
+    let request = SaiRequest.SignatureHelp {
+      params: SignatureHelpParams {
+        path: cursor.path.clone();
+        offset: u32.fromLossy(cursor.offset);
+        sources: Option.Some { value: overlays(cursor.open) };
+      };
+    };
+
+    let .Ok(response) = this.callSai(cursor.root, move request) else {
+      return Result.Ok(Json.Null);
+    };
+
+    let .SignatureHelp { result } = response else { return Result.Ok(Json.Null); };
+
+    let .Some(signature) = result.signature else { return Result.Ok(Json.Null); };
+
+    // Label offsets count UTF-16 code units, whatever the position
+    // encoding.
+    let mut parameters: Vec<LspParameterInformation> = Vec.new();
+
+    for (let parameter in signature.parameters) {
+      Vec.push(mut parameters, LspParameterInformation {
+        start: utf16Units(signature.label, parameter.start);
+        end: utf16Units(signature.label, parameter.end);
+      });
+    }
+
+    let mut signatures: Vec<LspSignatureInformation> = Vec.new();
+
+    Vec.push(mut signatures, LspSignatureInformation {
+      label: signature.label.clone();
+      parameters: Option.Some { value: parameters };
+    });
+
+    let help = LspSignatureHelp {
+      signatures: signatures;
+      activeSignature: Option.Some { value: 0 };
+      activeParameter: Option.Some { value: signature.activeParameter };
+    };
+
+    return Result.Ok(help.toJson());
+  }
+
+  let references(mut this, move params: Json): Result<Json, String> {
+    let read = LspReferenceParams.fromJson(params) |> try;
+
+    let .Some(cursor) = this.cursor(read.position) else { return Result.Ok(Json.Null); };
+
+    let .Some(found) = this.referencesAt(cursor) else { return Result.Ok(Json.Null); };
+
+    let mut ranges: Vec<SourceRange> = Vec.new();
+
+    for (let reference in found.references) {
+      if (read.includeDeclaration || !reference.declaration) {
+        Vec.push(mut ranges, reference.range.clone());
+      }
+    }
+
+    let mut texts = cursor.texts();
+    return Result.Ok(locationsJson(locationsAt(mut texts, ranges, this.encoding)));
+  }
+
+  let implementations(mut this, move params: Json): Result<Json, String> {
+    let position = LspTextDocumentPositionParams.fromJson(params) |> try;
+
+    let .Some(cursor) = this.cursor(position) else { return Result.Ok(Json.Null); };
+
+    let .Some(target) = this.target(cursor) else { return Result.Ok(Json.Null); };
+
+    let .Some(symbol) = target.symbol else { return Result.Ok(Json.Null); };
+
+    let request = SaiRequest.SymbolImplementations {
+      params: SymbolImplementationsParams {
+        symbol: symbol;
+        sources: Option.Some { value: overlays(cursor.open) };
+        expectedSnapshot: Option.None;
+      };
+    };
+
+    let response: SaiResponse = match (this.callSai(cursor.root, move request)) {
+      | Ok { value }  => { value }
+      | Err { error } => { return Result.Err(saiError(error)); }
+    };
+
+    let .SymbolImplementations { result } = response else { return Result.Ok(Json.Null); };
+
+    let mut ranges: Vec<SourceRange> = Vec.new();
+
+    for (let implementation in result.implementations) {
+      Vec.push(mut ranges, implementation.range.clone());
+    }
+
+    let mut texts = cursor.texts();
+    return Result.Ok(locationsJson(locationsAt(mut texts, ranges, this.encoding)));
+  }
+
+  let rename(mut this, move params: Json): Result<Json, String> {
+    let read = LspRenameParams.fromJson(params) |> try;
+
+    if (invalidName(read.newName) is .Some(reason)) {
+      return Result.Err("can't rename to `{read.newName}`: {reason}");
+    }
+
+    let .Some(cursor) = this.cursor(read.position) else { return Result.Ok(Json.Null); };
+
+    let .Some(target) = this.target(cursor) else {
+      return Result.Err(String.from("there's no name here to rename"));
+    };
+
+    let declared =
+      target.kind == SymbolAtKind.Type
+      || target.kind == SymbolAtKind.Trait
+      || target.kind == SymbolAtKind.Function
+      || target.kind == SymbolAtKind.Value;
+
+    let mut ranges: Vec<(SourceRange, String)> = Vec.new();
+
+    if (declared && Option.isSome(target.symbol)) {
+      let symbol = Option.unwrap(target.symbol.clone());
+
+      let request = SaiRequest.Rename {
+        params: RenameParams {
+          symbol: symbol;
+          newName: read.newName.clone();
+          dryRun: true;
+          sources: Option.Some { value: overlays(cursor.open) };
+          projectRoot: Option.None;
+          expectedSnapshot: Option.None;
+        };
+      };
+
+      let response: SaiResponse = match (this.callSai(cursor.root, move request)) {
+        | Ok { value }  => { value }
+        | Err { error } => { return Result.Err(saiError(error)); }
+      };
+
+      if (response is .Rename { result }) {
+        for (let edit in result.edits) {
+          Vec.push(mut ranges, (edit.range.clone(), edit.replacement.clone()));
+        }
+      }
+    }
+    else if (target.kind == SymbolAtKind.Local) {
+      if (this.referencesAt(cursor) is .Some(found)) {
+        for (let reference in found.references) {
+          Vec.push(mut ranges, (reference.range.clone(), read.newName.clone()));
+        }
+      }
+    }
+    else {
+      let named = target.kind.toJson();
+
+      let word: String = if (named.asText() is .Some(text)) {
+        String.from(text)
+      }
+      else {
+        String.new()
+      };
+
+      return Result.Err("renaming a {word} isn't supported yet");
+    }
+
+    let mut texts = cursor.texts();
+    let mut changes: OrderedMap<String, Vec<LspTextEdit>> = OrderedMap.new();
+
+    for (let entry in ranges) {
+      if (entry is (range, replacement)) {
+        addRangeEdit(mut changes, mut texts, range, replacement, this.encoding);
+      }
+    }
+
+    let edit = LspWorkspaceEdit { changes: changes };
+    return Result.Ok(edit.toJson());
+  }
+
+  let formatting(mut this, move params: Json): Result<Json, String> {
+    let read = LspDocumentParams.formattingFromJson(params) |> try;
+
+    let .Some(document) = OrderedMap.get(this.documents, read.uri.clone()) else {
+      return Result.Ok(Json.Null);
+    };
+
+    let .Some(place) = copyPlace(document.place) else { return Result.Ok(Json.Null); };
+
+    let text = document.text.clone();
+    let (root, path) = place;
+    let open = this.openIn(root);
+    // A layer file of the compiler's prelude is part of a joined text,
+    // and is formatted alone from its own text (05 §14.01.06).
+    let mut sources: Vec<SourceOverlay> = Vec.new();
+
+    if (Option.isSome(open.parts.joined(path))) {
+      Vec.push(mut sources, SourceOverlay { path: path.clone(); source: text.clone() });
+    }
+    else {
+      sources = overlays(open.texts);
+    }
+
+    let request = SaiRequest.CodeFormat {
+      params: CodeFormatParams {
+        path: Option.Some { value: path.clone() };
+        dryRun: true;
+        sources: Option.Some { value: sources };
+        projectRoot: Option.None;
+        expectedSnapshot: Option.None;
+      };
+    };
+
+    let response: SaiResponse = match (this.callSai(root, move request)) {
+      | Ok { value }  => { value }
+      | Err { error } => { return Result.Err(saiError(error)); }
+    };
+
+    let mut edits: Vec<LspTextEdit> = Vec.new();
+
+    if (response is .CodeFormat { result }) {
+      if (Vec.len(result.edits) > 0) {
+        let range = LspRange.new(LspPosition.new(0, 0), positionOf(text, String.len(text), this.encoding));
+
+        Vec.push(mut edits, LspTextEdit {
+          range: range;
+          newText: result.edits[0].replacement.clone();
+        });
+      }
+    }
+
+    return Result.Ok(editsJson(edits));
+  }
+
+  let codeActions(mut this, move params: Json): Result<Json, String> {
+    let read = LspRangeParams.codeActionFromJson(params) |> try;
+    let mut place: Option<(String, String)> = Option.None;
+
+    if (OrderedMap.get(this.documents, read.uri.clone()) is .Some(document)) {
+      place = copyPlace(document.place);
+    }
+
+    let .Some(found) = place else { return Result.Ok(Json.Null); };
+
+    let (root, path) = found;
+
+    let open = this.openIn(root);
+    let current = this.diagnosticsOf(root, open.texts) |> try;
+    let mut texts = Texts.new(root.clone(), open.texts, open.parts);
+    let mut actions: Vec<Json> = Vec.new();
+
+    for (let diagnostic in current) {
+      addActions(mut actions, diagnostic, mut texts, open.uris, root, path, read.range, this.encoding);
+    }
+
+    return Result.Ok(lspArray(move actions));
+  }
+
+  let inlayHints(mut this, move params: Json): Result<Json, String> {
+    let read = LspRangeParams.inlayHintFromJson(params) |> try;
+    let settings = this.hintSettings;
+
+    if (!settings.types && !settings.chains) {
+      return Result.Ok(lspArray(Vec.new()));
+    }
+
+    let .Some(document) = OrderedMap.get(this.documents, read.uri.clone()) else {
+      return Result.Ok(Json.Null);
+    };
+
+    let .Some(place) = copyPlace(document.place) else { return Result.Ok(Json.Null); };
+
+    let text = document.text.clone();
+    let (root, written) = place;
+    let open = this.openIn(root);
+    let mut path = written.clone();
+    let mut first: usize = 0;
+
+    if (open.parts.joined(written) is .Some(joined)) {
+      if (joined is (prelude, part)) {
+        path = prelude.clone();
+        first = part.start;
+      }
+    }
+
+    let range = SourceRange {
+      path: path.clone();
+      startByte: u32.fromLossy(offsetOf(text, read.range.start, this.encoding) + first);
+      endByte: u32.fromLossy(offsetOf(text, read.range.end, this.encoding) + first);
+    };
+
+    let request = SaiRequest.HintsList {
+      params: HintsListParams {
+        path: path;
+        range: Option.Some { value: range };
+        sources: Option.Some { value: overlays(open.texts) };
+        expectedSnapshot: Option.None;
+      };
+    };
+
+    let response: SaiResponse = match (this.callSai(root, move request)) {
+      | Ok { value }  => { value }
+      | Err { error } => { return Result.Err(saiError(error)); }
+    };
+
+    let .HintsList { result } = response else { return Result.Ok(Json.Null); };
+
+    let hints = encodeHints(text, first, result.hints, settings, this.encoding);
+    let mut items: Vec<Json> = Vec.new();
+
+    for (let hint in hints) {
+      Vec.push(mut items, hint.toJson());
+    }
+
+    return Result.Ok(lspArray(move items));
+  }
+
+  let semanticTokens(mut this, move params: Json): Result<Json, String> {
+    let read = LspDocumentParams.fromJson(params) |> try;
+
+    let .Some(document) = OrderedMap.get(this.documents, read.uri.clone()) else {
+      return Result.Ok(Json.Null);
+    };
+
+    let .Some(place) = copyPlace(document.place) else { return Result.Ok(Json.Null); };
+
+    let text = document.text.clone();
+    let (root, written) = place;
+    let open = this.openIn(root);
+    let mut path = written.clone();
+    let mut first: usize = 0;
+
+    if (open.parts.joined(written) is .Some(joined)) {
+      if (joined is (prelude, part)) {
+        path = prelude.clone();
+        first = part.start;
+      }
+    }
+
+    let request = SaiRequest.TokensClassify {
+      params: TokensClassifyParams {
+        path: path;
+        sources: Option.Some { value: overlays(open.texts) };
+        expectedSnapshot: Option.None;
+      };
+    };
+
+    let response: SaiResponse = match (this.callSai(root, move request)) {
+      | Ok { value }  => { value }
+      | Err { error } => { return Result.Err(saiError(error)); }
+    };
+
+    let .TokensClassify { result } = response else { return Result.Ok(Json.Null); };
+
+    let data = encodeTokens(text, first, result.tokens, this.encoding);
+    return Result.Ok(LspSemanticTokens { resultId: Option.None; data: data } .toJson());
+  }
+
+  let documentSymbols(mut this, move params: Json): Result<Json, String> {
+    let read = LspDocumentParams.fromJson(params) |> try;
+
+    let .Some(document) = OrderedMap.get(this.documents, read.uri.clone()) else {
+      return Result.Ok(Json.Null);
+    };
+
+    let .Some(place) = copyPlace(document.place) else { return Result.Ok(Json.Null); };
+
+    let text = document.text.clone();
+    let (root, written) = place;
+    let open = this.openIn(root);
+    // A layer file of the compiler's prelude: the outline of the prelude
+    // text it is part of, cut down to the file's own bytes.
+    let mut path = written.clone();
+    let mut first: usize = 0;
+    let mut last: usize = 0;
+    let mut bounded = false;
+
+    if (open.parts.joined(written) is .Some(joined)) {
+      if (joined is (prelude, part)) {
+        path = prelude.clone();
+        first = part.start;
+        last = part.end;
+        bounded = true;
+      }
+    }
+
+    let request = SaiRequest.SymbolOutline {
+      params: SymbolOutlineParams {
+        path: path;
+        sources: Option.Some { value: overlays(open.texts) };
+      };
+    };
+
+    let response: SaiResponse = match (this.callSai(root, move request)) {
+      | Ok { value }  => { value }
+      | Err { error } => { return Result.Err(saiError(error)); }
+    };
+
+    let .SymbolOutline { result } = response else { return Result.Ok(Json.Null); };
+
+    let mut symbols: Vec<Json> = Vec.new();
+
+    for (let symbol in result.symbols) {
+      let start = usize.fromLossy(symbol.range.startByte);
+      let end = usize.fromLossy(symbol.range.endByte);
+      let inside = start >= first && (!bounded || (start < last && end <= last));
+
+      if (inside) {
+        let detail: Option<String> = if (symbol.kind == SymbolAtKind.Test) {
+          Option.Some { value: String.from("test") }
+        }
+        else {
+          Option.None
+        };
+
+        let range = LspRange.new(positionOf(text, start
+          - first, this.encoding), positionOf(text, end - first, this.encoding));
+
+        let nameStart = usize.fromLossy(symbol.nameRange.startByte) - first;
+        let nameEnd = usize.fromLossy(symbol.nameRange.endByte) - first;
+        let selection = LspRange.new(positionOf(text, nameStart, this.encoding), positionOf(text, nameEnd, this.encoding));
+
+        let converted = LspDocumentSymbol {
+          name: symbol.name.clone();
+          detail: detail;
+          kind: symbolKind(symbol.kind);
+          range: range;
+          selectionRange: selection;
+        };
+
+        Vec.push(mut symbols, converted.toJson());
+      }
+    }
+
+    return Result.Ok(lspArray(move symbols));
+  }
+
+  let workspaceSymbols(mut this, move params: Json): Result<Json, String> {
+    let read = LspWorkspaceSymbolParams.fromJson(params) |> try;
+    let mut roots: OrderedSet<String> = OrderedSet.new();
+
+    for (let document in OrderedMap.values(this.documents)) {
+      if (copyPlace(document.place) is .Some(place)) {
+        if (place is (root, path)) {
+          OrderedSet.insert(mut roots, root.clone());
+        }
+      }
+    }
+
+    let mut symbols: Vec<Json> = Vec.new();
+
+    for (let root in OrderedSet.items(roots)) {
+      let open = this.openIn(root);
+
+      let request = SaiRequest.SymbolSearch {
+        params: SymbolSearchParams {
+          query: read.query.clone();
+          limit: Option.None;
+          sources: Option.Some { value: overlays(open.texts) };
+        };
+      };
+
+      let response: SaiResponse = match (this.callSai(root, move request)) {
+        | Ok { value }  => { value }
+        | Err { error } => { return Result.Err(saiError(error)); }
+      };
+
+      if (response is .SymbolSearch { result }) {
+        let mut texts = Texts.new(root.clone(), open.texts, open.parts);
+
+        for (let symbol in result.symbols) {
+          if (texts.range(symbol.nameRange, this.encoding) is .Some(pair)) {
+            if (pair is (uri, range)) {
+              let information = LspSymbolInformation {
+                name: symbol.name.clone();
+                kind: symbolKind(symbol.kind);
+                location: LspLocation { uri: uri.clone(); range: range };
+                containerName: symbol.container.clone();
+              };
+
+              Vec.push(mut symbols, information.toJson());
+            }
+          }
+        }
+      }
+    }
+
+    return Result.Ok(lspArray(move symbols));
+  }
+
+  let cursor(this, params: LspTextDocumentPositionParams): Option<Cursor> {
+    let .Some(document) = OrderedMap.get(this.documents, params.uri.clone()) else {
+      return Option.None;
+    };
+
+    let (root, written) = copyPlace(document.place) |> try;
+    let offset = offsetOf(document.text, params.position, this.encoding);
+    let open = this.openIn(root);
+    // In a layer file of the compiler's prelude, the cursor is that far
+    // into the prelude text the file is part of.
+    let mut path = written.clone();
+    let mut at = offset;
+
+    if (open.parts.joined(written) is .Some(joined)) {
+      if (joined is (prelude, part)) {
+        path = prelude.clone();
+        at = part.start + offset;
+      }
+    }
+
+    return Option.Some {
+      value: Cursor { root: root; path: path; offset: at; open: open.texts; parts: open.parts };
+    };
+  }
+
+  let callSai(mut this, root: str, move request: SaiRequest): Result<SaiResponse, SaiCallError> {
+    // A check of the same text is under way: the request waits for it and
+    // then finds it kept, instead of checking again beside it.
+    this.settle(root);
+
+    if (!OrderedMap.contains(this.sessions, String.from(root))) {
+      OrderedMap.insert(mut this.sessions, String.from(root), Sai.newest(String.from(root)));
+    }
+
+    let session = Option.unwrap(OrderedMap.get(this.sessions, String.from(root)));
+    return session.call(move request);
+  }
+
+  let attach(mut this, output: Arc<Mutex<unit>>): unit {
+    let state = CheckState {
+      jobs: OrderedMap.new();
+      running: OrderedSet.new();
+      stamp: 0;
+      busy: false;
+      last: OrderedMap.new();
+      published: OrderedMap.new();
+      saved: OrderedMap.new();
+      tried: OrderedSet.new();
+    };
+
+    this.shared = Option.Some {
+      value: Arc.new(CheckShared {
+        state: Mutex.new(move state);
+        output: output.clone();
+        encoding: this.encoding;
+        workDone: this.workDone;
+        tokens: AtomicUsize.new(0);
+      });
+    };
+  }
+
+  let schedule(mut this): Vec<LspNotification> {
+    let sent = Mem.replace(mut this.logs, Vec.new());
+    let dirty = Mem.replace(mut this.dirty, OrderedSet.new());
+    let .Some(shared) = this.shared.clone() else { return sent; };
+    let mut queued = false;
+
+    for (let root in OrderedSet.items(dirty)) {
+      let open = this.openIn(root);
+      let session = this.sessionOf(root);
+      putJob(shared, CheckJob { root: root.clone(); open: open; session: session });
+      queued = true;
+    }
+
+    if (queued && claimWorker(shared)) {
+      let worker = shared.clone();
+
+      let _ = Thread.spawnWithStack(move () => {
+        runWorker(worker.clone());
+      }, analysisStackBytes());
+    }
+
+    return sent;
+  }
+
+  let sessionOf(mut this, root: str): SaiSession {
+    if (!OrderedMap.contains(this.sessions, String.from(root))) {
+      OrderedMap.insert(mut this.sessions, String.from(root), Sai.newest(String.from(root)));
+    }
+
+    let sai = Option.unwrap(OrderedMap.get(this.sessions, String.from(root)));
+    return sai.session();
+  }
+
+  let settle(this, root: str): unit {
+    let .Some(shared) = this.shared.clone() else { return; };
+
+    while (checkWaiting(shared, root)) {
+      Thread.sleep(Duration.fromMillis(pollMillis()));
+    }
+  }
+
+  let fastTarget(mut this, cursor: Cursor): Option<(Option<SymbolAt>, Texts)> {
+    let shared = this.shared.clone() |> try;
+
+    // A layer file of the compiler's prelude is read in the joined text.
+    if (Vec.len(cursor.parts.files()) > 0) {
+      return Option.None;
+    }
+
+    let session = this.sessionOf(cursor.root);
+    let mut waiting = true;
+    let mut answer: Option<(Option<SymbolAt>, Texts)> = Option.None;
+
+    while (waiting) {
+      let last = lastOf(shared, cursor.root);
+
+      let at: Option<usize> = if (last is .Some(found)) {
+        reusable(found, cursor)
+      }
+      else {
+        Option.None
+      };
+
+      if (at is .Some(offset)) {
+        waiting = false;
+        let found = Option.unwrap(move last);
+        let target = targetIn(session.clone(), found.checked.clone(), cursor.path, u32.fromLossy(offset));
+
+        if (target is .Ok { value }) {
+          answer = Option.Some {
+            value: (value.clone(), Texts.new(cursor.root.clone(), found.texts.clone(), Parts.empty()));
+          };
+        }
+      }
+      else if (savedAnswer(shared, cursor) is .Some(saved)) {
+        waiting = false;
+        answer = Option.Some { value: saved.clone() };
+      }
+      else if (checkWaiting(shared, cursor.root)) {
+        Thread.sleep(Duration.fromMillis(pollMillis()));
+      }
+      else {
+        waiting = false;
+      }
+    }
+
+    return answer;
+  }
+
+  let target(mut this, cursor: Cursor): Option<SymbolAt> {
+    let request = SaiRequest.SymbolAt {
+      params: SymbolAtParams {
+        path: cursor.path.clone();
+        offset: u32.fromLossy(cursor.offset);
+        sources: Option.Some { value: overlays(cursor.open) };
+        expectedSnapshot: Option.None;
+      };
+    };
+
+    let .Ok(response) = this.callSai(cursor.root, move request) else { return Option.None; };
+
+    let .SymbolAt { result } = response else { return Option.None; };
+
+    return result.target;
+  }
+
+  let referencesAt(mut this, cursor: Cursor): Option<SymbolReferencesResult> {
+    let request = SaiRequest.SymbolReferences {
+      params: SymbolReferencesParams {
+        path: cursor.path.clone();
+        offset: u32.fromLossy(cursor.offset);
+        sources: Option.Some { value: overlays(cursor.open) };
+        expectedSnapshot: Option.None;
+      };
+    };
+
+    let .Ok(response) = this.callSai(cursor.root, move request) else { return Option.None; };
+
+    let .SymbolReferences { result } = response else { return Option.None; };
+
+    if (Option.isNone(result.target)) {
+      return Option.None;
+    }
+
+    return Option.Some { value: result };
+  }
+
+  // For the compiler's prelude, the two prelude texts, joined from its
+  // layer files, and those files.
+  let openIn(this, root: str): Open {
+    let mut open: OrderedMap<String, String> = OrderedMap.new();
+    let mut uris: OrderedMap<String, String> = OrderedMap.new();
+
+    for (let entry in OrderedMap.entries(this.documents)) {
+      if (copyPlace(entry.value.place) is .Some(place)) {
+        if (place is (documentRoot, path)) {
+          if (documentRoot == root) {
+            OrderedMap.insert(mut open, path.clone(), entry.value.text.clone());
+            OrderedMap.insert(mut uris, path.clone(), entry.key.clone());
+          }
+        }
+      }
+    }
+
+    // The prelude is checked whole: a layer file that isn't open is read
+    // from disk, and the check is given the joined texts alone.
+    let mut parts = Parts.empty();
+
+    if (isPreludeFolder(root)) {
+      let (found, texts) = preludeParts(root, open);
+      parts = found;
+      open = texts;
+    }
+
+    return Open { texts: open; uris: uris; parts: parts };
+  }
+
+  let notification(mut this, message: LspNotification): unit {
+    let params = copyJson(message.params);
+    let method = message.method.clone();
+
+    if (method == "textDocument/didOpen") {
+      if (LspDidOpenParams.fromJson(params) is .Ok(opened)) {
+        let place = placeOf(opened.uri);
+        this.mark(place);
+
+        OrderedMap.insert(mut this.documents, opened.uri.clone(), Document {
+          text: opened.text.clone();
+          place: place;
+        });
+      }
+    }
+    else if (method == "textDocument/didChange") {
+      if (LspDidChangeParams.fromJson(params) is .Ok(changed)) {
+        // Full sync: the last change holds the whole text.
+        let count = Vec.len(changed.changes);
+
+        if (count > 0) {
+          if (OrderedMap.remove(mut this.documents, changed.uri.clone()) is .Some(document)) {
+            let place = copyPlace(document.place);
+
+            let updated = Document {
+              text: changed.changes[count - 1].clone();
+              place: copyPlace(document.place);
+            };
+
+            OrderedMap.insert(mut this.documents, changed.uri.clone(), move updated);
+            this.mark(place);
+          }
+        }
+      }
+    }
+    else if (method == "textDocument/didSave") {
+      if (LspDocumentParams.fromJson(params) is .Ok(saved)) {
+        let place = placeOf(saved.uri);
+        this.mark(place);
+      }
+    }
+    else if (method == "textDocument/didClose") {
+      if (LspDocumentParams.fromJson(params) is .Ok(closed)) {
+        if (OrderedMap.remove(mut this.documents, closed.uri.clone()) is .Some(document)) {
+          let place = copyPlace(document.place);
+          this.mark(place);
+        }
+      }
+    }
+    else if (method == "workspace/didChangeWatchedFiles") {
+      this.watched(params, this.clock);
+    }
+    else if (method == "workspace/didChangeConfiguration") {
+      let before = this.hintSettings;
+      let mut struck: Json = Json.Null;
+
+      if (params.get("settings") is .Some(settings)) {
+        if (settings.get("struck") is .Some(section)) {
+          struck = copyJson(section);
+        }
+      }
+
+      this.hintSettings.update(struck);
+
+      let changed =
+        this.hintSettings.types != before.types
+        || this.hintSettings.chains != before.chains;
+
+      this.hintsChanged = this.hintsChanged || changed;
+    }
+  }
+
+  let mark(mut this, place: Option<(String, String)>): unit {
+    if (place is .Some(pair)) {
+      if (pair is (root, path)) {
+        OrderedSet.insert(mut this.dirty, root.clone());
+      }
+    }
+  }
+
+  // One `publishDiagnostics` per checked file, and any log lines.
+  let flush(mut this): Vec<LspNotification> {
+    let mut sent = Mem.replace(mut this.logs, Vec.new());
+    let dirty = Mem.replace(mut this.dirty, OrderedSet.new());
+
+    for (let root in OrderedSet.items(dirty)) {
+      this.check(root, mut sent);
+    }
+
+    return sent;
+  }
+
+  let diagnosticsOf(mut this, root: str, open: OrderedMap<String, String>): Result<Vec<Diagnostic>, String> {
+    this.settle(root);
+    let mut diagnostics: Vec<Diagnostic> = Vec.new();
+    let mut kept: Option<LastCheck> = Option.None;
+
+    if (this.shared is .Some(shared)) {
+      let last = lastOf(shared, root);
+
+      if (last is .Some(found)) {
+        if (sameTexts(found.texts, open)) {
+          kept = last;
+        }
+      }
+    }
+
+    // Checked text that is the text now needs no reading of the files.
+    let checked: Arc<CheckedProject> = if (kept is .Some(found)) {
+      found.checked.clone()
+    }
+    else {
+      let session = this.sessionOf(root);
+      let sources = open.clone();
+      this.checks = this.checks + 1;
+      let ran = onLargeStack(move () => checkWithOverlays(session.clone(), overlays(sources)));
+
+      match (ran) {
+        | Ok { value } => {
+            let (made, snapshot) = value;
+            made
+          }
+        | Err { error } => {
+            return Result.Err(saiError(error));
+          }
+      }
+    };
+
+    // As many as one `code.check` page holds.
+    for (let diagnostic in checked.model.diagnostics) {
+      if (Vec.len(diagnostics) < 2000) {
+        Vec.push(mut diagnostics, diagnostic.clone());
+      }
+    }
+
+    return Result.Ok(diagnostics);
+  }
+
+  let codeCheck(mut this, root: str, open: OrderedMap<String, String>): Result<CodeCheckResult, String> {
+    let params = CodeCheckParams {
+      projectRoot: Option.None;
+      sources: Option.Some { value: overlays(open) };
+      sinceSnapshot: Option.None;
+      outputBudget: Option.Some {
+        value: OutputBudgetRequest {
+          maxBytes: Option.Some { value: 4194304 };
+          maxItems: Option.Some { value: 2000 };
+        };
+      };
+      continuation: Option.None;
+      expectedSnapshot: Option.None;
+    };
+
+    this.checks = this.checks + 1;
+
+    let response: SaiResponse = match (this.callSai(root, SaiRequest.CodeCheck {
+      params: params;
+    })) {
+      | Ok { value }  => { value }
+      | Err { error } => { return Result.Err(saiError(error)); }
+    };
+
+    let .CodeCheck { result } = response else {
+      return Result.Err(String.from("`code.check` gave another result"));
+    };
+
+    return Result.Ok(result);
+  }
+
+  let check(mut this, root: str, mut sent: Vec<LspNotification>): unit {
+    let open = this.openIn(root);
+    let session = this.sessionOf(root);
+    let encoding = this.encoding;
+    let job = Box.new(CheckJob { root: String.from(root); open: open; session: session });
+
+    let previous: OrderedSet<String> = if (OrderedMap.get(this.published, String.from(root)) is .Some(found)) {
+      found.clone()
+    }
+    else {
+      OrderedSet.new()
+    };
+
+    this.checks = this.checks + 1;
+    let token = "struck-check-{this.checks}";
+
+    // With no thread to report on, a check that runs here is one begin and one end.
+    if (this.workDone) {
+      Vec.push(mut sent, progressNotification(token, "begin", "checking", 0));
+    }
+
+    let outcome = onLargeStack(move () => checkOpen(job.session.clone(), job.root, job.open, encoding, previous.clone()));
+
+    for (let note in outcome.sent) {
+      Vec.push(mut sent, LspNotification.new(note.method.clone(), copyJson(note.params)));
+    }
+
+    if (this.workDone) {
+      Vec.push(mut sent, progressNotification(token, "end", "done", 100));
+    }
+
+    if (outcome.done is .Some(found)) {
+      if (found is (now, last)) {
+        OrderedMap.insert(mut this.published, String.from(root), now.clone());
+        let _ = OrderedMap.remove(mut this.folders, String.from(root));
+        OrderedMap.insert(mut this.folders, String.from(root), last.folders.clone());
+      }
+    }
+  }
+
+  let watched(mut this, params: Json, now: u64): unit {
+    let mut areas: Vec<(String, String)> = Vec.new();
+
+    for (let entry in OrderedMap.entries(this.sessions)) {
+      Vec.push(mut areas, (entry.key.clone(), watchArea(entry.key)));
+    }
+
+    let .Some(changes) = params.get("changes") else { return; };
+    let .Array { items } = changes else { return; };
+
+    for (let item in items) {
+      if (changeOf(item) is .Some(path)) {
+        noteChange(mut this, areas, path, now);
+      }
+    }
+  }
+
+  let dueAt(this): Option<u64> { return this.waiting.due(); }
+
+  let release(mut this, now: u64): bool {
+    let .Some(due) = this.waiting.due() else { return false; };
+
+    if (due > now) {
+      return false;
+    }
+
+    let roots = this.waiting.take();
+
+    for (let root in OrderedSet.items(roots)) {
+      OrderedSet.insert(mut this.dirty, root.clone());
+    }
+
+    return true;
+  }
+
+  let foldersOf(this, root: str): Vec<String> {
+    if (OrderedMap.get(this.folders, String.from(root)) is .Some(found)) {
+      return found.clone();
+    }
+
+    if (this.shared is .Some(shared)) {
+      if (lastOf(shared, root) is .Some(last)) {
+        return last.folders.clone();
+      }
+    }
+
+    return Vec.new();
+  }
+}
+
+impl Cursor = {
+  let texts(this): Texts { return Texts.new(this.root.clone(), this.open, this.parts); }
+}
+
+// Serves LSP on stdin and stdout until the client sends `exit`.
+export let runStdio(): u8 {
+  let mut connection = LspConnection.stdio();
+
+  match (serve(mut connection)) {
+    | Ok { value } => {
+        return 0;
+      }
+    | Err { error } => {
+        Console.error("struck --lsp: {error}");
+        return 1;
+      }
+  };
+}
+
+// Runs the server on `connection`: the `initialize` handshake, then every
+// message until `shutdown` and `exit`.
+export let serve(mut connection: LspConnection): Result<unit, String> {
+  let (id, initialize) = connection.initializeStart() |> try;
+
+  let params: LspInitializeParams = match (LspInitializeParams.fromJson(initialize)) {
+    | Ok { value }  => { value }
+    | Err { error } => { return Result.Err("bad initialize: {error}"); }
+  };
+
+  let encoding = negotiateEncoding(params);
+  // A client that can't be asked to fetch hints again sees new settings
+  // at its next request.
+  let refreshes = params.inlayHintRefreshSupport |> Option.unwrapOr(false);
+
+  let options: Json = if (params.initializationOptions is .Some(given)) {
+    copyJson(given)
+  }
+  else {
+    Json.Null
+  };
+
+  let mut info: Vec<JsonField> = Vec.new();
+  lspPut(mut info, "name", lspText("struck"));
+  lspPut(mut info, "version", lspText(compilerVersion()));
+  let mut fields: Vec<JsonField> = Vec.new();
+  lspPut(mut fields, "capabilities", capabilities(encoding));
+  lspPut(mut fields, "serverInfo", lspObject(move info));
+  connection.initializeFinish(move id, lspObject(move fields)) |> try;
+
+  // One line in the editor's log, so a working server is visible.
+  let positions = match (encoding) {
+    | Utf8  => { "UTF-8" }
+    | Utf16 => { "UTF-16" }
+  };
+
+  let started = log(LspMessageType.Info, "struck {compilerVersion()} language server started ({positions} positions)");
+  connection.send(LspMessage.Notification { notification: started }) |> try;
+
+  let mut server = Server.new(encoding);
+  server.workDone = Option.unwrapOr(params.workDoneProgress, false);
+
+  // On standard input the checks run on a worker thread, so a request is
+  // answered while one runs.
+  if (!connection.inMemory) {
+    server.attach(connection.output.clone());
+  }
+
+  // A client that can be asked to watch files reports the changes made
+  // outside the editor (05 §14.01.06).
+  if (Option.unwrapOr(params.dynamicWatching, false)) {
+    connection.send(LspMessage.Request { request: watchRegistration() }) |> try;
+  }
+
+  server.hintSettings.update(options);
+  let mut refreshesSent: u32 = 0;
+  // A request found while taking queued notifications, answered next.
+  let mut pending: Option<LspMessage> = Option.None;
+  // A read that failed while taking queued notifications, reported once
+  // they are answered.
+  let mut failure: Option<String> = Option.None;
+
+  while (true) {
+    if (Option.isNone(pending)) {
+      if (failure is .Some(error)) {
+        return Result.Err(error.clone());
+      }
+
+      // Files changed outside the editor wait for their quiet period: the
+      // next message is waited for no longer than that (05 §14.01.06).
+      if (server.dueAt() is .Some(limit)) {
+        let arrival = connection.receiveBefore(limit) |> try;
+
+        match (arrival) {
+          | Message { message } => {
+              pending = Option.Some { value: message };
+            }
+          | Ended => {
+              return Result.Ok(());
+            }
+          | TimedOut => {
+              let at = connection.now();
+
+              let upto = if (at > limit) {
+              at
+            }
+            else {
+              limit
+            };
+
+              if (server.release(upto)) {
+              sendAll(mut connection, dispatch(mut server)) |> try;
+            }
+            }
+        };
+      }
+      else {
+        let read = connection.receive() |> try;
+
+        let .Some(next) = read else { return Result.Ok(()); };
+
+        pending = Option.Some { value: next };
+      }
+    }
+
+    if (Option.isSome(pending)) {
+      server.clock = connection.now();
+      let message = Option.unwrap(Mem.replace(mut pending, Option.None));
+
+      match (message) {
+        | Request { request } => {
+            if (connection.handleShutdown(request) |> try) {
+            return Result.Ok(());
+          }
+
+            let response = server.request(move request);
+            connection.send(LspMessage.Response { response: response }) |> try;
+          }
+        | Response { response } => {}
+        | Notification { notification: note } => {
+            if (note.method == "exit") {
+            return Result.Ok(());
+          }
+
+            server.notification(note);
+            // Take every notification already queued, so a burst of
+            // keystrokes is checked once.
+            let (next, failed) = drainQueued(mut connection, mut server);
+            pending = next;
+            failure = failed;
+            sendAll(mut connection, dispatch(mut server)) |> try;
+            let changed = Mem.replace(mut server.hintsChanged, false);
+
+            if (changed && refreshes) {
+            refreshesSent = refreshesSent + 1;
+
+            let refreshId = LspRequestId.Text {
+              value: "struck-inlay-hint-refresh-{refreshesSent}";
+            };
+
+            let refresh = LspRequest.new(move refreshId, String.from("workspace/inlayHint/refresh"), Json.Null);
+            connection.send(LspMessage.Request { request: refresh }) |> try;
+          }
+          }
+      };
+    }
+  }
+
+  return Result.Ok(());
+}
+
+// `flush` or `schedule`, whichever the server's checks run by.
+let dispatch(mut server: Server): Vec<LspNotification> {
+  if (Option.isSome(server.shared)) {
+    return server.schedule();
+  }
+
+  return server.flush();
+}
+
+// Hands every notification already queued to `server`; gives the first
+// other message, and a read that failed.
+let drainQueued(mut connection: LspConnection, mut server: Server): (Option<LspMessage>, Option<String>) {
+  while (true) {
+    let next: Option<LspMessage> = match (connection.tryReceive()) {
+      | Ok { value }  => { value }
+      | Err { error } => { return (Option.None, Option.Some { value: error }); }
+    };
+
+    let .Some(message) = next else { return (Option.None, Option.None); };
+
+    if (!isQueuedNotification(message)) {
+      return (Option.Some { value: message }, Option.None);
+    }
+
+    if (message is .Notification { notification: note }) {
+      server.notification(note);
+    }
+  }
+
+  return (Option.None, Option.None);
+}
+
+let sendAll(mut connection: LspConnection, move sent: Vec<LspNotification>): Result<unit, String> {
+  for (let note in sent) {
+    let resent = LspNotification.new(note.method.clone(), copyJson(note.params));
+    connection.send(LspMessage.Notification { notification: resent }) |> try;
+  }
+
+  return Result.Ok(());
+}
+
+// Whether a message taken while draining is a notification the drain
+// handles: any but `exit`.
+let isQueuedNotification(message: LspMessage): bool {
+  if (message is .Notification { notification: note }) {
+    return note.method != "exit";
+  }
+
+  return false;
+}
+
+// UTF-8 when the client offers it, since SAI counts bytes; UTF-16, the
+// protocol's default, otherwise.
+let negotiateEncoding(params: LspInitializeParams): Encoding {
+  if (params.positionEncodings is .Some(kinds)) {
+    for (let kind in kinds) {
+      if (kind == "utf-8") {
+        return Encoding.Utf8;
+      }
+    }
+  }
+
+  return Encoding.Utf16;
+}
+
+// `{ "triggerCharacters": […] }`.
+let triggers(characters: Vec<String>): Json {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let character in characters) {
+    Vec.push(mut items, lspText(character));
+  }
+
+  let mut fields: Vec<JsonField> = Vec.new();
+  lspPut(mut fields, "triggerCharacters", lspArray(move items));
+  return lspObject(move fields);
+}
+
+// The `ServerCapabilities` the server answers `initialize` with.
+let capabilities(encoding: Encoding): Json {
+  let kind = match (encoding) {
+    | Utf8  => { "utf-8" }
+    | Utf16 => { "utf-16" }
+  };
+
+  let mut fields: Vec<JsonField> = Vec.new();
+  lspPut(mut fields, "positionEncoding", lspText(kind));
+  lspPut(mut fields, "textDocumentSync", lspNumber(1));
+  lspPut(mut fields, "hoverProvider", lspFlag(true));
+  let dot: Vec<String> = Vec.from([String.from(".")]);
+  lspPut(mut fields, "completionProvider", triggers(dot));
+  let call: Vec<String> = Vec.from([String.from("("), String.from(",")]);
+  lspPut(mut fields, "signatureHelpProvider", triggers(call));
+  lspPut(mut fields, "definitionProvider", lspFlag(true));
+  lspPut(mut fields, "implementationProvider", lspFlag(true));
+  lspPut(mut fields, "referencesProvider", lspFlag(true));
+  lspPut(mut fields, "documentSymbolProvider", lspFlag(true));
+  lspPut(mut fields, "workspaceSymbolProvider", lspFlag(true));
+  let mut kinds: Vec<Json> = Vec.new();
+  Vec.push(mut kinds, lspText("quickfix"));
+  let mut actions: Vec<JsonField> = Vec.new();
+  lspPut(mut actions, "codeActionKinds", lspArray(move kinds));
+  lspPut(mut fields, "codeActionProvider", lspObject(move actions));
+  lspPut(mut fields, "documentFormattingProvider", lspFlag(true));
+  lspPut(mut fields, "renameProvider", lspFlag(true));
+  let mut tokens: Vec<JsonField> = Vec.new();
+  lspPut(mut tokens, "legend", legend().toJson());
+  lspPut(mut tokens, "full", lspFlag(true));
+  lspPut(mut fields, "semanticTokensProvider", lspObject(move tokens));
+  lspPut(mut fields, "inlayHintProvider", lspFlag(true));
+  return lspObject(move fields);
+}
+
+// The project of the file at `uri`, and the file's path in it, for a
+// `.sr` or `.srd` file under `src/` or `types/`: only those can be
+// checked from the editor's text.
+let placeOf(uri: str): Option<(String, String)> {
+  let path = filePath(uri) |> try;
+
+  // The compiler's own prelude is checked as the prelude, though its
+  // folders look like a project's.
+  let prelude = preludePlace(path);
+
+  if (Option.isSome(prelude)) {
+    return prelude;
+  }
+
+  let root = projectRoot(path) |> try;
+
+  if (!path.startsWith(root)) {
+    return Option.None;
+  }
+
+  // `Path::strip_prefix` matches whole components.
+  let rest = Option.unwrap(path.slice(String.len(root), String.len(path)));
+
+  if (String.len(rest) > 0 && !rest.startsWith("/") && !root.endsWith("/")) {
+    return Option.None;
+  }
+
+  let mut parts: Vec<str> = Vec.new();
+
+  for (let part in String.split(rest, "/")) {
+    if (String.len(part) > 0 && part != ".") {
+      Vec.push(mut parts, part);
+    }
+  }
+
+  let relative = String.join(parts, "/");
+
+  let source =
+    (relative.startsWith("src/") && relative.endsWith(".sr"))
+    || (relative.startsWith("types/") && relative.endsWith(".srd"))
+    || (relative.startsWith("tests/") && relative.endsWith(".tests.sr"));
+
+  if (source) {
+    return Option.Some { value: (root, relative) };
+  }
+
+  return Option.None;
+}
+
+// The LSP kind of a declaration SAI names.
+let symbolKind(kind: SymbolAtKind): LspSymbolKind {
+  match (kind) {
+    | Type     => { return LspSymbolKind.Struct; }
+    | Trait    => { return LspSymbolKind.Interface; }
+    | Method   => { return LspSymbolKind.Method; }
+    | Value    => { return LspSymbolKind.Constant; }
+    | Variant  => { return LspSymbolKind.EnumMember; }
+    | Field    => { return LspSymbolKind.Field; }
+    | Local    => { return LspSymbolKind.Variable; }
+    | Function => { return LspSymbolKind.Function; }
+    | Test     => { return LspSymbolKind.Function; }
+  };
+}
+
+// The open files' text as `code.check` and `symbol.at` overlays.
+let overlays(open: OrderedMap<String, String>): Vec<SourceOverlay> {
+  let mut sources: Vec<SourceOverlay> = Vec.new();
+
+  for (let entry in OrderedMap.entries(open)) {
+    Vec.push(mut sources, SourceOverlay { path: entry.key.clone(); source: entry.value.clone() });
+  }
+
+  return sources;
+}
+
+// Whether position `a` is at or before `b`.
+let atOrBefore(a: LspPosition, b: LspPosition): bool {
+  return a.line < b.line || (a.line == b.line && a.character <= b.character);
+}
+
+// Whether two ranges meet: they overlap or touch, so a cursor at either
+// end of a diagnostic is on it.
+let meets(a: LspRange, b: LspRange): bool {
+  return atOrBefore(a.start, b.end) && atOrBefore(b.start, a.end);
+}
+
+// The UTF-16 code units of the first `byte` bytes of `label`.
+let utf16Units(label: str, byte: u32): u32 {
+  let head = Option.unwrap(label.slice(0, usize.fromLossy(byte)));
+  let mut units: u32 = 0;
+
+  for (let c in String.chars(head)) {
+    units = units + u32.fromLossy(Encoding.Utf16.width(c));
+  }
+
+  return units;
+}
+
+let publish(uri: str, move diagnostics: Vec<LspDiagnostic>): LspNotification {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let diagnostic in diagnostics) {
+    Vec.push(mut items, diagnostic.toJson());
+  }
+
+  let mut fields: Vec<JsonField> = Vec.new();
+  lspPut(mut fields, "uri", lspText(uri));
+  lspPut(mut fields, "diagnostics", lspArray(move items));
+  return LspNotification.new(String.from("textDocument/publishDiagnostics"), lspObject(move fields));
+}
+
+let log(typ: LspMessageType, move message: String): LspNotification {
+  let params = LspLogMessageParams { typ: typ; message: message };
+  return LspNotification.new(String.from("window/logMessage"), params.toJson());
+}

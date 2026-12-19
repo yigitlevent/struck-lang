@@ -1,0 +1,388 @@
+import driver:test_helpers(writeFile);
+import lsp:diagnostics(projectRoot);
+import lsp:position(offsetOf, positionOf);
+import lsp:test_helpers(ask, canonical, capabilitiesParams, changeText, closeText, documentJson, emptyFolder, ensure, field, initializeReply, itemsOf, lspProject, mainUri, openText, published, resultOf, serveMessages, startMessages, succeeded);
+import lsp:uri(filePath, fileUri);
+import project:packages(compilerVersion);
+import sai:test_helpers(at, jsonAt, parsed, textAt);
+
+
+// The language server's handshake, open documents, position conversion,
+// published diagnostics and code actions.
+
+test "acceptsInitializeHandshake" {
+  let reply = initializeReply("\{}");
+  let capabilities = at(reply, "result.capabilities");
+  ensure(jsonAt(capabilities, "textDocumentSync") == "1", "full text sync {canonical(reply)}");
+
+  ensure(textAt(capabilities, "positionEncoding")
+    == "utf-16", "UTF-16 positions unless the client offers UTF-8 {canonical(reply)}");
+
+  ensure(textAt(reply, "result.serverInfo.name") == "struck", "names itself {canonical(reply)}");
+}
+
+test "acceptsUtf8PositionsWhenTheClientOffersThem" {
+  let reply = initializeReply("\{\"general\": \{\"positionEncodings\": [\"utf-8\", \"utf-16\"]}}");
+
+  ensure(textAt(reply, "result.capabilities.positionEncoding")
+    == "utf-8", "picks UTF-8 {canonical(reply)}");
+}
+
+test "acceptsALogMessageAfterTheHandshake" {
+  let sent = serveMessages(startMessages(capabilitiesParams("\{}")));
+  let mut logged: Json = Json.Null;
+  let mut found = false;
+
+  for (let message in sent) {
+    if (!found && textAt(message, "method") == "window/logMessage") {
+      logged = at(message, "params");
+      found = true;
+    }
+  }
+
+  ensure(found, "a log message");
+  ensure(jsonAt(logged, "type") == "3", "an info message {canonical(logged)}");
+  let text = textAt(logged, "message");
+
+  ensure(text.contains("struck")
+    && text.contains(compilerVersion()), "names the server and its version {canonical(logged)}");
+}
+
+// Rust sends the request through `serve`; the answer is `Server.request`'s.
+test "rejectsAnUnknownRequestWithMethodNotFound" {
+  let mut server = Server.new(Encoding.Utf16);
+
+  let reply = server.request(LspRequest.new(LspRequestId.Number {
+    value: 2;
+  }, String.from("textDocument/nothing"), parsed("\{}")));
+
+  if (reply.outcome is .Err(error)) {
+    assert(error.code == -32601);
+  }
+  else {
+    panic("MethodNotFound");
+  }
+}
+
+test "acceptsDidChangeUpdatesOpenText" {
+  let mut server = Server.new(Encoding.Utf16);
+  let uri = "file:///tmp/demo/src/main.sr";
+  openText(mut server, uri, "let main() \{ }");
+
+  ensure(server.text(uri)
+    == Option.Some { value: String.from("let main() \{ }") }, "didOpen keeps the text");
+
+  changeText(mut server, uri, 2, "let main(): i32 \{ return 1; }");
+
+  ensure(server.text(uri)
+    == Option.Some {
+      value: String.from("let main(): i32 \{ return 1; }");
+    }, "didChange replaces the text");
+
+  closeText(mut server, uri);
+  ensure(Option.isNone(server.text(uri)), "didClose forgets the text");
+}
+
+test "acceptsUtf16AndUtf8Positions" {
+  // `é` is 2 UTF-8 bytes and 1 UTF-16 unit; `😀` is 4 bytes and 2 units.
+  let text = "let a = 1;\nlet \u{e9} = \"\u{1f600}\"; x\n";
+  let x = Option.unwrap(text.find("x"));
+  let utf16 = positionOf(text, x, Encoding.Utf16);
+  ensure(utf16.line == 1 && utf16.character == 14, "UTF-16 column {utf16.line}:{utf16.character}");
+  let utf8 = positionOf(text, x, Encoding.Utf8);
+  ensure(utf8.line == 1 && utf8.character == 17, "UTF-8 column {utf8.line}:{utf8.character}");
+  ensure(offsetOf(text, utf16, Encoding.Utf16) == x, "UTF-16 back");
+  ensure(offsetOf(text, utf8, Encoding.Utf8) == x, "UTF-8 back");
+
+  ensure(offsetOf(text, LspPosition.new(0, 99), Encoding.Utf16)
+    == 10, "a column past the line's end stops at the end of the line");
+
+  ensure(offsetOf(text, LspPosition.new(9, 0), Encoding.Utf16)
+    == String.len(text), "a line past the end is the end of the text");
+
+  let end = positionOf(text, String.len(text), Encoding.Utf16);
+  ensure(end.line == 2 && end.character == 0, "the end of the text");
+}
+
+// Diagnostics, checked from the editor's text.
+
+let broken(): str { return "let main(): i32 \{ return true; }"; }
+
+let fixed(): str { return "let main(): i32 \{ return 1; }"; }
+
+test "rejectsInvalidFileWithPublishedDiagnostic" {
+  let root = lspProject("lsp-broken", "", broken());
+  let uri = mainUri(root);
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, broken());
+  let sent = server.flush();
+  let diagnostics = Option.expect(published(sent, uri), "diagnostics for main.sr");
+  ensure(Vec.len(diagnostics) == 1, "one error");
+  let error: View<Json> = diagnostics[0];
+  ensure(textAt(error, "code") == "T0002", "the pinned code {canonical(error)}");
+  ensure(jsonAt(error, "severity") == "1", "an error");
+  ensure(textAt(error, "source") == "struck", "names its source");
+
+  ensure(jsonAt(error, "range.start")
+    == "\{\"line\":0,\"character\":25}", "starts at `true` {canonical(error)}");
+
+  let message = textAt(error, "message");
+
+  ensure(message.endsWith(")")
+    && message.contains("type."), "the message names the rule {message}");
+}
+
+test "acceptsFixedFileClearsDiagnostics" {
+  let root = lspProject("lsp-fixed", "", broken());
+  let uri = mainUri(root);
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, broken());
+  let _ = server.flush();
+  changeText(mut server, uri, 2, fixed());
+  let sent = server.flush();
+  let cleared = published(sent, uri);
+
+  ensure(Option.isSome(cleared)
+    && Vec.len(Option.unwrap(move cleared)) == 0, "an empty list clears the old error");
+}
+
+test "acceptsUnsavedTextCheckedInsteadOfDisk" {
+  let root = lspProject("lsp-unsaved", "", fixed());
+  let uri = mainUri(root);
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, broken());
+  let sent = server.flush();
+  let diagnostics = Option.expect(published(sent, uri), "diagnostics for main.sr");
+  ensure(Vec.len(diagnostics) == 1, "the editor's text has the error, the file doesn't");
+}
+
+test "acceptsABurstOfChangesCheckedOnce" {
+  let root = lspProject("lsp-burst", "", fixed());
+  let uri = mainUri(root);
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, fixed());
+
+  for (let version in 2..6) {
+    changeText(mut server, uri, u32.fromLossy(version), broken());
+  }
+
+  let before = server.checks();
+  let _ = server.flush();
+  ensure(server.checks() - before == 1, "one check for five messages");
+  ensure(Vec.len(server.flush()) == 0, "nothing left to check");
+}
+
+test "acceptsClosingAFileChecksTheDiskAgain" {
+  let root = lspProject("lsp-close", "", fixed());
+  let uri = mainUri(root);
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, broken());
+  let _ = server.flush();
+  closeText(mut server, uri);
+  let sent = server.flush();
+  let cleared = published(sent, uri);
+
+  ensure(Option.isSome(cleared)
+    && Vec.len(Option.unwrap(move cleared)) == 0, "the file on disk has no error");
+}
+
+test "acceptsFileUrisWithEscapes" {
+  let path = "/tmp/a b/\u{e9}#.sr";
+  let uri = fileUri(path);
+  ensure(uri == "file:///tmp/a%20b/%C3%A9%23.sr", "escaped {uri}");
+  ensure(filePath(uri) == Option.Some { value: String.from(path) }, "and back");
+  ensure(Option.isNone(filePath("untitled:Untitled-1")), "not a file");
+}
+
+// A Rust crate's `src/` is no Struck project: a `.sr` file in it is not
+// a module of one (05 §14.01).
+test "rejectsACargoCrateWithoutAManifestAsAProject" {
+  let folder = emptyFolder("lsp-cargo-crate");
+  writeFile(folder, "Cargo.toml", "[package]\nname = \"compiler\"\n");
+  writeFile(folder, "src/project/prelude.sr", "let f() \{ return 1; }");
+  let prelude = Path.of(folder).join("src/project/prelude.sr").text;
+  ensure(Option.isNone(projectRoot(prelude)), "no project");
+  let mut server = Server.new(Encoding.Utf16);
+  let uri = fileUri(prelude);
+  openText(mut server, uri, "let f() \{ return 1; }");
+  let sent = server.flush();
+  let found = published(sent, uri);
+  ensure(Option.isNone(found) || Vec.len(Option.unwrap(move found)) == 0, "nothing published");
+
+  // With a manifest it is a project, whatever else is in the folder.
+  writeFile(folder, "struck.json", "\{}");
+  assert(Option.isSome(projectRoot(prelude)));
+}
+
+// Code actions (05 §14.01.06): a quick fix per proven repair.
+
+// The code actions for the range from `startLine`:`startColumn` to
+// `endLine`:`endColumn` in `uri`.
+let codeActions(mut server: Server, uri: str, startLine: u32, startColumn: u32, endLine: u32, endColumn: u32): Vec<Json> {
+  let _ = server.flush();
+  let mut range: Vec<JsonField> = Vec.new();
+
+  Vec.push(mut range, JsonField {
+    key: String.from("start");
+    value: LspPosition.new(startLine, startColumn).toJson();
+  });
+
+  Vec.push(mut range, JsonField {
+    key: String.from("end");
+    value: LspPosition.new(endLine, endColumn).toJson();
+  });
+
+  let mut fields: Vec<JsonField> = Vec.new();
+  Vec.push(mut fields, JsonField { key: String.from("textDocument"); value: documentJson(uri) });
+
+  Vec.push(mut fields, JsonField {
+    key: String.from("range");
+    value: Json.Object { fields: range };
+  });
+
+  Vec.push(mut fields, JsonField {
+    key: String.from("context");
+    value: parsed("\{\"diagnostics\": []}");
+  });
+
+  let response = ask(mut server, 30, "textDocument/codeAction", Json.Object { fields: fields });
+  ensure(succeeded(response), "codeAction answers");
+  return itemsOf(resultOf(response));
+}
+
+// The byte offset of the position `value` in `text`.
+let offsetAt(text: str, value: Json): usize {
+  let position = Result.expect(LspPosition.fromJson(value), "a position");
+  return offsetOf(text, position, Encoding.Utf16);
+}
+
+// `text` with an action's edits to `uri` applied, last first.
+let applied(text: str, action: Json, uri: str): String {
+  let edits = itemsOf(field(field(field(action, "edit"), "changes"), uri));
+  let mut starts: Vec<usize> = Vec.new();
+  let mut ends: Vec<usize> = Vec.new();
+  let mut replacements: Vec<String> = Vec.new();
+
+  for (let edit in edits) {
+    let range = field(edit, "range");
+    Vec.push(mut starts, offsetAt(text, field(range, "start")));
+    Vec.push(mut ends, offsetAt(text, field(range, "end")));
+    Vec.push(mut replacements, textAt(edit, "newText"));
+  }
+
+  let mut out = String.from(text);
+
+  while (Vec.len(starts) > 0) {
+    let mut last: usize = 0;
+    let mut index: usize = 1;
+
+    while (index < Vec.len(starts)) {
+      if (starts[index] > starts[last]) {
+        last = index;
+      }
+
+      index = index + 1;
+    }
+
+    let start = Vec.remove(mut starts, last);
+    let end = Vec.remove(mut ends, last);
+    let replacement = Vec.remove(mut replacements, last);
+    let head = Option.unwrap(out.slice(0, start));
+    let tail = Option.unwrap(out.slice(end, String.len(out)));
+    out = "{head}{replacement}{tail}";
+  }
+
+  return out;
+}
+
+// Whether the last check of `uri` published a diagnostic with `code`.
+let publishes(mut server: Server, uri: str, code: str): bool {
+  let sent = server.flush();
+  let .Some(diagnostics) = published(sent, uri) else { return false; };
+
+  for (let diagnostic in diagnostics) {
+    if (textAt(diagnostic, "code") == code) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+let redundant(): str {
+  return "// Prints.\n@effects(io) let main(): i32 \{ print(\"hi\"); return 0; }\n";
+}
+
+test "acceptsACodeActionForAProvenRepair" {
+  let root = lspProject("lsp-action", "", redundant());
+  let uri = mainUri(root);
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, redundant());
+  ensure(publishes(mut server, uri, "W0006"), "`@effects` on a body is redundant");
+  let actions = codeActions(mut server, uri, 1, 5, 1, 5);
+  ensure(Vec.len(actions) == 1, "one quick fix");
+  let action: View<Json> = actions[0];
+
+  ensure(textAt(action, "kind") == "quickfix"
+    && jsonAt(action, "isPreferred") == "true"
+    && textAt(action, "diagnostics.0.code")
+      == "W0006", "one preferred quick fix for W0006 {canonical(action)}");
+
+  let repaired = applied(redundant(), action, uri);
+  changeText(mut server, uri, 2, repaired);
+  ensure(!publishes(mut server, uri, "W0006"), "the fixed text has no `@effects`: {repaired}");
+}
+
+test "acceptsNoCodeActionOutsideTheDiagnosticRange" {
+  let root = lspProject("lsp-action-outside", "", redundant());
+  let uri = mainUri(root);
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, redundant());
+  let actions = codeActions(mut server, uri, 0, 0, 0, 5);
+  ensure(Vec.len(actions) == 0, "the comment line has no fix");
+}
+
+test "acceptsNoCodeActionForASuggestedRepair" {
+  let source = "let main(): i32 \{ let _x = 1; return 0; }\n";
+  let root = lspProject("lsp-action-suggested", "", source);
+  let uri = mainUri(root);
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, source);
+  ensure(publishes(mut server, uri, "L0013"), "a leading `_` is L0013");
+  let actions = codeActions(mut server, uri, 0, 0, 0, 41);
+  ensure(Vec.len(actions) == 0, "a suggested rename isn't offered");
+}
+
+test "acceptsACodeActionInUtf16Positions" {
+  let source = "let greet(): i32 \{ let s = \"h\u{e9}\u{1f600}\"; return 0; } @effects(io) let main(): i32 \{ print(\"hi\"); return greet(); }\n";
+  let root = lspProject("lsp-action-utf16", "", source);
+  let uri = mainUri(root);
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, source);
+  let marker = Option.unwrap(source.find("@effects"));
+  let column = positionOf(source, marker, Encoding.Utf16).character;
+  ensure(usize.fromLossy(column) < marker, "the line has wide characters before `@effects`");
+  let actions = codeActions(mut server, uri, 0, column + 3, 0, column + 3);
+  ensure(Vec.len(actions) > 0, "a fix");
+  let edit = at(field(field(field(actions[0], "edit"), "changes"), uri), "0");
+
+  ensure(jsonAt(edit, "range.start.character")
+    == "{column}", "the removal starts at `@effects` in UTF-16 units {canonical(edit)}");
+
+  let repaired = applied(source, actions[0], uri);
+  changeText(mut server, uri, 2, repaired);
+  ensure(!publishes(mut server, uri, "W0006"), "{repaired}");
+}
+
+test "acceptsADiagnosticWithACodeDescription" {
+  let root = lspProject("lsp-explain-link", "", broken());
+  let uri = mainUri(root);
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, broken());
+  let sent = server.flush();
+  let diagnostics = Option.expect(published(sent, uri), "diagnostics for main.sr");
+
+  ensure(Vec.len(diagnostics) > 0
+    && textAt(diagnostics[0], "codeDescription.href")
+      == "struck-explain:T0002.md", "the code links to its explanation");
+}

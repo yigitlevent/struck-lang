@@ -1,0 +1,267 @@
+// Operations the compiler expands where they are called, named as values
+// (04 §11.02.11 "Function values"): each is a function whose body is the
+// expansion over its own parameters, made once per parameter type list, or
+// once per place for one that can abort.
+
+import lower:common(isPrelude, placeDeref);
+import lower:compare(placed);
+import project:known(indexCheck, primitive);
+import typecheck(isBox, isBoxConstructorName, isNumberTypeName, isPreludeType);
+import typecheck:conversions(isNumberConversion);
+
+
+// Whether `ty.name` expands at its call as an `Operation.Expansion`.
+let expandsOverOperands(cx: Lowerer, ty: SymbolKey, name: str): bool {
+  if (isNumberConversion(name) && isNumberTypeName(ty.name)) {
+    return true;
+  }
+
+  if (isBox(ty.clone()) && isBoxConstructorName(name)) {
+    return true;
+  }
+
+  if (isPreludeType(ty.clone(), "Array") && (name == "len" || name == "filled")) {
+    return true;
+  }
+
+  if (isPreludeType(ty.clone(), "Vec") && name == "from") {
+    return true;
+  }
+
+  if (isPreludeType(ty.clone(), "Slice") && (name == "splitAt" || name == "splitAtMut" || name == "swap")) {
+    return true;
+  }
+
+  if (isPreludeType(ty.clone(), "String") && (name == "fromUtf8" || name == "fromUtf8Lossy")) {
+    return true;
+  }
+
+  if (isPreludeType(ty.clone(), "Row") && name == "toOwned") {
+    return true;
+  }
+
+  return Option.isSome(pointerOperation(cx, ty, name));
+}
+
+// The pointer operation `ty.name` names, other than `of`, which takes a
+// place and so has no function (02 §06.06).
+let pointerOperation(cx: Lowerer, ty: SymbolKey, name: str): Option<PointerOp> {
+  if (primitive(cx.primitives, ty.name.clone(), name) is .Some(found)) {
+    if (found is .Pointer { op }) {
+      if (!(op is .Of) && isPrelude(ty.clone())) {
+        return Option.Some { value: op };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// The parameter at `at` of `typed`, if any.
+let operandAt(typed: Vec<(Operand, IrType)>, at: usize): Option<(Operand, IrType)> {
+  if (at < Vec.len(typed)) {
+    return Option.Some { value: typed[at].clone() };
+  }
+
+  return Option.None;
+}
+
+impl FnLowerer = {
+  let operationValue(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, ty: SymbolKey, name: str, typeArguments: Vec<Type>): Lowered<Option<String>> {
+    let span = expression.span;
+    let mut operation: Operation = Operation.Expansion;
+
+    if ((isPreludeType(ty.clone(), "String") || isPreludeType(ty.clone(), "Slice")) && name == "len") {
+      operation = Operation.Length;
+    }
+    else if (isPreludeType(ty.clone(), "Table") && (name == "row" || name == "rowMut")) {
+      operation = Operation.Row;
+    }
+    else if (expandsOverOperands(cx, ty.clone(), name)) {
+      operation = Operation.Expansion;
+    }
+    else {
+      let check = indexCheck(cx.known, ty.name.clone(), name);
+
+      if (check is .None) {
+        return Result.Ok { value: Option.None };
+      }
+
+      let strict = check is .BelowLength;
+
+      if (!isPrelude(ty.clone())) {
+        return Result.Ok { value: Option.None };
+      }
+
+      let found = cx.methodSymbol(checked, ty.clone(), name, typeArguments.clone());
+      let method = placed(this, checked, cx, span, move found) |> try;
+      operation = Operation.Checked { strict: strict; symbol: method };
+    }
+
+    let .Some(known) = this.checkedType(checked, cx, this.key(checked, expression.id)) else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("an operation value that isn't a function"));
+      };
+    };
+
+    let .Function { parameters, result: checkedResult } = known else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("an operation value that isn't a function"));
+      };
+    };
+
+    let valueType = this.typeOf(checked, mut cx, expression.clone()) |> try;
+
+    let .Fn { signature } = valueType else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("an operation value that isn't a function"));
+      };
+    };
+
+    // An operation that can abort names the place that named it, so it
+    // has a function per place; another, one per parameter type list.
+    let mut symbol = String.from("");
+
+    if (operation is .Length || operation is .Expansion) {
+      symbol = cx.instanceSymbol(checked, "struck.{ty.name}.{name}", parameters.clone());
+    }
+    else {
+      let number = u32.from(expression.id);
+      symbol = "{this.symbol}.{ty.name}.{name}.{number}";
+    }
+
+    if (!UnorderedSet.insert(mut cx.queued, symbol.clone())) {
+      return Result.Ok { value: Option.Some { value: symbol } };
+    }
+
+    let result = signature.result.clone();
+    let mut body = FnLowerer.forBody(checked, mut cx, symbol.clone(), this.module);
+    body.params = u32.fromLossy(Vec.len(signature.params));
+    body.result = result.clone();
+    body.subst = this.subst.clone();
+
+    // The function has the position of the value that named it.
+    let at = body.loc(checked, mut cx, span);
+    body.newBlock();
+    let mut typed: Vec<(Operand, IrType)> = Vec.new();
+
+    for (let parameter in signature.params) {
+      let local = IrPlace.ofLocal(body.local(parameter.clone(), Option.None));
+      let moved = parameter is .Named || parameter is .Array || parameter is .Tuple;
+      let mut operand: Operand = Operand.Copy { place: local.clone() };
+
+      if (moved) {
+        operand = Operand.Move { place: local.clone() };
+      }
+
+      Vec.push(mut typed, (operand, parameter.clone()));
+    }
+
+    let mut value: LowerValue = Option.None;
+
+    if (operation is .Length) {
+      let .Some((pointer, pointerType)) = operandAt(typed.clone(), 0) else {
+        return Result.Err { error: body.error(checked, cx, span, "`{name}` without its argument") };
+      };
+
+      value = Option.Some { value: body.viewLength(cx, move pointer, move pointerType, at) };
+    }
+    else if (operation is .Row) {
+      value = body.rowOf(checked, mut cx, span, name, move typed, result.clone(), at) |> try;
+    }
+    else if (operation is .Checked { strict, symbol: method }) {
+      value = body.checkedVector(checked, mut cx, span, name, method, strict, move typed, result.clone(), at) |> try;
+    }
+    else {
+      value = body.expansion(checked, mut cx, expression, ty.clone(), name, move typed, result.clone(), checkedResult.clone(), typeArguments.clone(), at) |> try;
+    }
+
+    if (value is .Some { value: returned }) {
+      body.terminate(TerminatorKind.Return { value: returned.clone() }, at);
+    }
+
+    let function = body.finish(checked, mut cx, span) |> try;
+    Vec.push(mut cx.module.functions, move function);
+
+    return Result.Ok { value: Option.Some { value: symbol } };
+  }
+
+  let expansion(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, ty: SymbolKey, name: str, move typed: Vec<(Operand, IrType)>, move result: IrType, move checkedResult: Type, typeArguments: Vec<Type>, at: Loc): Lowered<LowerValue> {
+    let span = expression.span;
+
+    if (isNumberConversion(name) && isNumberTypeName(ty.name)) {
+      let .Some(first) = operandAt(typed.clone(), 0) else {
+        return Result.Err { error: this.error(checked, cx, span, "`{name}` without its number") };
+      };
+
+      let mut argument = first;
+
+      // A bound that views the number lends it (03 §09.01 rule 2).
+      if (argument.clone() is (pointer, .Ptr { target })) {
+        let inner = target.clone();
+        let pointerType = IrType.Ptr { mutable: false; target: Box.new(inner.clone()) };
+        let place = this.operandPlace(pointer.clone(), move pointerType, at);
+
+        let value = this.temp(cx, inner.clone(), Rvalue.Use {
+          operand: Operand.Copy { place: placeDeref(place) };
+        }, at);
+
+        argument = (value, inner);
+      }
+
+      if (argument is (operand, source)) {
+        return this.convert(checked, mut cx, span, name, operand.clone(), source.clone(), checkedResult.clone(), at);
+      }
+    }
+
+    if (pointerOperation(cx, ty.clone(), name) is .Some(op)) {
+      let .Some((pointer, pointerType)) = operandAt(typed.clone(), 0) else {
+        return Result.Err { error: this.error(checked, cx, span, "`{name}` without its pointer") };
+      };
+
+      let mut second: Option<Operand> = Option.None;
+
+      if (operandAt(typed.clone(), 1) is .Some((operand, _))) {
+        second = Option.Some { value: operand.clone() };
+      }
+
+      return this.pointerOp(checked, cx, span, op, move pointer, move pointerType, move second, result.clone(), at);
+    }
+
+    if (isBox(ty.clone())) {
+      let .Some((value, valueType)) = operandAt(typed.clone(), 0) else {
+        return Result.Err { error: this.error(checked, cx, span, "`Box.{name}` without a value") };
+      };
+
+      let mut arena: Option<Operand> = Option.None;
+
+      if (operandAt(typed.clone(), 1) is .Some((pointer, pointerType))) {
+        arena = Option.Some {
+          value: this.temp(cx, pointerType.clone(), Rvalue.Use { operand: pointer.clone() }, at);
+        };
+      }
+
+      return this.boxOf(checked, cx, span, name, move value, move valueType, move arena, result.clone(), at);
+    }
+
+    this.preset = Option.Some {
+      value: (this.key(checked, expression.id), (typed, result), checkedResult);
+    };
+
+    let known = this.knownCollectionCall(checked, mut cx, expression.clone(), ty.clone(), name, Vec.new()) |> try;
+
+    if (known is .Some(found)) {
+      return Result.Ok { value: found.clone() };
+    }
+
+    let reordered = this.reorderCall(checked, mut cx, expression.clone(), ty.clone(), name, Vec.new(), typeArguments.clone(), at) |> try;
+
+    if (reordered is .Some(other)) {
+      return Result.Ok { value: other.clone() };
+    }
+
+    return Result.Err {
+      error: this.error(checked, cx, span, "`{ty.name}.{name}` with no expansion");
+    };
+  }
+}

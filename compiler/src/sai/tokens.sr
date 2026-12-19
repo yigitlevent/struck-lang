@@ -1,0 +1,624 @@
+import ast(joinTexts);
+import lexer(lex, lexSpan);
+import lexer:part_format(partFormat);
+import project:path(normalizeSourcePath);
+import project:prelude(preludeModule);
+import sai(jsonCheck, jsonInvalidType, jsonObject, jsonOverlays, jsonPut, jsonPutOptText, jsonReadItems, jsonReadMeta, jsonReadOptText, jsonReadOverlays, jsonRequired, jsonText, jsonUnknownVariant);
+import sai:handlers(applyOverlays);
+
+
+// `tokens.classify`: what each name in a file resolves to, for an editor's
+// semantic highlighting (04 §11.03.16). Each identifier is asked what it
+// names, as `symbol.at` would answer, so the colors agree with hover and
+// definition by construction. Keywords, literals, operators and comments
+// are left to the editor's grammar.
+
+impl TokensClassifyParams = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "path", jsonText(this.path));
+    jsonPut(mut fields, "sources", jsonOverlays(this.sources));
+    jsonPutOptText(mut fields, "expected_snapshot", this.expectedSnapshot);
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<TokensClassifyParams, String> {
+    jsonCheck(value, "struct TokensClassifyParams", "path sources expected_snapshot") |> try;
+    let path = jsonRequired(value, "path") |> try;
+
+    let .Some(pathText) = path.asText() else {
+      return Result.Err { error: jsonInvalidType(path, "a string") };
+    };
+
+    return Result.Ok {
+      value: TokensClassifyParams {
+        path: String.from(pathText);
+        sources: jsonReadOverlays(value) |> try;
+        expectedSnapshot: jsonReadOptText(value, "expected_snapshot") |> try;
+      };
+    };
+  }
+}
+
+impl TokensClassifyResult = {
+  let toJson(this): Json {
+    let mut items: Vec<Json> = Vec.new();
+
+    for (let token in this.tokens) {
+      Vec.push(mut items, token.toJson());
+    }
+
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "tokens", Json.Array { items: items });
+    jsonPut(mut fields, "meta", this.meta.toJson());
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<TokensClassifyResult, String> {
+    jsonCheck(value, "struct TokensClassifyResult", "tokens meta") |> try;
+    let mut items = jsonReadItems(value, "tokens", true) |> try;
+    let mut tokens: Vec<ClassifiedToken> = Vec.new();
+
+    for (let item in Vec.drain(mut items)) {
+      Vec.push(mut tokens, ClassifiedToken.fromJson(item) |> try);
+    }
+
+    return Result.Ok {
+      value: TokensClassifyResult { tokens: tokens; meta: jsonReadMeta(value) |> try };
+    };
+  }
+}
+
+impl ClassifiedToken = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "range", this.range.toJson());
+    jsonPut(mut fields, "kind", this.kind.toJson());
+
+    if (Vec.len(this.modifiers) > 0) {
+      let mut items: Vec<Json> = Vec.new();
+
+      for (let modifier in this.modifiers) {
+        Vec.push(mut items, modifier.toJson());
+      }
+
+      jsonPut(mut fields, "modifiers", Json.Array { items: items });
+    }
+
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<ClassifiedToken, String> {
+    jsonCheck(value, "struct ClassifiedToken", "range kind modifiers") |> try;
+    let range = requiredRange(value, "range") |> try;
+    let kind = requiredKind(value) |> try;
+    let mut items = jsonReadItems(value, "modifiers", false) |> try;
+    let mut modifiers: Vec<NameModifier> = Vec.new();
+
+    for (let item in Vec.drain(mut items)) {
+      Vec.push(mut modifiers, NameModifier.fromJson(item) |> try);
+    }
+
+    return Result.Ok { value: ClassifiedToken { range: range; kind: kind; modifiers: modifiers } };
+  }
+}
+
+impl NameKind = {
+  let toJson(this): Json {
+    let name = match (this) {
+      | Namespace     => { "namespace" }
+      | Type          => { "type" }
+      | Interface     => { "interface" }
+      | TypeParameter => { "type_parameter" }
+      | EnumMember    => { "enum_member" }
+      | Function      => { "function" }
+      | Method        => { "method" }
+      | Parameter     => { "parameter" }
+      | Variable      => { "variable" }
+      | Property      => { "property" }
+    };
+
+    return jsonText(name);
+  }
+
+  let fromJson(value: Json): Result<NameKind, String> {
+    let .Some(text) = value.asText() else {
+      return Result.Err { error: jsonInvalidType(value, "variant identifier") };
+    };
+
+    let kinds: Array<NameKind, 10> = [
+      NameKind.Namespace,
+      NameKind.Type,
+      NameKind.Interface,
+      NameKind.TypeParameter,
+      NameKind.EnumMember,
+      NameKind.Function,
+      NameKind.Method,
+      NameKind.Parameter,
+      NameKind.Variable,
+      NameKind.Property,
+    ];
+
+    for (let kind in kinds) {
+      if (kind.toJson().asText() == Option.Some { value: text }) {
+        return Result.Ok { value: kind };
+      }
+    }
+
+    return Result.Err {
+      error: jsonUnknownVariant(text, "namespace type interface type_parameter enum_member function method parameter variable property");
+    };
+  }
+}
+
+impl NameModifier = {
+  let toJson(this): Json {
+    let name = match (this) {
+      | Declaration    => { "declaration" }
+      | Readonly       => { "readonly" }
+      | DefaultLibrary => { "default_library" }
+    };
+
+    return jsonText(name);
+  }
+
+  let fromJson(value: Json): Result<NameModifier, String> {
+    let .Some(text) = value.asText() else {
+      return Result.Err { error: jsonInvalidType(value, "variant identifier") };
+    };
+
+    if (text == "declaration") {
+      return Result.Ok { value: NameModifier.Declaration };
+    }
+
+    if (text == "readonly") {
+      return Result.Ok { value: NameModifier.Readonly };
+    }
+
+    if (text == "default_library") {
+      return Result.Ok { value: NameModifier.DefaultLibrary };
+    }
+
+    return Result.Err { error: jsonUnknownVariant(text, "declaration readonly default_library") };
+  }
+}
+
+export let tokensClassify(session: SaiSession, move params: TokensClassifyParams): Result<TokensClassifyResult, SaiCallError> {
+  let mut project = session.loadProject() |> try;
+
+  if (params.sources is .Some(overlays)) {
+    applyOverlays(mut project, overlays.clone()) |> try;
+  }
+
+  let (checked, snapshot) = session.checkUnrecorded(move project, params.expectedSnapshot) |> try;
+  let path = Result.unwrapOr(normalizeSourcePath(params.path), params.path.clone());
+  let mut index: Option<usize> = Option.None;
+
+  for (let at in 0..Vec.len(checked.resolved.modules)) {
+    if (Option.isNone(index) && checked.resolved.modules[at].sourcePath == path) {
+      index = Option.Some { value: at };
+    }
+  }
+
+  let .Some(moduleIndex) = index else {
+    return Result.Err {
+      error: SaiCallError.Operation {
+        error: SaiError.notFound("file.not_found", "path", jsonText(params.path));
+      };
+    };
+  };
+
+  let module: View<ResolvedModule> = checked.resolved.modules[moduleIndex];
+  // A file that doesn't parse gets no tokens: its recovered tree drops
+  // statements, and the editor's grammar colors it whole.
+  let mut broken = false;
+
+  for (let diagnostic in checked.resolved.diagnostics) {
+    if (diagnostic.primary.path == path && diagnostic.severity == Severity.Error && (diagnostic.code.startsWith("L") || diagnostic.code.startsWith("P"))) {
+      broken = true;
+    }
+  }
+
+  let text = String.from(module.source.text());
+  let mut finder = Finder.brief();
+  let mut tokens: Vec<ClassifiedToken> = Vec.new();
+
+  if (!broken) {
+    let found = names(module.source);
+
+    for (let name in found) {
+      if (name is (start, end, namespace)) {
+        if (namespace) {
+          Vec.push(mut tokens, ClassifiedToken {
+            range: finderRange(path, start, end);
+            kind: NameKind.Namespace;
+            modifiers: Vec.new();
+          });
+        }
+        else if (classify(mut finder, checked, path, text, start, end) is .Some(token)) {
+          Vec.push(mut tokens, token.clone());
+        }
+      }
+    }
+
+    Vec.extend(mut tokens, imported(mut finder, checked, path, text, module.ast));
+  }
+
+  Vec.sortBy(mut tokens, (token) => token.range.startByte);
+  let mut kept: Vec<ClassifiedToken> = Vec.new();
+
+  for (let token in Vec.drain(mut tokens)) {
+    let count = Vec.len(kept);
+
+    if (count == 0 || kept[count - 1].range.startByte != token.range.startByte) {
+      Vec.push(mut kept, move token);
+    }
+  }
+
+  return Result.Ok {
+    value: TokensClassifyResult {
+      tokens: kept;
+      meta: ResultMeta {
+        truncated: false;
+        continuation: Option.None;
+        snapshot: session.metaSnapshot(snapshot);
+      };
+    };
+  };
+}
+
+let finderRange(path: str, start: usize, end: usize): SourceRange {
+  return SourceRange {
+    path: String.from(path);
+    startByte: u32.fromLossy(start);
+    endByte: u32.fromLossy(end);
+  };
+}
+
+// Every name the file writes, by its bytes, with whether it is a segment of
+// an `import`'s module path: identifier tokens, and the words inside a
+// string literal's parts.
+export let names(source: SourceFile): Vec<(usize, usize, bool)> {
+  let lexed = lex(source);
+  let mut found: Vec<(usize, usize, bool)> = Vec.new();
+  // Inside `import a:b(…)`, before its `(`.
+  let mut inPath = false;
+
+  for (let token in lexed.tokens) {
+    let start = usize.fromLossy(token.span.start);
+    let end = usize.fromLossy(token.span.end);
+    let kind: View<TokenKind> = token.kind;
+
+    if (kind is .Keyword { keyword }) {
+      if (keyword == Keyword.Import) {
+        inPath = true;
+      }
+    }
+    else if (kind is .Symbol { symbol }) {
+      if (symbol == Symbol.LeftParen || symbol == Symbol.Semicolon) {
+        inPath = false;
+      }
+    }
+    else if (kind is .Identifier) {
+      Vec.push(mut found, (start, end, inPath));
+    }
+    else if (kind is .InterpolatedString { pieces }) {
+      partNames(source, pieces, mut found);
+    }
+  }
+
+  return found;
+}
+
+// A part's own tokens: the names of its expression, before its format
+// (06 §15.09.05).
+let partNames(source: SourceFile, pieces: Vec<StringPiece>, mut found: Vec<(usize, usize, bool)>): unit {
+  for (let piece in pieces) {
+    if (piece is .Part { span }) {
+      let mut expression = span;
+
+      if (partFormat(source, span) is .Some(split)) {
+        expression = split.expression;
+      }
+
+      let part = lexSpan(source, expression);
+
+      for (let token in part.tokens) {
+        if (token.kind is .Identifier) {
+          Vec.push(mut found, (usize.fromLossy(token.span.start), usize.fromLossy(token.span.end), false));
+        }
+      }
+    }
+  }
+}
+
+// The names an `import` brings in, and their aliases, by what they name in
+// the module they come from.
+let imported(mut finder: Finder, checked: CheckedProject, path: str, text: str, ast: Module): Vec<ClassifiedToken> {
+  let mut tokens: Vec<ClassifiedToken> = Vec.new();
+
+  for (let declaration in ast.declarations) {
+    let kind: View<DeclarationKind> = declaration.kind;
+
+    if (kind is .Import { declaration: importDeclaration }) {
+      for (let item in importDeclaration.items) {
+        importedItem(finder, checked, path, text, importDeclaration.module, item, mut tokens);
+      }
+    }
+  }
+
+  return tokens;
+}
+
+let importedItem(finder: Finder, checked: CheckedProject, path: str, text: str, module: Vec<String>, item: ImportItem, mut tokens: Vec<ClassifiedToken>): unit {
+  let mut symbolKind: Option<SymbolKind> = Option.None;
+
+  for (let symbol in checked.resolved.symbols) {
+    if (Option.isNone(symbolKind) && symbol.key.module == module && symbol.key.name == item.name) {
+      symbolKind = Option.Some { value: symbol.key.kind };
+    }
+  }
+
+  let .Some(found) = symbolKind else { return; };
+  let mut kind: NameKind = NameKind.Type;
+
+  match (found) {
+    | Type     => { kind = NameKind.Type; }
+    | Trait    => { kind = NameKind.Interface; }
+    | Function => { kind = NameKind.Function; }
+    | Value    => { kind = NameKind.Variable; }
+    | Method   => { return; }
+    | Variant  => { return; }
+  };
+
+  let mut modifiers: Vec<NameModifier> = Vec.new();
+
+  if (kind == NameKind.Variable) {
+    Vec.push(mut modifiers, NameModifier.Readonly);
+  }
+
+  let mut written: Vec<String> = Vec.from([item.name.clone()]);
+
+  if (item.alias is .Some(alias)) {
+    Vec.push(mut written, alias.clone());
+  }
+
+  let mut searchFrom = SourceRange {
+    path: String.from(path);
+    startByte: item.span.start;
+    endByte: item.span.end;
+  };
+
+  for (let name in written) {
+    if (finder.firstIn(path, text, searchFrom, name) is .Some(start)) {
+      let end = start + String.len(name);
+
+      Vec.push(mut tokens, ClassifiedToken {
+        range: finderRange(path, start, end);
+        kind: kind;
+        modifiers: modifiers.clone();
+      });
+
+      searchFrom.startByte = u32.fromLossy(end);
+    }
+  }
+}
+
+// The token of the name at `start..end`, or `None` when it resolved to
+// nothing (04 §11.03.16).
+let classify(mut finder: Finder, checked: CheckedProject, path: str, text: str, start: usize, end: usize): Option<ClassifiedToken> {
+  let target = finder.at(checked, path, text, start) |> try;
+
+  if (usize.fromLossy(target.range.startByte) != start || usize.fromLossy(target.range.endByte) != end) {
+    return Option.None;
+  }
+
+  let word = String.from(Option.unwrapOr(text.slice(start, end), ""));
+  let mut declaration = false;
+
+  for (let declared in target.declarations) {
+    if (finder.firstIn(path, text, declared, word) == Option.Some { value: start }) {
+      declaration = true;
+    }
+  }
+
+  let mut library = false;
+
+  if (target.symbol is .Some(symbol)) {
+    library = symbol.module == preludeModule() || symbol.module == "builtin";
+  }
+
+  // In `Shape.Circle` the resolver's reference is the whole path: the word
+  // before the symbol's own name is its owner type or trait, and any other
+  // word is a module.
+  if (target.symbol is .Some(symbol)) {
+    if (pathToken(checked, symbol, word, library, target.range) is .Some(token)) {
+      return Option.Some { value: token.clone() };
+    }
+  }
+
+  let kind = match (target.kind) {
+    | Type     => { NameKind.Type }
+    | Trait    => { NameKind.Interface }
+    | Variant  => { NameKind.EnumMember }
+    | Function => { NameKind.Function }
+    | Test     => { NameKind.Function }
+    | Method   => { NameKind.Method }
+    | Value    => { NameKind.Variable }
+    | Field    => { NameKind.Property }
+    | Local    => { localKind(mut finder, checked, path, text, target) }
+  };
+
+  let mut modifiers: Vec<NameModifier> = Vec.new();
+
+  if (declaration) {
+    Vec.push(mut modifiers, NameModifier.Declaration);
+  }
+
+  let mut readonly = kind == NameKind.Variable;
+
+  if ((kind == NameKind.Parameter || kind == NameKind.Variable || kind == NameKind.Function) && target.kind == SymbolAtKind.Local) {
+    readonly = !writtenMut(mut finder, checked, path, text, target);
+  }
+
+  if (readonly) {
+    Vec.push(mut modifiers, NameModifier.Readonly);
+  }
+
+  if (library) {
+    Vec.push(mut modifiers, NameModifier.DefaultLibrary);
+  }
+
+  return Option.Some {
+    value: ClassifiedToken { range: target.range.clone(); kind: kind; modifiers: modifiers };
+  };
+}
+
+// The token of a word of a path whose last segment isn't `word`: the owner
+// type or trait before the symbol's own name, else a module.
+let pathToken(checked: CheckedProject, symbol: SymbolRef, word: str, library: bool, range: SourceRange): Option<ClassifiedToken> {
+  let mut segments: Vec<String> = Vec.new();
+
+  for (let segment in symbol.name.split(".")) {
+    Vec.push(mut segments, String.from(segment));
+  }
+
+  let count = Vec.len(segments);
+
+  if (segments[count - 1] == word) {
+    return Option.None;
+  }
+
+  let mut kind: NameKind = NameKind.Namespace;
+
+  if (count >= 2 && segments[count - 2] == word) {
+    kind = ownerKind(checked, symbol.module, symbol.name);
+  }
+
+  let mut modifiers: Vec<NameModifier> = Vec.new();
+
+  if (library && kind != NameKind.Namespace) {
+    Vec.push(mut modifiers, NameModifier.DefaultLibrary);
+  }
+
+  return Option.Some {
+    value: ClassifiedToken { range: range.clone(); kind: kind; modifiers: modifiers };
+  };
+}
+
+// The kind of the type or trait that owns the member `name` of `module`.
+let ownerKind(checked: CheckedProject, module: str, name: str): NameKind {
+  let mut segments: Vec<String> = Vec.new();
+
+  for (let segment in name.split(".")) {
+    Vec.push(mut segments, String.from(segment));
+  }
+
+  let mut owner = String.from(name);
+
+  if (Vec.len(segments) > 1) {
+    let _ = Vec.remove(mut segments, Vec.len(segments) - 1);
+    owner = joinTexts(segments, ".");
+  }
+
+  for (let symbol in checked.resolved.symbols) {
+    if (symbol.key.kind == SymbolKind.Trait && symbol.key.name == owner && joinTexts(symbol.key.module, ":") == module) {
+      return NameKind.Interface;
+    }
+  }
+
+  return NameKind.Type;
+}
+
+// A local is a parameter, a `let` or pattern binding, or a type parameter,
+// by the node that declares it; a binding that holds a function is a
+// function.
+let localKind(mut finder: Finder, checked: CheckedProject, path: str, text: str, target: SymbolAt): NameKind {
+  let resolved: View<ResolvedProject> = checked.resolved;
+  let .Some(declaration) = Vec.get(target.declarations, 0) else { return NameKind.Variable; };
+  let mut node: Option<NodeKey> = Option.None;
+
+  for (let local in resolved.locals) {
+    if (Option.isNone(node) && local.declaration == declaration) {
+      node = Option.Some { value: local.node };
+    }
+  }
+
+  for (let reference in resolved.references) {
+    let referenceTarget: View<ReferenceTarget> = reference.target;
+
+    if (Option.isNone(node) && referenceTarget is .Local { name: _, declaration: declared, node: declaring }) {
+      if (declared == declaration) {
+        node = Option.Some { value: declaring };
+      }
+    }
+  }
+
+  let .Some(key) = node else { return NameKind.Variable; };
+
+  if (OrderedMap.contains(checked.analysis.types.parameterModes, key)) {
+    return NameKind.Parameter;
+  }
+
+  if (OrderedMap.contains(resolved.typeParameters, key)) {
+    return NameKind.TypeParameter;
+  }
+
+  // Called like a function, so shown as one (04 §11.03.16).
+  if (target.typeExpr is .Some(ty)) {
+    if (ty is .Function { parameters: _, result: _ }) {
+      return NameKind.Function;
+    }
+
+    if (ty is .Closure { lambda: _, parameters: _, result: _ }) {
+      return NameKind.Function;
+    }
+
+    if (ty is .DynamicFunction { parameters: _, result: _, effects: _, capabilities: _ }) {
+      return NameKind.Function;
+    }
+  }
+
+  return NameKind.Variable;
+}
+
+// Whether the local is declared with `mut` before its name: `let mut x`,
+// `mut v: T`, `move mut v`.
+let writtenMut(mut finder: Finder, checked: CheckedProject, path: str, text: str, target: SymbolAt): bool {
+  let .Some(declaration) = Vec.get(target.declarations, 0) else { return false; };
+  let .Some(at) = finder.firstIn(path, text, declaration, target.name) else { return false; };
+  let before = String.from(Option.unwrapOr(text.slice(0, at), "").trimEnd());
+
+  if (!before.endsWith("mut")) {
+    return false;
+  }
+
+  let length = String.len(before) - 3;
+
+  if (length == 0) {
+    return true;
+  }
+
+  // A byte past ASCII belongs to a character taken as a letter.
+  let last = String.byteAt(before, length - 1);
+
+  let letter =
+    (last >= b'a' && last <= b'z')
+    || (last >= b'A' && last <= b'Z')
+    || (last >= b'0' && last <= b'9')
+    || last == b'_'
+    || last >= 128;
+
+  return !letter;
+}
+
+// The required field `key` as a `SourceRange`.
+let requiredRange(value: Json, key: str): Result<SourceRange, String> {
+  let found = jsonRequired(value, key) |> try;
+  return SourceRange.fromJson(found);
+}
+
+let requiredKind(value: Json): Result<NameKind, String> {
+  let found = jsonRequired(value, "kind") |> try;
+  return NameKind.fromJson(found);
+}

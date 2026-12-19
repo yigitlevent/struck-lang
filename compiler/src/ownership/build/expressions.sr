@@ -1,0 +1,478 @@
+// Expressions.
+import ownership(spanRange);
+import ownership:build(borrowSide, bothSides, callParts, ownershipSide);
+
+
+impl CfgBuilder = {
+  // ---- expressions ----
+
+  // Lowers `expression` for `sides`. `consume` is true where the value is
+  // moved (a binding, argument, operand or return value) unless its type is
+  // `Copy`.
+  let expression(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, expression: Expression, consume: bool, sides: Sides): unit {
+    let mut active = sides;
+    let mut consuming = consume;
+
+    if (active.ownership) {
+      this.checkPrivatePlace(context, project, types, expression);
+    }
+
+    if (active.ownership && consuming && !this.isCopy(context, types, expression)) {
+      if (this.isGlobalValue(context, project, types, expression)) {
+        let range = this.range(project, expression);
+        this.error("O0003", String.from("cannot move a non-Copy value out of module-level storage"), move range);
+        active.ownership = false;
+      }
+      else if (this.isBehindReference(context, project, types, expression)) {
+        let range = this.range(project, expression);
+        this.error("O0010", String.from("cannot move a non-Copy value out of a view: give a copy with `.clone()`"), move range);
+        consuming = false;
+      }
+    }
+
+    if (!active.ownership && !active.borrow) {
+      return;
+    }
+
+    let mut moving = consuming && !this.isCopy(context, types, expression);
+    let found = this.place(context, project, types, expression);
+
+    if (Option.isSome(found)) {
+      let place = Option.unwrap(move found);
+      this.placeIndexes(context, project, types, expression, active);
+
+      if (active.ownership) {
+        this.boundsChecks(context, project, types, expression);
+      }
+
+      let range = this.range(project, expression);
+
+      if (moving && !this.mayMoveCapture(place, range, active.ownership)) {
+        moving = false;
+      }
+
+      if (active.ownership) {
+        this.push(Op.Use { place: place.clone(); range: range.clone(); moving: moving });
+      }
+
+      if (active.borrow) {
+        // `r.field`: the access reaches `r`'s target.
+        let reached = this.borrowPlace(context, project, types, expression);
+        let mut accessed = false;
+
+        if (reached is .Some(pair)) {
+          if (pair is (target, through)) {
+            if (Option.isSome(through)) {
+              let access = if (moving) {
+                BorrowAccess.Move
+              }
+              else {
+                BorrowAccess.Read
+              };
+
+              this.push(Op.Access {
+                place: target.clone();
+                range: range.clone();
+                access: access;
+                through: through.clone();
+              });
+
+              accessed = true;
+            }
+          }
+        }
+
+        if (!accessed) {
+          this.borrowUse(move place, move range, moving);
+        }
+      }
+
+      return;
+    }
+
+    if (active.borrow) {
+      let reached = this.borrowPlace(context, project, types, expression);
+
+      if (reached is .Some(pair)) {
+        if (pair is (place, through)) {
+          // `*r`, or a projection of it: the borrow side checks the target;
+          // the ownership side reads `r` below.
+          this.placeIndexes(context, project, types, expression, borrowSide());
+          let range = this.range(project, expression);
+
+          this.push(Op.Access {
+            place: place.clone();
+            range: range;
+            access: BorrowAccess.Read;
+            through: through.clone();
+          });
+
+          active.borrow = false;
+
+          if (!active.ownership) {
+            return;
+          }
+        }
+      }
+    }
+
+    let kind: View<ExpressionKind> = expression.kind;
+
+    // A `$` is a parameter of the closure the call makes: nothing is
+    // evaluated for it here.
+    if (kind is .Literal { literal: _ } || kind is .Name { name: _ } || kind is .Placeholder) {
+      return;
+    }
+
+    // Generic arguments name a function; they evaluate nothing.
+    if (kind is .Turbofish { value: value, arguments: _ }) {
+      this.expression(context, project, types, module, value, consuming, active);
+      return;
+    }
+
+    if (kind is .Unary { operator: operator, operand: operand }) {
+      this.unaryExpression(context, project, types, module, expression, operator, operand, active);
+      return;
+    }
+
+    // A range's ends are `usize` values, read in order.
+    if (kind is .Range { start: start, end: end }) {
+      this.expression(context, project, types, module, start, true, active);
+      this.expression(context, project, types, module, end, true, active);
+      return;
+    }
+
+    if (kind is .Binary { operator: operator, left: left, right: right }) {
+      this.binaryExpression(context, project, types, module, expression, operator, left, right, active);
+      return;
+    }
+
+    if (kind is .Call { callee: callee, arguments: arguments }) {
+      let mut views: Vec<View<Expression>> = Vec.new();
+
+      for (let argument in arguments) {
+        Vec.push(mut views, argument);
+      }
+
+      this.markCallbacks(context, project, types, callee, views, active);
+      this.call(context, project, types, expression, callee, views, active);
+      this.diverge(context, expression);
+      return;
+    }
+
+    if (kind is .Field { value: value, name: _ }) {
+      if (active.ownership) {
+        this.temporary(context, project, types, value);
+      }
+
+      this.expression(context, project, types, module, value, false, active);
+      return;
+    }
+
+    if (kind is .Index { value: value, index: index }) {
+      if (active.ownership) {
+        this.temporary(context, project, types, value);
+        this.boundsCheck(context, project, types, expression);
+      }
+
+      this.expression(context, project, types, module, value, false, active);
+      this.expression(context, project, types, module, index, false, active);
+      return;
+    }
+
+    if (kind is .Tuple { elements: elements }) {
+      this.elementExpressions(context, project, types, module, elements, active);
+      return;
+    }
+
+    if (kind is .ArrayLiteral { elements: elements }) {
+      this.elementExpressions(context, project, types, module, elements, active);
+      return;
+    }
+
+    if (kind is .Record { typePath: _, fields: fields }) {
+      this.recordExpression(context, project, types, module, expression, fields, active);
+      return;
+    }
+
+    if (kind is .If { condition: condition, thenBlock: thenBlock, elseBlock: elseBlock }) {
+      this.ifExpression(context, project, types, module, expression, condition, thenBlock, elseBlock, active);
+      return;
+    }
+
+    if (kind is .Match { scrutinee: scrutinee, arms: arms }) {
+      this.matchExpression(context, project, types, module, scrutinee, arms, active);
+      return;
+    }
+
+    // A cheap variant is a record or a name once the checker wrote it out
+    // (01 §05.03 "Cheap variants").
+    if (kind is .Variant { name: _, payload: _ }) {
+      return;
+    }
+
+    if (kind is .Is { value: value, pattern: pattern }) {
+      this.isTest(context, project, types, module, value, pattern, active);
+      return;
+    }
+
+    if (kind is .Lambda { isMove: _, parameters: parameters, body: body, parameterSpans: _ }) {
+      this.lambda(context, project, types, module, expression, parameters, body, active);
+    }
+  }
+
+  // A unary operator: a borrow, `|> try`, or a plain operator.
+  let unaryExpression(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, expression: Expression, operator: UnaryOperator, operand: Expression, sides: Sides): unit {
+    let borrowing =
+      operator == UnaryOperator.BorrowShared
+      || operator == UnaryOperator.BorrowMutable;
+
+    let operandKind: View<ExpressionKind> = operand.kind;
+
+    // `&(x) => { … }` as a call argument: the lambda is made for the call,
+    // so it is checked like a lambda; it is not a place.
+    if (borrowing && operandKind is .Lambda { isMove: _, parameters: _, body: _, parameterSpans: _ }) {
+      this.expression(context, project, types, module, operand, false, sides);
+      return;
+    }
+
+    if (borrowing) {
+      if (sides.ownership) {
+        this.expression(context, project, types, module, operand, false, ownershipSide());
+      }
+
+      if (sides.borrow) {
+        let access = if (operator == UnaryOperator.BorrowMutable) {
+          BorrowAccess.MutableBorrow
+        }
+        else {
+          BorrowAccess.SharedBorrow
+        };
+
+        let reached = this.borrowPlace(context, project, types, operand);
+
+        if (reached is .Some(pair)) {
+          if (pair is (place, through)) {
+            let range = this.range(project, expression);
+
+            this.push(Op.Access {
+              place: place.clone();
+              range: range;
+              access: access;
+              through: through.clone();
+            });
+
+            this.placeIndexes(context, project, types, operand, borrowSide());
+          }
+        }
+        else {
+          // A module-level `let` lives for the whole run and is never
+          // written: its borrow holds no loan (01 §04.01).
+          let global =
+            operator == UnaryOperator.BorrowShared
+            && this.isGlobalValue(context, project, types, operand);
+
+          if (!global) {
+            let range = this.range(project, expression);
+            this.report("O0004", "borrow target is not a supported local place", move range);
+          }
+        }
+      }
+
+      return;
+    }
+
+    // `e |> try` takes `e` by value, then either continues with its
+    // `Ok`/`Some` value or returns its `Err`/`None` (03 §09.05).
+    if (operator == UnaryOperator.Try) {
+      this.expression(context, project, types, module, operand, true, sides);
+      this.earlyReturn();
+      return;
+    }
+
+    // `-a` and `!a` take `a` by value: `Neg.neg(this: Self)`.
+    if (operator == UnaryOperator.Negative || operator == UnaryOperator.Not) {
+      this.expression(context, project, types, module, operand, true, sides);
+      return;
+    }
+
+    this.expression(context, project, types, module, operand, false, sides);
+  }
+
+  // A binary operator: a pipeline stage, or an operator on two operands.
+  let binaryExpression(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, expression: Expression, operator: BinaryOperator, left: Expression, right: Expression, sides: Sides): unit {
+    if (operator == BinaryOperator.Pipeline) {
+      // The input is evaluated first (03 §09.04), whatever slot it fills.
+      if (callParts(expression) is .Some(parts)) {
+        if (parts is (callee, found)) {
+          let mut arguments: Vec<View<Expression>> = Vec.new();
+          Vec.push(mut arguments, left);
+
+          let mut at: usize = 0;
+
+          while (at < Vec.len(found)) {
+            if (found[at].id != left.id) {
+              Vec.push(mut arguments, found[at]);
+            }
+
+            at = at + 1;
+          }
+
+          this.markCallbacks(context, project, types, callee, arguments, sides);
+          this.call(context, project, types, expression, callee, arguments, sides);
+          this.diverge(context, expression);
+        }
+      }
+
+      return;
+    }
+
+    // Arithmetic takes its operands by value (`Add.add(this: Self, …)`);
+    // comparisons borrow them (`Eq.eq(this, other: &Self)`).
+    let compares =
+      operator == BinaryOperator.Equal
+      || operator == BinaryOperator.NotEqual
+      || operator == BinaryOperator.Less
+      || operator == BinaryOperator.LessEqual
+      || operator == BinaryOperator.Greater
+      || operator == BinaryOperator.GreaterEqual;
+
+    this.expression(context, project, types, module, left, !compares, sides);
+    this.expression(context, project, types, module, right, !compares, sides);
+  }
+
+  // The elements of a tuple or an array literal, each moved in.
+  let elementExpressions(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, elements: Vec<Expression>, sides: Sides): unit {
+    for (let element in elements) {
+      this.expression(context, project, types, module, element, true, sides);
+    }
+  }
+
+  // A record literal: each field moves in, and a spread moves the rest of
+  // its value unless every field it takes is `Copy`.
+  let recordExpression(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, expression: Expression, fields: Vec<RecordInitializer>, sides: Sides): unit {
+    if (sides.ownership) {
+      this.checkPrivateInitializers(context, project, types, expression, fields);
+    }
+
+    let mut written: Vec<String> = Vec.new();
+
+    for (let field in fields) {
+      if (field is .Field { name: name, nameSpan: _, value: _ }) {
+        Vec.push(mut written, name.clone());
+      }
+    }
+
+    for (let field in fields) {
+      if (field is .Field { name: _, nameSpan: _, value: value }) {
+        if (sides.ownership) {
+          this.escapingBox(context, project, types, module, value, "stored in a record");
+        }
+
+        this.expression(context, project, types, module, value, true, sides);
+      }
+      else if (field is .Update { value: value }) {
+        if (sides.ownership) {
+          this.escapingBox(context, project, types, module, value, "stored in a record");
+        }
+
+        let moves = !this.spreadCopies(context, types, value, written);
+        this.expression(context, project, types, module, value, moves, sides);
+      }
+    }
+  }
+
+  // `if`: its condition, then the two branches, joined after. A condition
+  // that tests a pattern with `is` gets a scope of its own: its bindings,
+  // and the loans they hold, end with the `if` (01 §05.03 "`is`
+  // expressions").
+  let ifExpression(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, expression: Expression, condition: Expression, thenBlock: Block, elseBlock: Block, sides: Sides): unit {
+    let scoped = condition.testsPattern();
+
+    if (scoped) {
+      Vec.push(mut this.scopes, BuildScope {
+        range: spanRange(module.sourcePath, expression.span);
+        locals: Vec.new();
+        loans: Vec.new();
+      });
+    }
+
+    this.expression(context, project, types, module, condition, false, sides);
+    // Lowers each branch from the current block and joins them after.
+    let join = this.newBlock();
+    let start = this.block;
+    let thenTarget = this.newBlock();
+    this.block = thenTarget;
+    this.blockScope(context, project, types, module, thenBlock);
+    this.terminate(Terminator.Goto { target: join });
+    let elseTarget = this.newBlock();
+    this.block = elseTarget;
+    this.blockScope(context, project, types, module, elseBlock);
+    this.terminate(Terminator.Goto { target: join });
+    this.block = start;
+    this.terminate(Terminator.Branch { targets: Vec.from([thenTarget, elseTarget]) });
+    this.block = join;
+
+    if (scoped) {
+      let scope = Vec.remove(mut this.scopes, Vec.len(this.scopes) - 1);
+      this.exitScope(scope);
+    }
+  }
+
+  // `match`: the scrutinee is read for which case it holds, then each arm
+  // is lowered from there and the arms join after.
+  let matchExpression(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, scrutinee: Expression, arms: Vec<MatchArm>, sides: Sides): unit {
+    this.inspectScrutinee(context, project, types, module, scrutinee, sides);
+    let join = this.newBlock();
+    let start = this.block;
+    let mut targets: Vec<BlockId> = Vec.new();
+
+    for (let arm in arms) {
+      let target = this.newBlock();
+      Vec.push(mut targets, target);
+      this.block = target;
+      this.matchArm(context, project, types, module, scrutinee, arm, sides);
+      this.terminate(Terminator.Goto { target: join });
+    }
+
+    this.block = start;
+    this.terminate(Terminator.Branch { targets: targets });
+    this.block = join;
+  }
+
+  // One arm in a scope of its own: its pattern's bindings, its guard, which
+  // may only read the arm's value bindings (06 §15.05 "Guards"), and its
+  // block.
+  let matchArm(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, scrutinee: Expression, arm: MatchArm, sides: Sides): unit {
+    Vec.push(mut this.scopes, BuildScope {
+      range: spanRange(module.sourcePath, arm.block.span);
+      locals: Vec.new();
+      loans: Vec.new();
+    });
+
+    let values = this.patternBindings(context, project, types, module, scrutinee, arm.pattern, sides);
+
+    if (arm.guard is .Some(guard)) {
+      let mut guarded: OrderedSet<NodeKey> = OrderedSet.new();
+
+      for (let node in values) {
+        OrderedSet.insert(mut guarded, node);
+      }
+
+      let outer = Mem.replace(mut this.guarded, move guarded);
+      this.expression(context, project, types, module, guard, false, sides);
+      this.guarded = outer;
+    }
+
+    for (let statement in arm.block.statements) {
+      this.statement(context, project, types, module, statement);
+    }
+
+    if (arm.block.tail is .Some(tail)) {
+      this.expression(context, project, types, module, tail, true, bothSides());
+    }
+
+    let scope = Vec.remove(mut this.scopes, Vec.len(this.scopes) - 1);
+    this.exitScope(scope);
+  }
+}

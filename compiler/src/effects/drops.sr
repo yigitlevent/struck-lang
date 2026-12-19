@@ -1,0 +1,272 @@
+import effects:facts(dropMethod);
+
+
+// Which drops a body, a type or an instantiation runs.
+
+impl EffectsFacts = {
+  let typeDrops(this, project, types, ty, mut set, mut visiting) {
+    if (ty is .Named { key, arguments }) {
+      if (Slice.contains(visiting, key) || !OrderedSet.insert(mut set.walked, ty.clone())) {
+        return;
+      }
+
+      if (OrderedMap.get(this.functionIds, dropMethod(key)) is .Some { value: function }) {
+        if (function < this.destructorCount) {
+          OrderedSet.insert(mut set.destructors, function);
+        }
+      }
+
+      Vec.push(mut visiting, key.clone());
+
+      if (OrderedMap.get(this.contents, key) is .Some { value: contents }) {
+        let map = passedTypes(contents, arguments);
+
+        for (let field in contents.fields) {
+          let instantiated = types.instantiate(field, map);
+          this.typeDrops(project, types, instantiated, mut set, mut visiting);
+        }
+      }
+
+      for (let argument in arguments) {
+        this.typeDrops(project, types, argument, mut set, mut visiting);
+      }
+
+      let _ = Vec.remove(mut visiting, Vec.len(visiting) - 1);
+      return;
+    }
+
+    // An associated type bounded `Copy` has no `drop`, nor has a type
+    // parameter bounded `Copy` (01 §05.04).
+    if (ty is .Projection { base: _, traitKey, arguments: _, associated }) {
+      if (!OrderedSet.contains(types.copyTypes.associated, (traitKey.clone(), associated.clone()))) {
+        OrderedSet.insert(mut set.projections, ty.clone());
+      }
+
+      return;
+    }
+
+    if (ty is .Parameter { node, name: _, bounds: _ }) {
+      if (!isCopyParameter(project, node)) {
+        OrderedSet.insert(mut set.parameters, node);
+      }
+
+      return;
+    }
+
+    // A `dyn` hides whose destructor runs: it has the drop effects it states
+    // (O0019 checks what becomes it).
+    if (ty is .DynamicTrait { traitKey: _, arguments: _, associated: _, effects, capabilities: _ }) {
+      set.effects.add(effects);
+      return;
+    }
+
+    if (ty is .DynamicFunction { parameters: _, result: _, effects, capabilities: _ }) {
+      set.effects.add(effects);
+      return;
+    }
+
+    // A closure owns what it moved in.
+    if (ty is .Closure { lambda, parameters: _, result: _, generics: _ }) {
+      if (OrderedMap.get(types.captures, lambda) is .Some { value: captures }) {
+        for (let capture in captures) {
+          if (capture.kind == CaptureKind.Move) {
+            if (OrderedMap.get(types.localTypes, capture.declaration) is .Some { value: captured }) {
+              this.typeDrops(project, types, captured, mut set, mut visiting);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  let dropsOf(mut this, project, types, ty) {
+    if (OrderedMap.get(this.typeIds, ty) is .Some { value: found }) {
+      return found;
+    }
+
+    let set = this.dropSet(project, types, ty);
+    let id = Vec.len(this.drops);
+    Vec.push(mut this.drops, move set);
+    OrderedMap.insert(mut this.typeIds, ty.clone(), id);
+    return id;
+  }
+
+  let dropSet(this, project, types, ty) {
+    let mut set = DropSet.new();
+    let mut visiting: Vec<SymbolKey> = Vec.new();
+    this.typeDrops(project, types, ty, mut set, mut visiting);
+    set.walked = OrderedSet.new();
+    return set;
+  }
+
+  let dropFacts(mut this, project, types, dropped, range) {
+    let mut set = DropSet.new();
+
+    match (dropped) {
+      | Value { ty } => {
+          let id = this.dropsOf(project, types, ty);
+          set = this.drops[id].clone();
+        }
+      | Destructor { key } => {
+          OrderedSet.insert(mut set.destructors, this.functionId(dropMethod(key)));
+        }
+    };
+
+    let span = Span { start: range.startByte; end: range.endByte };
+    let mut found: Vec<EffectsFact> = Vec.new();
+
+    for (let function in OrderedSet.items(set.destructors)) {
+      let name = this.functions[function].key.name.clone();
+      let owner = droppedType(this.functions[function].key);
+      let mut fact = EffectsFact.new(span, "drops a `{owner}`, which runs `{name}`", name);
+      fact.function = Option.Some { value: function };
+      fact.linked = true;
+      fact.destructor = true;
+      Vec.push(mut found, move fact);
+    }
+
+    if (!set.effects.isEmpty()) {
+      let mut fact = EffectsFact.new(span, String.from("drops a `dyn` value, which may run any destructor its type allows"), "drop");
+      fact.effects = set.effects;
+      Vec.push(mut found, move fact);
+    }
+
+    if (OrderedSet.len(set.parameters) > 0 || OrderedSet.len(set.projections) > 0) {
+      let mut fact = EffectsFact.new(span, String.from("drops a value of a type parameter"), "drop");
+      fact.parameters = set.parameters.clone();
+      fact.projections = set.projections.clone();
+      Vec.push(mut found, move fact);
+    }
+
+    return found;
+  }
+
+  let addDrops(mut this, project, types, drops) {
+    // Each file's lambdas, in the order of their nodes.
+    let mut lambdas: OrderedMap<String, Vec<usize>> = OrderedMap.new();
+
+    for (let entry in OrderedMap.entries(this.closureIds)) {
+      let closure: View<EffectsClosure> = this.closures[entry.value];
+
+      if (closure.found && closure.lambda) {
+        let path = project.modules[usize.fromLossy(u32.from(closure.node.module))].sourcePath.clone();
+
+        if (OrderedMap.getMut(mut lambdas, path) is .Some(existing)) {
+          Vec.push(mut existing, entry.value);
+        }
+        else {
+          let mut list: Vec<usize> = Vec.new();
+          Vec.push(mut list, entry.value);
+          OrderedMap.insert(mut lambdas, move path, move list);
+        }
+      }
+    }
+
+    let mut owners: OrderedMap<NodeKey, usize> = OrderedMap.new();
+    let mut at: usize = 0;
+
+    for (let body in this.bodies) {
+      let module = body.member.module(project);
+      OrderedMap.insert(mut owners, module.key(body.member.function(project).id), at);
+      at = at + 1;
+    }
+
+    for (let entry in OrderedMap.entries(drops)) {
+      for (let drop in entry.value) {
+        if (drop is (dropped, range)) {
+          let mut owner: Option<usize> = Option.None;
+
+          if (OrderedMap.get(owners, entry.key) is .Some { value: body }) {
+            owner = Option.Some { value: body };
+          }
+
+          this.fileDrop(project, types, lambdas, owner, dropped, range);
+        }
+      }
+    }
+  }
+
+  let fileDrop(mut this, project, types, lambdas, owner, dropped, range) {
+    let facts = this.dropFacts(project, types, dropped, range);
+
+    if (this.innermost(lambdas, range) is .Some { value: lambda }) {
+      for (let fact in facts) {
+        Vec.push(mut this.closures[lambda].facts, fact.clone());
+      }
+
+      return;
+    }
+
+    let .Some { value: body } = owner else { return; };
+
+    if (range.path == this.bodies[body].member.module(project).sourcePath) {
+      for (let fact in facts) {
+        Vec.push(mut this.bodies[body].facts, fact.clone());
+      }
+    }
+  }
+
+  let innermost(this, lambdas, range) {
+    let mut best: Option<usize> = Option.None;
+    let mut width: u32 = 0;
+
+    if (OrderedMap.get(lambdas, range.path) is .Some { value: list }) {
+      for (let id in list) {
+        let span = this.closures[id].span;
+
+        if (span.start <= range.startByte && range.endByte <= span.end) {
+          if (Option.isNone(best) || span.end - span.start < width) {
+            best = Option.Some { value: id };
+            width = span.end - span.start;
+          }
+        }
+      }
+    }
+
+    return best;
+  }
+}
+
+// The type each parameter of a type has: its argument, or its default when
+// the type is written without it (`String` for `String<A = Global>`).
+let passedTypes(contents: EffectsContents, arguments: Vec<Type>): UnorderedMap<NodeKey, Type> {
+  let mut map: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+  let mut at: usize = 0;
+
+  for (let parameter in contents.parameters) {
+    let (node, fallback) = parameter.clone();
+
+    if (at < Vec.len(arguments)) {
+      UnorderedMap.insert(mut map, node, arguments[at].clone());
+    }
+    else if (fallback is .Some { value: ty }) {
+      UnorderedMap.insert(mut map, node, ty.clone());
+    }
+
+    at = at + 1;
+  }
+
+  return map;
+}
+
+let isCopyParameter(project: ResolvedProject, node: NodeKey): bool {
+  if (OrderedMap.get(project.typeParameters, node) is .Some { value: info }) {
+    for (let bound in info.bounds) {
+      if (bound == "Copy") {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+// The type whose `drop` method `key` is.
+export let droppedType(key: SymbolKey): String {
+  if (key.splitMember() is .Some { value: split }) {
+    let (owner, method) = split.clone();
+    return owner;
+  }
+
+  return key.name.clone();
+}

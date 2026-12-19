@@ -1,0 +1,470 @@
+import driver(checkProject);
+import driver:test_helpers(mainRoot);
+import ir:parse(parseModule);
+import ir:print(printModule);
+import ir:verify(verifyModule);
+import lower(lowerFrom);
+import opt(foldRvalue, optimize);
+import opt:elide(boxFates, mayRecurse);
+import project:scan(loadProject);
+
+
+// The module of `source`, lowered from `main`.
+let loweredWith(types: str, source: str): IrModule {
+  let root = mainRoot(types, source);
+  let project = Result.expect(loadProject(root), "the project loads");
+  let _ = Directory.remove(root);
+  let checked = checkProject(move project);
+
+  return match (lowerFrom(checked, Option.Some { value: String.from("main") })) {
+    | Ok { value }  => { value.module.clone() }
+    | Err { error } => { panic("lowers: {error.text()}") }
+  };
+}
+
+// The same module after `passes`, with the remarks they made. It must verify
+// before and after.
+let optimizedWith(types: str, source: str, passes: Passes): (IrModule, Vec<Remark>) {
+  let mut module = loweredWith(types, source);
+  assert(Result.isOk(verifyModule(module)));
+  let remarks = optimize(mut module, passes);
+  assert(Result.isOk(verifyModule(module)));
+  return (module, remarks);
+}
+
+let optimized(source: str, passes: Passes): (IrModule, Vec<Remark>) {
+  return optimizedWith("", source, passes);
+}
+
+// The printed body of the function whose symbol ends with `.name`.
+let bodyOf(module: IrModule, name: str): String {
+  let text = printModule(module);
+  let functions: Vec<str> = String.split(text, "\n}\n") |> Sequence.collect();
+
+  for (let function in functions) {
+    if (function.contains("fn @_S.main.{name}(")) {
+      return String.from(function);
+    }
+  }
+
+  panic("no function `{name}`");
+}
+
+// How often `part` is in `text`.
+let occurrences(text: str, part: str): usize {
+  let parts = String.split(text, part) |> Sequence.count();
+  return parts - 1;
+}
+
+// The first remark of `pass` that says `text`.
+let remarkOf(remarks: Vec<Remark>, pass: str, applied: bool, text: str): Option<Remark> {
+  for (let remark in remarks) {
+    if (remark.pass == pass && remark.applied == applied && remark.message.contains(text)) {
+      return Option.Some { value: remark.clone() };
+    }
+  }
+
+  return Option.None;
+}
+
+// `remarkOf` that also has a place in the source.
+let isPlaced(remarks: Vec<Remark>, pass: str, text: str): bool {
+  let found = remarkOf(remarks, pass, true, text);
+  return found is .Some(remark) && Option.isSome(remark.loc);
+}
+
+// Whether `loops` said `text` about `main`.
+let loopsSay(remarks: Vec<Remark>, applied: bool, text: str): bool {
+  let found = remarkOf(remarks, "loops", applied, text);
+  return found is .Some(remark) && remark.function.endsWith(".main");
+}
+
+let arithmetic(): String {
+  return String.from("let main(): i32 \{ let a = 2; let b = a * 3 + 1; return b - 4; }");
+}
+
+test "acceptsFoldingOfConstantsAndTheirOverflowChecks" {
+  let (before, _) = optimized(arithmetic(), Passes.none());
+  assert(occurrences(bodyOf(before, "main"), "  abort ") > 0);
+  let (module, remarks) = optimized(arithmetic(), Passes.all());
+  let main = bodyOf(module, "main");
+  assert(occurrences(main, "  abort ") == 0);
+  assert(occurrences(main, "  return ") == 1);
+  assert(main.contains("  return const i32 3"));
+  assert(isPlaced(remarks, "fold", ""));
+  assert(Option.isSome(remarkOf(remarks, "dead_code", true, "")));
+}
+
+test "acceptsAnOverflowThatFoldingKeeps" {
+  let (module, _) = optimized("let main(): i8 \{ let a: i8 = 100; return a + a; }", Passes.all());
+  assert(occurrences(bodyOf(module, "main"), "abort overflow") == 1);
+}
+
+test "acceptsInliningOfSmallFunctionsButNotRecursiveOnes" {
+  let mut passes = Passes.none();
+  passes.inline = true;
+  let (module, remarks) = optimized("let add(a: i32, b: i32): i32 \{ return a + b; }let count(n: i32): i32 \{ if (n == 0) \{ return 0; } return count(n - 1) + 1; }let main(): i32 \{ let x: i32 = 4; return add(x, 5) + count(3); }", passes);
+  let main = bodyOf(module, "main");
+  assert(!main.contains("call @_S.main.add("));
+  assert(main.contains("call @_S.main.count("));
+  assert(isPlaced(remarks, "inline", ".add"));
+  assert(Option.isSome(remarkOf(remarks, "inline", false, "calls itself")));
+}
+
+test "acceptsEveryPassSwitchedOff" {
+  let (before, remarks) = optimized(arithmetic(), Passes.none());
+  assert(Vec.len(remarks) == 0);
+  assert(printModule(before) == printModule(loweredWith("", arithmetic())));
+}
+
+let int(value: i128, kind: IntKind): Operand {
+  return Operand.Const { value: Constant.Int { value: value; kind: kind } };
+}
+
+let float(value: f64): Operand {
+  return Operand.Const { value: Constant.Float { value: value; kind: FloatKind.F64 } };
+}
+
+let binary(op: BinOp, move left: Operand, move right: Operand): Option<Rvalue> {
+  return foldRvalue(Rvalue.Binary { op: op; left: left; right: right });
+}
+
+test "rejectsFoldingWhatTheProgramMustCompute" {
+  assert(Option.isNone(binary(BinOp.Div, int(1, IntKind.I32), int(0, IntKind.I32))));
+  assert(Option.isNone(binary(BinOp.Rem, int(1, IntKind.I32), int(0, IntKind.I32))));
+  assert(Option.isNone(binary(BinOp.Div, int(-2147483648, IntKind.I32), int(-1, IntKind.I32))));
+  assert(Option.isNone(binary(BinOp.Shl, int(1, IntKind.I32), int(32, IntKind.I32))));
+  assert(Option.isNone(binary(BinOp.Add, int(1, IntKind.I128), int(1, IntKind.I128))));
+  assert(Option.isNone(binary(BinOp.Add, float(0.1), float(0.2))));
+  // `add` wraps, a shift keeps the sign and a comparison is unsigned.
+  let wrapped = binary(BinOp.Add, int(255, IntKind.U8), int(1, IntKind.U8));
+  assert(wrapped == Option.Some { value: Rvalue.Use { operand: int(0, IntKind.U8) } });
+  let shifted = binary(BinOp.Shr, int(-8, IntKind.I8), int(1, IntKind.I8));
+  assert(shifted == Option.Some { value: Rvalue.Use { operand: int(-4, IntKind.I8) } });
+
+  let below = foldRvalue(Rvalue.Compare {
+    op: CmpOp.Lt;
+    left: int(200, IntKind.U8);
+    right: int(3, IntKind.U8);
+  });
+
+  let no = Operand.Const { value: Constant.Bool { value: false } };
+  assert(below == Option.Some { value: Rvalue.Use { operand: no } });
+}
+
+// ----- elide: which boxes stay in their function (02 §06.03) ----------
+
+let parsed(text: str): IrModule {
+  return match (parseModule(text)) {
+    | Ok { value }  => { value }
+    | Err { error } => { panic("parses: {error.text()}") }
+  };
+}
+
+// Why each `box` statement of the function `name` is kept; empty text for one
+// that isn't.
+let keptIn(module: IrModule, name: str): Vec<String> {
+  let recursive = mayRecurse(module);
+  let mut reasons: Vec<String> = Vec.new();
+
+  for (let function in module.functions) {
+    if (function.symbol.endsWith(".{name}")) {
+      let fates = boxFates(module, function, UnorderedSet.contains(recursive, function.symbol));
+
+      for (let fate in fates) {
+        Vec.push(mut reasons, Option.unwrapOr(fate.kept.clone(), String.new()));
+      }
+    }
+  }
+
+  return reasons;
+}
+
+let kept(text: str): Vec<String> { return keptIn(parsed(text), "main"); }
+
+// `main` with `locals` and the body `body`, beside a function `sink` that
+// takes a box.
+let withMain(locals: str, body: str): String {
+  let mut text = String.from("file \"src/main.sr\"\nfn @_S.main.sink(_0: box i32 \"b\") -> unit \{\n");
+  String.push(mut text, "bb0:\n  drop _0\n  return const unit\n}\n");
+  String.push(mut text, "fn @_S.main.main() -> i32 \{\n{locals}\nbb0:\n{body}\n}\n");
+  return text;
+}
+
+let leavesBecause(locals: str, body: str, why: str): unit {
+  let fates = kept(withMain(locals, body));
+  assert(Vec.len(fates) == 1);
+  assert(fates[0].contains(why));
+}
+
+test "rejectsElidingAReturnedBox" {
+  let fates = keptIn(parsed("file \"src/main.sr\"\nfn @_S.main.make() -> box i32 \{\n  let _0: box i32\nbb0:\n  _0 = box(const i32 1)\n  return move _0\n}\nfn @_S.main.main() -> i32 \{\nbb0:\n  return const i32 0\n}\n"), "make");
+  assert(Vec.len(fates) == 1);
+  assert(fates[0] == "it is returned");
+}
+
+test "rejectsElidingABoxPassedToACall" {
+  leavesBecause("  let _0: box i32\n  let _1: unit", "  _0 = box(const i32 1)\n  call @_S.main.sink(move _0) -> _1 then bb1\nbb1:\n  return const i32 0", "passed to a call");
+}
+
+test "rejectsElidingABoxPutIntoAnotherValue" {
+  leavesBecause("  let _0: box i32\n  let _1: (box i32, i32)", "  _0 = box(const i32 1)\n  _1 = tuple(move _0, const i32 2)\n  drop _1\n  return const i32 0", "another value");
+}
+
+test "rejectsElidingABoxStoredThroughAReference" {
+  let fates = kept(withMain("  let _0: box i32\n  let _1: box i32\n  let _2: &mut box i32", "  _1 = box(const i32 1)\n  _0 = box(const i32 2)\n  _2 = ref mut _1\n  drop _1\n  _2.* = move _0\n  drop _1\n  return const i32 0"));
+  assert(Vec.len(fates) == 2);
+  assert(fates[0].contains("box itself is borrowed"));
+  assert(fates[1].contains("stored elsewhere"));
+}
+
+test "rejectsElidingABoxFromAParameter" {
+  assert(Vec.len(keptIn(parsed(withMain("", "  return const i32 0")), "sink")) == 0);
+}
+
+test "acceptsElidingABoxReadWrittenBorrowedMovedAndDropped" {
+  let fates = kept(withMain("  let _0: box i32\n  let _1: box i32\n  let _2: i32\n  let _3: &i32", "  _0 = box(const i32 1)\n  _0.* = const i32 2\n  _2 = copy _0.*\n  _1 = move _0\n  _3 = ref _1.*\n  _2 = copy _3.*\n  drop _1\n  return copy _2"));
+  assert(fates == Vec.from([String.new()]));
+}
+
+test "acceptsElidingABoxMovedOutThenFreed" {
+  let fates = kept(withMain("  let _0: box i32\n  let _1: i32", "  _0 = box(const i32 1)\n  _1 = move _0.*\n  free _0\n  return copy _1"));
+  assert(fates == Vec.from([String.new()]));
+}
+
+test "rejectsElidingABoxMadeInALoop" {
+  leavesBecause("  let _0: box i32\n  let _1: bool", "  goto bb1\nbb1:\n  _0 = box(const i32 1)\n  drop _0\n  _1 = const false\n  branch copy _1, bb1, bb2\nbb2:\n  return const i32 0", "in a loop");
+}
+
+test "rejectsElidingBoxesPastTheFrameLimit" {
+  let fates = kept(withMain("  let _0: box [i64; 400]\n  let _1: box [i64; 400]\n  let _2: [i64; 400]", "  _0 = box(move _2)\n  _1 = box(move _2)\n  drop _0\n  drop _1\n  return const i32 0"));
+  assert(Vec.len(fates) == 2);
+  assert(fates[0] == "");
+  assert(fates[1].contains("4096 bytes"));
+}
+
+test "rejectsElidingABoxInAFunctionThatCallsItself" {
+  let fates = kept("file \"src/main.sr\"\nfn @_S.main.main() -> i32 \{\n  let _0: box i32\n  let _1: i32\nbb0:\n  _0 = box(const i32 1)\n  drop _0\n  call @_S.main.main() -> _1 then bb1\nbb1:\n  return copy _1\n}\n");
+  assert(Vec.len(fates) == 1);
+  assert(fates[0].contains("call itself"));
+}
+
+// The functions on a call cycle: directly, through each other, through a
+// function value whose address is taken, and through a destructor.
+test "acceptsTheFunctionsThatMayCallThemselves" {
+  let module = parsed("file \"src/main.sr\"\ntype %main.T = record \{ x: i32 } drop @_S.main.dropT\nfn @_S.main.own() -> unit \{\nbb0:\n  call @_S.main.own() then bb1\nbb1:\n  return const unit\n}\nfn @_S.main.ping() -> unit \{\nbb0:\n  call @_S.main.pong() then bb1\nbb1:\n  return const unit\n}\nfn @_S.main.pong() -> unit \{\nbb0:\n  call @_S.main.ping() then bb1\nbb1:\n  return const unit\n}\nfn @_S.main.value() -> unit \{\n  let _0: fn() -> unit\nbb0:\n  _0 = const fn @_S.main.value\n  call indirect copy _0() then bb1\nbb1:\n  return const unit\n}\nfn @_S.main.dropT(_0: %main.T \"t\") -> unit \{\n  let _1: %main.T\nbb0:\n  drop _1\n  return const unit\n}\nfn @_S.main.leaf() -> unit \{\nbb0:\n  call @_S.main.own() then bb1\nbb1:\n  return const unit\n}\n");
+  let recursive = mayRecurse(module);
+  assert(UnorderedSet.len(recursive) == 5);
+  assert(UnorderedSet.contains(recursive, String.from("_S.main.own")));
+  assert(UnorderedSet.contains(recursive, String.from("_S.main.ping")));
+  assert(UnorderedSet.contains(recursive, String.from("_S.main.pong")));
+  assert(UnorderedSet.contains(recursive, String.from("_S.main.value")));
+  assert(UnorderedSet.contains(recursive, String.from("_S.main.dropT")));
+}
+
+// ----- elide on lowered programs ---------------------------------------
+
+let elided(source: str): (IrModule, Vec<Remark>) {
+  let mut passes = Passes.none();
+  passes.elide = true;
+  return optimized(source, passes);
+}
+
+test "acceptsALocalBoxMovedToTheFrame" {
+  let (module, remarks) = elided("let main(): i32 \{let b = Box.new(4);let mut n = Box.new(1);n = n + b;let r: View<i32> = n;return r;}");
+  assert(occurrences(bodyOf(module, "main"), "= box(") == 0);
+  let mut count: usize = 0;
+
+  for (let remark in remarks) {
+    if (remark.pass == "elide") {
+      assert(remark.applied && remark.message.contains("became a local"));
+      count = count + 1;
+    }
+  }
+
+  assert(count == 2);
+}
+
+test "acceptsAKeptBoxThatIsReturned" {
+  let (module, remarks) = elided("let make(): Box<i32> \{ return Box.new(1); }let main(): i32 \{ let b = make(); return b; }");
+  assert(occurrences(bodyOf(module, "make"), "= box(") == 1);
+  assert(Option.isSome(remarkOf(remarks, "elide", false, "it is returned")));
+}
+
+test "acceptsAKeptTryBox" {
+  let (module, remarks) = elided("let main(): i32 \{let b = Box.tryNew(3);return match (b) \{ Ok ok => \{ ok.value } Err err => \{ 0 } };}");
+  assert(occurrences(bodyOf(module, "main"), "= box(") == 1);
+  assert(Option.isSome(remarkOf(remarks, "elide", false, "another value")));
+}
+
+test "acceptsAKeptBoxMadeInALoop" {
+  let (module, remarks) = elided("let main(): i32 \{let mut sum = 0;for (let i in 0..3) \{ let b = Box.new(2); sum = sum + b; }return sum;}");
+  assert(occurrences(bodyOf(module, "main"), "= box(") == 1);
+  assert(Option.isSome(remarkOf(remarks, "elide", false, "in a loop")));
+}
+
+// ----- ranges ----------------------------------------------------------
+
+// `ranges`, then `dead_code` to drop the abort blocks it cut off.
+let ranged(source: str): (IrModule, Vec<Remark>) {
+  let mut passes = Passes.none();
+  passes.ranges = true;
+  passes.deadCode = true;
+  return optimized(source, passes);
+}
+
+test "acceptsADroppedOverflowCheckOfWidenedOperands" {
+  let (module, remarks) = ranged("let product(a: i32, b: i32): i64 \{ return i64.from(a) * i64.from(b); }let main(): i64 \{ return product(3, 4); }");
+  assert(occurrences(bodyOf(module, "product"), "  abort ") == 0);
+  assert(isPlaced(remarks, "ranges", ""));
+}
+
+test "acceptsAKeptOverflowCheckOfFullRangeOperands" {
+  let (module, _) = ranged("let product(a: i64, b: i64): i64 \{ return a * b; }let wide(a: i32, b: i64): i64 \{ return i64.from(a) * b; }let main(): i64 \{ return product(3, 4) + wide(1, 2); }");
+  assert(occurrences(bodyOf(module, "product"), "  abort ") == 1);
+  assert(occurrences(bodyOf(module, "wide"), "  abort ") == 1);
+}
+
+// ----- loops -----------------------------------------------------------
+
+// `loops`, then `dead_code`, as a build runs them.
+let loopedWith(types: str, source: str): (IrModule, Vec<Remark>) {
+  let mut passes = Passes.none();
+  passes.loops = true;
+  passes.deadCode = true;
+  return optimizedWith(types, source, passes);
+}
+
+let looped(source: str): (IrModule, Vec<Remark>) { return loopedWith("", source); }
+
+let twoVectors(): String {
+  return String.from("let main(): i32 \{let mut x: Vec<i32> = Vec.new();let mut y: Vec<i32> = Vec.new();for (let k in 0..4) \{ Vec.push(mut x, 1); Vec.push(mut y, 2); }for (let i in 0..Vec.len(y)) \{ y[i] = x[i] + y[i]; }return y[0];}");
+}
+
+test "acceptsALoopCopyWithoutTheBoundsCheck" {
+  let (module, remarks) = looped(twoVectors());
+  assert(loopsSay(remarks, true, "3 bounds checks"));
+  assert(isPlaced(remarks, "loops", "3 bounds checks"));
+  // The original loop stays for when the test fails: its three checks and
+  // `y[0]`'s, and none more.
+  assert(occurrences(bodyOf(module, "main"), "abort bounds") == 4);
+}
+
+test "acceptsTheProvenCheckLocationsInTheLoopsRemark" {
+  let (module, remarks) = looped(twoVectors());
+  let main = bodyOf(module, "main");
+  let copied = Option.expect(remarkOf(remarks, "loops", true, "3 bounds checks"), "the copied loop's remark");
+  assert(Vec.len(copied.provenChecks) == 3);
+
+  for (let block in copied.provenChecks) {
+    assert(main.contains("\nbb{block}:\n  abort bounds"));
+  }
+
+  // `y[0]`, after the loop, is not among them.
+  assert(occurrences(main, "abort bounds") == 4);
+}
+
+test "acceptsALoopLeftAloneWithACall" {
+  let (_, remarks) = looped(twoVectors());
+  // The loop that pushes.
+  assert(loopsSay(remarks, false, "a call"));
+}
+
+test "acceptsALoopLeftAloneOverTheSizeLimit" {
+  let mut source = String.from("let main(): i32 \{ let mut y: Vec<i32> = Vec.new(); Vec.push(mut y, 0);");
+  String.push(mut source, " for (let i in 0..Vec.len(y)) \{ ");
+
+  for (let index in 0..16) {
+    String.push(mut source, "y[i] = y[i] + 1; ");
+  }
+
+  String.push(mut source, "} return y[0]; }");
+  let (_, remarks) = looped(source);
+  assert(loopsSay(remarks, false, "size limit"));
+}
+
+test "acceptsADelayedOverflowCheckInTheLoopCopy" {
+  let (module, remarks) = looped(twoVectors());
+  assert(loopsSay(remarks, true, "1 overflow check recorded"));
+  // The copy records the check with `or`; the loop as written keeps it.
+  assert(occurrences(bodyOf(module, "main"), "= or ") == 1);
+}
+
+test "acceptsKeptOverflowChecksWhenAResultIsADivisor" {
+  let (_, remarks) = looped("let main(): i32 \{let mut x: Vec<i32> = Vec.new();let mut y: Vec<i32> = Vec.new();for (let k in 0..4) \{ Vec.push(mut x, 1); Vec.push(mut y, 2); }for (let i in 0..Vec.len(y)) \{ y[i] = 100 / (x[i] + y[i]); }return y[0];}");
+  assert(loopsSay(remarks, true, "overflow checks kept"));
+}
+
+test "acceptsKeptOverflowChecksWhenThereAreTwo" {
+  let (_, remarks) = looped("let main(): i32 \{let mut x: Vec<i32> = Vec.new();let mut y: Vec<i32> = Vec.new();for (let k in 0..4) \{ Vec.push(mut x, 1); Vec.push(mut y, 2); }for (let i in 0..Vec.len(y)) \{ let scaled = x[i] * 3; y[i] = scaled + y[i]; }return y[0];}");
+  assert(loopsSay(remarks, true, "overflow checks kept: it has 2 of them"));
+}
+
+test "acceptsKeptOverflowChecksOfARunningSum" {
+  let (_, remarks) = looped("let main(): i32 \{let mut x: Vec<i32> = Vec.new();for (let k in 0..4) \{ Vec.push(mut x, 1); }let mut total: i32 = 0;for (let i in 0..Vec.len(x)) \{ total = total + x[i]; }return total;}");
+  assert(loopsSay(remarks, true, "overflow checks kept: a result that may have wrapped is carried"));
+}
+
+let bodies(): String {
+  return String.from("type Vec2 = \{ x: f32; y: f32; }\nimpl Vec2 = \{ when Copy; }\ntable Body \{ position: Vec2; velocity: Vec2; mass: f32; }\n");
+}
+
+let rowsLoop(): String {
+  return String.from("let main(): i32 \{let mut bodies: Table<Body> = Table.new();for (let k in 0..4) \{let v = Vec2 \{ x: 1.0; y: 2.0; };Table.push(mut bodies, Body \{ position: v; velocity: v; mass: 1.0; });}for (let r in Table.rowsMut(mut bodies)) \{r.position = Vec2 \{ x: r.position.x + r.velocity.x; y: r.position.y + r.velocity.y; };}return 0;}");
+}
+
+test "acceptsAThreadedEmptyBlock" {
+  let mut passes = Passes.none();
+  passes.deadCode = true;
+  let (module, _) = optimizedWith(bodies(), rowsLoop(), passes);
+  let main = bodyOf(module, "main");
+  let blocks: Vec<str> = String.split(main, "\nbb") |> Sequence.collect();
+  let mut empty: usize = 0;
+
+  // Every jump goes straight on; the first block may be a jump alone.
+  for (let block in blocks) {
+    if (!block.startsWith("0:") && block.contains(":\n  goto ")) {
+      empty = empty + 1;
+    }
+  }
+
+  assert(empty == 0);
+}
+
+test "acceptsARowsLoopAsACountedLoop" {
+  let (_, remarks) = loopedWith(bodies(), rowsLoop());
+  let mut count: usize = 0;
+
+  for (let remark in remarks) {
+    if (remark.pass == "loops" && remark.function.endsWith(".main")) {
+      assert(!remark.message.contains("entered from elsewhere"));
+      assert(!remark.message.contains("isn't stepped by one"));
+      count = count + 1;
+    }
+  }
+
+  assert(count > 0);
+}
+
+test "acceptsARowsLoopWithItsColumnsMovedBeforeIt" {
+  let (module, remarks) = loopedWith(bodies(), rowsLoop());
+  assert(loopsSay(remarks, true, "statements moved before it"));
+  // The body is the first block that stores into a row.
+  let main = bodyOf(module, "main");
+  let blocks: Vec<str> = String.split(main, "\nbb") |> Sequence.collect();
+  let mut found = false;
+
+  for (let block in blocks) {
+    if (!found && block.contains("] = ")) {
+      found = true;
+      assert(!block.contains("= column "));
+    }
+  }
+
+  assert(found);
+}
+
+test "acceptsARecordStoreInACopiedLoop" {
+  let (_, remarks) = loopedWith("type Vec2 = \{ x: f32; y: f32; }\nimpl Vec2 = \{ when Copy; }\n", "let main(): i32 \{let mut v: Vec<Vec2> = Vec.new();for (let k in 0..4) \{ Vec.push(mut v, Vec2 \{ x: 1.0; y: 2.0; }); }for (let i in 0..Vec.len(v)) \{ v[i] = Vec2 \{ x: v[i].y; y: v[i].x; }; }return 0;}");
+  assert(loopsSay(remarks, true, "bounds checks tested once"));
+}

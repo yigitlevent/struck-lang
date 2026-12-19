@@ -1,0 +1,410 @@
+// `String.fromUtf8`, `fromUtf8Lossy` and `Row.toOwned` (02 §07.04): each
+// lowers at its call, in the interpreter's order.
+
+import lower:common(isOneOf, placeField, usizeConstant, usizeType);
+import typecheck(isPreludeType);
+
+
+let zeroIndex(): Operand { return usizeConstant(0); }
+
+// `&[u8]`, or `&mut [u8]`.
+let byteSlice(mutable: bool): IrType {
+  return IrType.pointer(mutable, IrType.Slice {
+    element: Box.new(IrType.Int { kind: IntKind.U8 });
+  });
+}
+
+let placeAt(place: IrPlace, index: u32): IrPlace {
+  let mut inner = place.clone();
+  Vec.push(mut inner.projections, IrProjection.Index { local: index });
+
+  return inner;
+}
+
+// The index of the string type `Result.Ok` of the union type `unionType`
+// holds in its first field, or why it isn't one.
+let okString(cx: Lowerer, unionType: u32, ok: u32): Result<u32, String> {
+  let definition: View<TypeDef> = cx.module.types[usize.fromLossy(unionType)];
+  let kind: View<TypeDefKind> = definition.kind;
+
+  if (kind is .Union { variants }) {
+    let fields: View<Vec<Field>> = variants[usize.fromLossy(ok)].fields;
+
+    if (Vec.len(fields) > 0) {
+      let first: IrType = fields[0].ty.clone();
+
+      if (first is .Named { index }) {
+        return Result.Ok { value: index };
+      }
+    }
+
+    return Result.Err { error: String.from("`String.fromUtf8` without its string") };
+  }
+
+  return Result.Err { error: String.from("`String.fromUtf8` that isn't a `Result`") };
+}
+
+impl FnLowerer = {
+  // `String.fromUtf8`, `fromUtf8Lossy` and `Row.toOwned`; `None` for
+  // any other call.
+  let reorderCall(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, ty: SymbolKey, name: str, arguments: Vec<Expression>, typeArguments: Vec<Type>, loc: Loc): Lowered<Option<LowerValue>> {
+    let text =
+      isPreludeType(ty, "String")
+      && isOneOf(name, Vec.from(["fromUtf8", "fromUtf8Lossy"]));
+
+    let owned = isPreludeType(ty, "Row") && name == "toOwned";
+    let nothing: Option<LowerValue> = Option.None;
+
+    if (!(text || owned)) {
+      return Result.Ok { value: nothing };
+    }
+
+    let found = this.callValues(checked, mut cx, call, arguments) |> try;
+
+    let .Some(piped) = found else {
+      let diverged: LowerValue = Option.None;
+
+      return Result.Ok { value: Option.Some { value: diverged } };
+    };
+
+    let (values, result) = piped;
+
+    if (owned) {
+      return this.rowToOwned(checked, mut cx, call, move values, move result, typeArguments, loc);
+    }
+
+    let value = this.stringFromUtf8(checked, mut cx, call, name, move values, move result, loc) |> try;
+
+    return Result.Ok { value: Option.Some { value: value } };
+  }
+
+  // `Row.toOwned(r)`: the row type's `clone`, given the row read out of
+  // its columns into a temporary that is never destroyed, as a
+  // reference to the row in place would be.
+  let rowToOwned(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, move values: Vec<(Operand, IrType)>, move result: IrType, typeArguments: Vec<Type>, loc: Loc): Lowered<Option<LowerValue>> {
+    if (Vec.len(values) == 0) {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, String.from("`Row.toOwned` of a value that isn't a row view"));
+      };
+    }
+
+    let first = values[0].clone();
+    let (value, valueType) = first;
+
+    let .Named { index: view } = valueType else {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, String.from("`Row.toOwned` of a value that isn't a row view"));
+      };
+    };
+
+    let .Some(foundRow) = UnorderedMap.get(cx.rowViews, view) else {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, String.from("`Row.toOwned` of a value that isn't a row view"));
+      };
+    };
+
+    let row: u32 = foundRow;
+
+    if (Vec.len(typeArguments) == 0) {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, String.from("`Row.toOwned` without its row type"));
+      };
+    }
+
+    let firstArgument = typeArguments[0].clone();
+
+    let .Named { key, arguments: rowArguments } = firstArgument else {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, String.from("`Row.toOwned` without its row type"));
+      };
+    };
+
+    // A record with no `clone` of its own has the derived one
+    // (01 §05.04.07).
+    let rowType = Type.Named { key: key.clone(); arguments: rowArguments.clone() };
+    let mut symbol = String.from("");
+
+    if (cx.derives(checked, rowType.clone(), "clone")) {
+      symbol = cx.derivedSymbol(checked, rowType.clone(), "clone", this.module, call.span) |> try;
+    }
+    else {
+      let made = cx.methodSymbol(checked, key.clone(), "clone", rowArguments.clone());
+
+      match (made) {
+        | Ok { value: found } => {
+            symbol = found;
+          }
+        | Err { error: failure } => {
+            return Result.Err { error: this.at(checked, cx, call.span, move failure) };
+          }
+      };
+    }
+
+    let holder = this.local(IrType.Named { index: view }, Option.None);
+    this.assign(IrPlace.ofLocal(holder), Rvalue.Use { operand: value }, loc);
+
+    let index = this.local(usizeType(), Option.None);
+
+    this.assign(IrPlace.ofLocal(index), Rvalue.Use {
+      operand: Operand.Copy { place: placeField(IrPlace.ofLocal(holder), 2) };
+    }, loc);
+
+    // Each field's value, from each column's (`gather`): a flattened
+    // field's record is put together from its subfields' columns.
+    let tableColumns = cx.tableColumns(row);
+    let rowFields = cx.rowFields(row);
+    let fieldCount = Vec.len(rowFields);
+    let mut operands: Vec<Operand> = Vec.new();
+
+    for (let field in 0..fieldCount) {
+      let columns = this.fieldColumns(cx, row, u32.fromLossy(field));
+      let mut parts: Vec<Operand> = Vec.new();
+
+      for (let column in columns) {
+        let element: IrType = tableColumns[usize.fromLossy(column)].ty.clone();
+        let items = this.local(IrType.Buffer { element: Box.new(move element) }, Option.None);
+
+        this.assign(IrPlace.ofLocal(items), Rvalue.Column {
+          row: row;
+          column: column;
+          columns: Operand.Copy { place: placeField(IrPlace.ofLocal(holder), 0) };
+          capacity: Operand.Copy { place: placeField(IrPlace.ofLocal(holder), 1) };
+        }, loc);
+
+        Vec.push(mut parts, Operand.Move { place: placeAt(IrPlace.ofLocal(items), index) });
+      }
+
+      this.gatherField(cx, row, u32.fromLossy(field), move parts, mut operands, loc);
+    }
+
+    // Not owned: it shares the columns' values.
+    let read = this.local(IrType.Named { index: row }, Option.None);
+
+    this.assign(IrPlace.ofLocal(read), Rvalue.Aggregate {
+      kind: AggregateKind.Record { ty: row };
+      operands: operands;
+    }, loc);
+
+    let receiver = this.temp(cx, IrType.pointer(false, IrType.Named { index: row }), Rvalue.Ref {
+      mutable: false;
+      place: IrPlace.ofLocal(read);
+    }, loc);
+
+    let mut callArguments: Vec<Operand> = Vec.new();
+    Vec.push(mut callArguments, move receiver);
+
+    let finished = this.finishCall(cx, Callee.Direct {
+      symbol: symbol;
+    }, move callArguments, move result, loc);
+
+    return Result.Ok { value: Option.Some { value: finished } };
+  }
+
+  // `String.fromUtf8(b)`: `b`'s buffer as the string when its bytes are
+  // UTF-8, else `b` back in the error. `String.fromUtf8Lossy(b)`: a new
+  // string, each invalid sequence replaced by U+FFFD, with a buffer only
+  // when it isn't empty.
+  let stringFromUtf8(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, name: str, move values: Vec<(Operand, IrType)>, move result: IrType, loc: Loc): Lowered<LowerValue> {
+    if (Vec.len(values) == 0) {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, "`String.{name}` without its bytes");
+      };
+    }
+
+    let first = values[0].clone();
+    let (value, ty) = first;
+
+    if (name == "fromUtf8") {
+      return this.fromUtf8Checked(checked, mut cx, call, move value, ty, move result, loc);
+    }
+
+    return this.fromUtf8Lossy(checked, mut cx, call, move value, ty, move result, loc);
+  }
+
+  // `String.fromUtf8(b)`: the buffer moves into the string when
+  // `utf8Valid` holds, and otherwise into the error.
+  let fromUtf8Checked(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, move value: Operand, ty: IrType, move result: IrType, loc: Loc): Lowered<LowerValue> {
+    let bytes = this.local(ty.clone(), Option.None);
+    this.assign(IrPlace.ofLocal(bytes), Rvalue.Use { operand: value }, loc);
+
+    let start = this.slot(placeField(IrPlace.ofLocal(bytes), 0), zeroIndex(), loc);
+
+    let view = this.temp(cx, byteSlice(false), Rvalue.MakeSlice {
+      kind: SliceKind.Shared;
+      start: start;
+      length: Operand.Copy { place: placeField(IrPlace.ofLocal(bytes), 1) };
+    }, loc);
+
+    let mut validArguments: Vec<Operand> = Vec.new();
+    Vec.push(mut validArguments, move view);
+    let valid = this.preludeCall(checked, mut cx, "utf8Valid", move validArguments, IrType.Bool, call.span, loc) |> try;
+
+    let resultType = result.clone();
+
+    let .Named { index: unionType } = resultType else {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, String.from("`String.fromUtf8` that isn't a `Result`"));
+      };
+    };
+
+    let .Some(foundOk) = cx.variant(result, "Ok") else {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, String.from("`String.fromUtf8` that isn't a `Result`"));
+      };
+    };
+
+    let .Some(foundErr) = cx.variant(result, "Err") else {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, String.from("`String.fromUtf8` that isn't a `Result`"));
+      };
+    };
+
+    let ok: u32 = foundOk;
+    let err: u32 = foundErr;
+    let mut string = 0u32;
+
+    match (okString(cx, unionType, ok)) {
+      | Ok { value: found } => {
+          string = found;
+        }
+      | Err { error: message } => {
+          return Result.Err { error: this.error(checked, cx, call.span, message) };
+        }
+    };
+
+    let out = this.local(result.clone(), Option.None);
+    let yes = this.newBlock();
+    let no = this.newBlock();
+    let join = this.newBlock();
+
+    this.terminate(TerminatorKind.Branch { condition: valid; then: yes; otherwise: no }, loc);
+    this.switchTo(yes);
+
+    let mut stringParts: Vec<Operand> = Vec.new();
+
+    for (let index in 0..3) {
+      Vec.push(mut stringParts, Operand.Move {
+        place: placeField(IrPlace.ofLocal(bytes), u32.fromLossy(index));
+      });
+    }
+
+    let text = this.temp(cx, IrType.Named { index: string }, Rvalue.Aggregate {
+      kind: AggregateKind.Record { ty: string };
+      operands: stringParts;
+    }, loc);
+
+    let mut okOperands: Vec<Operand> = Vec.new();
+    Vec.push(mut okOperands, move text);
+
+    this.assign(IrPlace.ofLocal(out), Rvalue.Aggregate {
+      kind: AggregateKind.Variant { ty: unionType; variant: ok };
+      operands: okOperands;
+    }, loc);
+
+    this.goto(join, loc);
+    this.switchTo(no);
+
+    let mut errOperands: Vec<Operand> = Vec.new();
+    Vec.push(mut errOperands, Operand.Move { place: IrPlace.ofLocal(bytes) });
+
+    this.assign(IrPlace.ofLocal(out), Rvalue.Aggregate {
+      kind: AggregateKind.Variant { ty: unionType; variant: err };
+      operands: errOperands;
+    }, loc);
+
+    this.goto(join, loc);
+    this.switchTo(join);
+
+    let held = this.hold(cx, out);
+
+    return Result.Ok { value: Option.Some { value: held } };
+  }
+
+  // `String.fromUtf8Lossy(b)`: the length of the repaired text is asked
+  // first, then a buffer of that size is made and written when it isn't
+  // empty.
+  let fromUtf8Lossy(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, move value: Operand, ty: IrType, move result: IrType, loc: Loc): Lowered<LowerValue> {
+    let bytes = IrType.Buffer { element: Box.new(IrType.Int { kind: IntKind.U8 }) };
+    let view = this.local(ty.clone(), Option.None);
+    this.assign(IrPlace.ofLocal(view), Rvalue.Use { operand: value }, loc);
+
+    let mut lengthArguments: Vec<Operand> = Vec.new();
+    Vec.push(mut lengthArguments, Operand.Copy { place: IrPlace.ofLocal(view) });
+    let lengthValue = this.preludeCall(checked, mut cx, "utf8LossyLength", move lengthArguments, usizeType(), call.span, loc) |> try;
+    let length = this.usizeLocal(checked, mut cx, move lengthValue, call.span);
+
+    let resultType = result.clone();
+
+    let .Named { index: string } = resultType else {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, String.from("`String.fromUtf8Lossy` that isn't a string"));
+      };
+    };
+
+    let out = this.local(result.clone(), Option.None);
+    let empty = usizeConstant(0);
+
+    // An empty buffer until it is resized, as `RawBuffer.empty` makes.
+    let buffer = this.temp(cx, bytes.clone(), Rvalue.EmptyBuffer {
+      element: IrType.Int { kind: IntKind.U8 };
+      arena: Option.None;
+    }, loc);
+
+    let mut parts: Vec<Operand> = Vec.new();
+    Vec.push(mut parts, move buffer);
+    Vec.push(mut parts, empty.clone());
+    Vec.push(mut parts, move empty);
+
+    this.assign(IrPlace.ofLocal(out), Rvalue.Aggregate {
+      kind: AggregateKind.Record { ty: string };
+      operands: parts;
+    }, loc);
+
+    let grow = this.newBlock();
+    let join = this.newBlock();
+
+    let some = this.temp(cx, IrType.Bool, Rvalue.Compare {
+      op: CmpOp.Gt;
+      left: Operand.Copy { place: IrPlace.ofLocal(length) };
+      right: zeroIndex();
+    }, loc);
+
+    this.terminate(TerminatorKind.Branch { condition: some; then: grow; otherwise: join }, loc);
+    this.switchTo(grow);
+
+    this.statementKind(StatementKind.Resize {
+      buffer: placeField(IrPlace.ofLocal(out), 0);
+      old: zeroIndex();
+      new: Operand.Copy { place: IrPlace.ofLocal(length) };
+      ok: Option.None;
+    }, loc);
+
+    let start = this.slot(placeField(IrPlace.ofLocal(out), 0), zeroIndex(), loc);
+
+    let room = this.temp(cx, byteSlice(true), Rvalue.MakeSlice {
+      kind: SliceKind.Mutable;
+      start: start;
+      length: Operand.Copy { place: IrPlace.ofLocal(length) };
+    }, loc);
+
+    let mut writeArguments: Vec<Operand> = Vec.new();
+    Vec.push(mut writeArguments, Operand.Copy { place: IrPlace.ofLocal(view) });
+    Vec.push(mut writeArguments, move room);
+    let _ = this.preludeCall(checked, mut cx, "utf8LossyWrite", move writeArguments, IrType.Unit, call.span, loc) |> try;
+
+    let sizes: Array<u32, 2> = [1, 2];
+
+    for (let index in sizes) {
+      this.assign(placeField(IrPlace.ofLocal(out), index), Rvalue.Use {
+        operand: Operand.Copy { place: IrPlace.ofLocal(length) };
+      }, loc);
+    }
+
+    this.goto(join, loc);
+    this.switchTo(join);
+
+    let held = this.hold(cx, out);
+
+    return Result.Ok { value: Option.Some { value: held } };
+  }
+}

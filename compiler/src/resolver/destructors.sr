@@ -1,0 +1,43 @@
+// The types whose values run a destructor: one with a `drop` method.
+
+// Maps each type with a `drop` method to that method's span.
+export let destructorMap(project: ResolvedProject): OrderedMap<SymbolKey, SourceRange> {
+  let mut destructors: OrderedMap<SymbolKey, SourceRange> = OrderedMap.new();
+
+  for (let module in project.modules) {
+    for (let declaration in module.ast.declarations) {
+      let kind: View<DeclarationKind> = declaration.kind;
+
+      if (kind is .Impl { declaration: implementation }) {
+        addDestructor(project, module, implementation, mut destructors);
+      }
+    }
+  }
+
+  return destructors;
+}
+
+// The `drop` method of `implementation`, if it has one, for its target.
+let addDestructor(project: ResolvedProject, module: ResolvedModule, implementation: ImplDeclaration, mut destructors: OrderedMap<SymbolKey, SourceRange>): unit {
+  let mut dropSpan: Option<Span> = Option.None;
+
+  for (let method in implementation.methods) {
+    if (Option.isNone(dropSpan) && method.name == "drop") {
+      dropSpan = Option.Some { value: method.span };
+    }
+  }
+
+  let .Some { value: span } = dropSpan else { return; };
+  let found = OrderedMap.get(project.referenceIndex, module.key(implementation.target.id));
+  let .Some { value: target } = found else { return; };
+
+  if (target is .Global { key: key }) {
+    let range = SourceRange {
+      path: module.sourcePath.clone();
+      startByte: span.start;
+      endByte: span.end;
+    };
+
+    OrderedMap.insert(mut destructors, key.clone(), move range);
+  }
+}

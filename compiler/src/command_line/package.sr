@@ -1,0 +1,91 @@
+// `struck package`: adds, removes, updates and fetches the project's
+// packages (05 §14.01.10). The only commands that use the network.
+import command_line(projectRoot, writeStdout);
+import project:packages(defaultCache);
+import project:packages:commands(add, install, remove, update);
+
+
+// `struck package`: the exit status.
+export let runPackage(what: PackageWhat): i32 {
+  let cache = defaultCache();
+  let command = commandOf(what);
+  let located = projectRoot(rootOf(what), "package {command}");
+
+  if (located is .Err(code)) {
+    return code;
+  }
+
+  let root = Result.unwrap(move located);
+  let result = execute(what, root, cache);
+
+  if (result is .Err(error)) {
+    Console.error("struck package {command}: {error.text()}");
+    return 1;
+  }
+
+  let changes = Result.unwrap(move result);
+
+  if (Vec.len(changes) == 0) {
+    writeStdout("no packages changed\n");
+  }
+
+  for (let change in changes) {
+    let line = change.text();
+    writeStdout("{line}\n");
+  }
+
+  return 0;
+}
+
+// What the command is called in a message.
+let commandOf(what: PackageWhat): str {
+  return match (what) {
+    | Add { target: _, version: _, commit: _, dev: _, root: _ } => { "add" }
+    | Remove { target: _, root: _ }                             => { "remove" }
+    | Update { name: _, mode: _, root: _ }                      => { "update" }
+    | Install { root: _ }                                       => { "install" }
+  };
+}
+
+// The `--root` the command was given.
+let rootOf(what: PackageWhat): Option<String> {
+  return match (what) {
+    | Add { target: _, version: _, commit: _, dev: _, root } => { root.clone() }
+    | Remove { target: _, root }                             => { root.clone() }
+    | Update { name: _, mode: _, root }                      => { root.clone() }
+    | Install { root }                                       => { root.clone() }
+  };
+}
+
+// The command run on the project at `root`.
+let execute(what: PackageWhat, root: str, cache: str): Result<Vec<CommandsChange>, CommandError> {
+  return match (what) {
+    | Add { target, version, commit, dev, root: _ } => {
+        let request = AddRequest {
+        target: target.clone();
+        version: version.clone();
+        commit: commit.clone();
+        dev: dev;
+      };
+
+        add(root, request, cache)
+      }
+    | Remove { target, root: _ } => {
+        remove(root, target, cache)
+      }
+    | Update { name, mode, root: _ } => {
+        update(root, name.clone(), commandsMode(mode), cache)
+      }
+    | Install { root: _ } => {
+        install(root, cache)
+      }
+  };
+}
+
+let commandsMode(mode: UpdateMode): CommandsMode {
+  return match (mode) {
+    | Safe     => { CommandsMode.Safe }
+    | Minor    => { CommandsMode.Minor }
+    | Breaking => { CommandsMode.Breaking }
+  };
+}

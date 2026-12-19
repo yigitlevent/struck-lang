@@ -1,0 +1,250 @@
+// Deterministic C-compatible layout calculation (02 §07.05).
+//
+// Layout facts are computed for a target of the target table; a `TypeTable`
+// carries the one it lays out for. Two explicit guarantees are
+// distinguished: the default Struck layout and the `@repr(C)` layout. Both
+// use plain AoS field packing in declaration order with natural alignment;
+// `@repr(C)` freezes the computed result as a C ABI guarantee.
+
+import target(defaultTarget);
+import typecheck(globalReference, primitiveType);
+import typecheck:generics(substitute);
+import typecheck:projection(normalizeProjections);
+
+
+impl LayoutError = {
+  let unsupported(reason: str): LayoutError {
+    return LayoutError { code: String.from("B0001"); reason: String.from(reason) };
+  }
+
+  let invalidAlignment(reason: str): LayoutError {
+    return LayoutError { code: String.from("B0002"); reason: String.from(reason) };
+  }
+
+  let text(this): String { return "{this.code}: {this.reason}"; }
+}
+
+impl Representation = {
+  let name(this): str {
+    if (this == Representation.C) {
+      return "c";
+    }
+
+    return "struck";
+  }
+}
+
+impl TypeTable = {
+  let new(): TypeTable {
+    return TypeTable {
+      records: OrderedMap.new();
+      unions: OrderedMap.new();
+      target: defaultTarget();
+      implementations: OrderedSet.new();
+    };
+  }
+
+  let instantiate(this, ty: Type, map: UnorderedMap<NodeKey, Type>): Type {
+    return normalizeProjections(substitute(ty, map), this.implementations);
+  }
+}
+
+let resolveFieldType(field: FieldDeclaration, types: TypeCheckOutput, module: ResolvedModule, project: ResolvedProject): Type {
+  let mut ty: Type = Type.Error;
+
+  if (Vec.len(field.ty.path) > 0) {
+    if (primitiveType(field.ty.path[0]) is .Some(primitive)) {
+      ty = primitive.clone();
+    }
+    else if (OrderedMap.get(project.referenceIndex, module.key(field.ty.id)) is .Some(reference)) {
+      if (globalReference(reference) is .Some(key)) {
+        if (OrderedMap.get(types.symbolTypes, key.clone()) is .Some(named)) {
+          ty = named.clone();
+        }
+      }
+    }
+  }
+
+  for (let reference in field.ty.references) {
+    ty = Type.Reference { mutable: reference == ReferenceKind.Mutable; target: Box.new(move ty) };
+  }
+
+  return ty;
+}
+
+let shapeFields(fields: Vec<ShapeField>): Fields {
+  let mut named: Fields = Vec.new();
+
+  for (let field in fields) {
+    Vec.push(mut named, (field.name.clone(), field.ty.clone()));
+  }
+
+  return named;
+}
+
+let flattenedNames(fields: Vec<FieldDeclaration>): Vec<String> {
+  let mut names: Vec<String> = Vec.new();
+
+  for (let field in fields) {
+    if (field.flatten) {
+      Vec.push(mut names, field.name.clone());
+    }
+  }
+
+  return names;
+}
+
+let typeKey(module: ResolvedModule, declaration: TypeDeclaration): SymbolKey {
+  return SymbolKey {
+    module: module.modulePath.clone();
+    name: declaration.name.clone();
+    kind: SymbolKind.Type;
+  };
+}
+
+let recordEntry(project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, attributes: Vec<Attribute>, typeDeclaration: TypeDeclaration): Option<RecordEntry> {
+  let definition: View<TypeDefinition> = typeDeclaration.definition;
+  let mut fields: Fields = Vec.new();
+  let mut flattened: Vec<String> = Vec.new();
+
+  // A nominal type is laid out as a record of its base, the one field its
+  // checked shape has (01 §05.07).
+  if (definition is .Record { fields: declared }) {
+    flattened = flattenedNames(declared);
+
+    for (let field in declared) {
+      Vec.push(mut fields, (field.name.clone(), resolveFieldType(field, types, module, project)));
+    }
+  }
+  else if (!(definition is .Nominal { ty: _ })) {
+    return Option.None;
+  }
+
+  let mut parameters: Vec<NodeKey> = Vec.new();
+
+  if (OrderedMap.get(types.declaredShapes, typeKey(module, typeDeclaration)) is .Some(shape)) {
+    parameters = shape.parameters.clone();
+    let body: View<ShapeBody> = shape.body;
+
+    if (body is .Record { fields: checked }) {
+      fields = shapeFields(checked);
+    }
+  }
+
+  let mut hasHandles = false;
+  let options: View<Option<TableOptions>> = typeDeclaration.tableOptions;
+
+  if (options is .Some(stated)) {
+    hasHandles = stated.handles;
+  }
+
+  return Option.Some {
+    value: RecordEntry {
+      fields: fields;
+      attributes: attributes.clone();
+      parameters: parameters;
+      flattened: flattened;
+      hasHandles: hasHandles;
+    };
+  };
+}
+
+// The records of the project, for layout.
+export let recordTable(project: ResolvedProject, types: TypeCheckOutput): OrderedMap<SymbolKey, RecordEntry> {
+  let mut records: OrderedMap<SymbolKey, RecordEntry> = OrderedMap.new();
+
+  for (let module in project.modules) {
+    for (let declaration in module.ast.declarations) {
+      let kind: View<DeclarationKind> = declaration.kind;
+
+      if (kind is .Type { declaration: typeDeclaration }) {
+        let entry = recordEntry(project, types, module, declaration.attributes, typeDeclaration);
+
+        if (Option.isSome(entry)) {
+          OrderedMap.insert(mut records, typeKey(module, typeDeclaration), Option.unwrap(move entry));
+        }
+      }
+    }
+  }
+
+  return records;
+}
+
+let unionEntry(types: TypeCheckOutput, key: SymbolKey, attributes: Vec<Attribute>, typeDeclaration: TypeDeclaration): Option<UnionEntry> {
+  let .Some(shape) = OrderedMap.get(types.declaredShapes, key.clone()) else { return Option.None; };
+  let body: View<ShapeBody> = shape.body;
+  let mut variants: Vec<(String, Option<Fields>)> = Vec.new();
+
+  if (body is .Union { variants: checked }) {
+    for (let variant in checked) {
+      if (variant is (name, payload)) {
+        let mut fields: Option<Fields> = Option.None;
+
+        if (payload is .Some(held)) {
+          fields = Option.Some { value: shapeFields(held) };
+        }
+
+        Vec.push(mut variants, (name.clone(), fields));
+      }
+    }
+  }
+  else {
+    return Option.None;
+  }
+
+  let mut flattened: OrderedMap<String, Vec<String>> = OrderedMap.new();
+  let definition: View<TypeDefinition> = typeDeclaration.definition;
+
+  if (definition is .Union { variants: declared }) {
+    for (let variant in declared) {
+      let held: View<Option<Vec<FieldDeclaration>>> = variant.fields;
+
+      if (held is .Some(fields)) {
+        OrderedMap.insert(mut flattened, variant.name.clone(), flattenedNames(fields));
+      }
+    }
+  }
+
+  let mut codes: Option<UnionCodes> = Option.None;
+
+  if (OrderedMap.get(types.unionCodes, key.clone()) is .Some(found)) {
+    codes = Option.Some { value: found.clone() };
+  }
+
+  return Option.Some {
+    value: UnionEntry {
+      variants: variants;
+      attributes: attributes.clone();
+      parameters: shape.parameters.clone();
+      codes: codes;
+      flattened: flattened;
+    };
+  };
+}
+
+// The records and unions of the project, for layout.
+export let typeTable(project: ResolvedProject, types: TypeCheckOutput): TypeTable {
+  let mut unions: OrderedMap<SymbolKey, UnionEntry> = OrderedMap.new();
+
+  for (let module in project.modules) {
+    for (let declaration in module.ast.declarations) {
+      let kind: View<DeclarationKind> = declaration.kind;
+
+      if (kind is .Type { declaration: typeDeclaration }) {
+        let key = typeKey(module, typeDeclaration);
+        let entry = unionEntry(types, key, declaration.attributes, typeDeclaration);
+
+        if (Option.isSome(entry)) {
+          OrderedMap.insert(mut unions, move key, Option.unwrap(move entry));
+        }
+      }
+    }
+  }
+
+  return TypeTable {
+    records: recordTable(project, types);
+    unions: unions;
+    target: defaultTarget();
+    implementations: types.implementations.clone();
+  };
+}

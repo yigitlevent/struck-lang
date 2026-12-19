@@ -1,0 +1,275 @@
+import lower:memory(evaluateOperands, lowerValue, noValue, operandAt, pointee, unitOperand);
+import runtime(wait, wake);
+
+
+// `RawCell`'s operations (02 §06.04): a cell is a record of one field whose
+// type is marked `collection cell`, so the field is written through `&`
+// (04 §11.02).
+
+// The type of the one field of the cell record `ty`.
+let cellValueType(cx: Lowerer, ty: IrType): Option<IrType> {
+  if (ty is .Named { index }) {
+    let definition: View<TypeDef> = cx.module.types[usize.fromLossy(index)];
+    let kind: View<TypeDefKind> = definition.kind;
+
+    if (kind is .Record { fields }) {
+      if (Vec.len(fields) > 0) {
+        return Option.Some { value: fields[0].ty.clone() };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+impl FnLowerer = {
+  // `Mem.replace(mut place, value)`: moves the old value out of the
+  // place, then puts `value` in (02 §06.01.03).
+  let memReplace(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue> {
+    if (Vec.len(arguments) != 2) {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, String.from("`Mem.replace` without its two arguments"));
+      };
+    }
+
+    let pointer = this.typeOf(checked, mut cx, arguments[0]) |> try;
+    let target = pointee(pointer);
+
+    let .Some { value: valueType } = target else {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, String.from("`Mem.replace` on a non-reference"));
+      };
+    };
+
+    let referenceValue = this.expression(checked, mut cx, arguments[0]) |> try;
+    let .Some { value: reference } = referenceValue else { return noValue(); };
+    let replacement = this.expression(checked, mut cx, arguments[1]) |> try;
+    let .Some { value: value } = replacement else { return noValue(); };
+    let holder = this.local(pointer.clone(), Option.None);
+    this.assign(IrPlace.ofLocal(holder), Rvalue.Use { operand: reference.clone() }, loc);
+
+    let mut slot = IrPlace.ofLocal(holder);
+    Vec.push(mut slot.projections, IrProjection.Deref);
+
+    let old = this.temp(cx, valueType.clone(), Rvalue.Use {
+      operand: Operand.Move { place: slot.clone() };
+    }, loc);
+
+    this.assign(slot.clone(), Rvalue.Use { operand: value.clone() }, loc);
+
+    return lowerValue(old);
+  }
+
+  // `RawCell.name(arguments)`.
+  let rawCell(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, op: CellOp, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue> {
+    let evaluated = evaluateOperands(mut this, checked, mut cx, arguments) |> try;
+    let .Some { value: values } = evaluated else { return noValue(); };
+    let firstValue = operandAt(values, 0);
+
+    let .Some { value: first } = firstValue else {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, String.from("a `RawCell` operation without its arguments"));
+      };
+    };
+
+    if (op == CellOp.New) {
+      let ty = this.typeOf(checked, mut cx, call) |> try;
+
+      let .Named { index } = ty.clone() else {
+        return Result.Err {
+          error: this.error(checked, cx, call.span, String.from("`RawCell.new` that isn't a cell"));
+        };
+      };
+
+      let made = this.temp(cx, ty.clone(), Rvalue.Aggregate {
+        kind: AggregateKind.Record { ty: index };
+        operands: Vec.from([first.clone()]);
+      }, loc);
+
+      return lowerValue(made);
+    }
+
+    // The other operations take `&RawCell<T>`: the value is its field.
+    let pointer = this.typeOf(checked, mut cx, arguments[0]) |> try;
+    let target = pointee(pointer);
+
+    if (Option.isNone(target)) {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, String.from("a `RawCell` operation on a non-reference"));
+      };
+    }
+
+    let valueOption = cellValueType(cx, Option.unwrap(move target));
+
+    let .Some { value: valueType } = valueOption else {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, String.from("a `RawCell` operation on a non-cell"));
+      };
+    };
+
+    // `through` gives the cell back, for a guard's `drop` (02 §06.04).
+    if (op == CellOp.Through) {
+      return lowerValue(this.temp(cx, pointer.clone(), Rvalue.Use { operand: first.clone() }, loc));
+    }
+
+    let holder = this.local(pointer.clone(), Option.None);
+    this.assign(IrPlace.ofLocal(holder), Rvalue.Use { operand: first.clone() }, loc);
+
+    let mut field = IrPlace.ofLocal(holder);
+    Vec.push(mut field.projections, IrProjection.Deref);
+    Vec.push(mut field.projections, IrProjection.Field { index: 0u32 });
+
+    return cellOperation(mut this, checked, mut cx, call, op, values, field, valueType, loc);
+  }
+}
+
+// An operation on the field of the cell, of type `valueType`; `values` are
+// the arguments evaluated.
+let cellOperation(mut lowerer: FnLowerer, checked: CheckedProject, mut cx: Lowerer, call: Expression, op: CellOp, values: Vec<Operand>, field: IrPlace, valueType: IrType, loc: Loc): Lowered<LowerValue> {
+  if (op == CellOp.Get || op == CellOp.GetMut || op == CellOp.GetMutThrough) {
+    let mutable = op != CellOp.Get;
+    let ty = IrType.pointer(mutable, valueType.clone());
+
+    return lowerValue(lowerer.temp(cx, ty.clone(), Rvalue.Ref {
+      mutable: mutable;
+      place: field.clone();
+    }, loc));
+  }
+
+  let second = operandAt(values, 1);
+
+  if (op == CellOp.Replace) {
+    let .Some { value: value } = second else {
+      return Result.Err {
+        error: lowerer.error(checked, cx, call.span, String.from("`RawCell.replace` without its value"));
+      };
+    };
+
+    let old = lowerer.temp(cx, valueType.clone(), Rvalue.Use {
+      operand: Operand.Move { place: field.clone() };
+    }, loc);
+
+    lowerer.assign(field.clone(), Rvalue.Use { operand: value.clone() }, loc);
+
+    return lowerValue(old);
+  }
+
+  if (op == CellOp.Load) {
+    return lowerValue(lowerer.temp(cx, valueType.clone(), Rvalue.AtomicLoad {
+      place: field.clone();
+    }, loc));
+  }
+
+  if (op == CellOp.Store) {
+    let .Some { value: value } = second else {
+      return Result.Err {
+        error: lowerer.error(checked, cx, call.span, String.from("`RawCell.store` without its value"));
+      };
+    };
+
+    lowerer.statementKind(StatementKind.AtomicStore {
+      place: field.clone();
+      value: value.clone();
+    }, loc);
+
+    return lowerValue(unitOperand());
+  }
+
+  if (op == CellOp.Swap || op == CellOp.FetchAdd || op == CellOp.FetchSub || op == CellOp.FetchAnd || op == CellOp.FetchOr) {
+    let .Some { value: value } = second else {
+      return Result.Err {
+        error: lowerer.error(checked, cx, call.span, String.from("an atomic `RawCell` operation without its operand"));
+      };
+    };
+
+    let rmw = atomicOperation(op);
+
+    return lowerValue(lowerer.temp(cx, valueType.clone(), Rvalue.AtomicRmw {
+      op: rmw;
+      place: field.clone();
+      operand: value.clone();
+    }, loc));
+  }
+
+  if (op == CellOp.CompareSwap) {
+    let newValue = operandAt(values, 2);
+
+    if (Option.isNone(second) || Option.isNone(newValue)) {
+      return Result.Err {
+        error: lowerer.error(checked, cx, call.span, String.from("`RawCell.compareSwap` without its values"));
+      };
+    }
+
+    let expected = Option.unwrap(move second);
+
+    let pair = lowerer.local(IrType.Tuple {
+      elements: Vec.from([valueType.clone(), IrType.Bool]);
+    }, Option.None);
+
+    lowerer.assign(IrPlace.ofLocal(pair), Rvalue.CompareExchange {
+      place: field.clone();
+      expected: expected.clone();
+      new: Option.unwrap(move newValue);
+    }, loc);
+
+    let mut found = IrPlace.ofLocal(pair);
+    Vec.push(mut found.projections, IrProjection.Field { index: 0u32 });
+
+    return lowerValue(Operand.Copy { place: found });
+  }
+
+  if (op == CellOp.Wait || op == CellOp.Wake) {
+    let .Some { value: value } = second else {
+      return Result.Err {
+        error: lowerer.error(checked, cx, call.span, String.from("`RawCell.wait` or `wake` without its value"));
+      };
+    };
+
+    let word = IrType.pointer(true, valueType.clone());
+
+    let at = lowerer.temp(cx, word.clone(), Rvalue.Ref {
+      mutable: true;
+      place: field.clone();
+    }, loc);
+
+    let mut symbol = String.from(wake());
+
+    if (op == CellOp.Wait) {
+      symbol = String.from(wait());
+    }
+
+    let args: Vec<(Operand, IrType)> = Vec.from([
+      (at.clone(), word.clone()),
+      (value.clone(), IrType.Int { kind: IntKind.U32 }),
+    ]);
+
+    let _ = lowerer.runtimeCall(mut cx, symbol, move args, IrType.Unit, loc);
+
+    return lowerValue(unitOperand());
+  }
+
+  return Result.Err {
+    error: lowerer.error(checked, cx, call.span, String.from("a `RawCell` operation lowered twice"));
+  };
+}
+
+// The atomic read-modify-write behind a `RawCell` operation.
+let atomicOperation(op: CellOp): AtomicOp {
+  if (op == CellOp.Swap) {
+    return AtomicOp.Xchg;
+  }
+
+  if (op == CellOp.FetchAdd) {
+    return AtomicOp.Add;
+  }
+
+  if (op == CellOp.FetchSub) {
+    return AtomicOp.Sub;
+  }
+
+  if (op == CellOp.FetchAnd) {
+    return AtomicOp.And;
+  }
+
+  return AtomicOp.Or;
+}

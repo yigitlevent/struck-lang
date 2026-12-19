@@ -1,0 +1,1160 @@
+import project:prelude(preludeModule);
+import resolver:symbols(isBuiltinBound);
+import typecheck(displayType, unwrapReferenceType);
+import typecheck:generics(duplicateParameters, genericArityMessage, parameterMap, substitute);
+import typecheck:names(joinText, unsizedName, withReceiver);
+import typecheck:traits(compatible);
+
+
+// Generic impls and generic methods (01 §05.04 and §05.06). An impl may
+// declare type parameters, `impl<T: Show> Show for Pair<T>`, and may cover
+// every type, `impl<T: Show> Loud for T`; a method may declare its own,
+// `let pick<U>(this, other: U): U`. A call instantiates both: the impl's
+// from the receiver, the method's from the arguments or a turbofish. An
+// inherent impl of a generic type covers the whole type (T0054), and every
+// impl parameter is fixed by the target or the trait's arguments (T0055).
+// Impls never specialize, so two impls of one trait that a type could match
+// both overlap (T0047).
+
+// Whether `module` is the prelude's module path.
+let inPrelude(module: Vec<String>): bool {
+  return Vec.len(module) == 1 && module[0] == String.from(preludeModule());
+}
+
+impl ImplMethod = {
+  // An impl with a trait, or the type's own.
+  let via(this): MethodVia {
+    if (String.len(this.origin) == 0) {
+      return MethodVia.Inherent;
+    }
+
+    return MethodVia.Impl;
+  }
+
+  let isGeneric(this): bool {
+    let (ownModule, ownTypeParameters) = this.ownParameters.clone();
+
+    return
+      Vec.len(this.implParameters) > 0
+      || Vec.len(ownTypeParameters) > 0
+      || Option.isSome(this.inherited);
+  }
+}
+
+// Whether the impl whose target is the node `target` answers a call: its
+// target pattern matches the receiver's type, when both are known, and its
+// trait arguments match the call's, when the call has some. An impl with
+// neither to compare doesn't answer, so the caller keeps its first choice.
+export let implFits(types: TypeCheckOutput, target: NodeKey, receiver: Option<Type>, wanted: Option<Vec<Type>>): bool {
+  let mut parameters: Vec<NodeKey> = Vec.new();
+  let mut pattern: Option<Type> = Option.None;
+
+  if (OrderedMap.get(types.implPatterns, target) is Some { value: found }) {
+    let (foundPattern, foundParameters) = found.clone();
+    pattern = Option.Some(foundPattern);
+    parameters = foundParameters;
+  }
+
+  let mut bindings: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+  // 0: not compared, 1: fits, 2: does not fit.
+  let mut targetFits: u8 = 0;
+
+  if (pattern is Some { value: written }) {
+    if (receiver is Some { value: actual }) {
+      targetFits = 2;
+
+      if (matchPattern(written.clone(), actual.clone(), parameters.clone(), mut bindings)) {
+        targetFits = 1;
+      }
+    }
+  }
+
+  let mut traitFits: u8 = 0;
+
+  if (wanted is Some { value: arguments }) {
+    if (Vec.len(arguments) > 0) {
+      traitFits = 2;
+
+      if (traitArgumentsFit(types, target, arguments.clone(), parameters.clone(), mut bindings)) {
+        traitFits = 1;
+      }
+    }
+  }
+
+  if (targetFits == 2 || traitFits == 2) {
+    return false;
+  }
+
+  return targetFits != 0 || traitFits != 0;
+}
+
+// Whether the trait arguments the impl at `target` gives match `wanted`.
+let traitArgumentsFit(types: TypeCheckOutput, target: NodeKey, wanted: Vec<Type>, parameters: Vec<NodeKey>, mut bindings: UnorderedMap<NodeKey, Type>): bool {
+  let .Some { value: arguments } = OrderedMap.get(types.implTraitArguments, target) else {
+    return false;
+  };
+
+  return matchAll(arguments.clone(), wanted, parameters, mut bindings);
+}
+
+// Whether `ty` is an instance of `pattern`, whose type parameters in
+// `parameters` stand for any type; binds each to what it matched. An
+// inference variable or an error in `ty` matches anything.
+export let matchPattern(pattern: Type, ty: Type, parameters: Vec<NodeKey>, mut bindings: UnorderedMap<NodeKey, Type>): bool {
+  if (pattern is Parameter { node: node, name: _, bounds: _ }) {
+    if (Slice.contains(parameters, node)) {
+      return matchParameter(node, ty, mut bindings);
+    }
+  }
+
+  if (ty is Variable { id: _ } || ty is Error || pattern is Error) {
+    return true;
+  }
+
+  if (pattern is Named { key: patternKey, arguments: patterns }) {
+    if (ty is Named { key: key, arguments: types }) {
+      return patternKey == key && matchAll(patterns, types, parameters, mut bindings);
+    }
+  }
+
+  if (pattern is Reference { mutable: patternMutable, target: patternTarget }) {
+    if (ty is Reference { mutable: mutable, target: target }) {
+      return
+        patternMutable == mutable
+        && matchPattern(patternTarget, target, parameters, mut bindings);
+    }
+  }
+
+  if (pattern is Function { parameters: patterns, result: patternResult }) {
+    if (ty is Function { parameters: types, result: result }) {
+      return
+        matchAll(patterns, types, parameters, mut bindings)
+        && matchPattern(patternResult, result, parameters, mut bindings);
+    }
+  }
+
+  if (pattern is Tuple { elements: patterns }) {
+    if (ty is Tuple { elements: types }) {
+      return matchAll(patterns, types, parameters, mut bindings);
+    }
+  }
+
+  if (pattern is DynamicTrait { traitKey: patternKey, arguments: patterns, associated: _, effects: _, capabilities: _ }) {
+    if (ty is DynamicTrait { traitKey: key, arguments: types, associated: _, effects: _, capabilities: _ }) {
+      return patternKey == key && matchAll(patterns, types, parameters, mut bindings);
+    }
+  }
+
+  return compatible(pattern, ty);
+}
+
+// A pattern parameter `node` against `ty`: the first match binds it, the
+// later ones must agree.
+let matchParameter(node: NodeKey, ty: Type, mut bindings: UnorderedMap<NodeKey, Type>): bool {
+  if (ty is Variable { id: _ } || ty is Error) {
+    return true;
+  }
+
+  if (UnorderedMap.get(bindings, node) is Some { value: bound }) {
+    return compatible(bound.clone(), ty);
+  }
+
+  let _ = UnorderedMap.insert(mut bindings, node, ty.clone());
+  return true;
+}
+
+// Binds each parameter of `pattern` that no match bound and that stands
+// where `ty` has an inference variable to that variable, after
+// `matchPattern` matched the two: an impl's types then follow the variable
+// rather than read as an error.
+export let bindOpenParameters(pattern: Type, ty: Type, parameters: Vec<NodeKey>, mut bindings: UnorderedMap<NodeKey, Type>): unit {
+  if (pattern is Parameter { node: node, name: _, bounds: _ }) {
+    if (ty is Variable { id: _ } && Slice.contains(parameters, node)) {
+      if (!UnorderedMap.contains(bindings, node)) {
+        let _ = UnorderedMap.insert(mut bindings, node, ty.clone());
+      }
+    }
+
+    return;
+  }
+
+  if (pattern is Named { key: _, arguments: patterns }) {
+    if (ty is Named { key: _, arguments: types }) {
+      bindAll(patterns.clone(), types.clone(), parameters, mut bindings);
+    }
+
+    return;
+  }
+
+  if (pattern is Tuple { elements: patterns }) {
+    if (ty is Tuple { elements: types }) {
+      bindAll(patterns.clone(), types.clone(), parameters, mut bindings);
+    }
+
+    return;
+  }
+
+  if (pattern is DynamicTrait { traitKey: _, arguments: patterns, associated: _, effects: _, capabilities: _ }) {
+    if (ty is DynamicTrait { traitKey: _, arguments: types, associated: _, effects: _, capabilities: _ }) {
+      bindAll(patterns.clone(), types.clone(), parameters, mut bindings);
+    }
+
+    return;
+  }
+
+  if (pattern is Reference { mutable: _, target: patternTarget }) {
+    if (ty is Reference { mutable: _, target: target }) {
+      bindOpenParameters(patternTarget, target, parameters, mut bindings);
+    }
+
+    return;
+  }
+
+  if (pattern is Function { parameters: patterns, result: patternResult }) {
+    if (ty is Function { parameters: types, result: result }) {
+      bindAll(patterns.clone(), types.clone(), parameters, mut bindings);
+      bindOpenParameters(patternResult, result, parameters, mut bindings);
+    }
+  }
+}
+
+// `bindOpenParameters` over the pairs of two lists, as far as the shorter.
+let bindAll(patterns: Vec<Type>, types: Vec<Type>, parameters: Vec<NodeKey>, mut bindings: UnorderedMap<NodeKey, Type>): unit {
+  let mut at: usize = 0;
+
+  while (at < Vec.len(patterns) && at < Vec.len(types)) {
+    bindOpenParameters(patterns[at].clone(), types[at].clone(), parameters, mut bindings);
+    at = at + 1;
+  }
+}
+
+let matchAll(patterns: Vec<Type>, types: Vec<Type>, parameters: Vec<NodeKey>, mut bindings: UnorderedMap<NodeKey, Type>): bool {
+  if (Vec.len(patterns) != Vec.len(types)) {
+    return false;
+  }
+
+  let mut fits = true;
+  let mut at: usize = 0;
+
+  while (fits && at < Vec.len(patterns)) {
+    fits = matchPattern(patterns[at].clone(), types[at].clone(), parameters.clone(), mut bindings);
+    at = at + 1;
+  }
+
+  return fits;
+}
+
+// The parameter `ty` is, when it is one of `parameters`.
+let overlapVariable(ty: Type, parameters: OrderedSet<NodeKey>): Option<NodeKey> {
+  if (ty is Parameter { node: node, name: _, bounds: _ }) {
+    if (OrderedSet.contains(parameters, node)) {
+      return Option.Some(node);
+    }
+  }
+
+  return Option.None;
+}
+
+// Whether some type matches both `left` and `right`, whose type parameters
+// in `parameters` stand for any type: the two unify.
+export let overlap(left: Type, right: Type, parameters: OrderedSet<NodeKey>, mut bindings: UnorderedMap<NodeKey, Type>): bool {
+  let first = walk(left, parameters, bindings);
+  let second = walk(right, parameters, bindings);
+
+  if (overlapVariable(first.clone(), parameters) is Some { value: node }) {
+    if (overlapVariable(second.clone(), parameters) is Some { value: other }) {
+      if (other == node) {
+        return true;
+      }
+    }
+
+    // A type parameter is sized (02 §07.03): `View<T>` is never `str`.
+    if (occurs(node, second.clone(), parameters, bindings) || Option.isSome(unsizedName(second.clone()))) {
+      return false;
+    }
+
+    let _ = UnorderedMap.insert(mut bindings, node, move second);
+    return true;
+  }
+
+  if (Option.isSome(overlapVariable(second.clone(), parameters))) {
+    return overlap(second, first, parameters, mut bindings);
+  }
+
+  if (first is Named { key: leftKey, arguments: leftArguments }) {
+    if (second is Named { key: rightKey, arguments: rightArguments }) {
+      return
+        leftKey == rightKey
+        && overlapAll(leftArguments.clone(), rightArguments.clone(), parameters, mut bindings);
+    }
+  }
+
+  if (first is Reference { mutable: leftMutable, target: leftTarget }) {
+    if (second is Reference { mutable: rightMutable, target: rightTarget }) {
+      return
+        leftMutable == rightMutable
+        && overlap(leftTarget, rightTarget, parameters, mut bindings);
+    }
+  }
+
+  if (first is Function { parameters: leftParameters, result: leftResult }) {
+    if (second is Function { parameters: rightParameters, result: rightResult }) {
+      return
+        overlapAll(leftParameters.clone(), rightParameters.clone(), parameters, mut bindings)
+        && overlap(leftResult, rightResult, parameters, mut bindings);
+    }
+  }
+
+  if (first is Tuple { elements: leftElements }) {
+    if (second is Tuple { elements: rightElements }) {
+      return overlapAll(leftElements.clone(), rightElements.clone(), parameters, mut bindings);
+    }
+  }
+
+  return first == second;
+}
+
+let overlapAll(left: Vec<Type>, right: Vec<Type>, parameters: OrderedSet<NodeKey>, mut bindings: UnorderedMap<NodeKey, Type>): bool {
+  if (Vec.len(left) != Vec.len(right)) {
+    return false;
+  }
+
+  let mut all = true;
+  let mut at: usize = 0;
+
+  while (all && at < Vec.len(left)) {
+    all = overlap(left[at].clone(), right[at].clone(), parameters, mut bindings);
+    at = at + 1;
+  }
+
+  return all;
+}
+
+// `ty`, following the bindings of a parameter at its root.
+let walk(ty: Type, parameters: OrderedSet<NodeKey>, bindings: UnorderedMap<NodeKey, Type>): Type {
+  let mut current = ty.clone();
+  let mut more = true;
+
+  while (more) {
+    more = false;
+
+    if (overlapVariable(current.clone(), parameters) is Some { value: node }) {
+      if (UnorderedMap.get(bindings, node) is Some { value: next }) {
+        current = next.clone();
+        more = true;
+      }
+    }
+  }
+
+  return current;
+}
+
+// Whether the parameter `node` appears in `ty`, through the bindings.
+let occurs(node: NodeKey, ty: Type, parameters: OrderedSet<NodeKey>, bindings: UnorderedMap<NodeKey, Type>): bool {
+  let walked = walk(ty, parameters, bindings);
+
+  if (walked is Parameter { node: other, name: _, bounds: _ }) {
+    return other == node;
+  }
+
+  if (walked is Named { key: _, arguments: arguments }) {
+    return occursIn(node, arguments.clone(), parameters, bindings);
+  }
+
+  if (walked is Tuple { elements: elements }) {
+    return occursIn(node, elements.clone(), parameters, bindings);
+  }
+
+  if (walked is Reference { mutable: _, target: target }) {
+    return occurs(node, target, parameters, bindings);
+  }
+
+  if (walked is Function { parameters: arguments, result: result }) {
+    return
+      occursIn(node, arguments.clone(), parameters, bindings)
+      || occurs(node, result, parameters, bindings);
+  }
+
+  return false;
+}
+
+let occursIn(node: NodeKey, types: Vec<Type>, parameters: OrderedSet<NodeKey>, bindings: UnorderedMap<NodeKey, Type>): bool {
+  for (let ty in types) {
+    if (occurs(node, ty.clone(), parameters, bindings)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The methods matching `receiver`, each with what the match bound.
+let matchingMethods(all: Vec<ImplMethod>, receiver: Type): Vec<(ImplMethod, UnorderedMap<NodeKey, Type>)> {
+  let mut found: Vec<(ImplMethod, UnorderedMap<NodeKey, Type>)> = Vec.new();
+
+  for (let method in all) {
+    let mut bindings: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+
+    if (matchPattern(method.selfType, receiver, method.implParameters, mut bindings)) {
+      Vec.push(mut found, (method.clone(), bindings));
+    }
+  }
+
+  return found;
+}
+
+// An inherent or other non-blanket method wins over a blanket one.
+let preferNonBlanket(matching: Vec<(ImplMethod, UnorderedMap<NodeKey, Type>)>): Vec<(ImplMethod, UnorderedMap<NodeKey, Type>)> {
+  let mut any = false;
+
+  for (let pair in matching) {
+    let (candidate, candidateBindings) = pair.clone();
+
+    if (!candidate.blanket) {
+      any = true;
+    }
+  }
+
+  if (!any) {
+    return matching.clone();
+  }
+
+  let mut kept: Vec<(ImplMethod, UnorderedMap<NodeKey, Type>)> = Vec.new();
+
+  for (let pair in matching) {
+    let (candidate, candidateBindings) = pair.clone();
+
+    if (!candidate.blanket) {
+      Vec.push(mut kept, pair.clone());
+    }
+  }
+
+  return kept;
+}
+
+// `impl String` fixes `String<A>`'s allocator: the call binds it.
+let fixesArguments(method: ImplMethod): bool {
+  if (method.selfType is Named { key: _, arguments: arguments }) {
+    return Vec.len(arguments) > 0;
+  }
+
+  return false;
+}
+
+impl TypeChecker = {
+  // T0054 for an inherent impl of a generic type that doesn't name the
+  // type's parameters, each once and in order (`impl<T> Pair<T>`); T0055
+  // for an impl parameter neither the target nor the trait's arguments
+  // mention. False when the impl breaks either rule.
+  let checkImplParameters(mut this, project: ResolvedProject, moduleIndex: usize, implementation: ImplDeclaration): bool {
+    // A block that holds only `when` sections gives no methods of its own;
+    // each section is checked as its own impl (01 §05.04.06).
+    if (implementation.onlySections) {
+      return true;
+    }
+
+    let module = project.modules[moduleIndex];
+
+    // The prelude fixes a defaulted allocator in some impls of its
+    // collections (`impl<T> Vec<T>` holds `Vec.new`), as Rust does.
+    if (Option.isNone(implementation.traitRef) && !inPrelude(module.modulePath)) {
+      if (this.reportsPartialInherentImpl(project, module, implementation)) {
+        return false;
+      }
+    }
+
+    let mut mentioned: OrderedSet<NodeKey> = OrderedSet.new();
+    this.mentionedParameters(project, module, implementation.target, mut mentioned);
+
+    if (implementation.traitRef is Some { value: traitRef }) {
+      for (let argument in traitRef.arguments) {
+        this.mentionedParameters(project, module, argument, mut mentioned);
+      }
+    }
+
+    let mut valid = true;
+
+    for (let parameter in implementation.typeParameters) {
+      if (!OrderedSet.contains(mentioned, module.key(parameter.id))) {
+        let name = parameter.name.clone();
+        let message = "impl parameter `{name}` appears in neither the impl's type nor its trait's arguments, so no use of the impl fixes it; remove it";
+        this.error("T0055", move message, module.source.range(parameter.span));
+        valid = false;
+      }
+    }
+
+    return valid;
+  }
+
+  // Reports T0054 for an inherent impl that doesn't name every parameter of
+  // its generic type once.
+  let reportsPartialInherentImpl(mut this, project: ResolvedProject, module: ResolvedModule, implementation: ImplDeclaration): bool {
+    let target: View<TypeExpression> = implementation.target;
+    let mut targetKey: Option<SymbolKey> = Option.None;
+
+    if (this.references.get(project.referenceIndex, module.key(target.id)) is Some { value: found }) {
+      if (found is Global { key: key }) {
+        targetKey = Option.Some(key.clone());
+      }
+    }
+
+    let .Some { value: key } = targetKey else { return false; };
+    let .Some { value: generics } = this.typeGenerics(project, key.clone()) else { return false; };
+    let (genericsModule, declared) = generics.clone();
+
+    if (Vec.len(declared) == 0) {
+      return false;
+    }
+
+    let mut written = 0;
+    let mut distinct: OrderedSet<NodeKey> = OrderedSet.new();
+
+    for (let argument in target.arguments) {
+      written = written + 1;
+
+      if (this.implParameterNamed(project, module, implementation, argument) is Some { value: node }) {
+        let _ = OrderedSet.insert(mut distinct, node);
+      }
+    }
+
+    if (written == Vec.len(declared) && OrderedSet.len(distinct) == Vec.len(declared)) {
+      return false;
+    }
+
+    let mut parts: Vec<String> = Vec.new();
+
+    for (let parameter in declared) {
+      Vec.push(mut parts, parameter.name.clone());
+    }
+
+    let names = joinText(parts, ", ");
+    let name = key.name.clone();
+    let shown = target.written();
+    let message = "an inherent impl of `{name}` gives every `{name}` its methods, so it names the type's parameters: `impl<{names}> {name}<{names}>`; to give `{shown}` methods of its own, implement a trait for it";
+    this.error("T0054", move message, module.source.range(target.span));
+    return true;
+  }
+
+  // The impl parameter `argument` names on its own, as in `Pair<T>`.
+  let implParameterNamed(this, project: ResolvedProject, module: ResolvedModule, implementation: ImplDeclaration, argument: TypeExpression): Option<NodeKey> {
+    if (Vec.len(argument.path) != 1 || Vec.len(argument.arguments) > 0 || Vec.len(argument.references) > 0) {
+      return Option.None;
+    }
+
+    if (this.references.get(project.referenceIndex, module.key(argument.id)) is Some { value: found }) {
+      if (found is Local { name: _, declaration: _, node: node }) {
+        for (let parameter in implementation.typeParameters) {
+          if (module.key(parameter.id) == node) {
+            return Option.Some(node);
+          }
+        }
+      }
+    }
+
+    return Option.None;
+  }
+
+  // Adds the type parameters `expression` names anywhere inside it.
+  let mentionedParameters(this, project: ResolvedProject, module: ResolvedModule, expression: TypeExpression, mut mentioned: OrderedSet<NodeKey>): unit {
+    if (this.references.get(project.referenceIndex, module.key(expression.id)) is Some { value: found }) {
+      if (found is Local { name: _, declaration: _, node: node }) {
+        let _ = OrderedSet.insert(mut mentioned, node);
+      }
+    }
+
+    for (let argument in expression.arguments) {
+      this.mentionedParameters(project, module, argument, mut mentioned);
+    }
+
+    if (expression.callable is Some { value: callable }) {
+      for (let parameter in callable.parameters) {
+        this.mentionedParameters(project, module, parameter, mut mentioned);
+      }
+
+      this.mentionedParameters(project, module, callable.result, mut mentioned);
+    }
+  }
+
+  // The impl methods `receiver.name(…)` may call when the rules of this
+  // item decide: a generic impl or method, a blanket impl, or impls of one
+  // trait at different arguments, told apart by the receiver. An inherent
+  // or other non-blanket method wins over a blanket one. None leaves the
+  // call to the plain method lookup.
+  let genericImplMethods(this, project: ResolvedProject, receiver: Type, name: str): Option<Vec<ImplMethod>> {
+    if (OrderedMap.get(this.declarations.implMethods, String.from(name)) is Some { value: found }) {
+      return this.genericImplMethodsAmong(project, found, receiver);
+    }
+
+    return Option.None;
+  }
+
+  // `genericImplMethods` among `all`, the impl methods of the name.
+  let genericImplMethodsAmong(this, project: ResolvedProject, all: Vec<ImplMethod>, receiver: Type): Option<Vec<ImplMethod>> {
+    if (Vec.len(all) == 0) {
+      return Option.None;
+    }
+
+    let resolved = this.resolveType(project, receiver);
+
+    if (resolved is Variable { id: _ } || resolved is Error) {
+      return Option.None;
+    }
+
+    let mut matching = matchingMethods(all, resolved);
+
+    // A number literal whose width no use has fixed yet takes its default
+    // when it alone leaves the choice open (06 §15.09).
+    if (Vec.len(matching) > 1) {
+      let narrowed = matchingMethods(all, this.withDefaultLiterals(project, resolved));
+
+      if (Vec.len(narrowed) > 0) {
+        matching = narrowed;
+      }
+    }
+
+    matching = preferNonBlanket(matching);
+
+    // Several candidates: keep those whose impl bounds hold. If none does,
+    // all stay, so the call reports T0037.
+    if (Vec.len(matching) > 1) {
+      matching = this.keepHolding(project, matching);
+    }
+
+    let mut methods: Vec<ImplMethod> = Vec.new();
+    let mut decided = Vec.len(matching) < Vec.len(all);
+
+    for (let pair in matching) {
+      let (candidate, candidateBindings) = pair.clone();
+      Vec.push(mut methods, candidate.clone());
+
+      if (candidate.isGeneric() || candidate.blanket || fixesArguments(candidate.clone())) {
+        decided = true;
+      }
+    }
+
+    if (Vec.len(methods) > 0 && decided) {
+      return Option.Some(methods);
+    }
+
+    return Option.None;
+  }
+
+  // The candidates whose impl bounds hold, or all of them when none does.
+  let keepHolding(this, project: ResolvedProject, matching: Vec<(ImplMethod, UnorderedMap<NodeKey, Type>)>): Vec<(ImplMethod, UnorderedMap<NodeKey, Type>)> {
+    let mut holding: Vec<bool> = Vec.new();
+    let mut any = false;
+
+    for (let pair in matching) {
+      let (candidate, candidateBindings) = pair.clone();
+      let holds = this.implBoundsHold(project, candidate.implParameters.clone(), candidateBindings, 0);
+      Vec.push(mut holding, holds);
+
+      if (holds) {
+        any = true;
+      }
+    }
+
+    if (!any) {
+      return matching.clone();
+    }
+
+    let mut kept: Vec<(ImplMethod, UnorderedMap<NodeKey, Type>)> = Vec.new();
+    let mut at: usize = 0;
+
+    while (at < Vec.len(matching)) {
+      if (holding[at]) {
+        Vec.push(mut kept, matching[at].clone());
+      }
+
+      at = at + 1;
+    }
+
+    return kept;
+  }
+
+  // The type arguments a turbofish writes for a method's own type
+  // parameters, completed with their defaults; fresh variables when none is
+  // written. T0035 and none for a wrong number.
+  let ownArguments(mut this, project: ResolvedProject, declaredIn: usize, own: Vec<TypeParameter>, name: String, explicit: Option<Vec<TypeExpression>>, explicitModule: usize, range: SourceRange): Option<Vec<Type>> {
+    if (explicit is Some { value: written }) {
+      let module = project.modules[explicitModule];
+      let mut converted: Vec<Type> = Vec.new();
+
+      for (let argument in written) {
+        Vec.push(mut converted, this.typeFromExpression(project, module, argument));
+      }
+
+      let count = Vec.len(converted);
+      let completed = this.completeArguments(project, declaredIn, own, move converted, Option.None);
+
+      if (Option.isNone(completed)) {
+        let message = genericArityMessage(name, own, count);
+        this.error("T0035", move message, move range.clone());
+        return Option.None;
+      }
+
+      return completed;
+    }
+
+    let mut fresh: Vec<Type> = Vec.new();
+
+    for (let parameter in own) {
+      Vec.push(mut fresh, this.freshVariable());
+    }
+
+    return Option.Some(fresh);
+  }
+
+  // The type of a call to `method` on `receiver`: a fresh variable for each
+  // of the impl's type parameters and the method's (or the turbofish's types
+  // for the method's), the impl's target unified with the receiver. Bounds
+  // are checked with the other instantiations.
+  let instantiateImplMethod(mut this, project: ResolvedProject, method: ImplMethod, receiver: Type, explicit: Option<Vec<TypeExpression>>, explicitModule: usize, range: SourceRange, site: NodeKey): Type {
+    let mut arguments: Vec<Type> = Vec.new();
+
+    for (let node in method.implParameters) {
+      Vec.push(mut arguments, this.freshVariable());
+    }
+
+    let (declaredIn, ownParameterList) = method.ownParameters.clone();
+    let own = duplicateParameters(ownParameterList);
+    let found = this.ownArguments(project, declaredIn, duplicateParameters(own), method.name.clone(), explicit, explicitModule, range.clone());
+
+    if (Option.isNone(found)) {
+      return Type.Error;
+    }
+
+    let argumentItems = Option.unwrap(move found);
+
+    for (let argument in argumentItems) {
+      Vec.push(mut arguments, argument.clone());
+    }
+
+    let declaring = project.modules[declaredIn];
+    let mut parameters: Vec<NodeKey> = method.implParameters.clone();
+
+    for (let parameter in own) {
+      Vec.push(mut parameters, declaring.key(parameter.id));
+    }
+
+    let map = parameterMap(parameters.clone(), arguments.clone());
+    let ownCount = Vec.len(own);
+    // An inherited method instantiates the trait's default body: its
+    // parameters are the trait's, given the impl's types.
+    let pending = inheritedPairs(method.inherited.clone(), parameters.clone(), arguments.clone(), ownCount, map);
+
+    let (pendingNodes, pendingArguments) = pending.clone();
+
+    if (Vec.len(pendingNodes) > 0) {
+      let enclosing = this.enclosingGeneric();
+
+      Vec.push(mut this.deferred.pendingInstantiations, PendingInstantiation {
+        generic: Generic.Method { node: method.node };
+        name: method.name.clone();
+        written: ownCount;
+        parameters: pendingNodes;
+        arguments: pendingArguments;
+        range: range.clone();
+        isFunction: true;
+        site: Option.Some(site);
+        enclosing: enclosing;
+      });
+    }
+
+    let selfType = substitute(method.selfType.clone(), map);
+    let actual = unwrapReferenceType(this.resolveType(project, receiver));
+    let _ = this.unify(project, move selfType, move actual, move range.clone(), "method receiver");
+    return substitute(this.resolveType(project, method.ty.clone()), map);
+  }
+
+  // The callee type of `receiver.name(…)` through `methods`, the impl
+  // methods the receiver matches: one is instantiated; several make an
+  // overloaded call, whose type is the call's, given as `Err`.
+  let genericImplCallee(mut this, project: ResolvedProject, moduleIndex: usize, call: Expression, callee: Expression, name: str, receiver: Type, methods: Vec<ImplMethod>, explicit: Option<Vec<TypeExpression>>, arguments: Vec<Expression>): Result<Type, Type> {
+    let module = project.modules[moduleIndex];
+
+    if (Vec.len(methods) == 1) {
+      return Result.Ok {
+        value: this.singleImplCallee(project, moduleIndex, callee, receiver.clone(), methods[0].clone(), explicit);
+      };
+    }
+
+    let unmet = this.unmetImplBounds(project, receiver.clone(), methods.clone());
+
+    if (unmet is Some { value: texts }) {
+      let shown = displayType(unwrapReferenceType(this.resolveType(project, receiver.clone())));
+      let joined = joinText(texts.clone(), ", ");
+      let message = "`{shown}` does not satisfy the bounds of any impl with `{name}`: {joined}";
+      this.error("T0037", move message, module.source.range(callee.span));
+
+      for (let argument in arguments) {
+        let _ = this.inferExpression(project, moduleIndex, argument, Option.None);
+      }
+
+      return Result.Err { error: Type.Error };
+    }
+
+    let candidates = this.implMethodCandidates(project, methods);
+
+    return Result.Err {
+      error: this.inferOverloadedCall(project, moduleIndex, call, callee, name, candidates, arguments);
+    };
+  }
+
+  // The type of the one impl method `receiver.name(…)` calls.
+  let singleImplCallee(mut this, project: ResolvedProject, moduleIndex: usize, callee: Expression, receiver: Type, method: ImplMethod, explicit: Option<Vec<TypeExpression>>): Type {
+    let module = project.modules[moduleIndex];
+    this.recordBoundReceiver(project, moduleIndex, callee, method.receiver);
+    // The receiver binds the impl's parameters in its trait's arguments.
+    let mut bindings: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+    let _ = matchPattern(method.selfType.clone(), unwrapReferenceType(this.resolveType(project, receiver.clone())), method.implParameters.clone(), mut bindings);
+
+    let candidate = Candidate {
+      origin: method.origin.clone();
+      ty: Type.Error;
+      receiver: method.receiver;
+      via: method.via();
+      arguments: substituteAll(method.traitArguments.clone(), bindings);
+    };
+
+    this.recordMethodCall(project, moduleIndex, callee, candidate);
+    let ty = this.instantiateImplMethod(project, method.clone(), receiver.clone(), explicit, moduleIndex, module.source.range(callee.span), module.key(callee.id));
+
+    // `Pair.first(&p)`: the receiver is the first argument, as for a method
+    // value (03 §09.01).
+    let kind: View<ExpressionKind> = callee.kind;
+
+    if (kind is Field { value: value, name: _ }) {
+      if (this.isTypeQualifier(project, module, value)) {
+        let owner = unwrapReferenceType(this.resolveType(project, receiver));
+        return withReceiver(move ty, owner, method.receiver);
+      }
+    }
+
+    return ty;
+  }
+
+  // Each candidate's impl bounds, as `T: Show` in `Convert<str>`, when the
+  // receiver meets those of none of them; none when one holds.
+  let unmetImplBounds(this, project: ResolvedProject, receiver: Type, methods: Vec<ImplMethod>): Option<Vec<String>> {
+    let resolved = unwrapReferenceType(this.resolveType(project, receiver));
+    let mut unmet: Vec<String> = Vec.new();
+
+    for (let method in methods) {
+      let mut bindings: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+      let _ = matchPattern(method.selfType.clone(), resolved.clone(), method.implParameters.clone(), mut bindings);
+
+      if (this.implBoundsHold(project, method.implParameters.clone(), bindings, 0)) {
+        return Option.None;
+      }
+
+      let mut bounds: Vec<String> = Vec.new();
+
+      for (let node in method.implParameters) {
+        if (this.parameterBoundText(project, node) is Some { value: text }) {
+          Vec.push(mut bounds, text.clone());
+        }
+      }
+
+      let joined = joinText(bounds, ", ");
+      let origin = method.origin.clone();
+      Vec.push(mut unmet, "`{joined}` in `{origin}`");
+    }
+
+    return Option.Some(unmet);
+  }
+
+  // `T: Show + Copy` for the type parameter `node`, when it has bounds.
+  let parameterBoundText(this, project: ResolvedProject, node: NodeKey): Option<String> {
+    let .Some { value: info } = OrderedMap.get(project.typeParameters, node) else {
+      return Option.None;
+    };
+
+    let mut written: Vec<String> = Vec.new();
+
+    for (let bound in info.bounds) {
+      if (isBuiltinBound(bound)) {
+        Vec.push(mut written, bound.clone());
+      }
+    }
+
+    if (UnorderedMap.get(this.declarations.parameterBounds, node) is Some { value: declared }) {
+      for (let bound in declared) {
+        Vec.push(mut written, this.boundText(project, bound.clone()));
+      }
+    }
+
+    if (Vec.len(written) == 0) {
+      return Option.None;
+    }
+
+    let name = info.name.clone();
+    let joined = joinText(written, " + ");
+    return Option.Some("{name}: {joined}");
+  }
+
+  // Several impl methods the receiver matches: each as a candidate for the
+  // overloaded call, its type parameters fresh variables.
+  let implMethodCandidates(mut this, project: ResolvedProject, methods: Vec<ImplMethod>): Vec<Candidate> {
+    let mut candidates: Vec<Candidate> = Vec.new();
+
+    for (let method in methods) {
+      let (ownModule, ownTypeParameters) = method.ownParameters.clone();
+      let declaring = project.modules[ownModule];
+      let mut parameters: Vec<NodeKey> = method.implParameters.clone();
+
+      for (let parameter in ownTypeParameters) {
+        Vec.push(mut parameters, declaring.key(parameter.id));
+      }
+
+      let mut map: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+
+      for (let node in parameters) {
+        let _ = UnorderedMap.insert(mut map, node, this.freshVariable());
+      }
+
+      Vec.push(mut candidates, Candidate {
+        origin: method.origin.clone();
+        ty: substitute(method.ty.clone(), map);
+        receiver: method.receiver;
+        via: method.via();
+        arguments: substituteAll(method.traitArguments.clone(), map);
+      });
+    }
+
+    return candidates;
+  }
+
+  // T0047 for an impl that overlaps an earlier impl of the same trait: some
+  // type matches both, and impls never specialize. Concrete impls that are
+  // equal are reported where they are compared.
+  let checkOverlappingImpls(mut this, project: ResolvedProject, impls: Vec<ImplRecord>): unit {
+    let mut index: usize = 0;
+
+    while (index < Vec.len(impls)) {
+      let mut earlierAt: usize = 0;
+      let mut reported = false;
+
+      while (earlierAt < index && !reported) {
+        reported = this.reportsOverlap(impls[earlierAt], impls[index]);
+        earlierAt = earlierAt + 1;
+      }
+
+      index = index + 1;
+    }
+  }
+
+  // Reports T0047 when `later` overlaps `earlier`.
+  let reportsOverlap(mut this, earlier: ImplRecord, later: ImplRecord): bool {
+    if (earlier.traitKey != later.traitKey || (Vec.len(earlier.parameters) == 0 && Vec.len(later.parameters) == 0) || Vec.len(earlier.arguments) != Vec.len(later.arguments)) {
+      return false;
+    }
+
+    let mut parameters: OrderedSet<NodeKey> = OrderedSet.new();
+
+    for (let node in earlier.parameters) {
+      let _ = OrderedSet.insert(mut parameters, node);
+    }
+
+    for (let node in later.parameters) {
+      let _ = OrderedSet.insert(mut parameters, node);
+    }
+
+    let mut bindings: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+    let mut overlapping = overlap(earlier.target.clone(), later.target.clone(), parameters, mut bindings);
+    let mut at: usize = 0;
+
+    while (overlapping && at < Vec.len(earlier.arguments)) {
+      overlapping = overlap(earlier.arguments[at].clone(), later.arguments[at].clone(), parameters, mut bindings);
+      at = at + 1;
+    }
+
+    if (!overlapping) {
+      return false;
+    }
+
+    let written = later.written.clone();
+    let shownLater = displayType(later.target.clone());
+    let shownEarlier = displayType(earlier.target.clone());
+    let message = "this impl of `{written}` for `{shownLater}` overlaps the one for `{shownEarlier}`: a type could match both, and impls never specialize";
+    let mut diagnostic = Diagnostic.error("T0047", move message, later.range.clone());
+
+    Vec.push(mut diagnostic.related, RelatedLocation {
+      message: String.from("the other impl is here");
+      range: earlier.range.clone();
+    });
+
+    Vec.push(mut this.output.diagnostics, move diagnostic);
+    return true;
+  }
+
+  // The type of the trait method `method` called through a bound, with the
+  // method's own type parameters instantiated: fresh variables, or the
+  // turbofish's types. Their bounds are checked with the other
+  // instantiations.
+  let instantiateTraitMethod(mut this, project: ResolvedProject, traitModule: usize, method: Function, ty: Type, explicit: Option<Vec<TypeExpression>>, explicitModule: usize, range: SourceRange, site: NodeKey): Type {
+    let own = duplicateParameters(method.typeParameters.clone());
+    let found = this.ownArguments(project, traitModule, duplicateParameters(own), method.name.clone(), explicit, explicitModule, range.clone());
+
+    if (Option.isNone(found)) {
+      return Type.Error;
+    }
+
+    if (Vec.len(own) == 0) {
+      return ty.clone();
+    }
+
+    let arguments = Option.unwrap(move found);
+    let declaring = project.modules[traitModule];
+    let mut parameters: Vec<NodeKey> = Vec.new();
+
+    for (let parameter in own) {
+      Vec.push(mut parameters, declaring.key(parameter.id));
+    }
+
+    let map = parameterMap(parameters.clone(), arguments.clone());
+    let enclosing = this.enclosingGeneric();
+
+    Vec.push(mut this.deferred.pendingInstantiations, PendingInstantiation {
+      generic: Generic.Method { node: declaring.key(method.id) };
+      name: method.name.clone();
+      written: Vec.len(own);
+      parameters: parameters;
+      arguments: arguments;
+      range: range.clone();
+      isFunction: true;
+      site: Option.Some(site);
+      enclosing: enclosing;
+    });
+
+    return substitute(ty, map);
+  }
+
+  // The `where` predicates on other types of `generic`: `Pair<T>: Show`.
+  let predicatesOf(this, generic: Generic): Vec<(Type, PredicateBound)> {
+    if (OrderedMap.get(this.declarations.genericNodes, generic) is Some { value: node }) {
+      if (UnorderedMap.get(this.declarations.whereBounds, node) is Some { value: found }) {
+        return found.clone();
+      }
+    }
+
+    return Vec.new();
+  }
+
+  // Whether a predicate of `enclosing`, the generic body a use is written
+  // in, says `ty` meets `bound`: inside `let f<T>(…) where Pair<T>: Show`,
+  // `Pair<T>` does.
+  let predicateHolds(this, project: ResolvedProject, enclosing: Option<Generic>, ty: Type, bound: Bound): bool {
+    let .Some { value: generic } = enclosing else { return false; };
+    let resolved = this.resolveType(project, ty);
+
+    let predicateItems = this.predicatesOf(generic.clone());
+
+    for (let predicate in predicateItems) {
+      let (predicateType, predicateBound) = predicate.clone();
+      let kind: View<PredicateBound> = predicateBound;
+
+      if (kind is Trait { bound: declared }) {
+        if (this.resolveType(project, predicateType) == resolved && this.boundsAgree(project, declared.clone(), bound.clone())) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  // Whether `declared` is `bound`'s trait at compatible arguments.
+  let boundsAgree(this, project: ResolvedProject, declared: Bound, bound: Bound): bool {
+    if (declared.traitKey != bound.traitKey || Vec.len(declared.arguments) != Vec.len(bound.arguments)) {
+      return false;
+    }
+
+    let mut at: usize = 0;
+
+    while (at < Vec.len(declared.arguments)) {
+      if (!compatible(this.resolveType(project, declared.arguments[at].clone()), this.resolveType(project, bound.arguments[at].clone()))) {
+        return false;
+      }
+
+      at = at + 1;
+    }
+
+    return true;
+  }
+
+  // The methods named `name` that the `where` predicates of the bodies being
+  // checked give `receiver`: `p.show()` inside `let f<T>(p: Pair<T>) where
+  // Pair<T>: Show`. None when none does.
+  let predicateMethods(mut this, project: ResolvedProject, receiver: Type, name: str, range: SourceRange, explicit: Option<Vec<TypeExpression>>, explicitModule: usize, site: NodeKey): Option<Vec<Candidate>> {
+    let resolved = this.resolveType(project, receiver);
+    // `type Item: Show;` bounds every projection of `Item` (01 §05.06).
+    let mut bounds = this.projectionBounds(project, resolved.clone());
+
+    let generics = this.scopeGenerics();
+
+    for (let generic in generics) {
+      let predicates = this.predicatesOf(generic.clone());
+
+      for (let predicate in predicates) {
+        let (predicateType, predicateBound) = predicate.clone();
+        let kind: View<PredicateBound> = predicateBound;
+
+        if (kind is Trait { bound: declared }) {
+          if (this.resolveType(project, predicateType) == resolved) {
+            Vec.push(mut bounds, declared.clone());
+          }
+        }
+      }
+    }
+
+    if (Vec.len(bounds) == 0) {
+      return Option.None;
+    }
+
+    let candidates = this.methodsOfBounds(project, resolved, bounds, name, range, explicit, explicitModule, site);
+
+    if (Vec.len(candidates) == 0) {
+      return Option.None;
+    }
+
+    return Option.Some(candidates);
+  }
+}
+
+// `types` with `map` applied to each.
+let substituteAll(types: Vec<Type>, map: UnorderedMap<NodeKey, Type>): Vec<Type> {
+  let mut all: Vec<Type> = Vec.new();
+
+  for (let ty in types) {
+    Vec.push(mut all, substitute(ty.clone(), map));
+  }
+
+  return all;
+}
+
+// The parameters and arguments of an inherited method's instantiation: the
+// impl's type for each of the default body's parameters, then the method's
+// own; unchanged for a method that inherits nothing.
+let inheritedPairs(inherited: Option<Vec<(NodeKey, Type)>>, parameters: Vec<NodeKey>, arguments: Vec<Type>, ownCount: usize, map: UnorderedMap<NodeKey, Type>): (Vec<NodeKey>, Vec<Type>) {
+  let .Some { value: pairs } = inherited else { return (parameters.clone(), arguments.clone()); };
+  let mut nodes: Vec<NodeKey> = Vec.new();
+  let mut types: Vec<Type> = Vec.new();
+
+  for (let pair in pairs) {
+    let (pairNode, pairType) = pair.clone();
+    Vec.push(mut nodes, pairNode);
+    Vec.push(mut types, substitute(pairType, map));
+  }
+
+  let total = Vec.len(parameters);
+  let mut at = total - ownCount;
+
+  while (at < total) {
+    Vec.push(mut nodes, parameters[at]);
+    Vec.push(mut types, arguments[at].clone());
+    at = at + 1;
+  }
+
+  return (nodes, types);
+}

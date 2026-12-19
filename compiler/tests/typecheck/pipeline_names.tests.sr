@@ -1,0 +1,76 @@
+import driver:test_helpers(checkSource, codes);
+
+
+// 06 §15.08 "Pipeline-directed names", on the fixtures of the
+// `pipeline-names` conformance folder.
+
+// The text of `file` in the fixture `mode`/`name`; empty when it is missing.
+let fixtureText(mode: str, name: str, file: str): String {
+  let path = "../tests/fixtures/conformance/pipeline-names/{mode}/{name}/{file}";
+
+  return Result.unwrapOr(File.readText(path), String.new());
+}
+
+let accepts(name: str): String {
+  let types = fixtureText("valid", name, "types/main.srd");
+  let source = fixtureText("valid", name, "src/main.sr");
+  assert(String.len(source) > 0);
+  return codes(checkSource(types, source));
+}
+
+// The one diagnostic of an invalid fixture, and the text its range covers:
+// its code, its message and the text.
+let rejects(name: str): (String, String, String) {
+  let types = fixtureText("invalid", name, "types/main.srd");
+  let source = fixtureText("invalid", name, "src/main.sr");
+  assert(String.len(source) > 0);
+  let diagnostics = checkSource(types, source);
+  assert(Vec.len(diagnostics) == 1);
+  let start = usize.fromLossy(diagnostics[0].primary.startByte);
+  let end = usize.fromLossy(diagnostics[0].primary.endByte);
+  let text = String.from(Option.expect(source.slice(start, end), "the range is in the source"));
+  return (diagnostics[0].code.clone(), diagnostics[0].message.clone(), text);
+}
+
+test "acceptsShortStagesOnAVecAndASlice" {
+  assert(accepts("collections") == "");
+}
+
+test "acceptsShortStagesOnAnOptionAndAResult" {
+  assert(accepts("option-and-result") == "");
+}
+
+test "acceptsShortStagesOnATable" {
+  assert(accepts("table") == "");
+}
+
+test "acceptsShortStagesOnAUserType" {
+  assert(accepts("user-type") == "");
+}
+
+test "acceptsALocalNameOverTheNamespace" {
+  assert(accepts("local-name-wins") == "");
+}
+
+test "acceptsAStageWhoseValueIsTypedByALaterUse" {
+  assert(accepts("type-from-later-use") == "");
+}
+
+test "rejectsAStageNameInNoNamespace" {
+  let (code, message, text) = rejects("name-in-no-namespace");
+  assert(code == "R0005");
+  assert(text == "total");
+  assert(message.contains("`Vec` and `Slice` have no function `total`"));
+}
+
+test "rejectsAStageWhoseFunctionTakesAnotherValue" {
+  let (code, message, text) = rejects("function-takes-another-value");
+  assert(code == "T0085");
+  assert(text == "withCapacity");
+}
+
+// The example of 06 §15.08 "Pipeline-directed names".
+test "acceptsAChainOfShortStages" {
+  let source = "let isEven(n: i32): bool \{ return n % 2 == 0; }\nlet double(move n: i32): i32 \{ return n * 2; }\nlet main(): i32 \{\n  let mut numbers: Vec<i32> = Vec.new();\n  numbers |> push(mut $, 4);\n  return numbers |> filter(move $, isEven) |> map(double) |> sum;\n}\n";
+  assert(codes(checkSource("", source)) == "");
+}

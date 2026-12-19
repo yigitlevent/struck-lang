@@ -1,0 +1,122 @@
+import driver:test_helpers(mainRoot);
+import interp:test_helpers(aborts, outcomeText, returns, runProjectWith, runWithBudget, tableIds, tablesSchema);
+
+
+// Aborts, the allocation budget and the step and depth limits of a run
+// (03 §09.05, 04 §11.01).
+
+// Which abort `abort` is: its variant's name.
+let abortKind(abort: Abort): str {
+  return match (abort) {
+    | Overflow { range: _ }                         => { "Overflow" }
+    | DivisionByZero { range: _ }                   => { "DivisionByZero" }
+    | Panic { message: _, range: _ }                => { "Panic" }
+    | OutOfMemory { range: _ }                      => { "OutOfMemory" }
+    | Assert { left: _, right: _, range: _ }        => { "Assert" }
+    | OutOfBounds { index: _, length: _, range: _ } => { "OutOfBounds" }
+    | Unreachable { range: _ }                      => { "Unreachable" }
+  };
+}
+
+// The abort a run ended with, by its variant's name, or how else it ended.
+let abortOf(run: Run): String {
+  let outcome: View<InterpOutcome> = run.outcome;
+
+  if (outcome is .Aborted(abort)) {
+    return String.from(abortKind(abort));
+  }
+
+  return outcomeText(run);
+}
+
+// Runs `main` within `limits`.
+let runLimited(source: str, limits: Limits): Run {
+  return runProjectWith(mainRoot("", source), limits);
+}
+
+test "acceptsAnOverflowAsAnAbortWithItsReport" {
+  let (abort, report) = aborts("", "let main(): i32 \{ let big = 2147483647; return big + 1; }");
+  assert(abortKind(abort) == "Overflow");
+  assert(report == "overflow at src/main.sr:1:48");
+}
+
+test "acceptsANegationOrUnsignedSubtractionThatOverflowsAsAnAbort" {
+  let (negated, _) = aborts("", "let main(): i8 \{ let low = -128i8; return -low; }");
+  assert(abortKind(negated) == "Overflow");
+  let (subtracted, _) = aborts("", "let main(): u8 \{ let zero = 0u8; return zero - 1u8; }");
+  assert(abortKind(subtracted) == "Overflow");
+}
+
+test "acceptsDivisionOrRemainderByZeroAsAnAbort" {
+  let (divided, report) = aborts("", "let main(): i32 \{ let zero = 0; return 7 / zero; }");
+  assert(abortKind(divided) == "DivisionByZero");
+  assert(report == "division by zero at src/main.sr:1:40");
+  let (remainder, _) = aborts("", "let main(): i32 \{ let zero = 0; return 7 % zero; }");
+  assert(abortKind(remainder) == "DivisionByZero");
+}
+
+// Out of memory aborts like a panic (03 §09.05); freeing a box gives its
+// allocation back, and an arena gives back all of its own when destroyed.
+test "acceptsAnAllocationPastTheBudgetAsAnAbort" {
+  let over = runWithBudget("", "@effects(alloc) let main(): i32 \{ let a = Box.new(1); let b = Box.new(2); return a + b; }", 1);
+  assert(abortOf(over) == "OutOfMemory");
+
+  assert(Option.unwrapOr(over.report.clone(), String.from("<none>"))
+    == "out of memory at src/main.sr:1:63");
+
+  let reused = runWithBudget("", "@effects(alloc) let one(): i32 \{ let a = Box.new(1); return a; }@effects(alloc) let main(): i32 \{let first = one();if (true) \{ let arena = Arena.new(); let x = Box.newIn(2, arena); let y = Box.newIn(3, arena); }let last = Box.new(4);return first + last;}", 2);
+  assert(outcomeText(reused) == "returned 5");
+}
+
+// A buffer is one allocation: past the budget `push` aborts and `tryPush`
+// gives the element back (02 §06.03); an arena frees its collections'
+// buffers.
+test "acceptsVecTryPushPastTheBudgetReturningTheElement" {
+  let source = "type P = \{ x: i32; }";
+  let givenBack = runWithBudget(source, "let main(): i32 \{ let mut v: Vec<P> = Vec.new();let r = Vec.tryPush(mut v, P \{ x: 7; });return match (r) \{ Result.Ok ok => \{ 0 } Result.Err err => \{ err.error.value.x } }; }", 0);
+  assert(outcomeText(givenBack) == "returned 7");
+  let aborted = runWithBudget(source, "let main() \{ let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); }", 0);
+  assert(abortOf(aborted) == "OutOfMemory");
+  // One buffer each, freed with its owner: two in turn fit a budget of 1.
+  let reused = runWithBudget(source, "let fill(): usize \{ let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); Vec.push(mut v, 2); return Vec.len(v); }let main(): usize \{ let a = fill(); let b = fill(); let arena = Arena.new(); let mut s = String.newIn(arena); String.push(mut s, \"x\"); return a + b + String.len(s); }", 1);
+  assert(outcomeText(reused) == "returned 5");
+}
+
+test "acceptsALoopOverARangeOfIndexes" {
+  let got = returns("", "let main(): i32 \{ let mut v: Vec<i32> = Vec.withCapacity(3);Vec.push(mut v, 5); Vec.push(mut v, 6); Vec.push(mut v, 7);let mut sum = 0; for (let i in 1..Vec.len(v)) \{ sum = sum + v[i]; }for (let i in 2..2) \{ sum = 100; }return sum; }");
+  assert(got == "13");
+}
+
+// Past the budget, a `try` form gives the row (or rows) back and leaves the
+// table unchanged; the plain form aborts.
+test "acceptsTableTryFormsPastTheBudgetGivingTheRowsBack" {
+  let givenBack = runWithBudget(tablesSchema(), "{tableIds()}let main(): i32 \{let mut t: Table<Player> = Table.new();let a = match (Table.tryPush(mut t, make(1))) \{ Result.Ok ok => \{ 0 } Result.Err err => \{ err.error.value.id } };let b = match (Table.tryPushHandle(mut t, make(2))) \{ Result.Ok ok => \{ 0 } Result.Err err => \{ err.error.value.id } };let c = match (Table.tryInsert(mut t, 0, make(3))) \{ Result.Ok ok => \{ 0 } Result.Err err => \{ err.error.value.id } };let d = match (Table.tryReserve(mut t, 1)) \{ Result.Ok ok => \{ 0 } Result.Err err => \{ 4 } };let list: Vec<Player> = Vec.new();let e = match (Table.tryExtendRows(mut t, move list)) \{ Result.Ok ok => \{ 5 } Result.Err err => \{ 0 } };let n: usize = Table.len(t);return if (n == 0) \{ a * 10000 + b * 1000 + c * 100 + d * 10 + e } else \{ 0 };}", 0);
+  assert(outcomeText(givenBack) == "returned 12345");
+  let aborted = runWithBudget(tablesSchema(), "{tableIds()} let main() \{ let mut t: Table<Player> = Table.new(); Table.insert(mut t, 0, make(1)); }", 0);
+  assert(abortOf(aborted) == "OutOfMemory");
+}
+
+test "rejectsALoopPastTheStepLimit" {
+  let mut limits = Limits.none();
+  limits.steps = Option.Some(1_000);
+  let run = runLimited("let main(): i32 \{ while (true) \{} return 0; }", limits);
+  assert(outcomeText(run) == "limit Steps");
+}
+
+test "rejectsARecursionPastTheDepthLimit" {
+  let mut limits = Limits.none();
+  limits.depth = Option.Some(64);
+  let run = runLimited("let down(n: i32): i32 \{ return down(n); }\nlet main(): i32 \{ return down(1); }", limits);
+  assert(outcomeText(run) == "limit Depth");
+}
+
+test "acceptsARunWithNoLimitsAsBefore" {
+  let source = "let count(n: i32): i32 \{ let mut i = 0; while (i < n) \{ i = i + 1; } return i; }\nlet main(): i32 \{ return count(5000); }";
+  let run = runLimited(source, Limits.none());
+  assert(outcomeText(run) == "returned 5000");
+  let mut limits = Limits.none();
+  limits.steps = Option.Some(100_000);
+  limits.depth = Option.Some(8);
+  let within = runLimited(source, limits);
+  assert(outcomeText(within) == "returned 5000");
+}

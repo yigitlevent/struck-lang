@@ -1,0 +1,1043 @@
+import interp:ir(stopOf);
+import interp:ir:scalar(float, floatBytes, int, intBytes, unsigned);
+import project:prelude(preludeModule);
+import runtime(entryDrop);
+
+
+// What the native backend generates per type, here run over memory: field
+// offsets, variants, showing a value and destroying one (04 §11.02).
+
+// A memory access as a step: Rust's `?` on a `memory::Fault`.
+let memStep<T>(move result: Result<T, Fault>): Step<T> {
+  return match (result) {
+    | Ok { value }  => { Result.Ok { value: value } }
+    | Err { error } => { Result.Err { error: stopOf(move error) } }
+  };
+}
+
+let faultStep<T>(move what: String): Step<T> {
+  return Result.Err { error: Stop.Fault { what: what } };
+}
+
+let okUnit(): Step<unit> { return Result.Ok { value: () }; }
+
+// `value` as eight little-endian bytes.
+let wordBytes(value: u64): Vec<u8> { return intBytes(i128.from(value), IntKind.U64); }
+
+// `value` in lowercase hexadecimal, padded with zeros to `width` digits.
+let hexPadded(value: u64, width: usize): String {
+  let letters: Array<u8, 16> = [
+    48u8,
+    49u8,
+    50u8,
+    51u8,
+    52u8,
+    53u8,
+    54u8,
+    55u8,
+    56u8,
+    57u8,
+    97u8,
+    98u8,
+    99u8,
+    100u8,
+    101u8,
+    102u8,
+  ];
+
+  let mut digits: Vec<u8> = Vec.new();
+  let mut rest = value;
+
+  while (rest > 0 || Vec.len(digits) < width) {
+    Vec.insert(mut digits, 0, letters[usize.fromLossy(rest % 16)]);
+    rest = rest / 16;
+  }
+
+  return String.fromUtf8Lossy(digits);
+}
+
+// Rust's `shown_name`: a type's name without its module path and its
+// arguments.
+export let shownName(name: str): String {
+  let mut end = String.len(name);
+  let open = name.find("<");
+
+  if (open is .Some(at)) {
+    end = at;
+  }
+
+  let mut start: usize = 0;
+
+  for (let at in 0..end) {
+    // `.`
+    if (String.byteAt(name, at) == 46u8) {
+      start = at + 1;
+    }
+  }
+
+  return String.from(Option.unwrap(name.slice(start, end)));
+}
+
+let intKindDebug(kind: IntKind): str {
+  return match (kind) {
+    | I8    => { "I8" }
+    | I16   => { "I16" }
+    | I32   => { "I32" }
+    | I64   => { "I64" }
+    | I128  => { "I128" }
+    | Isize => { "Isize" }
+    | U8    => { "U8" }
+    | U16   => { "U16" }
+    | U32   => { "U32" }
+    | U64   => { "U64" }
+    | U128  => { "U128" }
+    | Usize => { "Usize" }
+  };
+}
+
+let floatKindDebug(kind: FloatKind): str {
+  return match (kind) {
+    | F16 => { "F16" }
+    | F32 => { "F32" }
+    | F64 => { "F64" }
+  };
+}
+
+let typesDebug(types: Vec<IrType>): String {
+  let mut text = String.from("[");
+
+  for (let at in 0..Vec.len(types)) {
+    if (at > 0) {
+      String.push(mut text, ", ");
+    }
+
+    String.push(mut text, irTypeDebug(types[at]));
+  }
+
+  String.push(mut text, "]");
+  return text;
+}
+
+// `ty` as Rust's derived `Debug` writes an `IrType` (`Named(3)`,
+// `Ptr { mutable: false, target: Str }`), for the texts of faults.
+export let irTypeDebug(ty: IrType): String {
+  return match (ty) {
+    | Unit => {
+        String.from("Unit")
+      }
+    | Never => {
+        String.from("Never")
+      }
+    | Bool => {
+        String.from("Bool")
+      }
+    | Char => {
+        String.from("Char")
+      }
+    | Int { kind } => {
+        "Int({intKindDebug(kind)})"
+      }
+    | Float { kind } => {
+        "Float({floatKindDebug(kind)})"
+      }
+    | Ptr { mutable, target } => {
+        "Ptr \{ mutable: {mutable}, target: {irTypeDebug(target)} }"
+      }
+    | Array { element, length } => {
+        "Array({irTypeDebug(element)}, {length})"
+      }
+    | Slice { element } => {
+        "Slice({irTypeDebug(element)})"
+      }
+    | Str => {
+        String.from("Str")
+      }
+    | Tuple { elements } => {
+        "Tuple({typesDebug(elements)})"
+      }
+    | Fn { signature } => {
+        "Fn(Signature \{ params: {typesDebug(signature.params)}, result: {irTypeDebug(signature.result)} })"
+      }
+    | Named { index } => {
+        "Named({index})"
+      }
+    | Box { value } => {
+        "Box({irTypeDebug(value)})"
+      }
+    | ArenaBox { value } => {
+        "ArenaBox({irTypeDebug(value)})"
+      }
+    | Dyn { index } => {
+        "Dyn({index})"
+      }
+    | Buffer { element } => {
+        "Buffer({irTypeDebug(element)})"
+      }
+    | ArenaBuffer { element } => {
+        "ArenaBuffer({irTypeDebug(element)})"
+      }
+  };
+}
+
+// The types of `fields`, in order.
+let typesOfFields(fields: Vec<Field>): Vec<IrType> {
+  let mut types: Vec<IrType> = Vec.new();
+
+  for (let field in fields) {
+    Vec.push(mut types, field.ty.clone());
+  }
+
+  return types;
+}
+
+// The field types of a value of type `ty`, or of its variant `variant`;
+// `None` when it has none.
+let fieldTypesOf(module: IrModule, ty: IrType, variant: Option<u32>): Option<Vec<IrType>> {
+  if (ty is .Tuple(elements)) {
+    if (Option.isNone(variant)) {
+      return Option.Some { value: elements.clone() };
+    }
+
+    return Option.None;
+  }
+
+  if (ty is .Named(index)) {
+    let definition: View<TypeDef> = module.types[usize.fromLossy(index)];
+    let kind: View<TypeDefKind> = definition.kind;
+
+    if (kind is .Record(fields)) {
+      if (Option.isNone(variant)) {
+        return Option.Some { value: typesOfFields(fields) };
+      }
+
+      return Option.None;
+    }
+
+    if (kind is .Union(variants)) {
+      if (variant is .Some(at)) {
+        let found = Vec.get(variants, usize.fromLossy(at));
+
+        if (found is .Some(chosen)) {
+          return Option.Some { value: typesOfFields(chosen.fields) };
+        }
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// The field offsets of `layout`, or of its variant `variant`.
+let fieldOffsetsOf(layout: Layout, variant: Option<u32>): Option<Vec<u64>> {
+  let shape: View<LayoutShape> = layout.shape;
+
+  if (shape is .Fields(offsets)) {
+    if (Option.isNone(variant)) {
+      return Option.Some { value: offsets.clone() };
+    }
+
+    return Option.None;
+  }
+
+  if (shape is .Union(unionLayout)) {
+    if (variant is .Some(at)) {
+      let mut offsets: Vec<u64> = Vec.new();
+
+      for (let offset in unionLayout.variants[usize.fromLossy(at)]) {
+        Vec.push(mut offsets, unionLayout.payloadOffset + offset);
+      }
+
+      return Option.Some { value: offsets };
+    }
+  }
+
+  return Option.None;
+}
+
+// The element of a buffer type, `None` for another type.
+let bufferElement(ty: IrType): Option<IrType> {
+  if (ty is .Buffer(element)) {
+    return Option.Some { value: element.clone() };
+  }
+
+  if (ty is .ArenaBuffer(element)) {
+    return Option.Some { value: element.clone() };
+  }
+
+  return Option.None;
+}
+
+let isArenaBuffer(ty: IrType): bool {
+  if (ty is .ArenaBuffer(element)) {
+    return true;
+  }
+
+  return false;
+}
+
+// The value type of a box, `None` for another type.
+let boxedValue(ty: IrType): Option<IrType> {
+  if (ty is .Box(value)) {
+    return Option.Some { value: value.clone() };
+  }
+
+  if (ty is .ArenaBox(value)) {
+    return Option.Some { value: value.clone() };
+  }
+
+  return Option.None;
+}
+
+let isGlobalBox(ty: IrType): bool {
+  if (ty is .Box(value)) {
+    return true;
+  }
+
+  return false;
+}
+
+let isUnionType(module: IrModule, ty: IrType): bool {
+  if (ty is .Named(index)) {
+    let kind: View<TypeDefKind> = module.types[usize.fromLossy(index)].kind;
+
+    if (kind is .Union(variants)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+impl Machine = {
+  // The fields of a value of type `ty`, or of its variant `variant`: each
+  // one's type and offset from the value's start.
+  let fields(mut this, module: IrModule, ty: IrType, variant: Option<u32>): Step<Vec<(IrType, u64)>> {
+    let layout = this.layout(module, ty) |> try;
+    let types = fieldTypesOf(module, ty, variant);
+
+    if (Option.isNone(types)) {
+      return faultStep("the fields of `{irTypeDebug(ty)}`");
+    }
+
+    let offsets = fieldOffsetsOf(layout, variant);
+
+    if (Option.isNone(offsets)) {
+      return faultStep("the fields of `{irTypeDebug(ty)}`");
+    }
+
+    let mut kept = Option.unwrap(move types);
+    let places = Option.unwrap(move offsets);
+    let mut result: Vec<(IrType, u64)> = Vec.new();
+    let mut at: usize = 0;
+
+    for (let fieldType in Vec.drain(mut kept)) {
+      if (at < Vec.len(places)) {
+        Vec.push(mut result, (fieldType, places[at]));
+      }
+
+      at += 1;
+    }
+
+    return Result.Ok { value: result };
+  }
+
+  // Which variant the union of type `ty` at `address` holds.
+  let discriminant(mut this, module: IrModule, address: u64, ty: IrType): Step<u32> {
+    let layout = this.layout(module, ty) |> try;
+    let shape: View<LayoutShape> = layout.shape;
+
+    if (shape is .Union(unionLayout)) {
+      let tag: View<Tag> = unionLayout.tag;
+
+      if (tag is .Int { kind, codes }) {
+        let bytes = memStep(this.memory.read(address, u64.fromLossy(kind.bits() / 8))) |> try;
+
+        if (codes is .Some(list)) {
+          let value = int(bytes, kind);
+          // The last variant with the code, as the backend's chain of
+          // selects picks it.
+          let mut which: u32 = 0;
+
+          for (let at in 0..Vec.len(list)) {
+            if (int(intBytes(list[at], kind), kind) == value) {
+              which = u32.fromLossy(at);
+            }
+          }
+
+          return Result.Ok { value: which };
+        }
+
+        return Result.Ok { value: u32.fromLossy(unsigned(bytes, kind.bits())) };
+      }
+
+      if (tag is .Niche { offset, empty, full }) {
+        let pointer = memStep(this.memory.word(address + offset)) |> try;
+
+        if (pointer == 0) {
+          return Result.Ok { value: empty };
+        }
+
+        return Result.Ok { value: full };
+      }
+
+      return Result.Ok { value: 0 };
+    }
+
+    return faultStep("the discriminant of `{irTypeDebug(ty)}`");
+  }
+
+  // Writes which variant the union of type `ty` at `address` holds.
+  let setVariant(mut this, module: IrModule, address: u64, ty: IrType, variant: u32): Step<unit> {
+    let layout = this.layout(module, ty) |> try;
+    let shape: View<LayoutShape> = layout.shape;
+
+    if (shape is .Union(unionLayout)) {
+      let tag: View<Tag> = unionLayout.tag;
+
+      if (tag is .Int { kind, codes }) {
+        let mut value = i128.from(variant);
+
+        if (codes is .Some(list)) {
+          value = list[usize.fromLossy(variant)];
+        }
+
+        memStep(this.memory.write(address, intBytes(value, kind))) |> try;
+      }
+
+      if (tag is .Niche { offset, empty, full }) {
+        if (variant == empty) {
+          memStep(this.memory.setWord(address + offset, 0)) |> try;
+        }
+      }
+
+      return okUnit();
+    }
+
+    return faultStep("a variant of `{irTypeDebug(ty)}`");
+  }
+
+  let textOut(mut this, text: str): unit {
+    for (let byte in String.bytes(text)) {
+      Vec.push(mut this.out, byte);
+    }
+  }
+
+  // `struck_w_str`: text shown quoted.
+  let writeStr(mut this, bytes: Slice<u8>): unit {
+    this.textOut("\u{1}s{Slice.len(bytes)}:");
+
+    for (let byte in bytes) {
+      Vec.push(mut this.out, byte);
+    }
+  }
+
+  // The buffer, count and capacity of the collection at `address`, and its
+  // element type.
+  let collectionParts(mut this, module: IrModule, address: u64, ty: IrType): Step<(u64, u64, u64, IrType)> {
+    let fields = this.fields(module, ty, Option.None) |> try;
+
+    if (Vec.len(fields) == 3) {
+      let first: View<(IrType, u64)> = fields[0];
+      let second: View<(IrType, u64)> = fields[1];
+      let third: View<(IrType, u64)> = fields[2];
+
+      if (first is (firstType, items)) {
+        if (second is (secondType, count)) {
+          if (third is (thirdType, capacity)) {
+            let element = bufferElement(firstType);
+
+            if (Option.isSome(element)) {
+              let buffer = memStep(this.memory.word(address + items)) |> try;
+              let used = memStep(this.memory.word(address + count)) |> try;
+              let slots = memStep(this.memory.word(address + capacity)) |> try;
+              return Result.Ok { value: (buffer, used, slots, Option.unwrap(move element)) };
+            }
+          }
+        }
+      }
+    }
+
+    return faultStep("a collection `{irTypeDebug(ty)}` isn't a buffer, a count and a capacity");
+  }
+
+  // Writes the value of type `ty` at `address` as the interpreter shows it,
+  // through the writers.
+  let show(mut this, module: IrModule, ty: IrType, address: u64): Step<unit> {
+    if (ty is .Unit) {
+      this.textOut("unit");
+      return okUnit();
+    }
+
+    if (ty is .Bool) {
+      let bytes = memStep(this.memory.read(address, 1)) |> try;
+
+      if (bytes[0] & 1 == 1) {
+        this.textOut("true");
+      }
+      else {
+        this.textOut("false");
+      }
+
+      return okUnit();
+    }
+
+    if (ty is .Char) {
+      let bytes = memStep(this.memory.read(address, 4)) |> try;
+      let code = unsigned(bytes, 32);
+      this.textOut("\u{1}c{code};");
+      return okUnit();
+    }
+
+    if (ty is .Int(kind)) {
+      let bytes = memStep(this.memory.read(address, u64.fromLossy(kind.bits() / 8))) |> try;
+
+      if (kind.signed()) {
+        this.textOut("{int(bytes, kind)}");
+      }
+      else {
+        this.textOut("{unsigned(bytes, kind.bits())}");
+      }
+
+      return okUnit();
+    }
+
+    if (ty is .Float(kind)) {
+      if (kind is .F64) {
+        let bits = memStep(this.memory.word(address)) |> try;
+        this.textOut("\u{1}d{hexPadded(bits, 16)}");
+        return okUnit();
+      }
+
+      let bytes = memStep(this.memory.read(address, u64.fromLossy(kind.bits() / 8))) |> try;
+      let value = float(bytes, kind);
+      let single = floatBytes(value, FloatKind.F32);
+      let bits = u64.fromLossy(unsigned(single, 32));
+      this.textOut("\u{1}f{hexPadded(bits, 8)}");
+      return okUnit();
+    }
+
+    if (ty is .Ptr { mutable, target: pointer }) {
+      let target: View<IrType> = pointer;
+
+      if (target is .Str) {
+        let fat = memStep(this.memory.read(address, 16)) |> try;
+        let bytes = this.text(fat) |> try;
+        this.writeStr(bytes);
+        return okUnit();
+      }
+
+      if (target.isSized()) {
+        this.textOut("&");
+        let pointee = memStep(this.memory.word(address)) |> try;
+        this.show(module, target, pointee) |> try;
+        return okUnit();
+      }
+    }
+
+    let boxed = boxedValue(ty);
+
+    if (boxed is .Some(target)) {
+      this.textOut("Box(");
+      let pointee = memStep(this.memory.word(address)) |> try;
+      this.show(module, target, pointee) |> try;
+      this.textOut(")");
+      return okUnit();
+    }
+
+    if (ty is .Tuple(elements)) {
+      this.textOut("(");
+      let fields = this.fields(module, ty, Option.None) |> try;
+
+      for (let index in 0..Vec.len(fields)) {
+        if (index > 0) {
+          this.textOut(", ");
+        }
+
+        let entry: View<(IrType, u64)> = fields[index];
+
+        if (entry is (field, offset)) {
+          this.show(module, field, address + offset) |> try;
+        }
+      }
+
+      this.textOut(")");
+      return okUnit();
+    }
+
+    if (ty is .Named(index)) {
+      return this.showNamed(module, ty, index, address);
+    }
+
+    return faultStep("showing a value of `{irTypeDebug(ty)}`");
+  }
+
+  let showNamed(mut this, module: IrModule, ty: IrType, index: u32, address: u64): Step<unit> {
+    let definition: View<TypeDef> = module.types[usize.fromLossy(index)];
+    let collection: View<Option<Collection>> = definition.collection;
+
+    if (collection is .Some(held)) {
+      if (held is .Arena) {
+        this.textOut("Arena");
+        return okUnit();
+      }
+
+      if (held is .Text) {
+        let (items, count, capacity, element) = this.collectionParts(module, address, ty) |> try;
+        let bytes = memStep(this.memory.read(items, count)) |> try;
+        this.writeStr(bytes);
+        return okUnit();
+      }
+
+      if (held is .Handle) {
+        this.textOut("Handle(");
+        let fields = this.fields(module, ty, Option.None) |> try;
+
+        for (let at in 0..Vec.len(fields)) {
+          if (at > 0) {
+            this.textOut(", ");
+          }
+
+          let entry: View<(IrType, u64)> = fields[at];
+
+          if (entry is (field, offset)) {
+            this.show(module, field, address + offset) |> try;
+          }
+        }
+
+        this.textOut(")");
+        return okUnit();
+      }
+
+      if (held is .Table(row)) {
+        return this.showTable(module, ty, row, address);
+      }
+
+      if (held is .List) {
+        let (items, count, capacity, element) = this.collectionParts(module, address, ty) |> try;
+        let sized = this.layout(module, element) |> try;
+        let size = sized.size;
+        this.textOut("[");
+
+        let mut at: u64 = 0;
+
+        while (at < count) {
+          if (at > 0) {
+            this.textOut(", ");
+          }
+
+          this.show(module, element, items + at * size) |> try;
+          at += 1;
+        }
+
+        this.textOut("]");
+        return okUnit();
+      }
+    }
+
+    let name = shownName(definition.name);
+    let kind: View<TypeDefKind> = definition.kind;
+
+    if (kind is .Record(fields)) {
+      let mut names: Vec<String> = Vec.new();
+
+      for (let field in fields) {
+        Vec.push(mut names, field.name.clone());
+      }
+
+      this.textOut(name);
+      let placed = this.fields(module, ty, Option.None) |> try;
+      this.showFields(module, address, names, move placed) |> try;
+      return okUnit();
+    }
+
+    if (kind is .Union(variants)) {
+      let which = this.discriminant(module, address, ty) |> try;
+      let found = Vec.get(variants, usize.fromLossy(which));
+
+      if (found is .Some(variant)) {
+        let mut names: Vec<String> = Vec.new();
+
+        for (let field in variant.fields) {
+          Vec.push(mut names, field.name.clone());
+        }
+
+        this.textOut("{name}.{variant.name}");
+        let placed = this.fields(module, ty, Option.Some { value: which }) |> try;
+        this.showFields(module, address, names, move placed) |> try;
+      }
+    }
+
+    return okUnit();
+  }
+
+  // ` { a: 1, b: 2 }`, or nothing for no fields.
+  let showFields(mut this, module: IrModule, address: u64, names: Vec<String>, move fields: Vec<(IrType, u64)>): Step<unit> {
+    if (Vec.len(fields) == 0) {
+      return okUnit();
+    }
+
+    this.textOut(" \{ ");
+
+    for (let index in 0..Math.min(Vec.len(fields), Vec.len(names))) {
+      let mut separator = String.new();
+
+      if (index > 0) {
+        separator = String.from(", ");
+      }
+
+      this.textOut("{separator}{names[index]}: ");
+      let entry: View<(IrType, u64)> = fields[index];
+
+      if (entry is (fieldType, offset)) {
+        this.show(module, fieldType, address + offset) |> try;
+      }
+    }
+
+    this.textOut(" }");
+    return okUnit();
+  }
+
+  // `Table [P { a: 1 }, …]`: a flattened field's columns show as its
+  // record.
+  let showTable(mut this, module: IrModule, ty: IrType, row: u32, address: u64): Step<unit> {
+    let fields = this.fields(module, ty, Option.None) |> try;
+    let mut header: Vec<u64> = Vec.new();
+
+    for (let at in 0..3) {
+      let entry: View<(IrType, u64)> = fields[at];
+
+      if (entry is (fieldType, offset)) {
+        Vec.push(mut header, offset);
+      }
+    }
+
+    let memory = memStep(this.memory.word(address + header[0])) |> try;
+    let count = memStep(this.memory.word(address + header[1])) |> try;
+    let capacity = memStep(this.memory.word(address + header[2])) |> try;
+    let rowDefinition: View<TypeDef> = module.types[usize.fromLossy(row)];
+    let rowKind: View<TypeDefKind> = rowDefinition.kind;
+    let mut fieldNames: Vec<(String, IrType)> = Vec.new();
+
+    if (rowKind is .Record(rowFields)) {
+      for (let field in rowFields) {
+        Vec.push(mut fieldNames, (field.name.clone(), field.ty.clone()));
+      }
+    }
+
+    let layoutColumns = Option.unwrapOr(module.tableColumns(row), Vec.new());
+    let mut around: Vec<(String, String)> = Vec.new();
+
+    for (let j in 0..Vec.len(layoutColumns)) {
+      let column: View<TableColumn> = layoutColumns[j];
+      let mut separator = String.new();
+
+      if (j > 0) {
+        separator = String.from(", ");
+      }
+
+      let named: View<(String, IrType)> = fieldNames[usize.fromLossy(column.field)];
+      let mut lastOfField = true;
+
+      if (j + 1 < Vec.len(layoutColumns)) {
+        lastOfField = layoutColumns[j + 1].field != column.field;
+      }
+
+      if (named is (field, fieldType)) {
+        let sub: Option<u32> = column.sub;
+
+        if (sub is .Some(subIndex)) {
+          if (fieldType is .Named(inner)) {
+            let innerDefinition: View<TypeDef> = module.types[usize.fromLossy(inner)];
+            let innerKind: View<TypeDefKind> = innerDefinition.kind;
+            let mut subname = String.new();
+
+            if (innerKind is .Record(subfields)) {
+              subname = subfields[usize.fromLossy(subIndex)].name.clone();
+            }
+
+            let mut before = ", {subname}: ";
+
+            if (subIndex == 0) {
+              before = "{separator}{field}: {shownName(innerDefinition.name)} \{ {subname}: ";
+            }
+
+            let mut after = String.new();
+
+            if (lastOfField) {
+              after = String.from(" }");
+            }
+
+            Vec.push(mut around, (before, after));
+          }
+          else {
+            return faultStep(String.from("a flattened field that isn't a record"));
+          }
+        }
+        else {
+          Vec.push(mut around, ("{separator}{field}: ", String.new()));
+        }
+      }
+    }
+
+    let name = shownName(rowDefinition.name);
+    let columns = this.columns(module, row) |> try;
+    let mut starts: Vec<u64> = Vec.new();
+
+    for (let column in 0..Vec.len(columns)) {
+      let offset = this.columnOffset(module, row, u32.fromLossy(column), capacity) |> try;
+      Vec.push(mut starts, memory.wrappingAdd(offset));
+    }
+
+    let shown = Math.min(Math.min(Vec.len(columns), Vec.len(starts)), Vec.len(around));
+    this.textOut("Table [");
+
+    let mut index: u64 = 0;
+
+    while (index < count) {
+      if (index > 0) {
+        this.textOut(", ");
+      }
+
+      this.textOut(name);
+
+      if (Vec.len(columns) > 0) {
+        this.textOut(" \{ ");
+      }
+
+      for (let at in 0..shown) {
+        let column: View<(IrType, u64, u64)> = columns[at];
+        let texts: View<(String, String)> = around[at];
+
+        if (column is (element, size, align)) {
+          if (texts is (before, after)) {
+            this.textOut(before);
+            this.show(module, element, starts[at] + index * size) |> try;
+            this.textOut(after);
+          }
+        }
+      }
+
+      if (Vec.len(columns) > 0) {
+        this.textOut(" }");
+      }
+
+      index += 1;
+    }
+
+    this.textOut("]");
+    return okUnit();
+  }
+
+  // Destroys the value of type `ty` at `address`: its destructor, logged
+  // with the value, then its fields, last declared first (02 §06.05). A box
+  // drops its value, then frees it.
+  let dropValue(mut this, module: IrModule, ty: IrType, address: u64): Step<unit> {
+    let boxed = boxedValue(ty);
+
+    if (boxed is .Some(target)) {
+      // A box of a `dyn` value: its vtable's drop slot, then, in `Global`,
+      // its memory with the vtable's size.
+      if (!target.isSized()) {
+        if (target is .Dyn(index)) {
+          let slots = u64.fromLossy(Vec.len(module.dyns[usize.fromLossy(index)].methods));
+          let pointer = memStep(this.memory.word(address)) |> try;
+          let vtable = memStep(this.memory.word(address + 8)) |> try;
+          let dropSlot = memStep(this.memory.word(vtable + slots * 8)) |> try;
+          this.callAddress(module, dropSlot, Vec.from([wordBytes(pointer)])) |> try;
+
+          if (isGlobalBox(ty)) {
+            let size = memStep(this.memory.word(vtable + (slots + 1) * 8)) |> try;
+            this.free(pointer, size) |> try;
+          }
+
+          return okUnit();
+        }
+
+        return faultStep("a box of `{irTypeDebug(target)}`");
+      }
+
+      let pointer = memStep(this.memory.word(address)) |> try;
+
+      if (this.needsDrop(module, target)) {
+        this.dropValue(module, target, pointer) |> try;
+      }
+
+      // A box in an arena leaves its memory to the arena.
+      if (isGlobalBox(ty)) {
+        let sized = this.layout(module, target) |> try;
+        let size = sized.size;
+        this.free(pointer, size) |> try;
+      }
+
+      return okUnit();
+    }
+
+    if (ty is .Named(index)) {
+      let definition: View<TypeDef> = module.types[usize.fromLossy(index)];
+      let collection: View<Option<Collection>> = definition.collection;
+
+      if (collection is .Some(held)) {
+        if (held is .Arena) {
+          return this.arenaFree(address);
+        }
+
+        if (held is .Table(row)) {
+          return this.dropTable(module, ty, row, address);
+        }
+
+        if (held is .Handle) {
+          return okUnit();
+        }
+
+        if (held is .List) {
+          return this.dropCollection(module, ty, address);
+        }
+
+        if (held is .Text) {
+          return this.dropCollection(module, ty, address);
+        }
+      }
+
+      let destructor: View<Option<String>> = definition.drop;
+
+      if (destructor is .Some(symbol)) {
+        // The prelude's own destructors (`Rc`'s) are not logged.
+        let prelude = "{preludeModule()}.";
+
+        if (!definition.name.startsWith(prelude)) {
+          this.begin(entryDrop());
+          this.show(module, ty, address) |> try;
+          this.end();
+        }
+
+        let target = this.functionAddress(symbol) |> try;
+        this.callAddress(module, target, Vec.from([wordBytes(address)])) |> try;
+      }
+    }
+
+    let mut fields: Vec<(IrType, u64)> = Vec.new();
+
+    if (isUnionType(module, ty)) {
+      let which = this.discriminant(module, address, ty) |> try;
+      fields = this.fields(module, ty, Option.Some { value: which }) |> try;
+    }
+    else {
+      fields = this.fields(module, ty, Option.None) |> try;
+    }
+
+    let mut at = Vec.len(fields);
+
+    while (at > 0) {
+      at -= 1;
+      let entry: View<(IrType, u64)> = fields[at];
+
+      if (entry is (field, offset)) {
+        if (this.needsDrop(module, field)) {
+          this.dropValue(module, field, address + offset) |> try;
+        }
+      }
+    }
+
+    return okUnit();
+  }
+
+  // Drops a collection's elements, last first, then frees its buffer,
+  // unless an arena holds it.
+  let dropCollection(mut this, module: IrModule, ty: IrType, address: u64): Step<unit> {
+    let fields = this.fields(module, ty, Option.None) |> try;
+    let mut inArena = false;
+    let first = Vec.get(fields, 0);
+
+    if (first is .Some(entry)) {
+      if (entry is (fieldType, offset)) {
+        inArena = isArenaBuffer(fieldType);
+      }
+    }
+
+    let (items, count, capacity, element) = this.collectionParts(module, address, ty) |> try;
+    let sized = this.layout(module, element) |> try;
+    let size = sized.size;
+
+    if (this.needsDrop(module, element)) {
+      let mut at = count;
+
+      while (at > 0) {
+        at -= 1;
+        this.dropValue(module, element, items + at * size) |> try;
+      }
+    }
+
+    if (inArena) {
+      return okUnit();
+    }
+
+    return this.free(items, capacity.wrappingMul(size));
+  }
+
+  // Drops a table's rows, column by column from the last and last row first
+  // within each (02 §07.04), frees its memory unless an arena holds it,
+  // then drops its handles.
+  let dropTable(mut this, module: IrModule, ty: IrType, row: u32, address: u64): Step<unit> {
+    let fields = this.fields(module, ty, Option.None) |> try;
+
+    if (Vec.len(fields) < 3) {
+      return faultStep("a table `{irTypeDebug(ty)}` without its header");
+    }
+
+    let mut header: Vec<u64> = Vec.new();
+    let mut inArena = false;
+
+    for (let at in 0..3) {
+      let entry: View<(IrType, u64)> = fields[at];
+
+      if (entry is (fieldType, offset)) {
+        if (at == 0) {
+          inArena = isArenaBuffer(fieldType);
+        }
+
+        Vec.push(mut header, offset);
+      }
+    }
+
+    let memoryAt = header[0];
+    let memory = memStep(this.memory.word(address + memoryAt)) |> try;
+    let count = memStep(this.memory.word(address + header[1])) |> try;
+    let capacity = memStep(this.memory.word(address + header[2])) |> try;
+    let columns = this.columns(module, row) |> try;
+    let mut column = Vec.len(columns);
+
+    while (column > 0) {
+      column -= 1;
+      let entry: View<(IrType, u64, u64)> = columns[column];
+
+      if (entry is (element, size, align)) {
+        if (this.needsDrop(module, element)) {
+          let offset = this.columnOffset(module, row, u32.fromLossy(column), capacity) |> try;
+          let items = memory.wrappingAdd(offset);
+          let mut at = count;
+
+          while (at > 0) {
+            at -= 1;
+            this.dropValue(module, element, items + at * size) |> try;
+          }
+        }
+      }
+    }
+
+    if (!inArena) {
+      this.tableResize(module, address + memoryAt, Option.None, 0, capacity, 0, row) |> try;
+    }
+
+    for (let at in 3..Vec.len(fields)) {
+      let entry: View<(IrType, u64)> = fields[at];
+
+      if (entry is (field, offset)) {
+        if (this.needsDrop(module, field)) {
+          this.dropValue(module, field, address + offset) |> try;
+        }
+      }
+    }
+
+    return okUnit();
+  }
+}

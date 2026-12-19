@@ -1,0 +1,1141 @@
+import project:known(privateTypes);
+import project:prelude(preludeModule, preludeNames, preludePath);
+
+
+// Checks that span a schema (`types/<p>.srd`) and its mirrored code module
+// (`src/<p>.sr`): type names are unique across the `types/` tree, and every
+// method signature declared in a schema has exactly one body in the mirror.
+
+// Whether `names` holds `name`.
+let containsName(names: Vec<String>, name: str): bool {
+  for (let candidate in names) {
+    if (candidate == name) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// A module path as one text, its names joined with `/`: the key of a module
+// where a map can't be keyed by a `Vec`.
+export let modulePathText(names: Vec<String>): String {
+  let mut text = String.new();
+  let mut first = true;
+
+  for (let name in names) {
+    if (!first) {
+      String.push(mut text, "/");
+    }
+
+    String.push(mut text, name);
+    first = false;
+  }
+
+  return text;
+}
+
+// A range in the file at `path`.
+export let rangeIn(path: str, span: Span): SourceRange {
+  return SourceRange { path: String.from(path); startByte: span.start; endByte: span.end };
+}
+
+// The name a type or trait declaration takes in the type namespace.
+let declaredTypeName(kind: DeclarationKind): Option<DeclaredName> {
+  return match (kind) {
+    | Type { declaration } => {
+        Option.Some {
+          value: DeclaredName { name: declaration.name.clone(); span: declaration.span };
+        }
+      }
+    | Trait { declaration } => {
+        Option.Some {
+          value: DeclaredName { name: declaration.name.clone(); span: declaration.span };
+        }
+      }
+    | Function { function } => {
+        Option.None
+      }
+    | Binding { binding } => {
+        Option.None
+      }
+    | Impl { declaration } => {
+        Option.None
+      }
+    | Import { declaration } => {
+        Option.None
+      }
+    | Extern { declaration } => {
+        Option.None
+      }
+  };
+}
+
+// The first declaration of `name` an owner sees: the toolchain's clash with
+// every package's (06 §15.12 rule 1).
+let firstDeclared(owner: Owner, name: str, names: TypeNames): Option<SourceRange> {
+  let key = String.from(name);
+
+  match (owner) {
+    | Toolchain => {
+        if (OrderedMap.get(names.toolchain, key.clone()) is .Some(found)) {
+        return Option.Some { value: found.clone() };
+      }
+
+        for (let inPackage in OrderedMap.values(names.packages)) {
+        if (OrderedMap.get(inPackage, key.clone()) is .Some(found)) {
+          return Option.Some { value: found.clone() };
+        }
+      }
+
+        return Option.None;
+      }
+    | Project => {
+        if (OrderedMap.get(names.project, key.clone()) is .Some(found)) {
+        return Option.Some { value: found.clone() };
+      }
+
+        return firstOf(names.toolchain, key);
+      }
+    | Package { name: package } => {
+        if (OrderedMap.get(names.packages, package.clone()) is .Some(inPackage)) {
+        if (OrderedMap.get(inPackage, key.clone()) is .Some(found)) {
+          return Option.Some { value: found.clone() };
+        }
+      }
+
+        return firstOf(names.toolchain, key);
+      }
+  };
+}
+
+// The range `names` holds for `key`.
+let firstOf(names: OrderedMap<String, SourceRange>, key: String): Option<SourceRange> {
+  if (OrderedMap.get(names, key) is .Some(found)) {
+    return Option.Some { value: found.clone() };
+  }
+
+  return Option.None;
+}
+
+// Remembers a type name of `owner`.
+let rememberTypeName(owner: Owner, name: str, move range: SourceRange, mut names: TypeNames): unit {
+  match (owner) {
+    | Toolchain => {
+        OrderedMap.insert(mut names.toolchain, String.from(name), move range);
+      }
+    | Project => {
+        OrderedMap.insert(mut names.project, String.from(name), move range);
+      }
+    | Package { name: package } => {
+        if (!OrderedMap.contains(names.packages, package.clone())) {
+        OrderedMap.insert(mut names.packages, package.clone(), OrderedMap.new());
+      }
+
+        if (OrderedMap.getMut(mut names.packages, package.clone()) is .Some(inPackage)) {
+        OrderedMap.insert(mut inPackage, String.from(name), move range);
+      }
+      }
+  };
+}
+
+// Reports a type declared in two different schema files (R0001). A duplicate
+// inside one file is reported when its symbol is inserted, and one of a
+// prelude name is R0017's.
+export let checkUniqueTypeNames(modules: Vec<ResolvedModule>, scope: PackageScope, mut diagnostics: Vec<Diagnostic>): unit {
+  // Names are unique within a package; the toolchain's clash with every
+  // package's (06 §15.12 rule 1).
+  let mut names = TypeNames {
+    toolchain: OrderedMap.new();
+    project: OrderedMap.new();
+    packages: OrderedMap.new();
+  };
+
+  let reserved = preludeNames();
+
+  for (let module in modules) {
+    if (module.kind == ModuleKind.Schema) {
+      let owner = scope.owner(module.modulePath.clone());
+
+      for (let declaration in module.ast.declarations) {
+        let kind: View<DeclarationKind> = declaration.kind;
+
+        if (declaredTypeName(kind) is .Some { value: declared }) {
+          checkTypeName(module, declaration.span, declared, owner, reserved, mut names, mut diagnostics);
+        }
+      }
+    }
+  }
+}
+
+// One type name of a schema module against the names seen so far.
+let checkTypeName(module: ResolvedModule, declarationSpan: Span, declared: DeclaredName, owner: Owner, reserved: Vec<String>, mut names: TypeNames, mut diagnostics: Vec<Diagnostic>): unit {
+  // A project type with a prelude name is R0017, at the project's
+  // declaration (02 §08.02.02).
+  if (module.sourcePath == preludePath() && containsName(reserved, declared.name)) {
+    return;
+  }
+
+  let first = firstDeclared(owner, declared.name, names);
+
+  if (first is .Some { value: found }) {
+    if (found.path != module.sourcePath) {
+      let name = declared.name.clone();
+      let mut diagnostic = Diagnostic.error("R0001", "duplicate declaration of `{name}`", rangeIn(module.sourcePath, declarationSpan));
+
+      Vec.push(mut diagnostic.related, RelatedLocation {
+        message: String.from("first declaration is here");
+        range: found.clone();
+      });
+
+      Vec.push(mut diagnostics, move diagnostic);
+    }
+
+    return;
+  }
+
+  rememberTypeName(owner, declared.name, rangeIn(module.sourcePath, declared.span), mut names);
+}
+
+// Reports a project type that takes a name the prelude declares or
+// reserves (R0017), at the project's declaration.
+export let checkPreludeNames(modules: Vec<ResolvedModule>, mut diagnostics: Vec<Diagnostic>): unit {
+  let reserved = preludeNames();
+
+  for (let module in modules) {
+    if (module.kind == ModuleKind.Schema && module.sourcePath != preludePath()) {
+      for (let declaration in module.ast.declarations) {
+        let kind: View<DeclarationKind> = declaration.kind;
+
+        if (declaredTypeName(kind) is .Some { value: declared }) {
+          checkPreludeName(module, declared, reserved, mut diagnostics);
+        }
+      }
+    }
+  }
+}
+
+let checkPreludeName(module: ResolvedModule, declared: DeclaredName, reserved: Vec<String>, mut diagnostics: Vec<Diagnostic>): unit {
+  if (containsName(reserved, declared.name)) {
+    let name = declared.name.clone();
+    Vec.push(mut diagnostics, Diagnostic.error("R0017", "`{name}` is a prelude type name; choose another name", rangeIn(module.sourcePath, declared.span)));
+  }
+}
+
+// Reports each reference to a type only the standard library may name
+// outside the prelude (R0023): its own way to reach memory and threads
+// (04 §11.02.16).
+export let checkRawBufferNames(modules: Vec<ResolvedModule>, references: Vec<ResolvedReference>, mut diagnostics: Vec<Diagnostic>): unit {
+  let raw = privateTypes();
+
+  for (let reference in references) {
+    let found = rawBufferReference(modules, reference, raw);
+
+    if (found is .Some { value: diagnostic }) {
+      Vec.push(mut diagnostics, diagnostic.clone());
+    }
+  }
+}
+
+// R0023 for one reference, when it names a private type of the prelude from
+// outside it.
+let rawBufferReference(modules: Vec<ResolvedModule>, reference: ResolvedReference, raw: Vec<String>): Option<Diagnostic> {
+  let target: View<ReferenceTarget> = reference.target;
+  let .Global { key } = target else { return Option.None; };
+
+  let mut isRaw = false;
+
+  for (let name in raw) {
+    if (key.name == name || key.name.startsWith("{name}.")) {
+      isRaw = true;
+    }
+  }
+
+  if (!isRaw || Vec.len(key.module) != 1 || key.module[0] != preludeModule()) {
+    return Option.None;
+  }
+
+  let index = usize.fromLossy(u32.from(reference.node.module));
+
+  if (index >= Vec.len(modules)) {
+    return Option.None;
+  }
+
+  if (modules[index].modulePath == key.module) {
+    return Option.None;
+  }
+
+  let mut first = String.new();
+  let mut seen = false;
+
+  for (let part in String.split(key.name, ".")) {
+    if (!seen) {
+      first = String.from(part);
+      seen = true;
+    }
+  }
+
+  return Option.Some {
+    value: Diagnostic.error("R0023", "`{first}` belongs to the standard library; use `Vec`, `Table`, `Box` or another collection", reference.range.clone());
+  };
+}
+
+// How an impl's trait is written, arguments included: `From<i32>`.
+export let traitText(implementation: ImplDeclaration): String {
+  if (implementation.traitRef is .Some { value: traitRef }) {
+    return traitRef.written();
+  }
+
+  return String.new();
+}
+
+// `Target.method`.
+let qualifiedName(key: SchemaMethodKey): String {
+  let (_, _, target, method) = key.clone();
+  return "{target}.{method}";
+}
+
+// The project-relative path of the code file of a module.
+let codePath(modulePath: str): String { return "src/{modulePath}.sr"; }
+
+// The project-relative path of the schema file of a module.
+let schemaPath(modulePath: str): String { return "types/{modulePath}.srd"; }
+
+// Matches each `.sr` method body with its `.srd` signature.
+//
+// A body takes the parameter and result types it leaves out from its
+// signature, so later passes see one complete function per method. Matched
+// signatures are then removed from the schema's syntax tree; an unmatched
+// signature stays, so calls to it still type-check.
+//
+// Reports a signature without a body (R0013), a body without a signature
+// (R0014), a body that disagrees with its signature (R0015), and a schema
+// with signatures whose mirrored code module doesn't exist (R0016). Nothing
+// is reported against a module that failed to parse.
+export let matchMethodSignatures(mut modules: Vec<ResolvedModule>, invalidModules: OrderedSet<String>, oneSided: OrderedSet<SectionKey>, mut diagnostics: Vec<Diagnostic>): Vec<(SourceRange, SourceRange)> {
+  // Module paths of every schema and code module, and whether each parsed.
+  let mut schemas: OrderedMap<String, bool> = OrderedMap.new();
+  let mut codeModules: OrderedMap<String, bool> = OrderedMap.new();
+
+  for (let module in modules) {
+    let valid = !OrderedSet.contains(invalidModules, module.sourcePath.clone());
+
+    if (module.kind == ModuleKind.Schema) {
+      OrderedMap.insert(mut schemas, modulePathText(module.modulePath), valid);
+    }
+    else {
+      OrderedMap.insert(mut codeModules, modulePathText(module.modulePath), valid);
+    }
+  }
+
+  let mut signatures: OrderedMap<SchemaMethodKey, SchemaSignature> = OrderedMap.new();
+  collectSignatures(modules, mut signatures, mut diagnostics);
+
+  let mut matched: OrderedSet<SchemaMethodKey> = OrderedSet.new();
+  let mut pairs: Vec<(SourceRange, SourceRange)> = Vec.new();
+
+  for (let moduleIndex in 0..Vec.len(modules)) {
+    if (modules[moduleIndex].kind == ModuleKind.Code) {
+      let text = modulePathText(modules[moduleIndex].modulePath);
+      let mut parsed = true;
+
+      if (OrderedMap.get(schemas, text.clone()) is .Some(schemaValid)) {
+        parsed = schemaValid;
+      }
+
+      let site = MatchSite {
+        modulePath: text.clone();
+        sourcePath: modules[moduleIndex].sourcePath.clone();
+        schemaFile: schemaPath(text);
+        schemaParsed: parsed;
+      };
+
+      matchCodeModule(mut modules, moduleIndex, site, signatures, oneSided, mut matched, mut pairs, mut diagnostics);
+    }
+  }
+
+  let mut missingMirrorReported: OrderedSet<String> = OrderedSet.new();
+
+  for (let entry in OrderedMap.entries(signatures)) {
+    if (!OrderedSet.contains(matched, entry.key.clone())) {
+      reportUnmatched(entry.key, entry.value, codeModules, oneSided, mut missingMirrorReported, mut diagnostics);
+    }
+  }
+
+  // Matched signatures now live in their bodies.
+  for (let moduleIndex in 0..Vec.len(modules)) {
+    if (modules[moduleIndex].kind == ModuleKind.Schema) {
+      removeMatched(mut modules, moduleIndex, matched);
+    }
+  }
+
+  return pairs;
+}
+
+// Every method signature the schemas declare, by key; a repeated one is
+// R0009.
+let collectSignatures(modules: Vec<ResolvedModule>, mut signatures: OrderedMap<SchemaMethodKey, SchemaSignature>, mut diagnostics: Vec<Diagnostic>): unit {
+  // Trait impls already seen; a repeated one is the checker's T0047, not
+  // one R0009 per method.
+  let mut traitImpls: OrderedSet<(String, String, String)> = OrderedSet.new();
+
+  for (let module in modules) {
+    if (module.kind == ModuleKind.Schema) {
+      for (let declaration in module.ast.declarations) {
+        let kind: View<DeclarationKind> = declaration.kind;
+
+        if (kind is .Impl { declaration: implementation }) {
+          if (!repeatedTraitImpl(module, implementation, mut traitImpls)) {
+            registerSignatures(module.sourcePath, modulePathText(module.modulePath), implementation, mut signatures, mut diagnostics);
+          }
+        }
+      }
+    }
+  }
+}
+
+// Whether a trait impl was seen before; remembers it.
+let repeatedTraitImpl(module: ResolvedModule, implementation: ImplDeclaration, mut seen: OrderedSet<(String, String, String)>): bool {
+  if (Option.isNone(implementation.traitRef)) {
+    return false;
+  }
+
+  let entry = (modulePathText(module.modulePath), traitText(implementation), implementation.target.written());
+  return !OrderedSet.insert(mut seen, move entry);
+}
+
+// Records the signatures one schema impl declares, reporting a repeated
+// method (R0009).
+let registerSignatures(sourcePath: str, modulePath: String, implementation: ImplDeclaration, mut signatures: OrderedMap<SchemaMethodKey, SchemaSignature>, mut diagnostics: Vec<Diagnostic>): unit {
+  let traitWritten = traitText(implementation);
+  let target = implementation.target.written();
+  let mut written: usize = 0;
+
+  for (let method in implementation.methods) {
+    if (!isTraitSpan(implementation, method.span)) {
+      written += 1;
+    }
+  }
+
+  let mut aloneIn: Option<(Span, String)> = Option.None;
+
+  if (implementation.traitRef is .Some { value: traitRef }) {
+    if (implementation.section && written == 1 && Vec.len(implementation.associatedTypes) == 0) {
+      aloneIn = Option.Some { value: (implementation.span, traitRef.written()) };
+    }
+  }
+
+  for (let method in implementation.methods) {
+    let key: SchemaMethodKey = (modulePath.clone(), traitWritten.clone(), target.clone(), method.name.clone());
+    let range = rangeIn(sourcePath, method.span);
+
+    if (OrderedMap.get(signatures, key.clone()) is .Some(first)) {
+      let mut diagnostic = Diagnostic.error("R0009", "duplicate method `{qualifiedName(key)}`", move range);
+
+      Vec.push(mut diagnostic.related, RelatedLocation {
+        message: String.from("first method declaration is here");
+        range: first.range.clone();
+      });
+
+      Vec.push(mut diagnostics, move diagnostic);
+    }
+    else {
+      let site = SchemaSignature {
+        function: duplicateFunction(method);
+        range: range;
+        // A derived signature spans the section's trait.
+        derived: implementation.section && isTraitSpan(implementation, method.span);
+        aloneIn: aloneIn.clone();
+      };
+
+      OrderedMap.insert(mut signatures, move key, move site);
+    }
+  }
+}
+
+// Whether `span` is the span of the impl's trait: the mark of a signature a
+// section derives.
+let isTraitSpan(implementation: ImplDeclaration, span: Span): bool {
+  if (implementation.traitRef is .Some { value: traitRef }) {
+    return traitRef.span == span;
+  }
+
+  return false;
+}
+
+// Matches the bodies of one code module with their signatures.
+let matchCodeModule(mut modules: Vec<ResolvedModule>, moduleIndex: usize, site: MatchSite, signatures: OrderedMap<SchemaMethodKey, SchemaSignature>, oneSided: OrderedSet<SectionKey>, mut matched: OrderedSet<SchemaMethodKey>, mut pairs: Vec<(SourceRange, SourceRange)>, mut diagnostics: Vec<Diagnostic>): unit {
+  let mut nodeCount: u32 = modules[moduleIndex].ast.nodeCount;
+
+  for (let declarationIndex in 0..Vec.len(modules[moduleIndex].ast.declarations)) {
+    match (modules[moduleIndex].ast.declarations[declarationIndex].kind) {
+      | Impl { declaration: mut implementation } => {
+          matchImplBodies(mut implementation, site, signatures, oneSided, mut nodeCount, mut matched, mut pairs, mut diagnostics);
+        }
+      | Type { declaration: _ } => {}
+      | Function { function: _ } => {}
+      | Binding { binding: _ } => {}
+      | Trait { declaration: _ } => {}
+      | Import { declaration: _ } => {}
+      | Extern { declaration: _ } => {}
+    };
+  }
+
+  modules[moduleIndex].ast.nodeCount = nodeCount;
+}
+
+let matchImplBodies(mut implementation: ImplDeclaration, site: MatchSite, signatures: OrderedMap<SchemaMethodKey, SchemaSignature>, oneSided: OrderedSet<SectionKey>, mut nodeCount: u32, mut matched: OrderedSet<SchemaMethodKey>, mut pairs: Vec<(SourceRange, SourceRange)>, mut diagnostics: Vec<Diagnostic>): unit {
+  let traitWritten = traitText(implementation);
+  let target = implementation.target.written();
+
+  for (let mut method in implementation.methods) {
+    if (Option.isSome(method.body)) {
+      let key: SchemaMethodKey = (site.modulePath.clone(), traitWritten.clone(), target.clone(), method.name.clone());
+      matchBody(mut method, key, site, signatures, oneSided, mut nodeCount, mut matched, mut pairs, mut diagnostics);
+    }
+  }
+}
+
+// One body against the signature of its key: R0014 without one, R0015 when
+// they disagree; otherwise the body takes what its signature gives.
+let matchBody(mut method: Function, key: SchemaMethodKey, site: MatchSite, signatures: OrderedMap<SchemaMethodKey, SchemaSignature>, oneSided: OrderedSet<SectionKey>, mut nodeCount: u32, mut matched: OrderedSet<SchemaMethodKey>, mut pairs: Vec<(SourceRange, SourceRange)>, mut diagnostics: Vec<Diagnostic>): unit {
+  let (keyModule, keyTrait, keyTarget, _) = key.clone();
+
+  if (OrderedMap.get(signatures, key.clone()) is .Some(signature)) {
+    let found = compareWithSignature(site.sourcePath, method, signature, key.clone());
+
+    if (found is .Some { value: diagnostic }) {
+      Vec.push(mut diagnostics, diagnostic.clone());
+    }
+
+    Vec.push(mut pairs, (rangeIn(site.sourcePath, method.span), signature.range.clone()));
+    fillFromSignature(mut method, signature, mut nodeCount);
+    OrderedSet.insert(mut matched, key.clone());
+    return;
+  }
+
+  // A section the `.srd` lacks is R0027 alone.
+  if (site.schemaParsed && !OrderedSet.contains(oneSided, (keyModule, keyTrait, keyTarget))) {
+    Vec.push(mut diagnostics, Diagnostic.error("R0014", "method `{qualifiedName(key)}` has no signature; declare it in an `impl` block in `{site.schemaFile}`", rangeIn(site.sourcePath, method.span)));
+  }
+}
+
+// R0013 for a signature no body matched, or R0016 once for a schema whose
+// code module is missing.
+let reportUnmatched(key: SchemaMethodKey, signature: SchemaSignature, codeModules: OrderedMap<String, bool>, oneSided: OrderedSet<SectionKey>, mut missingMirrorReported: OrderedSet<String>, mut diagnostics: Vec<Diagnostic>): unit {
+  let (keyModule, keyTrait, keyTarget, _) = key.clone();
+
+  // A section the `.srd` lacks is R0027 alone.
+  if (OrderedSet.contains(oneSided, (keyModule.clone(), keyTrait, keyTarget))) {
+    return;
+  }
+
+  if (OrderedMap.get(codeModules, keyModule.clone()) is .Some(parsed)) {
+    if (parsed) {
+      Vec.push(mut diagnostics, Diagnostic.error("R0013", "method `{qualifiedName(key)}` is declared but has no body in `{codePath(keyModule)}`", signature.range.clone()));
+    }
+
+    return;
+  }
+
+  if (OrderedSet.insert(mut missingMirrorReported, keyModule.clone())) {
+    Vec.push(mut diagnostics, Diagnostic.error("R0016", "`{schemaPath(keyModule.clone())}` declares method signatures, but `{codePath(keyModule)}` does not exist; create it to hold their bodies", signature.range.clone()));
+  }
+}
+
+// Removes the matched signatures of one schema module from its impls.
+let removeMatched(mut modules: Vec<ResolvedModule>, moduleIndex: usize, matched: OrderedSet<SchemaMethodKey>): unit {
+  let modulePath = modulePathText(modules[moduleIndex].modulePath);
+
+  for (let declarationIndex in 0..Vec.len(modules[moduleIndex].ast.declarations)) {
+    match (modules[moduleIndex].ast.declarations[declarationIndex].kind) {
+      | Impl { declaration: mut implementation } => {
+          removeMatchedMethods(mut implementation, modulePath, matched);
+        }
+      | Type { declaration: _ } => {}
+      | Function { function: _ } => {}
+      | Binding { binding: _ } => {}
+      | Trait { declaration: _ } => {}
+      | Import { declaration: _ } => {}
+      | Extern { declaration: _ } => {}
+    };
+  }
+}
+
+let removeMatchedMethods(mut implementation: ImplDeclaration, modulePath: str, matched: OrderedSet<SchemaMethodKey>): unit {
+  let traitWritten = traitText(implementation);
+  let target = implementation.target.written();
+  let mut at = Vec.len(implementation.methods);
+
+  while (at > 0) {
+    at -= 1;
+    let key: SchemaMethodKey = (String.from(modulePath), traitWritten.clone(), target.clone(), implementation.methods[at].name.clone());
+
+    if (OrderedSet.contains(matched, key)) {
+      let _ = Vec.remove(mut implementation.methods, at);
+    }
+  }
+}
+
+// Reports a body whose parameter count, parameter names, or written types
+// disagree with its signature. Types the body leaves out are not compared,
+// and against a signature a section derives only the count is.
+let compareWithSignature(sourcePath: str, body: Function, site: SchemaSignature, key: SchemaMethodKey): Option<Diagnostic> {
+  let expected: View<Function> = site.function;
+  let mut expectedNames: Vec<String> = Vec.new();
+
+  for (let parameter in expected.parameters) {
+    Vec.push(mut expectedNames, parameter.name.clone());
+  }
+
+  let mut names: Vec<String> = Vec.new();
+
+  for (let parameter in body.parameters) {
+    Vec.push(mut names, parameter.name.clone());
+  }
+
+  let count = Vec.len(names);
+  let mut reason: Option<String> = Option.None;
+
+  if (count != Vec.len(expectedNames)) {
+    reason = Option.Some {
+      value: "it has {count} parameters, but the signature has {Vec.len(expectedNames)}";
+    };
+  }
+  else if (site.derived) {
+    // Under a signature the section derives, the body's names and
+    // written types are its own; T0042 compares the types with the
+    // trait's (01 §05.04.06).
+    return Option.None;
+  }
+  else {
+    reason = disagreement(body, expected, names, expectedNames);
+  }
+
+  let .Some(why) = reason else { return Option.None; };
+
+  let mut diagnostic = Diagnostic.error("R0015", "method `{qualifiedName(key)}` does not match its signature: {why}", rangeIn(sourcePath, body.span));
+
+  Vec.push(mut diagnostic.related, RelatedLocation {
+    message: String.from("the signature is declared here");
+    range: site.range.clone();
+  });
+
+  if (names != expectedNames && count > 0) {
+    let first: View<Parameter> = body.parameters[0];
+    let last: View<Parameter> = body.parameters[count - 1];
+    let mut replacement = String.new();
+    let mut index: usize = 0;
+
+    for (let name in expectedNames) {
+      if (index > 0) {
+        String.push(mut replacement, ", ");
+      }
+
+      String.push(mut replacement, name);
+      index += 1;
+    }
+
+    let mut edits: Vec<TextEdit> = Vec.new();
+
+    Vec.push(mut edits, TextEdit {
+      range: rangeIn(sourcePath, Span { start: first.span.start; end: last.span.end });
+      replacement: replacement;
+    });
+
+    Vec.push(mut diagnostic.repairs, Repair {
+      label: String.from("use the signature's parameter names");
+      certainty: RepairCertainty.Proven;
+      edits: edits;
+    });
+  }
+
+  return Option.Some { value: diagnostic };
+}
+
+// How a body with as many parameters as its signature differs from it: a
+// parameter's name, a parameter's written type, then the result type.
+let disagreement(body: Function, expected: Function, names: Vec<String>, expectedNames: Vec<String>): Option<String> {
+  let count = Vec.len(names);
+
+  for (let at in 0..count) {
+    if (names[at] != expectedNames[at]) {
+      let name = names[at].clone();
+      let expectedName = expectedNames[at].clone();
+      return Option.Some { value: "parameter `{name}` is named `{expectedName}` in the signature" };
+    }
+  }
+
+  for (let at in 0..count) {
+    let parameter: View<Parameter> = body.parameters[at];
+    let other: View<Parameter> = expected.parameters[at];
+
+    if (Option.isSome(parameter.ty) && !sameType(parameterType(parameter), parameterType(other))) {
+      let name = parameter.name.clone();
+      return Option.Some { value: "parameter `{name}` has a different type than in the signature" };
+    }
+  }
+
+  if (Option.isSome(body.result) && !sameType(optionalType(body.result), optionalType(expected.result))) {
+    return Option.Some { value: String.from("its result type differs from the signature") };
+  }
+
+  return Option.None;
+}
+
+// A copy of an optional written type.
+let optionalType(ty: Option<TypeExpression>): Option<TypeExpression> {
+  if (ty is .Some { value: found }) {
+    return Option.Some { value: duplicateType(found) };
+  }
+
+  return Option.None;
+}
+
+// Gives each body parameter, and the result, the signature's type and mode
+// when the body leaves the type out. The copied types are anchored in the
+// body's file just after the parameter name (or at the start of the method
+// for the result), so their spans never point into the schema file; each
+// copy gets a new node id in the body's module, numbered from `nodeCount`.
+let fillFromSignature(mut body: Function, site: SchemaSignature, mut nodeCount: u32): unit {
+  let signature: View<Function> = site.function;
+  let mut copies = Copies { next: nodeCount; copied: Vec.new() };
+
+  // `@effects` is written on the signature, so its spans, and the place a
+  // repair adds one, stay in the schema file.
+  body.effects = duplicateEffects(signature.effects);
+  body.attributeStart = signature.attributeStart;
+
+  let mut resultSpan: Option<Span> = Option.None;
+
+  if (signature.result is .Some { value: result }) {
+    resultSpan = Option.Some { value: result.span };
+  }
+
+  let mut parameterSpans: Vec<Span> = Vec.new();
+
+  for (let parameter in signature.parameters) {
+    Vec.push(mut parameterSpans, parameter.span);
+  }
+
+  let mut start = signature.span.start;
+
+  if (signature.effects is .Some { value: effects }) {
+    start = effects.span.start;
+  }
+
+  if (signature.attributeStart < start) {
+    start = signature.attributeStart;
+  }
+
+  if (signature.span.start < start) {
+    start = signature.span.start;
+  }
+
+  let parameterCount = Vec.len(body.parameters);
+  let expectedCount = Vec.len(signature.parameters);
+  let mut at: usize = 0;
+
+  while (at < parameterCount && at < expectedCount) {
+    let expected: View<Parameter> = signature.parameters[at];
+
+    if (Option.isNone(body.parameters[at].ty)) {
+      // The `.srd` holds the mode (02 §06.01.06 "Modes").
+      body.parameters[at].mode = expected.mode;
+
+      if (expected.ty is .Some { value: ty }) {
+        let end = body.parameters[at].span.end;
+        let anchor = Span { start: end; end: end };
+        body.parameters[at].ty = Option.Some { value: anchored(ty, anchor, mut copies) };
+      }
+    }
+
+    at += 1;
+  }
+
+  if (Option.isNone(body.result)) {
+    if (signature.result is .Some { value: result }) {
+      let anchor = Span { start: body.span.start; end: body.span.start };
+      body.result = Option.Some { value: anchored(result, anchor, mut copies) };
+    }
+  }
+
+  // The signature's bounds hold in the body, so it can call through them
+  // (`f(x)` with `F: Fn(T) -> U`, `u.show()` with `U: Show`).
+  for (let index in 0..Vec.len(body.typeParameters)) {
+    inheritBounds(mut body.typeParameters[index], signature, mut copies);
+  }
+
+  if (Vec.len(body.whereClause) == 0) {
+    let anchor = Span { start: body.span.start; end: body.span.start };
+
+    for (let predicate in signature.whereClause) {
+      let ty = anchored(predicate.ty, anchor, mut copies);
+      let mut bounds: Vec<TypeExpression> = Vec.new();
+
+      for (let bound in predicate.bounds) {
+        Vec.push(mut bounds, anchored(bound, anchor, mut copies));
+      }
+
+      Vec.push(mut body.whereClause, WherePredicate { ty: ty; bounds: bounds; span: anchor });
+    }
+  }
+
+  nodeCount = copies.next;
+
+  body.signature = Option.Some {
+    value: SignatureSite {
+      path: site.range.path.clone();
+      result: resultSpan;
+      parameters: parameterSpans;
+      copiedTypes: copies.copied;
+      derived: site.derived;
+      span: Span { start: start; end: signature.span.end };
+      aloneIn: site.aloneIn.clone();
+    };
+  };
+}
+
+// Gives a type parameter of a body the bounds its signature states for it,
+// when the body states none.
+let inheritBounds(mut parameter: TypeParameter, signature: Function, mut copies: Copies): unit {
+  if (Vec.len(parameter.bounds) > 0) {
+    return;
+  }
+
+  let anchor = Span { start: parameter.span.end; end: parameter.span.end };
+
+  for (let expected in signature.typeParameters) {
+    if (expected.name == parameter.name && Vec.len(parameter.bounds) == 0) {
+      for (let bound in expected.bounds) {
+        Vec.push(mut parameter.bounds, anchored(bound, anchor, mut copies));
+      }
+    }
+  }
+}
+
+// A copy of `ty` with every node, nested ones included, renumbered from
+// `copies.next` and spanning `anchor`.
+export let anchored(ty: TypeExpression, anchor: Span, mut copies: Copies): TypeExpression {
+  let id = NodeId.from(copies.next);
+  copies.next += 1;
+  Vec.push(mut copies.copied, (id, ty.span));
+
+  let mut arguments: Vec<TypeExpression> = Vec.new();
+
+  for (let argument in ty.arguments) {
+    Vec.push(mut arguments, anchored(argument, anchor, mut copies));
+  }
+
+  let mut associated: Vec<AssociatedTypeArgument> = Vec.new();
+
+  for (let argument in ty.associated) {
+    let inner = anchored(argument.ty, anchor, mut copies);
+
+    Vec.push(mut associated, AssociatedTypeArgument {
+      name: argument.name.clone();
+      ty: inner;
+      span: anchor;
+    });
+  }
+
+  let mut callable: Option<Box<CallableType>> = Option.None;
+
+  if (ty.callable is .Some { value: found }) {
+    let mut parameters: Vec<TypeExpression> = Vec.new();
+
+    for (let parameter in found.parameters) {
+      Vec.push(mut parameters, anchored(parameter, anchor, mut copies));
+    }
+
+    let result = anchored(found.result, anchor, mut copies);
+
+    callable = Option.Some {
+      value: Box.new(CallableType {
+        parameters: parameters;
+        modes: found.modes.clone();
+        result: result;
+        effects: found.effects;
+        effectsStated: found.effectsStated;
+      });
+    };
+  }
+
+  return TypeExpression {
+    id: id;
+    package: ty.package.clone();
+    path: ty.path.clone();
+    arguments: arguments;
+    associated: associated;
+    references: ty.references.clone();
+    callable: callable;
+    dynamic: ty.dynamic;
+    effects: ty.effects;
+    capabilities: Capabilities { send: false; sync: false };
+    constant: ty.constant;
+    tuple: ty.tuple;
+    pathSpan: anchor;
+    span: anchor;
+  };
+}
+
+// A copy of `ty` that keeps every id and span: the syntax-tree types
+// implement no `Clone`.
+export let duplicateType(ty: TypeExpression): TypeExpression {
+  let mut arguments: Vec<TypeExpression> = Vec.new();
+
+  for (let argument in ty.arguments) {
+    Vec.push(mut arguments, duplicateType(argument));
+  }
+
+  let mut associated: Vec<AssociatedTypeArgument> = Vec.new();
+
+  for (let argument in ty.associated) {
+    Vec.push(mut associated, AssociatedTypeArgument {
+      name: argument.name.clone();
+      ty: duplicateType(argument.ty);
+      span: argument.span;
+    });
+  }
+
+  let mut callable: Option<Box<CallableType>> = Option.None;
+
+  if (ty.callable is .Some { value: found }) {
+    let mut parameters: Vec<TypeExpression> = Vec.new();
+
+    for (let parameter in found.parameters) {
+      Vec.push(mut parameters, duplicateType(parameter));
+    }
+
+    callable = Option.Some {
+      value: Box.new(CallableType {
+        parameters: parameters;
+        modes: found.modes.clone();
+        result: duplicateType(found.result);
+        effects: found.effects;
+        effectsStated: found.effectsStated;
+      });
+    };
+  }
+
+  return TypeExpression {
+    id: ty.id;
+    package: ty.package.clone();
+    path: ty.path.clone();
+    arguments: arguments;
+    associated: associated;
+    references: ty.references.clone();
+    callable: callable;
+    dynamic: ty.dynamic;
+    effects: ty.effects;
+    capabilities: ty.capabilities;
+    constant: ty.constant;
+    tuple: ty.tuple;
+    pathSpan: ty.pathSpan;
+    span: ty.span;
+  };
+}
+
+// A copy of an optional type.
+export let duplicateOptionalType(ty: Option<TypeExpression>): Option<TypeExpression> {
+  return optionalType(ty);
+}
+
+// A copy of `@effects(...)`.
+export let duplicateEffects(effects: Option<Effects>): Option<Effects> {
+  if (effects is .Some { value: found }) {
+    return Option.Some { value: Effects { set: found.set; span: found.span } };
+  }
+
+  return Option.None;
+}
+
+// A copy of a type parameter.
+export let duplicateTypeParameter(parameter: TypeParameter): TypeParameter {
+  let mut bounds: Vec<TypeExpression> = Vec.new();
+
+  for (let bound in parameter.bounds) {
+    Vec.push(mut bounds, duplicateType(bound));
+  }
+
+  return TypeParameter {
+    id: parameter.id;
+    name: parameter.name.clone();
+    bounds: bounds;
+    default: optionalType(parameter.default);
+    span: parameter.span;
+  };
+}
+
+// A copy of a parameter.
+export let duplicateParameter(parameter: Parameter): Parameter {
+  return Parameter {
+    id: parameter.id;
+    name: parameter.name.clone();
+    ty: optionalType(parameter.ty);
+    mode: parameter.mode;
+    mutable: parameter.mutable;
+    span: parameter.span;
+  };
+}
+
+// A copy of a `where` predicate.
+export let duplicateWherePredicate(predicate: WherePredicate): WherePredicate {
+  let mut bounds: Vec<TypeExpression> = Vec.new();
+
+  for (let bound in predicate.bounds) {
+    Vec.push(mut bounds, duplicateType(bound));
+  }
+
+  return WherePredicate { ty: duplicateType(predicate.ty); bounds: bounds; span: predicate.span };
+}
+
+// A copy of a function's signature: the body is left out, as a schema's and
+// a trait's default are never needed whole.
+export let duplicateFunction(function: Function): Function {
+  let mut typeParameters: Vec<TypeParameter> = Vec.new();
+
+  for (let parameter in function.typeParameters) {
+    Vec.push(mut typeParameters, duplicateTypeParameter(parameter));
+  }
+
+  let mut parameters: Vec<Parameter> = Vec.new();
+
+  for (let parameter in function.parameters) {
+    Vec.push(mut parameters, duplicateParameter(parameter));
+  }
+
+  let mut whereClause: Vec<WherePredicate> = Vec.new();
+
+  for (let predicate in function.whereClause) {
+    Vec.push(mut whereClause, duplicateWherePredicate(predicate));
+  }
+
+  let mut signature: Option<SignatureSite> = Option.None;
+
+  if (function.signature is .Some { value: site }) {
+    let mut siteParameters: Vec<Span> = Vec.new();
+
+    for (let span in site.parameters) {
+      Vec.push(mut siteParameters, span);
+    }
+
+    signature = Option.Some {
+      value: SignatureSite {
+        path: site.path.clone();
+        result: site.result;
+        parameters: siteParameters;
+        copiedTypes: site.copiedTypes.clone();
+        derived: site.derived;
+        span: site.span;
+        aloneIn: site.aloneIn.clone();
+      };
+    };
+  }
+
+  return Function {
+    id: function.id;
+    recursive: function.recursive;
+    name: function.name.clone();
+    typeParameters: typeParameters;
+    parameters: parameters;
+    result: optionalType(function.result);
+    whereClause: whereClause;
+    body: Option.None;
+    effects: duplicateEffects(function.effects);
+    attributeStart: function.attributeStart;
+    signature: signature;
+    testName: function.testName.clone();
+    span: function.span;
+  };
+}
+
+// A parameter's written type; a bare `this` is `&Self`.
+export let parameterType(parameter: Parameter): Option<TypeExpression> {
+  if (parameter.ty is .Some { value: ty }) {
+    return Option.Some { value: duplicateType(ty) };
+  }
+
+  if (parameter.name == "this") {
+    let mut path: Vec<String> = Vec.new();
+    Vec.push(mut path, String.from("Self"));
+    let mut references: Vec<ReferenceKind> = Vec.new();
+    Vec.push(mut references, ReferenceKind.Shared);
+
+    return Option.Some {
+      value: TypeExpression {
+        package: Option.None;
+        id: parameter.id;
+        path: path;
+        arguments: Vec.new();
+        associated: Vec.new();
+        references: references;
+        callable: Option.None;
+        dynamic: false;
+        effects: EffectSet.empty();
+        capabilities: Capabilities { send: false; sync: false };
+        tuple: false;
+        constant: Option.None;
+        pathSpan: parameter.span;
+        span: parameter.span;
+      };
+    };
+  }
+
+  return Option.None;
+}
+
+export let sameType(left: Option<TypeExpression>, right: Option<TypeExpression>): bool {
+  if (left is .Some { value: first }) {
+    if (right is .Some { value: second }) {
+      return sameTypeExpression(first, second);
+    }
+
+    return false;
+  }
+
+  return Option.isNone(right);
+}
+
+// Whether two written types are the same, nested arguments and callable
+// parts included.
+let sameTypeExpression(left: TypeExpression, right: TypeExpression): bool {
+  let mut sameCallable = false;
+
+  if (left.callable is .Some { value: leftCallable }) {
+    if (right.callable is .Some { value: rightCallable }) {
+      sameCallable =
+        Vec.len(leftCallable.parameters) == Vec.len(rightCallable.parameters)
+        && sameTypeExpression(leftCallable.result, rightCallable.result)
+        && u8.from(leftCallable.effects) == u8.from(rightCallable.effects);
+
+      let mut at: usize = 0;
+
+      while (sameCallable && at < Vec.len(leftCallable.parameters)) {
+        sameCallable = sameTypeExpression(leftCallable.parameters[at], rightCallable.parameters[at]);
+        at += 1;
+      }
+    }
+  }
+  else {
+    sameCallable = Option.isNone(right.callable);
+  }
+
+  if (!(left.path == right.path && left.tuple == right.tuple && left.references == right.references && sameCallable)) {
+    return false;
+  }
+
+  if (Vec.len(left.arguments) != Vec.len(right.arguments)) {
+    return false;
+  }
+
+  let mut same = true;
+  let mut at: usize = 0;
+
+  while (same && at < Vec.len(left.arguments)) {
+    same = sameTypeExpression(left.arguments[at], right.arguments[at]);
+    at += 1;
+  }
+
+  return same;
+}

@@ -1,3 +1,10 @@
+// `match` checking: each arm's pattern is typed against the scrutinee and
+// reduced to a `Space`, the part of the scrutinee's values it covers.
+// Exhaustiveness and overlap are then decided over those spaces, nested
+// patterns included, by the usual usefulness check: an arm overlaps when
+// the arms before it already cover everything it covers, and the match is
+// exhaustive when no value escapes every arm.
+
 // The union a scrutinee or field has: its key and variants.
 type Union = {
   pub key: SymbolKey;
@@ -28,4 +35,86 @@ type OrBinding = {
   name: String;
   mutable: bool;
   ty: Option<Type>;
+}
+
+impl TypeChecker = {
+  let inferMatch(mut this, project: ResolvedProject, moduleIndex: usize, scrutinee: Expression, arms: Vec<MatchArm>, expected: Option<Type>): Type;
+  // The `else` block of `let <pattern> = <value> else <block>;` leaves:
+  // every path through it returns or reaches a call of type `never` (06
+  // §15.10 "Let-else"), so the pattern's bindings hold after it.
+  let checkLetElseLeaves(mut this, project: ResolvedProject, moduleIndex: usize, block: Block): unit;
+  // `value is pattern` (01 §05.03 "`is` expressions"): whether the value
+  // matches. Its bindings are read views of the value's parts.
+  let inferIs(mut this, project: ResolvedProject, moduleIndex: usize, expression: Expression, value: Expression, pattern: Pattern): Type;
+  // Checks an arm's or an `is` test's patterns against `ty`: each
+  // pattern's range and the values it covers. The patterns of an
+  // or-pattern must bind the same names, with the same types and `mut`
+  // (T0087).
+  let checkAlternatives(mut this, project: ResolvedProject, moduleIndex: usize, pattern: Pattern, ty: Type, union: Option<Union>, named: OrderedSet<usize>): Vec<(Span, Option<Space>)>;
+  // The values `pattern` covers, or none when it reported an error.
+  let checkedSpace(mut this, project: ResolvedProject, moduleIndex: usize, pattern: Pattern, ty: Type, union: Option<Union>, named: OrderedSet<usize>): Option<Space>;
+  // The union named by `ty`, if it is one.
+  let unionOf(this, ty: Type): Option<Union>;
+  // Binds the part `node` of type `ty`: a view of it when it is matched
+  // through a reference and isn't `Copy` (02 §06.01.06 "`for` bindings and
+  // patterns"), else the part itself.
+  let bindPart(mut this, project: ResolvedProject, moduleIndex: usize, node: NodeId, ty: Type): unit;
+  // Checks `pattern` against a value of type `ty`, binds the names it
+  // declares, and returns the values it covers; none when it is malformed.
+  // `named` is the variants earlier arms named, for the repair of an
+  // unknown variant.
+  let checkPattern(mut this, project: ResolvedProject, moduleIndex: usize, pattern: Pattern, ty: Type, union: Option<Union>, named: OrderedSet<usize>): Option<Space>;
+  // A reference from a variant a pattern names alone, `Circle` or
+  // `.Circle`, to the variant, for tools (01 §05.03 "Cheap variants").
+  let referToVariant(mut this, module: ResolvedModule, pattern: Pattern, union: Union, name: str): unit;
+  // Checks a variant pattern's payload against the variant's declaration
+  // and returns the spaces of the variant's fields, in declaration order.
+  let checkPayload(mut this, project: ResolvedProject, moduleIndex: usize, pattern: Pattern, union: Union, index: usize, payload: VariantPayload): Option<Vec<Space>>;
+  // The spaces of a record payload `fields` of the variant at `index`.
+  let checkRecordPayload(mut this, project: ResolvedProject, moduleIndex: usize, pattern: Pattern, union: Union, index: usize, fields: Vec<FieldPattern>): Option<Vec<Space>>;
+  // The fields a variant's record payload declares, with the index of the
+  // module that declares them. None for a unit, numeric-code or literal
+  // variant. The syntax tree has no `Clone`, so the fields are rebuilt.
+  let variantFields(this, variant: VariantDeclaration): Option<(usize, Vec<FieldDeclaration>)>;
+  let matchesThrough(this, project: ResolvedProject, target: Type): bool;
+  // Each field of a variant's payload with its type, in declaration order.
+  let variantFieldTypes(mut this, project: ResolvedProject, union: Union, index: usize): Vec<(String, Type)>;
+  // The type a bare variant `| Rectangle` adopts: a schema or record named
+  // like the variant in the union's own module (06 §15.05.01). A type of
+  // another module with that name leaves the variant a unit variant.
+  let adoptedSchema(this, variant: VariantDeclaration): Option<SymbolKey>;
+  // Whether `key` names a schema or record.
+  let namesRecord(this, key: SymbolKey): bool;
+  // The type a destructuring `let` pattern asks for: a tuple of its
+  // elements' shapes, each name or `_` a fresh variable.
+  let patternShape(mut this, pattern: Pattern): Type;
+  // Binds a destructuring `let` pattern's names to their element types.
+  let bindLetPattern(mut this, project: ResolvedProject, moduleIndex: usize, pattern: Pattern, ty: Type): unit;
+  let bind(mut this, module: ResolvedModule, node: NodeId, move ty: Type): unit;
+  // The cases of `ty`, each with its field types, or none when its values
+  // can't all be listed.
+  let cases(mut this, project: ResolvedProject, ty: Type): Option<Vec<(MatchArmCase, Vec<Type>)>>;
+  // The field types of `case` of `ty`.
+  let caseFields(mut this, project: ResolvedProject, ty: Type, case: MatchArmCase): Vec<Type>;
+  // Whether the value vector `values` (of `types`) has a value no row of
+  // `rows` covers.
+  let useful(mut this, project: ResolvedProject, rows: Vec<Vec<Space>>, values: Vec<Space>, types: Vec<Type>): bool;
+  // The value vectors of `types` that no row of `rows` covers, written as
+  // patterns (`_` for any value). `listCases` splits the first column into
+  // its cases even when no row names one, to list every missing variant of
+  // the scrutinee.
+  let missing(mut this, project: ResolvedProject, rows: Vec<Vec<Space>>, types: Vec<Type>, listCases: bool): Vec<Vec<String>>;
+  // `case` of `ty` written as a pattern, with the fields that aren't `_`.
+  let displayCase(mut this, project: ResolvedProject, ty: Type, case: MatchArmCase, fields: Vec<String>): String;
+  // Reports a binding named like one of `union`'s variants. Inside a field
+  // the name can only have meant the variant, so the repair qualifies it.
+  let bindingReusesVariant(mut this, module: ResolvedModule, span: Span, name: str, union: Union, repair: bool): unit;
+  // Reports a name that isn't one of the union's variants. The repairs
+  // offer each variant no earlier arm named.
+  let unknownVariant(mut this, module: ResolvedModule, pattern: Pattern, name: str, union: Union, named: OrderedSet<usize>): unit;
+  let notAUnion(mut this, module: ResolvedModule, pattern: Pattern, ty: Type): unit;
+  let payloadMismatch(mut this, module: ResolvedModule, pattern: Pattern, move message: String): unit;
+  // Some(mutable) when `scrutinee` names a method's `this` that reads
+  // (false) or writes (true) its receiver; none otherwise.
+  let receiverView(this, project: ResolvedProject, moduleIndex: usize, scrutinee: Expression): Option<bool>;
 }

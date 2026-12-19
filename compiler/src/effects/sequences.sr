@@ -1,0 +1,443 @@
+import effects:calls(calledKey);
+import ownership(namedTypeKey);
+import ownership:build(isPreludeModule);
+
+
+// A sequence whose steps' functions have effects may not leave the function
+// that writes the steps (03 §09.04.04, rule 5).
+
+// Whether `key` is a prelude operation of `Sequence`: a step or a consumer.
+let isSequenceOperation(key: SymbolKey): bool {
+  return isPreludeModule(key.module) && key.name.startsWith("Sequence.");
+}
+
+// The effects of `steps` together.
+let stepEffects(steps: Vec<SequencesStep>): EffectSet {
+  let mut effects = EffectSet.empty();
+
+  for (let step in steps) {
+    effects.add(step.effects);
+  }
+
+  return effects;
+}
+
+impl EffectsState = {
+  let checkEscapes(this, facts, lookups, project, body, mut diagnostics) {
+    let mut steps: Vec<SequencesStep> = Vec.new();
+
+    for (let call in body.instantiations) {
+      if (call.function is .Some { value: function }) {
+        if (isSequenceOperation(facts.functions[function].key)) {
+          let mut sum = EffectsSum.new();
+          this.passed(facts, function, call.arguments, mut sum);
+          let _ = sum.effects.remove(Effect.Panic);
+
+          if (!sum.effects.isEmpty()) {
+            Vec.push(mut steps, SequencesStep {
+              span: call.span;
+              name: call.name.clone();
+              effects: sum.effects;
+            });
+          }
+        }
+      }
+    }
+
+    if (Vec.len(steps) == 0) {
+      return;
+    }
+
+    let function = body.member.function(project);
+
+    if (function.body is .Some { value: block }) {
+      let mut escapes = EffectsEscapes {
+        steps: steps;
+        scopes: Vec.new();
+        looking: false;
+        named: false;
+        diagnostics: Vec.new();
+      };
+
+      escapes.function(lookups, project, body.member.module(project), body.member.key.name.clone(), block);
+      let mut found = escapes.diagnostics;
+
+      for (let diagnostic in Vec.drain(mut found)) {
+        Vec.push(mut diagnostics, move diagnostic);
+      }
+    }
+  }
+}
+
+impl EffectsEscapes = {
+  let function(mut this, lookups, project, module, name, body) {
+    Vec.push(mut this.scopes, (name, OrderedSet.new()));
+    this.visitBlock(lookups, project, module, body);
+
+    if (body.tail is .Some { value: tail }) {
+      this.leaves(lookups, project, module, tail, "is returned");
+    }
+
+    let _ = Vec.remove(mut this.scopes, Vec.len(this.scopes) - 1);
+  }
+
+  let visitBlock(mut this, lookups, project, module, block) {
+    for (let statement in block.statements) {
+      this.visitStatement(lookups, project, module, statement);
+    }
+
+    if (block.tail is .Some { value: tail }) {
+      this.visitExpression(lookups, project, module, tail);
+    }
+  }
+
+  let visitStatement(mut this, lookups, project, module, statement) {
+    if (this.looking) {
+      this.walkStatement(lookups, project, module, statement);
+      return;
+    }
+
+    if (statement is .Binding { binding }) {
+      if (Vec.len(this.stepsOf(lookups, project, module, binding.value)) > 0) {
+        this.mark(binding.name);
+      }
+    }
+
+    if (statement is .Assignment { target, value, span: _ }) {
+      let kind: View<ExpressionKind> = target.kind;
+
+      if (kind is .Name { name }) {
+        if (Vec.len(this.stepsOf(lookups, project, module, value)) > 0) {
+          this.mark(name);
+        }
+      }
+
+      if (kind is .Field { value: _, name: _ }) {
+        this.leaves(lookups, project, module, value, "is stored in a field");
+      }
+    }
+
+    if (statement is .Return { value, span: _ }) {
+      if (value is .Some { value: inner }) {
+        this.leaves(lookups, project, module, inner, "is returned");
+      }
+    }
+
+    // A nested function is a function of its own.
+    if (statement is .Function { function }) {
+      if (function.body is .Some { value: body }) {
+        this.function(lookups, project, module, function.name.clone(), body);
+      }
+
+      return;
+    }
+
+    this.walkStatement(lookups, project, module, statement);
+  }
+
+  let walkStatement(mut this, lookups, project, module, statement) {
+    match (statement) {
+      | Binding { binding } => {
+          this.visitExpression(lookups, project, module, binding.value);
+        }
+      | Destructure { pattern: _, value, span: _ } => {
+          this.visitExpression(lookups, project, module, value);
+        }
+      | Function { function } => {
+          if (function.body is .Some { value: body }) {
+            this.visitBlock(lookups, project, module, body);
+          }
+        }
+      | Return { value, span: _ } => {
+          if (value is .Some { value: inner }) {
+            this.visitExpression(lookups, project, module, inner);
+          }
+        }
+      | Assignment { target, value, span: _ } => {
+          this.visitExpression(lookups, project, module, target);
+          this.visitExpression(lookups, project, module, value);
+        }
+      | CompoundAssignment { operator: _, target, value, span: _ } => {
+          this.visitExpression(lookups, project, module, target);
+          this.visitExpression(lookups, project, module, value);
+        }
+      | Expression { expression, discarded: _, span: _ } => {
+          this.visitExpression(lookups, project, module, expression);
+        }
+      | Unsafe { block, span: _ } => {
+          this.visitBlock(lookups, project, module, block);
+        }
+      | If { condition, thenBlock, elseBlock, span: _ } => {
+          this.visitExpression(lookups, project, module, condition);
+          this.visitBlock(lookups, project, module, thenBlock);
+
+          if (elseBlock is .Some { value: otherwise }) {
+          this.visitBlock(lookups, project, module, otherwise);
+        }
+        }
+      | ForEach { bindingId: _, binding: _, bindingSpan: _, mutable: _, iterable, body, isParallel: _, span: _ } => {
+          this.visitExpression(lookups, project, module, iterable);
+          this.visitBlock(lookups, project, module, body);
+        }
+      | ForC { statement: forC } => {
+          this.visitExpression(lookups, project, module, forC.binding.value);
+          this.visitExpression(lookups, project, module, forC.condition);
+          this.visitExpression(lookups, project, module, forC.updateTarget);
+          this.visitExpression(lookups, project, module, forC.updateValue);
+          this.visitBlock(lookups, project, module, forC.body);
+        }
+      | While { condition, body, span: _ } => {
+          this.visitExpression(lookups, project, module, condition);
+          this.visitBlock(lookups, project, module, body);
+        }
+    };
+  }
+
+  let visitExpression(mut this, lookups, project, module, expression) {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (this.looking) {
+      if (kind is .Name { name }) {
+        this.named = this.named || this.holds(name);
+      }
+
+      this.walkExpression(lookups, project, module, expression);
+      return;
+    }
+
+    if (kind is .Call { callee, arguments }) {
+      for (let argument in arguments) {
+        this.passed(lookups, project, module, callee, argument);
+      }
+    }
+
+    if (kind is .Binary { operator, left, right }) {
+      if (operator == BinaryOperator.Pipeline) {
+        let rightKind: View<ExpressionKind> = right.kind;
+
+        if (rightKind is .Call { callee, arguments: _ }) {
+          this.passed(lookups, project, module, callee, left);
+        }
+        else {
+          this.passed(lookups, project, module, right, left);
+        }
+      }
+    }
+
+    if (kind is .Record { typePath: _, fields }) {
+      for (let field in fields) {
+        if (field is .Field { name: _, nameSpan: _, value }) {
+          this.leaves(lookups, project, module, value, "is stored in a field");
+        }
+      }
+    }
+
+    if (kind is .Lambda { isMove: _, parameters: _, body, parameterSpans: _ }) {
+      this.looking = true;
+      this.named = false;
+      this.visitBlock(lookups, project, module, body);
+      this.looking = false;
+
+      if (this.named) {
+        this.leavesByCapture(module, expression);
+      }
+
+      let name = "{this.current()} (a closure)";
+      this.function(lookups, project, module, move name, body);
+      return;
+    }
+
+    this.walkExpression(lookups, project, module, expression);
+  }
+
+  let visitEach(mut this, lookups, project, module, expressions) {
+    for (let expression in expressions) {
+      this.visitExpression(lookups, project, module, expression);
+    }
+  }
+
+  let visitInitializers(mut this, lookups, project, module, fields) {
+    for (let field in fields) {
+      match (field) {
+        | Field { name: _, nameSpan: _, value } => {
+            this.visitExpression(lookups, project, module, value);
+          }
+        | Update { value } => {
+            this.visitExpression(lookups, project, module, value);
+          }
+      };
+    }
+  }
+
+  let walkExpression(mut this, lookups, project, module, expression) {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    match (kind) {
+      | Name { name: _ } => {}
+      | Literal { literal: _ } => {}
+      | Placeholder => {}
+      | Call { callee, arguments } => {
+          this.visitExpression(lookups, project, module, callee);
+          this.visitEach(lookups, project, module, arguments);
+        }
+      | Lambda { isMove: _, parameters: _, body, parameterSpans: _ } => {
+          this.visitBlock(lookups, project, module, body);
+        }
+      | Unary { operator: _, operand } => {
+          this.visitExpression(lookups, project, module, operand);
+        }
+      | Field { value, name: _ } => {
+          this.visitExpression(lookups, project, module, value);
+        }
+      | Turbofish { value, arguments: _ } => {
+          this.visitExpression(lookups, project, module, value);
+        }
+      | Index { value, index } => {
+          this.visitExpression(lookups, project, module, value);
+          this.visitExpression(lookups, project, module, index);
+        }
+      | Range { start, end } => {
+          this.visitExpression(lookups, project, module, start);
+          this.visitExpression(lookups, project, module, end);
+        }
+      | Binary { operator: _, left, right } => {
+          this.visitExpression(lookups, project, module, left);
+          this.visitExpression(lookups, project, module, right);
+        }
+      | Tuple { elements } => {
+          this.visitEach(lookups, project, module, elements);
+        }
+      | ArrayLiteral { elements } => {
+          this.visitEach(lookups, project, module, elements);
+        }
+      | Record { typePath: _, fields } => {
+          this.visitInitializers(lookups, project, module, fields);
+        }
+      | If { condition, thenBlock, elseBlock } => {
+          this.visitExpression(lookups, project, module, condition);
+          this.visitBlock(lookups, project, module, thenBlock);
+          this.visitBlock(lookups, project, module, elseBlock);
+        }
+      | Match { scrutinee, arms } => {
+          this.visitExpression(lookups, project, module, scrutinee);
+
+          for (let arm in arms) {
+          if (arm.guard is .Some { value: guard }) {
+            this.visitExpression(lookups, project, module, guard);
+          }
+
+          this.visitBlock(lookups, project, module, arm.block);
+        }
+        }
+      | Variant { name: _, payload } => {
+          if (payload is .Positional { arguments }) {
+          this.visitEach(lookups, project, module, arguments);
+        }
+
+          if (payload is .Record { fields }) {
+          this.visitInitializers(lookups, project, module, fields);
+        }
+        }
+      | Is { value, pattern: _ } => {
+          this.visitExpression(lookups, project, module, value);
+        }
+    };
+  }
+
+  let stepsOf(mut this, lookups, project, module, expression) {
+    let mut found: Vec<SequencesStep> = Vec.new();
+
+    let .Some { value: key } = namedTypeKey(lookups.expressionType(module.id, expression)) else {
+      return found;
+    };
+
+    if (key.name != "Sequence" || !isPreludeModule(key.module)) {
+      return found;
+    }
+
+    for (let step in this.steps) {
+      if (expression.span.start <= step.span.start && step.span.end <= expression.span.end) {
+        Vec.push(mut found, step.clone());
+      }
+    }
+
+    if (Vec.len(found) == 0) {
+      this.looking = true;
+      this.named = false;
+      this.visitExpression(lookups, project, module, expression);
+      this.looking = false;
+
+      if (this.named) {
+        found = this.steps.clone();
+      }
+    }
+
+    return found;
+  }
+
+  let leaves(mut this, lookups, project, module, expression, how) {
+    let steps = this.stepsOf(lookups, project, module, expression);
+
+    if (Vec.len(steps) > 0) {
+      let message = "this sequence {how}, but its steps have effects ({stepEffects(steps).written()}) that count in `{this.current()}`";
+      this.report(module, move message, expression.span, steps);
+    }
+  }
+
+  let leavesByCapture(mut this, module, lambda) {
+    let steps = this.steps.clone();
+    let message = "this closure captures a sequence whose steps have effects ({stepEffects(steps).written()}) that count in `{this.current()}`";
+    this.report(module, move message, lambda.span, steps);
+  }
+
+  let report(mut this, module, message, span, steps) {
+    let primary = module.source.range(span);
+    let mut diagnostic = Diagnostic.error("O0023", move message, move primary);
+
+    for (let step in steps) {
+      Vec.push(mut diagnostic.related, RelatedLocation {
+        message: "`{step.name}` has {step.effects.written()}";
+        range: module.source.range(step.span);
+      });
+    }
+
+    Vec.push(mut this.diagnostics, move diagnostic);
+  }
+
+  let passed(mut this, lookups, project, module, callee, argument) {
+    if (calledKey(lookups, project, module, callee) is .Some { value: key }) {
+      if (isSequenceOperation(key)) {
+        return;
+      }
+    }
+
+    this.leaves(lookups, project, module, argument, "is passed to a function other than a `Sequence` operation");
+  }
+
+  let mark(mut this, name) {
+    let last = Vec.len(this.scopes) - 1;
+    let (function, before) = this.scopes[last].clone();
+    let mut locals = before;
+    OrderedSet.insert(mut locals, String.from(name));
+    this.scopes[last] = (function, locals);
+  }
+
+  let current(this) {
+    let (function, _) = this.scopes[Vec.len(this.scopes) - 1].clone();
+    return function;
+  }
+
+  let holds(this, name) {
+    let wanted = String.from(name);
+
+    for (let scope in this.scopes) {
+      if (scope is (_, locals)) {
+        if (OrderedSet.contains(locals, wanted)) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+}

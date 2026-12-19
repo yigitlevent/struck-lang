@@ -1,0 +1,80 @@
+import driver:test_helpers(mainRoot, resolveRoot);
+import typecheck(displayType);
+
+
+// Function bodies checked on threads (04 §11.01.03 "Parallel checking"): the
+// check gives what a check on one thread gives.
+
+// A project whose bodies meet each case a worker has to settle: errors in
+// several bodies, a function with no written result that others call, a
+// local generic function, and a short pipeline stage.
+let sample(): String {
+  let lines: Array<str, 11> = [
+    "type Pair<T> = \{ first: T; second: T; }",
+    "let helper() \{ return 1; }",
+    "let usesHelper(): i64 \{ return helper(); }",
+    "let alsoUsesHelper(): i64 \{ return helper() + 1; }",
+    "let wrongResult(): i32 \{ return \"text\"; }",
+    "let wrongArgument(): i32 \{ let n: i32 = 1; return n + \"text\"; }",
+    "let local(): i32 \{ let id<T>(x: T): T \{ return x; } return id(2); }",
+    "let pair(): i32 \{ let p = Pair \{ first: 1; second: 2 }; return p.first + p.second; }",
+    "let stage(): usize \{ let v: Vec<i32> = Vec.new(); return v |> len(); }",
+    "let unknownName(): i32 \{ return missing; }",
+    "let main() \{ let a = wrongResult(); let b = wrongArgument(); let c = local(); let d = pair(); }",
+  ];
+
+  let mut text = String.new();
+
+  for (let line in lines) {
+    String.push(mut text, line);
+    String.push(mut text, "\n");
+  }
+
+  return text;
+}
+
+// What the check of `source` found on `threads` threads, as text.
+let foundOn(source: String, threads: usize): String {
+  let root = mainRoot("", source);
+  let project = resolveRoot(root);
+  let _ = Directory.remove(root);
+  let mut checker = TypeChecker.new(project);
+  checker.threads = threads;
+  let output = checker.check(project);
+  let mut text = String.new();
+
+  for (let diagnostic in output.diagnostics) {
+    let line = "{diagnostic.code} {diagnostic.primary.path}:{diagnostic.primary.startByte} {diagnostic.message}\n";
+    String.push(mut text, line);
+  }
+
+  let counts = "expressions {Vec.len(output.expressions)}, locals {OrderedMap.len(output.localTypes)}, calls {OrderedMap.len(output.methodCalls)}, instantiations {OrderedSet.len(output.instantiations)}, types {OrderedMap.len(output.symbolTypes)}\n";
+  String.push(mut text, counts);
+
+  for (let expression in output.expressions) {
+    let line = "{expression.range.startByte} {expression.range.endByte} {displayType(expression.ty)}\n";
+    String.push(mut text, line);
+  }
+
+  return text;
+}
+
+test "givesTheSameCheckOnEveryThreadCount" {
+  let source = sample();
+  let one = foundOn(source, 1);
+
+  assert(String.len(one) > 0);
+
+  for (let threads in 2..9) {
+    assert(foundOn(source, threads) == one);
+  }
+}
+
+test "givesTheSameCheckOfAProjectWithNoErrors" {
+  let source = String.from("let double(n: i32): i32 \{ return n * 2; }\nlet main() \{ let a = double(2); let b = double(a); }\n");
+  let one = foundOn(source, 1);
+
+  for (let threads in 2..5) {
+    assert(foundOn(source, threads) == one);
+  }
+}

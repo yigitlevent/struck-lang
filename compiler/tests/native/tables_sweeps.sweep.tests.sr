@@ -1,0 +1,97 @@
+import native(clangAvailable);
+import native:test_helpers(compareWithin);
+import project:packages:strings(stripPrefix, stripSuffix);
+
+
+// The text of the field `key` of `json`.
+let textField(json: Json, key: str): Option<String> {
+  if (json.get(key) is .Some(found)) {
+    if (found.asText() is .Some(text)) {
+      return Option.Some { value: String.from(text) };
+    }
+  }
+
+  return Option.None;
+}
+
+// The folder of the fixture whose `main.sr` is `source`.
+let fixtureFolder(source: str): String {
+  let stripped = String.from(Option.unwrap(stripPrefix(source, "tests/fixtures/conformance/")));
+  let inner = String.from(Option.unwrap(stripSuffix(stripped, "/src/main.sr")));
+  return "../tests/fixtures/conformance/{inner}";
+}
+
+// Whether `did` is what the run pin `run` says: its `returns` value or its
+// `aborts` report.
+let matchesPin(did: Did, run: Json): bool {
+  if (textField(run, "returns") is .Some(value)) {
+    if (did is .Returned(text)) {
+      return text == value;
+    }
+
+    return false;
+  }
+
+  if (textField(run, "aborts") is .Some(report)) {
+    if (did is .Aborted(text)) {
+      return text == report;
+    }
+
+    return false;
+  }
+
+  panic("a run pin without its end");
+}
+
+// Each table fixture with a pinned run gives its pin natively, under its
+// budget: the handle bookkeeping is the prelude's (04 §11.02.18).
+test "acceptsEachTableRunFixtureNatively" {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  let text = Result.expect(File.readText("../tests/fixtures/conformance/manifest.json"), "the manifest reads");
+  let manifest = Result.expect(Json.parse(text), "the manifest is JSON");
+  let projects = Option.unwrap(manifest.get("projects"));
+  let mut failures: Vec<String> = Vec.new();
+  let mut counted: usize = 0;
+  let mut index: usize = 0;
+
+  while (Option.isSome(projects.at(index))) {
+    let fixture: View<Json> = Option.unwrap(projects.at(index));
+    index = index + 1;
+    let concern = Option.unwrapOr(textField(fixture, "concern"), String.new());
+    let tableConcern = concern == "tables" || concern == "sorted-tables" || concern == "ffi-tables";
+
+    if (tableConcern && Option.isSome(fixture.get("run"))) {
+      let run: View<Json> = Option.unwrap(fixture.get("run"));
+      counted = counted + 1;
+      let mut budget: Option<usize> = Option.None;
+
+      if (run.get("budget") is .Some(found)) {
+        if (found.asU64() is .Some(limit)) {
+          budget = Option.Some { value: usize.fromLossy(limit) };
+        }
+      }
+
+      let id = Option.unwrap(textField(fixture, "id"));
+      let source = Option.unwrap(textField(fixture, "source"));
+      let ran = compareWithin(fixtureFolder(source), budget);
+
+      if (ran is .Some(done)) {
+        if (done is (did, _)) {
+          if (!matchesPin(did, run)) {
+            Vec.push(mut failures, "{id}: not its pin");
+          }
+        }
+      }
+    }
+  }
+
+  for (let failure in failures) {
+    print(failure);
+  }
+
+  assert(counted >= 13);
+  assert(Vec.len(failures) == 0);
+}

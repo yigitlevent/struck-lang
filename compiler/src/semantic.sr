@@ -1,0 +1,421 @@
+// The semantic model the SAI serves (07 §16.01): modules, symbols, types
+// and the facts the passes found.
+
+import ast(joinTexts);
+import project:prelude(preludeModule);
+import semantic:closures(threadSafetyInfo);
+import semantic:info(bareTypeInfo, symbolInfo, typeExprFromType, typeInfosForModule);
+
+
+export let schemaVersion(): str { return "1.11.0"; }
+
+// The versions a client may ask for: the newest first.
+export let supportedSchemaVersions(): Vec<String> {
+  let mut versions: Vec<String> = Vec.new();
+  let mut minor: u32 = 50;
+
+  while (minor > 0) {
+    minor = minor - 1;
+    Vec.push(mut versions, "1.{minor}.0");
+  }
+
+  return versions;
+}
+
+export let buildSemanticModel(resolved: ResolvedProject, analysis: DriverAnalysis): SemanticModel {
+  let mut modules: Vec<ModuleInfo> = Vec.new();
+
+  for (let module in resolved.modules) {
+    Vec.push(mut modules, ModuleInfo {
+      module: joinTexts(module.modulePath, ":");
+      sourcePath: module.sourcePath.clone();
+    });
+  }
+
+  Vec.sortBy(mut modules, (info) => (info.module.clone(), info.sourcePath.clone()));
+  let functions = FunctionIndex.new(resolved);
+  let mut symbols: Vec<SymbolInfo> = Vec.new();
+
+  for (let symbol in resolved.symbols) {
+    Vec.push(mut symbols, symbolInfo(resolved, functions, analysis, symbol));
+  }
+
+  Vec.sortBy(mut symbols, (info) => (info.symbol.module.clone(), info.symbol.name.clone(), info.symbol.kind));
+  let mut expressions: Vec<ExpressionInfo> = Vec.new();
+  let written = analysis.types.writtenExpressions();
+
+  for (let expression in written) {
+    Vec.push(mut expressions, ExpressionInfo {
+      range: expression.range.clone();
+      typeName: typeExprFromType(analysis.types, expression.ty);
+    });
+  }
+
+  Vec.sortBy(mut expressions, (info) => (info.range.path.clone(), info.range.startByte, info.range.endByte));
+
+  return SemanticModel {
+    schemaVersion: String.from(schemaVersion());
+    modules: modules;
+    symbols: symbols;
+    externItems: externItems(resolved);
+    types: typeInfos(resolved, analysis.types);
+    expressions: expressions;
+    safetyFacts: analysis.safetyFacts.clone();
+    diagnostics: analysis.diagnostics.clone();
+  };
+}
+
+let typeInfos(resolved: ResolvedProject, types: TypeCheckOutput): Vec<TypeInfo> {
+  let mut infos: Vec<TypeInfo> = Vec.new();
+
+  for (let symbol in resolved.symbols) {
+    if (symbol.key.kind == SymbolKind.Type && Vec.len(symbol.key.module) == 1 && symbol.key.module[0] == "builtin") {
+      Vec.push(mut infos, bareTypeInfo("builtin", symbol.key.name, TypeDefinitionKind.Primitive));
+    }
+  }
+
+  for (let module in resolved.modules) {
+    let mut declared = typeInfosForModule(resolved, module);
+
+    for (let info in Vec.drain(mut declared)) {
+      let mut complete = info;
+      addCheckedFacts(mut complete, types);
+      Vec.push(mut infos, move complete);
+    }
+  }
+
+  addTraits(mut infos, types);
+  Vec.sortBy(mut infos, (info) => (info.typeName.module.clone(), info.typeName.name.clone()));
+
+  return infos;
+}
+
+let infoKey(info: TypeInfo): SymbolKey {
+  let mut path: Vec<String> = Vec.new();
+  let segments = info.typeName.module.split(":");
+
+  for (let segment in segments) {
+    Vec.push(mut path, String.from(segment));
+  }
+
+  return SymbolKey { module: path; name: info.typeName.name.clone(); kind: SymbolKind.Type };
+}
+
+// Each variant's numeric code, the thread safety and the derived traits.
+let addCheckedFacts(mut info: TypeInfo, types: TypeCheckOutput): unit {
+  let key = infoKey(info);
+
+  if (OrderedMap.get(types.unionCodes, key.clone()) is .Some(codes)) {
+    for (let index in 0..Vec.len(info.variants)) {
+      info.variants[index].code = codeOf(codes, info.variants[index].name);
+    }
+  }
+
+  if (info.kind != TypeDefinitionKind.Record && info.kind != TypeDefinitionKind.Union && info.kind != TypeDefinitionKind.Nominal) {
+    return;
+  }
+
+  if (OrderedMap.get(types.threadSafety, key.clone()) is .Some(safety)) {
+    info.threadSafety = Option.Some { value: threadSafetyInfo(safety) };
+  }
+
+  if (OrderedMap.get(types.derivedTraits, key.clone()) is .Some(traits)) {
+    for (let derived in traits) {
+      Vec.push(mut info.derivedTraits, DerivedTraitInfo {
+        traitName: derived.name.clone();
+        derived: Option.isNone(derived.blockedBy);
+        blockedBy: derived.blockedBy.clone();
+      });
+    }
+  }
+}
+
+let codeOf(codes: UnionCodes, wanted: str): Option<String> {
+  for (let entry in codes.codes) {
+    if (entry is (name, code)) {
+      if (name == wanted) {
+        return Option.Some { value: "{code}" };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// The type an implementation is listed on.
+let implementedType(types: TypeCheckOutput, ty: Type): Option<(String, String)> {
+  let expr = typeExprFromType(types, ty) |> try;
+
+  if (expr is .Named { module, name, arguments: _ }) {
+    return Option.Some { value: (module.clone(), name.clone()) };
+  }
+
+  if (expr is .Primitive { name }) {
+    return Option.Some { value: (String.from("builtin"), name.clone()) };
+  }
+
+  return Option.None;
+}
+
+// Whether the implementation is an `impl Copy` the checker refused (T0052).
+let isRefusedCopy(implementation: Implementation, types: TypeCheckOutput): bool {
+  let traitKey: View<SymbolKey> = implementation.traitKey;
+
+  if (traitKey.name != "Copy" || Vec.len(traitKey.module) != 1 || traitKey.module[0] != preludeModule()) {
+    return false;
+  }
+
+  let implementing: View<Type> = implementation.target;
+
+  if (implementing is .Named { key, arguments: _ }) {
+    return !types.copyTypes.contains(key);
+  }
+
+  return true;
+}
+
+// Each implementation, listed on its type in trait order; `Copy` only when
+// the impl is valid.
+let addTraits(mut infos: Vec<TypeInfo>, types: TypeCheckOutput): unit {
+  let mut positions: OrderedMap<(String, String), usize> = OrderedMap.new();
+
+  for (let index in 0..Vec.len(infos)) {
+    let named = (infos[index].typeName.module.clone(), infos[index].typeName.name.clone());
+
+    if (!OrderedMap.contains(positions, named.clone())) {
+      OrderedMap.insert(mut positions, move named, index);
+    }
+  }
+
+  for (let implementation in OrderedSet.items(types.implementations)) {
+    if (!isRefusedCopy(implementation, types)) {
+      if (implementedType(types, implementation.target) is .Some(named)) {
+        if (OrderedMap.get(positions, named.clone()) is .Some(index)) {
+          let written = Type.Named {
+            key: implementation.traitKey.clone();
+            arguments: implementation.arguments.clone();
+          };
+
+          if (typeExprFromType(types, written) is .Some(expr)) {
+            Vec.push(mut infos[index].traits, expr.clone());
+          }
+        }
+      }
+    }
+  }
+}
+
+let externDirection(direction: ExternDirection): ExternDirectionKind {
+  if (direction == ExternDirection.Import) {
+    return ExternDirectionKind.Import;
+  }
+
+  return ExternDirectionKind.Export;
+}
+
+let linkedName(linkName: Option<String>, name: String): String {
+  if (linkName is .Some(written)) {
+    return written.clone();
+  }
+
+  return name.clone();
+}
+
+let externItems(resolved: ResolvedProject): Vec<ExternItemInfo> {
+  let mut items: Vec<ExternItemInfo> = Vec.new();
+
+  for (let module in resolved.modules) {
+    for (let declaration in module.ast.declarations) {
+      let kind: View<DeclarationKind> = declaration.kind;
+
+      if (kind is .Extern { declaration: block }) {
+        for (let item in block.items) {
+          Vec.push(mut items, externItem(module, block.abi, item));
+        }
+      }
+    }
+  }
+
+  Vec.sortBy(mut items, (item) => (item.module.clone(), item.name.clone(), item.symbol.clone()));
+
+  return items;
+}
+
+let externItem(module: ResolvedModule, abi: String, item: ExternItem): ExternItemInfo {
+  let path = joinTexts(module.modulePath, ":");
+
+  match (item) {
+    | .Function { function } => {
+        return ExternItemInfo {
+          module: path;
+          abi: abi.clone();
+          kind: SemanticSymbolKind.Function;
+          direction: externDirection(function.direction);
+          name: function.name.clone();
+          symbol: linkedName(function.linkName, function.name);
+          mutable: false;
+          declaration: Option.Some { value: module.source.range(function.span) };
+        };
+      }
+    | .Data { data } => {
+        return ExternItemInfo {
+          module: path;
+          abi: abi.clone();
+          kind: SemanticSymbolKind.Value;
+          direction: externDirection(data.direction);
+          name: data.name.clone();
+          symbol: linkedName(data.linkName, data.name);
+          mutable: data.mutable;
+          declaration: Option.Some { value: module.source.range(data.span) };
+        };
+      }
+  };
+}
+
+let isUnsizedView(expr: TypeExpr): bool {
+  if (expr is .Primitive { name }) {
+    return name == "str";
+  }
+
+  return isSliceExpr(expr);
+}
+
+let isSliceExpr(expr: TypeExpr): bool {
+  if (expr is .Named { module: _, name, arguments: _ }) {
+    return name == "Slice";
+  }
+
+  return false;
+}
+
+let listText(exprs: Vec<TypeExpr>): String {
+  let mut parts: Vec<String> = Vec.new();
+
+  for (let expr in exprs) {
+    Vec.push(mut parts, typeExprText(expr));
+  }
+
+  return joinTexts(parts, ", ");
+}
+
+let argumentTexts(arguments: Vec<TypeArgument>): Vec<String> {
+  let mut parts: Vec<String> = Vec.new();
+
+  for (let argument in arguments) {
+    if (argument is .Type { typeExpr }) {
+      Vec.push(mut parts, typeExprText(typeExpr));
+    }
+    else if (argument is .IntegerConstant { integerConstant }) {
+      Vec.push(mut parts, integerConstant.clone());
+    }
+  }
+
+  return parts;
+}
+
+let capabilitiesText(capabilities: Vec<String>): String {
+  let mut text = String.from("");
+
+  for (let name in capabilities) {
+    String.push(mut text, " + {name}");
+  }
+
+  return text;
+}
+
+// `Slice<T>` in `text` as the writable `SliceMut<T>`.
+let writableSlice(text: str): String {
+  if (text.find("Slice<") is .Some(position)) {
+    if (text.slice(0, position) is .Some(before)) {
+      if (text.slice(position + 6, String.len(text)) is .Some(after)) {
+        return "{before}SliceMut<{after}";
+      }
+    }
+  }
+
+  return String.from(text);
+}
+
+// The text a diagnostic would print for a semantic type.
+export let typeExprText(expr: TypeExpr): String {
+  match (expr) {
+    | .Primitive { name } => {
+        return name.clone();
+      }
+    | .Parameter { name } => {
+        return name.clone();
+      }
+    | .Named { module, name, arguments } => {
+        let mut text = name.clone();
+
+        if (String.len(module) > 0) {
+        text = "{module}:{name}";
+      }
+
+        if (Vec.len(arguments) > 0) {
+        let listed = joinTexts(argumentTexts(arguments), ", ");
+        text = "{text}<{listed}>";
+      }
+
+        return text;
+      }
+    | .Reference { mutable, target } => {
+        let text = typeExprText(target);
+
+        // A read view of `str` or a slice is written bare, a writable slice
+        // is `SliceMut<T>` (02 §06.01.07).
+        if (!mutable) {
+        if (isUnsizedView(target)) {
+          return text;
+        }
+
+        return "View<{text}>";
+      }
+
+        if (isSliceExpr(target)) {
+        return writableSlice(text);
+      }
+
+        return "ViewMut<{text}>";
+      }
+    | .Function { parameters, result } => {
+        return "Fn({listText(parameters)}) -> {typeExprText(result)}";
+      }
+    | .Tuple { elements } => {
+        return "({listText(elements)})";
+      }
+    | .Projection { base, module: _, name: _, arguments: _, associated } => {
+        return "{typeExprText(base)}.{associated}";
+      }
+    | .Closure { lambda: _, parameters, result } => {
+        return "closure({listText(parameters)}) -> {typeExprText(result)}";
+      }
+    | .DynamicFunction { parameters, result, effects, capabilities } => {
+        let mut stated = String.from("");
+
+        if (Vec.len(effects) > 0) {
+        let names = joinTexts(effects, ", ");
+        stated = " @effects({names})";
+      }
+
+        return "dyn Fn({listText(parameters)}) -> {typeExprText(result)}{capabilitiesText(capabilities)}{stated}";
+      }
+    | .DynamicTrait { module: _, name, arguments, associated, effects: _, capabilities } => {
+        let mut parts = argumentTexts(arguments);
+
+        for (let entry in OrderedMap.entries(associated)) {
+        Vec.push(mut parts, "{entry.key} = {typeExprText(entry.value)}");
+      }
+
+        let suffix = capabilitiesText(capabilities);
+
+        if (Vec.len(parts) == 0) {
+        return "dyn {name}{suffix}";
+      }
+
+        let listed = joinTexts(parts, ", ");
+
+        return "dyn {name}<{listed}>{suffix}";
+      }
+  };
+}

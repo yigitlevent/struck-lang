@@ -1,0 +1,125 @@
+import project:prelude(preludeModule);
+import typecheck(globalReference);
+
+
+// Text of unions whose every variant is a string literal (06 §15.05.01
+// "Text"): `Union.toText(value)` and `Union.tryFromText(text)`.
+
+// Whether `name` is one of the functions a union of string literals gets:
+// `toText` and `tryFromText`.
+export let isTextFunction(name: str): bool { return name == "toText" || name == "tryFromText"; }
+
+// The texts of a union whose every variant is a string literal, in
+// declaration order, or nothing for any other union.
+export let unionTexts(variants: Vec<VariantDeclaration>): Option<Vec<String>> {
+  let mut texts: Vec<String> = Vec.new();
+
+  for (let variant in variants) {
+    if (variant.form != VariantForm.LiteralValue) {
+      return Option.None;
+    }
+
+    let constant: View<Option<Literal>> = variant.constant;
+    let .Some { value: literal } = constant else { return Option.None; };
+    let .String { text } = literal else { return Option.None; };
+    Vec.push(mut texts, text.clone());
+  }
+
+  if (Vec.len(texts) == 0) {
+    return Option.None;
+  }
+
+  return Option.Some { value: texts };
+}
+
+impl TypeChecker = {
+  // The union of string literals `expression` names as a type qualifier,
+  // when it declares no function `name` of its own: `Keyword` in
+  // `Keyword.toText(k)`.
+  let namesTextUnionFor(this, project: ResolvedProject, module: ResolvedModule, expression: Expression, name: str): Option<SymbolKey> {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (!isTextFunction(name) || !(kind is .Name { name: _ })) {
+      return Option.None;
+    }
+
+    let .Some(target) = this.references.get(project.referenceIndex, module.key(expression.id)) else {
+      return Option.None;
+    };
+
+    let .Some(key) = globalReference(target) else { return Option.None; };
+
+    let .Some(found) = OrderedMap.get(this.declarations.typeDefinitions, key.clone()) else {
+      return Option.None;
+    };
+
+    let (foundModule, declaration) = found.clone();
+    let definition: View<TypeDefinition> = declaration.definition;
+    let .Union { variants } = definition else { return Option.None; };
+
+    if (Vec.len(declaration.typeParameters) != 0 || Option.isNone(unionTexts(variants))) {
+      return Option.None;
+    }
+
+    let owner = Type.Named { key: key.clone(); arguments: Vec.new() };
+
+    if (Option.isSome(this.methodType(project, owner, name))) {
+      return Option.None;
+    }
+
+    return Option.Some { value: key.clone() };
+  }
+
+  // `Union.toText(value)` or `Union.tryFromText(text)`.
+  let inferTextCall(mut this, project: ResolvedProject, moduleIndex: usize, call: Expression, name: str, move union: SymbolKey, arguments: Vec<Expression>): Type {
+    let module = project.modules[moduleIndex];
+
+    if (name == "toText") {
+      OrderedSet.insert(mut this.output.textCalls, module.key(call.id));
+    }
+
+    let unionType = Type.Named { key: union; arguments: Vec.new() };
+    let text = Type.Reference { mutable: false; target: Box.new(Type.Str) };
+    let mut parameter: Type = text.clone();
+    let mut result: Type = unionType.clone();
+
+    if (name == "toText") {
+      parameter = unionType.clone();
+      result = text.clone();
+    }
+    else {
+      let mut modulePath: Vec<String> = Vec.new();
+      Vec.push(mut modulePath, String.from(preludeModule()));
+
+      let option = SymbolKey {
+        module: modulePath;
+        name: String.from("Option");
+        kind: SymbolKind.Type;
+      };
+
+      let mut optionArguments: Vec<Type> = Vec.new();
+      Vec.push(mut optionArguments, unionType.clone());
+      result = Type.Named { key: option; arguments: optionArguments };
+    }
+
+    if (Vec.len(arguments) != 1) {
+      this.error("T0005", "function expects 1 arguments, got {Vec.len(arguments)}", module.source.range(call.span));
+
+      for (let argument in arguments) {
+        this.inferExpression(project, moduleIndex, argument, Option.None);
+      }
+
+      return result;
+    }
+
+    let argument = arguments[0];
+
+    let actual = this.inferExpression(project, moduleIndex, argument, Option.Some {
+      value: parameter.clone();
+    });
+
+    let argumentRange = module.source.range(argument.span);
+    this.unify(project, parameter.clone(), move actual, move argumentRange, "argument");
+    return result;
+  }
+}

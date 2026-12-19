@@ -1,0 +1,84 @@
+import command_line:test_helpers(cliProject, ensureRun, exitedWith, runProgram, struckIn, toolRuns, words);
+import driver:test_helpers(writeFile);
+import sai:test_helpers(at, jsonAt, parsed, textAt);
+
+
+// `struck api diff` (05 §14.01.08).
+
+let apiBase(): str {
+  return "let main(): i32 \{ return f(1); }\nexport let f(a: i32): i32 \{ return a; }\n";
+}
+
+test "acceptsApiDiffOfACompatibleChangeWithExit0" {
+  let base = cliProject("api-base", "", apiBase());
+  let head = cliProject("api-head", "", "{apiBase()}export let g(): i32 \{ return 2; }\n");
+  let run = struckIn(head, "api diff --base-root {base}");
+  ensureRun(exitedWith(run, 0), "a compatible change", run);
+  ensureRun(run.stdout.contains("compatible main:g added (export_added)\n"), "the added export", run);
+  ensureRun(run.stdout.endsWith("the API is compatible\n"), "the verdict", run);
+  let _ = Directory.remove(base);
+  let _ = Directory.remove(head);
+}
+
+test "rejectsApiDiffOfABreakingChangeWithExit1" {
+  let base = cliProject("api-base-breaking", "", apiBase());
+  let head = cliProject("api-head-breaking", "", "let main(): i32 \{ return f(1); }\nexport let f(a: i64): i32 \{ return 1; }\n");
+  let run = struckIn(head, "api diff --json --base-root {base}");
+  ensureRun(exitedWith(run, 1), "a breaking change", run);
+  let result = parsed(run.stdout);
+  ensureRun(jsonAt(result, "api_compatible") == "false", "not compatible", run);
+  let changes = at(result, "changes");
+  let mut found = false;
+
+  if (changes is .Array { items }) {
+    for (let change in items) {
+      if (textAt(change, "rule") == "parameter_changed" && jsonAt(change, "breaking") == "true") {
+        found = true;
+      }
+    }
+  }
+
+  ensureRun(found, "a breaking parameter change", run);
+  let _ = Directory.remove(base);
+  let _ = Directory.remove(head);
+}
+
+test "rejectsApiDiffWithoutABaseWithExit2" {
+  let root = cliProject("api-nothing", "", apiBase());
+  let lines: Array<str, 2> = ["api diff", "api diff --base-root /nowhere/at/all"];
+
+  for (let line in lines) {
+    let run = struckIn(root, line);
+    ensureRun(exitedWith(run, 2), "`{line}` is a usage error", run);
+  }
+
+  let _ = Directory.remove(root);
+}
+
+// `git` run in `dir` with a name and an address for its commits.
+let git(dir: str, arguments: str): CliRun {
+  return runProgram("git", dir, words("-c user.name=struck -c user.email=struck@invalid {arguments}"));
+}
+
+test "acceptsApiDiffBetweenTwoGitRevisions" {
+  if (!toolRuns("git")) {
+    return;
+  }
+
+  let root = cliProject("api-git", "", apiBase());
+  let _ = git(root, "init -q");
+  let _ = git(root, "add -A");
+  let _ = git(root, "commit -q -m base");
+  let _ = git(root, "tag base");
+  writeFile(root, "src/main.sr", "let main(): i32 \{ return 0; }\n");
+  let _ = git(root, "commit -q -a -m head");
+  let range = struckIn(root, "api diff base..HEAD");
+  ensureRun(exitedWith(range, 1), "a removed export breaks", range);
+  ensureRun(range.stdout.contains("breaking   main:f removed (export_removed)\n"), "the removed export", range);
+  // `HEAD` alone compares with the files on disk, which are HEAD's.
+  let head = struckIn(root, "api diff HEAD");
+  ensureRun(exitedWith(head, 0), "the working tree is HEAD", head);
+  let unknown = struckIn(root, "api diff nowhere..");
+  ensureRun(exitedWith(unknown, 2), "an unknown revision", unknown);
+  let _ = Directory.remove(root);
+}

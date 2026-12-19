@@ -1,0 +1,206 @@
+// The methods impls inherit from their traits' default bodies (01 §05.04).
+// Every later stage asks this one place, so they agree on which methods an
+// impl has.
+import resolver:helpers(moduleId);
+
+
+impl ResolvedProject = {
+  let inheritedMethod(this, key: SymbolKey): Option<InheritedMethod> {
+    if (!(key.kind is .Method)) {
+      return Option.None;
+    }
+
+    let methods = this.inheritedMethods();
+
+    for (let inherited in methods) {
+      if (inherited.key == key) {
+        return Option.Some { value: inherited.clone() };
+      }
+    }
+
+    return Option.None;
+  }
+
+  let inheritedMethods(this): Vec<InheritedMethod> {
+    let mut traits: OrderedMap<SymbolKey, TraitSite> = OrderedMap.new();
+    let mut moduleIndex: usize = 0;
+
+    for (let module in this.modules) {
+      let mut declarationIndex: usize = 0;
+
+      for (let item in module.ast.declarations) {
+        let kind: View<DeclarationKind> = item.kind;
+
+        if (kind is Trait { declaration: declared }) {
+          let mut hasDefault = false;
+
+          for (let method in declared.methods) {
+            if (Option.isSome(method.body)) {
+              hasDefault = true;
+            }
+          }
+
+          if (hasDefault) {
+            let key = SymbolKey {
+              module: module.modulePath.clone();
+              name: declared.name.clone();
+              kind: SymbolKind.Trait;
+            };
+
+            OrderedMap.insert(mut traits, move key, TraitSite {
+              moduleIndex: moduleIndex;
+              declarationIndex: declarationIndex;
+            });
+          }
+        }
+
+        declarationIndex = declarationIndex + 1;
+      }
+
+      moduleIndex = moduleIndex + 1;
+    }
+
+    let mut inherited: Vec<InheritedMethod> = Vec.new();
+
+    if (OrderedMap.len(traits) == 0) {
+      return inherited;
+    }
+
+    let written = this.writtenMethods();
+    moduleIndex = 0;
+
+    for (let module in this.modules) {
+      if (module.kind is .Schema) {
+        let mut implIndex: usize = 0;
+
+        for (let item in module.ast.declarations) {
+          let kind: View<DeclarationKind> = item.kind;
+
+          if (kind is Impl { declaration: implementation }) {
+            if (implementation.traitRef is .Some(traitRef)) {
+              collectInherited(this, mut inherited, traits, written, moduleIndex, implIndex, implementation, traitRef);
+            }
+          }
+
+          implIndex = implIndex + 1;
+        }
+      }
+
+      moduleIndex = moduleIndex + 1;
+    }
+
+    return inherited;
+  }
+
+  // The methods each impl writes in any of its blocks, keyed by the module,
+  // the target as written and the trait as written. A schema signature
+  // leaves the schema's tree once its `.sr` body is matched, so the mirror's
+  // block holds it then.
+  let writtenMethods(this): WrittenMethods {
+    let mut written: WrittenMethods = OrderedMap.new();
+
+    for (let module in this.modules) {
+      for (let item in module.ast.declarations) {
+        let kind: View<DeclarationKind> = item.kind;
+
+        if (kind is Impl { declaration: block }) {
+          let mut traitName: Option<String> = Option.None;
+
+          if (block.traitRef is .Some(traitRef)) {
+            traitName = Option.Some { value: traitRef.written() };
+          }
+
+          let key = (moduleId(module.modulePath.clone()), block.target.written(), traitName);
+
+          if (!OrderedMap.contains(written, key.clone())) {
+            OrderedMap.insert(mut written, key.clone(), Vec.new());
+          }
+
+          if (OrderedMap.getMut(mut written, key) is .Some(names)) {
+            for (let method in block.methods) {
+              Vec.push(mut names, method.name.clone());
+            }
+          }
+        }
+      }
+    }
+
+    return written;
+  }
+}
+
+// Adds each default method of `traitRef`'s trait that `implementation`
+// leaves out.
+let collectInherited(project: ResolvedProject, mut inherited: Vec<InheritedMethod>, traits: OrderedMap<SymbolKey, TraitSite>, written: WrittenMethods, moduleIndex: usize, implIndex: usize, implementation: ImplDeclaration, traitRef: TypeExpression): unit {
+  let module: View<ResolvedModule> = project.modules[moduleIndex];
+  let node = NodeKey { module: module.id; node: traitRef.id };
+
+  if (OrderedMap.get(project.referenceIndex, node) is .Some(target)) {
+    if (target is Global { key: traitKey }) {
+      if (OrderedMap.get(traits, traitKey.clone()) is .Some(site)) {
+        let traitModule: View<ResolvedModule> = project.modules[site.moduleIndex];
+        let traitItem: View<DeclarationKind> = traitModule.ast.declarations[site.declarationIndex].kind;
+
+        if (traitItem is Trait { declaration: declared }) {
+          inheritFrom(project, mut inherited, written, moduleIndex, implIndex, implementation, traitRef, traitKey, site, declared);
+        }
+      }
+    }
+  }
+}
+
+// Adds each default method of the trait `declared` that `implementation`
+// leaves out.
+let inheritFrom(project: ResolvedProject, mut inherited: Vec<InheritedMethod>, written: WrittenMethods, moduleIndex: usize, implIndex: usize, implementation: ImplDeclaration, traitRef: TypeExpression, traitKey: SymbolKey, site: TraitSite, declared: TraitDeclaration): unit {
+  let module: View<ResolvedModule> = project.modules[moduleIndex];
+  let implTrait = Option.Some { value: traitRef.written() };
+  let writtenKey = (moduleId(module.modulePath.clone()), implementation.target.written(), implTrait.clone());
+  let mut writtenNames: Vec<String> = Vec.new();
+
+  if (OrderedMap.get(written, writtenKey) is .Some(list)) {
+    for (let name in list) {
+      Vec.push(mut writtenNames, name.clone());
+    }
+  }
+
+  // The target type's module and name (a builtin's by its written
+  // name).
+  let mut targetModule = module.modulePath.clone();
+  let mut targetName = implementation.target.written();
+  let targetNode = NodeKey { module: module.id; node: implementation.target.id };
+
+  if (OrderedMap.get(project.referenceIndex, targetNode) is .Some(reached)) {
+    if (reached is Global { key: targetKey }) {
+      targetModule = targetKey.module.clone();
+      targetName = targetKey.name.clone();
+    }
+  }
+
+  let mut methodIndex: usize = 0;
+
+  for (let method in declared.methods) {
+    if (Option.isSome(method.body) && !Slice.contains(writtenNames, method.name.clone())) {
+      let key = SymbolKey {
+        module: targetModule.clone();
+        name: SymbolKey.memberName(targetName, method.name);
+        kind: SymbolKind.Method;
+      };
+
+      Vec.push(mut inherited, InheritedMethod {
+        implModule: module.modulePath.clone();
+        implTarget: implementation.target.written();
+        implTrait: implTrait.clone();
+        traitKey: traitKey.clone();
+        methodName: method.name.clone();
+        key: key;
+        moduleIndex: moduleIndex;
+        implIndex: implIndex;
+        traitModuleIndex: site.moduleIndex;
+        traitIndex: site.declarationIndex;
+        methodIndex: methodIndex;
+      });
+    }
+
+    methodIndex = methodIndex + 1;
+  }
+}

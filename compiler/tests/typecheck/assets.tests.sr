@@ -1,0 +1,72 @@
+import driver:test_helpers(checkRoot, freshRoot, writeFile);
+
+
+// `Asset.bytes` (02 §08.02.03): a file the manifest lists, built into the
+// program, read by a name the checker knows.
+
+let manifest(): str {
+  return "\{ \"name\": \"demo\", \"version\": \"0.1.0\", \"assets\": \{ \"greeting\": \"greeting.txt\" } }";
+}
+
+// The project of `source`, with the asset `greeting` listed.
+let withAsset(name: str, source: str): String {
+  let root = freshRoot("assets-{name}{source}");
+  writeFile(root, "src/main.sr", source);
+  writeFile(root, "struck.json", manifest());
+  writeFile(root, "assets/greeting.txt", "hello");
+  return root;
+}
+
+// Each diagnostic's code and the text of `src/main.sr` it points at, as
+// `code|text`, joined by `;`.
+let found(root: str, source: str): String {
+  let (resolved, checked) = checkRoot(root);
+  let mut joined = String.new();
+
+  for (let diagnostic in checked.diagnostics) {
+    let start = usize.fromLossy(diagnostic.primary.startByte);
+    let end = usize.fromLossy(diagnostic.primary.endByte);
+    let text = Option.unwrapOr(source.slice(start, end), "?");
+
+    if (String.len(joined) > 0) {
+      String.push(mut joined, ";");
+    }
+
+    String.push(mut joined, "{diagnostic.code}|{text}");
+  }
+
+  return joined;
+}
+
+test "acceptsReadingAListedAsset" {
+  let source = "let main(): i32 \{\n  let b: Slice<u8> = Asset.bytes(\"greeting\");\n  return i32.from(b[0]) + i32.fromLossy(Slice.len(b));\n}\n";
+  assert(found(withAsset("reads", source), source) == "");
+}
+
+test "acceptsReturningAnAssetFromAFunction" {
+  let source = "let greeting(): Slice<u8> \{ return Asset.bytes(\"greeting\"); }\nlet main(): i32 \{ return i32.from(greeting()[1]); }\n";
+  assert(found(withAsset("returns", source), source) == "");
+}
+
+test "rejectsAnAssetNameTheManifestDoesNotList" {
+  let source = "let main(): i32 \{ let b = Asset.bytes(\"font\"); return 0; }\n";
+  assert(found(withAsset("unlisted", source), source) == "T0098|\"font\"");
+}
+
+test "rejectsAnAssetNameThatIsNotALiteral" {
+  let source = "let main(): i32 \{ let name = \"greeting\"; let b = Asset.bytes(name); return 0; }\n";
+  assert(found(withAsset("named", source), source) == "T0098|name");
+}
+
+// A value of `Asset.bytes` has no literal name to read.
+test "rejectsAnAssetReadNamedAsAValue" {
+  let source = "let ap<F: Fn(str) -> Slice<u8>>(move f: F): usize \{ return Slice.len(f(\"greeting\")); }\nlet main(): usize \{ return ap(Asset.bytes); }\n";
+  assert(found(withAsset("value", source), source) == "T0098|Asset.bytes");
+}
+
+test "rejectsAnAssetWithoutAManifest" {
+  let source = "let main(): i32 \{ let b = Asset.bytes(\"greeting\"); return 0; }\n";
+  let root = freshRoot("assets-bare{source}");
+  writeFile(root, "src/main.sr", source);
+  assert(found(root, source) == "T0098|\"greeting\"");
+}

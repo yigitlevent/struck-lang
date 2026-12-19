@@ -1,0 +1,1102 @@
+// Checker types to IR types: each record, union and tuple type the program
+// uses becomes an IR type, a generic one once per list of arguments. Its
+// layout must be the one `layout` gives the source type; lowering checks
+// that as it adds the type (04 §11.02).
+
+import ast(joinTexts);
+import ir:layout(irLayout);
+import layout:layouter(typeLayout);
+import lower:common(floatKind, intKind, isPrelude, isUnloweredPrelude, mangle, usizeType);
+import lower:tables(variantsAsUnions);
+import project:known(isPlaceholderBody);
+import semantic:info(functionAt);
+import typecheck(displayType, isBox, isPreludeType);
+import typecheck:closures(isCopyType);
+import typecheck:generic_impls(implFits, matchPattern);
+
+
+// An error with no place of its own.
+let plainError(move message: String): LowerError {
+  return LowerError { range: Option.None; message: message };
+}
+
+// Whether `allocator`, a type's allocator argument, is `Global`, the default
+// when there is none.
+let inGlobal(allocator: Option<View<Type>>): bool {
+  if (allocator is .Some(found)) {
+    if (found is .Named { key, arguments: _ }) {
+      return isPreludeType(key, "Global");
+    }
+
+    return false;
+  }
+
+  return true;
+}
+
+// Whether `ty` is or holds a closure.
+let holdsClosure(ty: Type): bool {
+  if (ty is .Closure { lambda: _, parameters: _, result: _, generics: _ }) {
+    return true;
+  }
+
+  if (ty is .Named { key: _, arguments }) {
+    return anyHoldsClosure(arguments);
+  }
+
+  if (ty is .Tuple { elements }) {
+    return anyHoldsClosure(elements);
+  }
+
+  return false;
+}
+
+let anyHoldsClosure(types: Vec<Type>): bool {
+  for (let ty in types) {
+    if (holdsClosure(ty)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// What a declared type's parameters stand for, given its arguments.
+let zipTypes(parameters: Vec<NodeKey>, arguments: Vec<Type>): Subst {
+  let mut map: Subst = UnorderedMap.new();
+  let mut count = Vec.len(parameters);
+
+  if (Vec.len(arguments) < count) {
+    count = Vec.len(arguments);
+  }
+
+  for (let at in 0..count) {
+    UnorderedMap.insert(mut map, parameters[at].clone(), arguments[at].clone());
+  }
+
+  return map;
+}
+
+// The types of `listed` from `start` up to `end`.
+let typesBetween(listed: Vec<Type>, start: usize, end: usize): Vec<Type> {
+  let mut part: Vec<Type> = Vec.new();
+
+  for (let at in start..end) {
+    Vec.push(mut part, listed[at].clone());
+  }
+
+  return part;
+}
+
+// A record's fields marked `@flatten`, in order: in a table, one column per
+// subfield (02 §07.01).
+let flattenedFields(body: ShapeBody): Vec<u32> {
+  let mut flattened: Vec<u32> = Vec.new();
+
+  if (body is .Record { fields }) {
+    for (let at in 0..Vec.len(fields)) {
+      if (fields[at].flatten) {
+        Vec.push(mut flattened, u32.fromLossy(at));
+      }
+    }
+  }
+
+  return flattened;
+}
+
+// The numeric code of the variant `name`, when the union has codes.
+let codeOf(codes: Option<View<UnionCodes>>, name: str): Option<i128> {
+  if (codes is .Some(held)) {
+    for (let entry in held.codes) {
+      if (entry is (named, code)) {
+        if (named == name) {
+          return Option.Some { value: code };
+        }
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// Whether the definition `index` is a record.
+let isRecordDefinition(module: IrModule, index: u32): bool {
+  let definition: View<TypeDef> = module.types[usize.fromLossy(index)];
+  let kind: View<TypeDefKind> = definition.kind;
+
+  return kind is .Record { fields: _ };
+}
+
+// The impl's type parameters, as the declaring module keys them: the impl
+// at `site` is in a module of its own, which an inherited body is not in.
+let implParameterKeys(checked: CheckedProject, site: DeclarationSite, declaring: ResolvedModule): Vec<NodeKey> {
+  let mut keys: Vec<NodeKey> = Vec.new();
+  let kind: View<DeclarationKind> = checked.resolved.modules[site.moduleIndex].ast.declarations[site.declarationIndex].kind;
+
+  if (kind is .Impl { declaration: implementation }) {
+    for (let parameter in implementation.typeParameters) {
+      Vec.push(mut keys, declaring.key(parameter.id));
+    }
+  }
+
+  return keys;
+}
+
+// `wanted` as an owned list.
+let wantedList(wanted: Option<View<Vec<Type>>>): Option<Vec<Type>> {
+  if (wanted is .Some(listed)) {
+    return Option.Some { value: listed.clone() };
+  }
+
+  return Option.None;
+}
+
+// `arguments` split by count when the impl's target is no pattern: the impl
+// takes the leading ones, the method's own are the last (`impl Text for
+// String` has none of its own, but `String` is `String<Global>`, so a call
+// gives one argument before the method's).
+let argumentsByCount(implCount: usize, ownCount: usize, arguments: Vec<Type>): (Vec<Type>, Vec<Type>) {
+  let count = Vec.len(arguments);
+  let mut own = 0usize;
+
+  if (count > ownCount) {
+    own = count - ownCount;
+  }
+
+  let mut split = implCount;
+
+  if (own < split) {
+    split = own;
+  }
+
+  return (typesBetween(arguments, 0usize, split), typesBetween(arguments, own, count));
+}
+
+// Whether a layout failed for a type with no specified layout: a prelude
+// type, or one with a closure argument, laid out as its environment, which
+// the backend makes where the lambda is (04 §11.02.11).
+let layoutRefused(key: SymbolKey, arguments: Vec<Type>, name: str, error: LayoutError): Result<Option<LayoutFacts>, String> {
+  if (isPrelude(key) || anyHoldsClosure(arguments)) {
+    return Result.Ok { value: Option.None };
+  }
+
+  let reason = error.text();
+
+  return Result.Err { error: "`{name}` has no layout: {reason}" };
+}
+
+// `ty` with as many of `arguments` as the impl of `candidate` names.
+let receiverOf(types: TypeCheckOutput, candidate: Method, ty: SymbolKey, arguments: Vec<Type>): Option<Type> {
+  let pattern = OrderedMap.get(types.implPatterns, candidate.target.clone()) |> try;
+
+  if (pattern is (.Named { key: _, arguments: patternArguments }, _)) {
+    let mut count = Vec.len(patternArguments);
+
+    if (Vec.len(arguments) < count) {
+      count = Vec.len(arguments);
+    }
+
+    return Option.Some {
+      value: Type.Named { key: ty.clone(); arguments: typesBetween(arguments, 0usize, count) };
+    };
+  }
+
+  return Option.None;
+}
+
+impl Lowerer = {
+  let irType(mut this, checked: CheckedProject, ty: Type): Result<IrType, String> {
+    if (ty is .Unit) {
+      return Result.Ok { value: IrType.Unit };
+    }
+
+    if (ty is .Never) {
+      return Result.Ok { value: IrType.Never };
+    }
+
+    if (ty is .Bool) {
+      return Result.Ok { value: IrType.Bool };
+    }
+
+    if (ty is .Char) {
+      return Result.Ok { value: IrType.Char };
+    }
+
+    if (ty is .Float { bits }) {
+      return Result.Ok { value: IrType.Float { kind: floatKind(bits) } };
+    }
+
+    if (ty is .Reference { mutable, target }) {
+      return this.referenceType(checked, mutable, target);
+    }
+
+    if (ty is .Tuple { elements }) {
+      return this.tupleType(checked, elements);
+    }
+
+    if (ty is .Named { key, arguments }) {
+      return this.namedIrType(checked, key, arguments);
+    }
+
+    // A closure is its environment, made where its lambda is.
+    if (ty is .DynamicTrait { traitKey: _, arguments: _, associated: _, effects: _, capabilities: _ }) {
+      let index = this.dynIndex(checked, ty) |> try;
+
+      return Result.Ok { value: IrType.Dyn { index: index } };
+    }
+
+    if (ty is .DynamicFunction { parameters: _, result: _, effects: _, capabilities: _ }) {
+      let index = this.dynIndex(checked, ty) |> try;
+
+      return Result.Ok { value: IrType.Dyn { index: index } };
+    }
+
+    if (ty is .Closure { lambda: _, parameters: _, result: _, generics: _ }) {
+      if (OrderedMap.get(this.closures, ty.clone()) is .Some(info)) {
+        return Result.Ok { value: info.env.clone() };
+      }
+
+      return Result.Err {
+        error: String.from("a closure's type before its lambda is made (not in the native backend yet)");
+      };
+    }
+
+    // A function value is a pointer to the function.
+    if (ty is .Function { parameters, result }) {
+      return this.functionType(checked, parameters, result);
+    }
+
+    // The checker replaces every projection whose base is known (01 §05.06);
+    // one left here has no impl to take its type from.
+    if (ty is .Projection { base: _, traitKey: _, arguments: _, associated: _ }) {
+      let shown = displayType(ty);
+
+      return Result.Err {
+        error: "the associated type `{shown}` of a type with no impl that binds it";
+      };
+    }
+
+    if (intKind(ty) is .Some(kind)) {
+      return Result.Ok { value: IrType.Int { kind: kind } };
+    }
+
+    let shown = displayType(ty);
+
+    return Result.Err { error: "values of type `{shown}` (not in the native backend yet)" };
+  }
+
+  let referenceType(mut this, checked: CheckedProject, mutable: bool, target: Type): Result<IrType, String> {
+    if (target is .Str) {
+      return Result.Ok { value: IrType.pointer(mutable, IrType.Str) };
+    }
+
+    let inner = this.irType(checked, target) |> try;
+
+    return Result.Ok { value: IrType.pointer(mutable, move inner) };
+  }
+
+  let tupleType(mut this, checked: CheckedProject, elements: Vec<Type>): Result<IrType, String> {
+    let mut lowered: Vec<IrType> = Vec.new();
+
+    for (let element in elements) {
+      let part = this.irType(checked, element) |> try;
+      Vec.push(mut lowered, move part);
+    }
+
+    return Result.Ok { value: IrType.Tuple { elements: lowered } };
+  }
+
+  let functionType(mut this, checked: CheckedProject, parameters: Vec<Type>, result: Type): Result<IrType, String> {
+    let mut lowered: Vec<IrType> = Vec.new();
+
+    for (let parameter in parameters) {
+      let part = this.irType(checked, parameter) |> try;
+      Vec.push(mut lowered, move part);
+    }
+
+    let resultType = this.irType(checked, result) |> try;
+
+    return Result.Ok {
+      value: IrType.Fn { signature: Box.new(IrSignature { params: lowered; result: resultType }) };
+    };
+  }
+
+  let namedIrType(mut this, checked: CheckedProject, key: SymbolKey, arguments: Vec<Type>): Result<IrType, String> {
+    // A box holding a sized value, in `Global` or an arena.
+    if (isBox(key)) {
+      return this.boxType(checked, arguments);
+    }
+
+    // A sequence as a value: a box of its state behind a `dyn` whose method
+    // gives the next element.
+    if (isPreludeType(key, "Sequence")) {
+      return this.sequenceType(checked, arguments);
+    }
+
+    // A raw pointer is an address no checker tracks (02 §06.06).
+    if (isPreludeType(key, "Pointer") || isPreludeType(key, "PointerMut")) {
+      return this.pointerType(checked, key, arguments);
+    }
+
+    // The standard library's memory and views.
+    if (isPreludeType(key, "RawBuffer")) {
+      return this.bufferType(checked, arguments);
+    }
+
+    // A shared block: one slot of `(strong, weak, value)` (02 §06.04).
+    if (isPreludeType(key, "RawShared")) {
+      return this.sharedBlockType(checked, arguments);
+    }
+
+    // A thread's block: one slot of the runtime's header (handle, entry,
+    // job) and the result (03 §10.01).
+    if (isPreludeType(key, "RawThread")) {
+      return this.threadBlockType(checked, arguments);
+    }
+
+    if (isPreludeType(key, "Array")) {
+      return this.arrayType(checked, arguments);
+    }
+
+    if (isPreludeType(key, "Slice")) {
+      return this.sliceType(checked, arguments);
+    }
+
+    let view = this.rowViewType(checked, key, arguments);
+
+    if (Option.isSome(view)) {
+      return Option.unwrap(move view);
+    }
+
+    let index = this.named(checked, key, arguments) |> try;
+
+    return Result.Ok { value: IrType.Named { index: index } };
+  }
+
+  let boxType(mut this, checked: CheckedProject, arguments: Vec<Type>): Result<IrType, String> {
+    let global = inGlobal(Vec.get(arguments, 1usize));
+
+    let .Some(value) = Vec.get(arguments, 0usize) else {
+      return Result.Err { error: String.from("a box without a type") };
+    };
+
+    // A box of a `dyn` value is its address, then its vtable's.
+    let inner = this.irType(checked, value) |> try;
+
+    if (global) {
+      return Result.Ok { value: IrType.Box { value: Box.new(move inner) } };
+    }
+
+    return Result.Ok { value: IrType.ArenaBox { value: Box.new(move inner) } };
+  }
+
+  let sequenceType(mut this, checked: CheckedProject, arguments: Vec<Type>): Result<IrType, String> {
+    let .Some(element) = Vec.get(arguments, 0usize) else {
+      return Result.Err { error: String.from("a sequence without a type") };
+    };
+
+    let index = this.sequenceDyn(checked, element) |> try;
+
+    return Result.Ok { value: IrType.Box { value: Box.new(IrType.Dyn { index: index }) } };
+  }
+
+  let pointerType(mut this, checked: CheckedProject, key: SymbolKey, arguments: Vec<Type>): Result<IrType, String> {
+    let .Some(first) = Vec.get(arguments, 0usize) else {
+      return Result.Err { error: String.from("a pointer without a type") };
+    };
+
+    let target = this.irType(checked, first) |> try;
+
+    return Result.Ok { value: IrType.pointer(isPreludeType(key, "PointerMut"), move target) };
+  }
+
+  let bufferType(mut this, checked: CheckedProject, arguments: Vec<Type>): Result<IrType, String> {
+    let .Some(first) = Vec.get(arguments, 0usize) else {
+      return Result.Err { error: String.from("a buffer without a type") };
+    };
+
+    let element = this.irType(checked, first) |> try;
+
+    if (inGlobal(Vec.get(arguments, 1usize))) {
+      return Result.Ok { value: IrType.Buffer { element: Box.new(move element) } };
+    }
+
+    return Result.Ok { value: IrType.ArenaBuffer { element: Box.new(move element) } };
+  }
+
+  let sharedBlockType(mut this, checked: CheckedProject, arguments: Vec<Type>): Result<IrType, String> {
+    let .Some(first) = Vec.get(arguments, 0usize) else {
+      return Result.Err { error: String.from("a block without a type") };
+    };
+
+    let value = this.irType(checked, first) |> try;
+    let slot: Vec<IrType> = Vec.from([usizeType(), usizeType(), value]);
+
+    return Result.Ok { value: IrType.Buffer { element: Box.new(IrType.Tuple { elements: slot }) } };
+  }
+
+  let threadBlockType(mut this, checked: CheckedProject, arguments: Vec<Type>): Result<IrType, String> {
+    let .Some(first) = Vec.get(arguments, 0usize) else {
+      return Result.Err { error: String.from("a thread block without a type") };
+    };
+
+    let result = this.irType(checked, first) |> try;
+    let header: Vec<IrType> = Vec.from([usizeType(), usizeType(), usizeType()]);
+    let slot: Vec<IrType> = Vec.from([IrType.Tuple { elements: header }, result]);
+
+    return Result.Ok { value: IrType.Buffer { element: Box.new(IrType.Tuple { elements: slot }) } };
+  }
+
+  let arrayType(mut this, checked: CheckedProject, arguments: Vec<Type>): Result<IrType, String> {
+    let mut length = 0u64;
+    let mut sized = false;
+
+    if (Vec.get(arguments, 1usize) is .Some(counted)) {
+      if (counted is .Length { value }) {
+        length = value;
+        sized = true;
+      }
+    }
+
+    let first = Vec.get(arguments, 0usize);
+
+    if (!sized || Option.isNone(first)) {
+      return Result.Err { error: String.from("an array without its element type and length") };
+    }
+
+    let element = this.irType(checked, arguments[0]) |> try;
+
+    return Result.Ok { value: IrType.Array { element: Box.new(move element); length: length } };
+  }
+
+  let sliceType(mut this, checked: CheckedProject, arguments: Vec<Type>): Result<IrType, String> {
+    let .Some(first) = Vec.get(arguments, 0usize) else {
+      return Result.Err { error: String.from("a slice without a type") };
+    };
+
+    let element = this.irType(checked, first) |> try;
+
+    return Result.Ok { value: IrType.Slice { element: Box.new(move element) } };
+  }
+
+  let unionOf(key: SymbolKey): SymbolKey {
+    if (key.kind == SymbolKind.Variant) {
+      let split = key.splitMember();
+
+      if (Option.isSome(split)) {
+        let (owner, _) = Option.unwrap(move split);
+
+        return SymbolKey { module: key.module.clone(); name: owner; kind: SymbolKind.Type };
+      }
+    }
+
+    return key.clone();
+  }
+
+  let named(mut this, checked: CheckedProject, key: SymbolKey, arguments: Vec<Type>): Result<u32, String> {
+    this.typesInProgress += 1;
+    let built = this.namedType(checked, key, arguments);
+    this.typesInProgress -= 1;
+    let index = built |> try;
+
+    if (this.typesInProgress == 0) {
+      let pending = Mem.replace(mut this.pendingLayouts, Vec.new());
+
+      for (let entry in pending) {
+        if (entry is (at, name, facts)) {
+          let ours = irLayout(this.module, IrType.Named { index: at }) |> try;
+
+          if (ours.size != facts.size || ours.align != facts.alignment) {
+            let size = facts.size;
+            let alignment = facts.alignment;
+            let ourSize = ours.size;
+            let ourAlignment = ours.align;
+
+            return Result.Err {
+              error: "`{name}`: a layout the backend doesn't make yet ({ourSize} bytes aligned to {ourAlignment}, not {size} aligned to {alignment}; not in the native backend yet)";
+            };
+          }
+        }
+      }
+    }
+
+    return Result.Ok { value: index };
+  }
+
+  let namedType(mut this, checked: CheckedProject, key: SymbolKey, arguments: Vec<Type>): Result<u32, String> {
+    let unionKey = Lowerer.unionOf(key);
+    let unionArguments = variantsAsUnions(unionKey, arguments);
+    let handles = this.rawHandlesType(checked, unionKey, unionArguments);
+
+    if (Option.isSome(handles)) {
+      return Option.unwrap(move handles);
+    }
+
+    let source = Type.Named { key: unionKey.clone(); arguments: unionArguments.clone() };
+
+    if (OrderedMap.get(this.typeIds, source.clone()) is .Some(known)) {
+      return Result.Ok { value: known };
+    }
+
+    let columns = this.unionTableType(checked, unionKey, unionArguments) |> try;
+
+    if (columns is .Some(found)) {
+      return Result.Ok { value: found };
+    }
+
+    let types: View<TypeCheckOutput> = checked.analysis.types;
+
+    let .Some(shape) = OrderedMap.get(types.declaredShapes, unionKey.clone()) else {
+      let shown = displayType(source);
+
+      return Result.Err { error: "values of type `{shown}` (not in the native backend yet)" };
+    };
+
+    let map = zipTypes(shape.parameters, unionArguments);
+    let modulePath = joinTexts(unionKey.module, ".");
+    let mut name = "{modulePath}.{unionKey.name}";
+
+    if (Vec.len(unionArguments) > 0) {
+      let labels = this.typeLabels(checked, unionArguments);
+      name = "{name}<{labels}>";
+    }
+
+    let index = u32.fromLossy(Vec.len(this.module.types));
+    OrderedMap.insert(mut this.typeIds, source.clone(), index);
+
+    Vec.push(mut this.module.types, TypeDef {
+      name: name.clone();
+      repr: Repr.Default;
+      align: Option.None;
+      flatten: Vec.new();
+      kind: TypeDefKind.Record { fields: Vec.new() };
+      drop: Option.None;
+      collection: Option.None;
+    });
+
+    // In a table, a `@flatten` field is one column per subfield.
+    let body: View<ShapeBody> = shape.body;
+    let flatten = flattenedFields(body);
+    let codes = OrderedMap.get(types.unionCodes, unionKey.clone());
+    let kind = this.shapeKind(checked, map, body, codes) |> try;
+
+    // An arena and a collection in one have no specified layout (02 §06.03):
+    // the backend's is theirs. A closure argument is laid out as its
+    // environment, which the backend makes where the lambda is (04 §11.02.11).
+    let facts = this.layoutFacts(unionKey, unionArguments, source, name) |> try;
+    let mut repr: Repr = Repr.Default;
+
+    if (facts is .Some(held)) {
+      if (held.representation is .C) {
+        repr = Repr.C;
+      }
+    }
+
+    if (body is .Union { variants: _ }) {
+      if (codes is .Some(held)) {
+        repr = Repr.Int { kind: Option.unwrapOr(intKind(held.repr), IntKind.I32) };
+      }
+    }
+
+    let drop = this.dropSymbol(checked, unionKey, unionArguments) |> try;
+    let collection = this.collectionOf(checked, unionKey, unionArguments) |> try;
+
+    if (isCopyType(source, types.copyTypes)) {
+      UnorderedSet.insert(mut this.copyTypes, index);
+    }
+
+    let at = usize.fromLossy(index);
+
+    this.module.types[at] = TypeDef {
+      name: name.clone();
+      repr: repr;
+      align: Option.None;
+      flatten: flatten;
+      kind: kind;
+      drop: drop;
+      collection: collection;
+    };
+
+    let ours = irLayout(this.module, IrType.Named { index: index }) |> try;
+
+    if (Option.isNone(facts)) {
+      return Result.Ok { value: index };
+    }
+
+    let held = Option.unwrap(move facts);
+
+    // `@align(N)` (04 §11.03 "Layout rules"): the facts carry it as the
+    // record's alignment, above its fields'.
+    if (isRecordDefinition(this.module, index) && held.alignment > ours.align) {
+      this.module.types[at].align = Option.Some { value: held.alignment };
+    }
+
+    Vec.push(mut this.pendingLayouts, (index, name, held));
+
+    return Result.Ok { value: index };
+  }
+
+  // The checker's layout of `source`, when it has one.
+  let layoutFacts(this, key: SymbolKey, arguments: Vec<Type>, source: Type, name: str): Result<Option<LayoutFacts>, String> {
+    let laid = typeLayout(source, this.layoutTable);
+
+    if (laid is .Err { error }) {
+      return layoutRefused(key, arguments, name, error);
+    }
+
+    if (laid is .Ok { value }) {
+      return Result.Ok { value: Option.Some { value: value.clone() } };
+    }
+
+    return Result.Ok { value: Option.None };
+  }
+
+  // The kind of a declared type: its fields, or its variants with their
+  // codes.
+  let shapeKind(mut this, checked: CheckedProject, map: Subst, body: ShapeBody, codes: Option<View<UnionCodes>>): Result<TypeDefKind, String> {
+    if (body is .Record { fields }) {
+      let lowered = this.shapeFields(checked, map, fields) |> try;
+
+      return Result.Ok { value: TypeDefKind.Record { fields: lowered } };
+    }
+
+    let mut lowered: Vec<Variant> = Vec.new();
+
+    if (body is .Union { variants }) {
+      for (let entry in variants) {
+        if (entry is (variantName, payload)) {
+          let mut fields: Vec<Field> = Vec.new();
+
+          if (payload is .Some(listed)) {
+            fields = this.shapeFields(checked, map, listed) |> try;
+          }
+
+          Vec.push(mut lowered, Variant {
+            name: variantName.clone();
+            code: codeOf(codes, variantName);
+            fields: fields;
+          });
+        }
+      }
+    }
+
+    return Result.Ok { value: TypeDefKind.Union { variants: lowered } };
+  }
+
+  let shapeFields(mut this, checked: CheckedProject, map: Subst, fields: Vec<ShapeField>): Result<Vec<Field>, String> {
+    let mut lowered: Vec<Field> = Vec.new();
+
+    for (let field in fields) {
+      let ty = this.irType(checked, checked.analysis.types.instantiate(field.ty, map)) |> try;
+      Vec.push(mut lowered, Field { name: field.name.clone(); ty: ty });
+    }
+
+    return Result.Ok { value: lowered };
+  }
+
+  // The destructor of a type with a `drop` method.
+  let dropSymbol(mut this, checked: CheckedProject, key: SymbolKey, arguments: Vec<Type>): Result<Option<String>, String> {
+    let entry: (SymbolKey, String) = (key.clone(), String.from("drop"));
+
+    if (!OrderedMap.contains(this.index.methods, entry)) {
+      return Result.Ok { value: Option.None };
+    }
+
+    let found = this.methodSymbol(checked, key, "drop", arguments);
+
+    if (found is .Err { error }) {
+      return Result.Err { error: error.message.clone() };
+    }
+
+    return Result.Ok { value: Option.Some { value: Result.unwrap(move found) } };
+  }
+
+  // `Vec` and `String` are written in Struck over a buffer; their drop and
+  // display are the IR's.
+  let collectionOf(mut this, checked: CheckedProject, key: SymbolKey, arguments: Vec<Type>): Result<Option<Collection>, String> {
+    if (isPreludeType(key, "Vec")) {
+      return Result.Ok { value: Option.Some { value: Collection.List } };
+    }
+
+    if (isPreludeType(key, "String")) {
+      return Result.Ok { value: Option.Some { value: Collection.Text } };
+    }
+
+    if (isPreludeType(key, "Arena")) {
+      return Result.Ok { value: Option.Some { value: Collection.Arena } };
+    }
+
+    if (isPreludeType(key, "RawCell")) {
+      return Result.Ok { value: Option.Some { value: Collection.Cell } };
+    }
+
+    return this.tableCollection(checked, key, arguments);
+  }
+
+  let isCopy(this, ty: IrType): bool {
+    if (ty is .Named { index }) {
+      return UnorderedSet.contains(this.copyTypes, index);
+    }
+
+    if (ty is .Tuple { elements }) {
+      for (let element in elements) {
+        if (!this.isCopy(element)) {
+          return false;
+        }
+      }
+
+      return true;
+    }
+
+    if (ty is .Box { value: _ }) {
+      return false;
+    }
+
+    if (ty is .ArenaBox { value: _ }) {
+      return false;
+    }
+
+    if (ty is .Array { element, length: _ }) {
+      return this.isCopy(element);
+    }
+
+    return true;
+  }
+
+  let methodSymbol(mut this, checked: CheckedProject, ty: SymbolKey, name: str, arguments: Vec<Type>): Result<String, LowerError> {
+    return this.implMethodSymbol(checked, ty, name, arguments, Option.None);
+  }
+
+  let implMethodSymbol(mut this, checked: CheckedProject, ty: SymbolKey, name: str, arguments: Vec<Type>, wanted: Option<View<Vec<Type>>>): Result<String, LowerError> {
+    let found = this.findMethod(checked, ty, name, arguments, wanted);
+
+    if (Option.isNone(found)) {
+      return Result.Err { error: plainError("no method `{ty.name}.{name}`") };
+    }
+
+    let method = Option.unwrap(move found);
+
+    let .Some(function) = functionAt(checked.resolved, method.body) else {
+      return Result.Err { error: plainError("no method `{ty.name}.{name}`") };
+    };
+
+    if (isUnloweredPrelude(ty) || isPrelude(ty) && isPlaceholderBody(function)) {
+      return Result.Err {
+        error: plainError("the standard function `{ty.name}.{name}` (not in the native backend yet)");
+      };
+    }
+
+    // The impl's parameters are its own module's, which an inherited body is
+    // not in.
+    let declaring: View<ResolvedModule> = checked.resolved.modules[usize.fromLossy(u32.from(method.target.module))];
+    let implParameters = implParameterKeys(checked, method.implementation, declaring);
+    let (implArguments, own) = this.implArguments(checked, method.target, Vec.len(implParameters), Vec.len(function.typeParameters), arguments);
+    let mut outer: Subst = UnorderedMap.new();
+
+    for (let at in 0..Vec.len(implParameters)) {
+      if (at < Vec.len(implArguments)) {
+        UnorderedMap.insert(mut outer, implParameters[at].clone(), implArguments[at].clone());
+      }
+    }
+
+    // An inherited body sees `Self`, the trait's arguments and the impl's
+    // associated types as the impl gives them.
+    let types: View<TypeCheckOutput> = checked.analysis.types;
+    let inheritedKey: (NodeKey, String) = (method.target.clone(), String.from(name));
+
+    if (OrderedMap.get(types.inherited, inheritedKey) is .Some(inherited)) {
+      let mut pairs: Vec<(NodeKey, Type)> = Vec.new();
+
+      for (let entry in inherited) {
+        if (entry is (node, inheritedType)) {
+          Vec.push(mut pairs, (node.clone(), types.instantiate(inheritedType, outer)));
+        }
+      }
+
+      for (let entry in pairs) {
+        if (entry is (node, instantiated)) {
+          UnorderedMap.insert(mut outer, node.clone(), instantiated.clone());
+        }
+      }
+    }
+
+    let modulePath = joinTexts(ty.module, ".");
+    let generic = "{modulePath}.{ty.name}.{name}";
+    let mut base = mangle(ty.module, "{ty.name}.{name}");
+
+    // Several impls of one generic trait give the type the method: the symbol
+    // names the trait's arguments, `Meters.grow[bool]`.
+    let overloaded: (SymbolKey, String) = (ty.clone(), String.from(name));
+
+    if (OrderedMap.contains(this.index.overloads, overloaded)) {
+      if (OrderedMap.get(types.implTraitArguments, method.target.clone()) is .Some(traitArguments)) {
+        let mut labels: Vec<Type> = Vec.new();
+
+        for (let argument in traitArguments) {
+          Vec.push(mut labels, types.instantiate(argument, outer));
+        }
+
+        let written = this.typeLabels(checked, labels);
+        base = "{base}[{written}]";
+      }
+    }
+
+    let symbol = this.instanceSymbol(checked, base, arguments);
+
+    if (!UnorderedSet.contains(this.queued, symbol.clone())) {
+      let entry: (SymbolKey, String) = (ty.clone(), String.from(name));
+      let mut receiver: Option<ReceiverMode> = Option.None;
+
+      if (OrderedMap.get(this.index.signatures, entry) is .Some(signatureSite)) {
+        if (functionAt(checked.resolved, signatureSite) is .Some(signature)) {
+          receiver = signature.declaredReceiver();
+        }
+      }
+
+      if (Option.isNone(receiver)) {
+        receiver = function.declaredReceiver();
+      }
+
+      if (Option.isSome(receiver)) {
+        UnorderedMap.insert(mut this.receivers, symbol.clone(), Option.unwrap(move receiver));
+      }
+    }
+
+    // The impl's arguments name the instance with the method's own.
+    return this.queueFunction(checked, move base, move generic, method.module, function, move outer, own, arguments);
+  }
+
+  // The method `name` of `ty`: the overload its receiver fits, else the one
+  // method the type has.
+  let findMethod(this, checked: CheckedProject, ty: SymbolKey, name: str, arguments: Vec<Type>, wanted: Option<View<Vec<Type>>>): Option<Method> {
+    let overloaded = this.overload(checked, ty, name, arguments, wanted);
+
+    if (Option.isSome(overloaded)) {
+      return overloaded;
+    }
+
+    let entry: (SymbolKey, String) = (ty.clone(), String.from(name));
+
+    if (OrderedMap.get(this.index.methods, entry) is .Some(found)) {
+      return Option.Some { value: found.clone() };
+    }
+
+    return Option.None;
+  }
+
+  let overload(this, checked: CheckedProject, ty: SymbolKey, name: str, arguments: Vec<Type>, wanted: Option<View<Vec<Type>>>): Option<Method> {
+    let entry: (SymbolKey, String) = (ty.clone(), String.from(name));
+
+    let .Some(candidates) = OrderedMap.get(this.index.overloads, entry) else {
+      return Option.None;
+    };
+
+    let types: View<TypeCheckOutput> = checked.analysis.types;
+    let asked = wantedList(wanted);
+
+    for (let candidate in candidates) {
+      let receiver = receiverOf(types, candidate, ty, arguments);
+
+      if (implFits(types, candidate.target.clone(), receiver, asked.clone())) {
+        return Option.Some { value: candidate.clone() };
+      }
+    }
+
+    return Option.None;
+  }
+
+  let implArguments(this, checked: CheckedProject, target: NodeKey, implCount: usize, ownCount: usize, arguments: Vec<Type>): (Vec<Type>, Vec<Type>) {
+    let count = Vec.len(arguments);
+
+    let .Some(found) = OrderedMap.get(checked.analysis.types.implPatterns, target.clone()) else {
+      return argumentsByCount(implCount, ownCount, arguments);
+    };
+
+    let (pattern, parameters) = found.clone();
+    let mut split = 1usize;
+
+    if (pattern is .Named { key: _, arguments: patternArguments }) {
+      split = Vec.len(patternArguments);
+    }
+
+    if (count < split) {
+      split = count;
+    }
+
+    let mut receiver: Type = Type.Error;
+
+    if (pattern is .Named { key: patternKey, arguments: _ }) {
+      receiver = Type.Named {
+        key: patternKey.clone();
+        arguments: typesBetween(arguments, 0usize, split);
+      };
+    }
+    else if (Vec.get(arguments, 0usize) is .Some(first)) {
+      receiver = first.clone();
+    }
+
+    let mut bindings: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+    matchPattern(pattern, receiver, parameters.clone(), mut bindings);
+
+    // A call that gives the impl's own arguments (`Vec.new::<i32>()`, its
+    // allocator left to its default) doesn't match the pattern.
+    let mut bound: Vec<Type> = Vec.new();
+    let mut complete = true;
+
+    for (let parameter in parameters) {
+      if (UnorderedMap.get(bindings, parameter.clone()) is .Some(held)) {
+        Vec.push(mut bound, held.clone());
+      }
+      else {
+        complete = false;
+      }
+    }
+
+    if (complete) {
+      return (bound, typesBetween(arguments, split, count));
+    }
+
+    return argumentsByCount(implCount, ownCount, arguments);
+  }
+
+  let field(this, ty: IrType, variant: Option<u32>, name: str): Option<(u32, IrType)> {
+    if (ty is .Named { index }) {
+      let definition: View<TypeDef> = this.module.types[usize.fromLossy(index)];
+      let kind: View<TypeDefKind> = definition.kind;
+
+      if (kind is .Record { fields }) {
+        if (Option.isNone(variant)) {
+          return fieldNamed(fields, name);
+        }
+
+        return Option.None;
+      }
+
+      if (kind is .Union { variants }) {
+        if (variant is .Some(chosen)) {
+          let held: View<Variant> = variants[usize.fromLossy(chosen)];
+
+          return fieldNamed(held.fields, name);
+        }
+      }
+
+      return Option.None;
+    }
+
+    if (ty is .Tuple { elements }) {
+      if (Option.isNone(variant)) {
+        if (usize.parse(name) is .Ok { value: at }) {
+          if (at < Vec.len(elements)) {
+            return Option.Some { value: (u32.fromLossy(at), elements[at].clone()) };
+          }
+        }
+      }
+    }
+
+    return Option.None;
+  }
+
+  let fieldAt(this, ty: IrType, variant: Option<u32>, index: u32): Option<IrType> {
+    let at = usize.fromLossy(index);
+
+    if (ty is .Named { index: named }) {
+      let definition: View<TypeDef> = this.module.types[usize.fromLossy(named)];
+      let kind: View<TypeDefKind> = definition.kind;
+
+      if (kind is .Record { fields }) {
+        if (Option.isNone(variant) && at < Vec.len(fields)) {
+          return Option.Some { value: fields[at].ty.clone() };
+        }
+      }
+
+      if (kind is .Union { variants }) {
+        if (variant is .Some(chosen)) {
+          if (usize.fromLossy(chosen) < Vec.len(variants)) {
+            let held: View<Variant> = variants[usize.fromLossy(chosen)];
+
+            if (at < Vec.len(held.fields)) {
+              return Option.Some { value: held.fields[at].ty.clone() };
+            }
+          }
+        }
+      }
+
+      return Option.None;
+    }
+
+    if (ty is .Tuple { elements }) {
+      if (Option.isNone(variant) && at < Vec.len(elements)) {
+        return Option.Some { value: elements[at].clone() };
+      }
+    }
+
+    return Option.None;
+  }
+
+  let variant(this, ty: IrType, name: str): Option<u32> {
+    if (ty is .Named { index }) {
+      let definition: View<TypeDef> = this.module.types[usize.fromLossy(index)];
+      let kind: View<TypeDefKind> = definition.kind;
+
+      if (kind is .Union { variants }) {
+        for (let at in 0..Vec.len(variants)) {
+          if (variants[at].name == name) {
+            return Option.Some { value: u32.fromLossy(at) };
+          }
+        }
+      }
+    }
+
+    return Option.None;
+  }
+
+  let fieldNames(this, ty: IrType, variant: Option<u32>): Vec<String> {
+    let mut names: Vec<String> = Vec.new();
+
+    if (ty is .Named { index }) {
+      let definition: View<TypeDef> = this.module.types[usize.fromLossy(index)];
+      let kind: View<TypeDefKind> = definition.kind;
+
+      if (kind is .Record { fields }) {
+        if (Option.isNone(variant)) {
+          for (let held in fields) {
+            Vec.push(mut names, held.name.clone());
+          }
+        }
+      }
+
+      if (kind is .Union { variants }) {
+        if (variant is .Some(chosen)) {
+          let found: View<Variant> = variants[usize.fromLossy(chosen)];
+
+          for (let held in found.fields) {
+            Vec.push(mut names, held.name.clone());
+          }
+        }
+      }
+
+      return names;
+    }
+
+    if (ty is .Tuple { elements }) {
+      if (Option.isNone(variant)) {
+        for (let at in 0..Vec.len(elements)) {
+          Vec.push(mut names, "{at}");
+        }
+      }
+    }
+
+    return names;
+  }
+}
+
+// The field `name` of `fields`, with its index.
+let fieldNamed(fields: Vec<Field>, name: str): Option<(u32, IrType)> {
+  for (let at in 0..Vec.len(fields)) {
+    if (fields[at].name == name) {
+      return Option.Some { value: (u32.fromLossy(at), fields[at].ty.clone()) };
+    }
+  }
+
+  return Option.None;
+}

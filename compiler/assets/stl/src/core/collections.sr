@@ -1,0 +1,4010 @@
+// The `collections` layer of the standard library (02 §08.02): the bodies of the
+// methods `types/core/collections.srd` declares.
+
+// `RawBuffer`'s operations are compiler-known: native code lowers each to
+// IR buffer operations, the interpreter runs each. These bodies never run.
+impl<T> RawBuffer<T> = {
+  let empty() { return RawBuffer.empty(); }
+  let scratch(n) { return RawBuffer.scratch(n); }
+  let freeScratch(b, n) { return RawBuffer.freeScratch(b, n); }
+}
+
+impl<T, A: Allocator> RawBuffer<T, A> = {
+  let emptyIn(a) { return RawBuffer.emptyIn(a); }
+  let emptyLike<U>(b) { return RawBuffer.emptyLike(b); }
+  let resize(b, old, new) { return RawBuffer.resize(b, old, new); }
+  let tryResize(b, old, new) { return RawBuffer.tryResize(b, old, new); }
+  let free(b, n) { return RawBuffer.free(b, n); }
+  let read(b, i) { return RawBuffer.read(b, i); }
+  let write(b, i, x) { return RawBuffer.write(b, i, move x); }
+  let shift(b, source, target, n) { return RawBuffer.shift(b, source, target, n); }
+  let writeText(b, at, text) { return RawBuffer.writeText(b, at, text); }
+  let writeFloat(b, at, x, bits) { return RawBuffer.writeFloat(b, at, x, bits); }
+  let writeFixed(b, at, x, decimals) { return RawBuffer.writeFixed(b, at, x, decimals); }
+  let at(b, i) { return RawBuffer.at(b, i); }
+  let atMut(b, i) { return RawBuffer.atMut(b, i); }
+  let slice(b, n) { return RawBuffer.slice(b, n); }
+  let sliceMut(b, n) { return RawBuffer.sliceMut(b, n); }
+}
+
+// The capacity a collection grows to when it must hold `needed` elements:
+// at least double, at least `least`, at least `needed`. It is the
+// prelude's own: it isn't exported, so no program can name it.
+let growth(capacity: usize, needed: usize, least: usize): usize {
+  let mut next: usize = capacity * 2;
+
+  if (next < needed) {
+    next = needed;
+  }
+
+  if (next < least) {
+    next = least;
+  }
+
+  return next;
+}
+
+// The searches of a sorted table (02 §07.02.06), over `RawTable.compareKey`
+// and `RawTable.compareRow`: the first row whose key is not below `prefix`,
+// the first above it, and the first above `row`'s, or `t.count` when none
+// is. They are the prelude's own: no program can name them.
+//
+// Each halves the rows left: rows before `low` are below `prefix`, rows
+// from `high` on are not.
+let keyLowerBound<T, A: Allocator, K>(t: Table<T, A>, prefix: K): usize {
+  let mut low: usize = 0;
+  let mut high = t.count;
+
+  while (low < high) {
+    let middle = low + (high - low) / 2;
+
+    let below = match (RawTable.compareKey(t, middle, prefix)) {
+      | Less    => { true }
+      | Equal   => { false }
+      | Greater => { false }
+    };
+
+    if (below) {
+      low = middle + 1;
+    }
+    else {
+      high = middle;
+    }
+  }
+
+  return low;
+}
+
+// As `keyLowerBound`, with the rows equal to `prefix` before `low`.
+let keyUpperBound<T, A: Allocator, K>(t: Table<T, A>, prefix: K): usize {
+  let mut low: usize = 0;
+  let mut high = t.count;
+
+  while (low < high) {
+    let middle = low + (high - low) / 2;
+
+    let above = match (RawTable.compareKey(t, middle, prefix)) {
+      | Less    => { false }
+      | Equal   => { false }
+      | Greater => { true }
+    };
+
+    if (above) {
+      high = middle;
+    }
+    else {
+      low = middle + 1;
+    }
+  }
+
+  return low;
+}
+
+let rowUpperBound<T, A: Allocator>(t: Table<T, A>, row: T): usize {
+  let mut low: usize = 0;
+  let mut high = t.count;
+
+  while (low < high) {
+    let middle = low + (high - low) / 2;
+
+    let above = match (RawTable.compareRow(t, middle, row)) {
+      | Less    => { false }
+      | Equal   => { false }
+      | Greater => { true }
+    };
+
+    if (above) {
+      high = middle;
+    }
+    else {
+      low = middle + 1;
+    }
+  }
+
+  return low;
+}
+
+// The collection operations (02 §07.06). A body that does the work runs in
+// native code and in the interpreter alike. One that only calls itself is
+// a compiler-known operation's: it never runs (04 §11.02).
+impl<T> Vec<T> = {
+  let new() { return Vec { items: RawBuffer.empty(); count: 0; capacity: 0 }; }
+
+  let withCapacity(n) {
+    let mut v: Vec<T> = Vec.new();
+    Vec.reserve(mut v, n);
+    return v;
+  }
+
+  let from<N>(a) { return Vec.from(move a); }
+}
+
+impl<T: Clone> Vec<T> = {
+  when Clone {
+    let clone(this) {
+      let mut out: Vec<T> = Vec.withCapacity(Vec.len(this));
+
+      for (let item in this) {
+        Vec.push(mut out, item.clone());
+      }
+
+      return out;
+    }
+  }
+}
+
+impl<T: Ord> Vec<T> = {
+  when Ord {
+    let cmp(this, other) {
+      let mut i: usize = 0;
+      let mut order = Ordering.Equal;
+
+      while (order == Ordering.Equal && i < Vec.len(this) && i < Vec.len(other)) {
+        order = this[i].cmp(other[i]);
+        i = i + 1;
+      }
+
+      if (order == Ordering.Equal) {
+        return Vec.len(this).cmp(Vec.len(other));
+      }
+
+      return order;
+    }
+  }
+}
+
+impl<T, A: Allocator> Vec<T, A> = {
+  let newIn(a) { return Vec { items: RawBuffer.emptyIn(a); count: 0; capacity: 0 }; }
+  let len(v) { return v.count; }
+
+  let get(v, i) {
+    if (i < v.count) {
+      return Option.Some { value: RawBuffer.at(v.items, i) };
+    }
+
+    return Option.None;
+  }
+
+  let push(v, x) {
+    Vec.reserve(v, 1);
+    RawBuffer.write(mut v.items, v.count, move x);
+    v.count = v.count + 1;
+  }
+
+  // A `try` form reserves first and gives the value back if it can't.
+  let tryPush(v, x) {
+    return match (Vec.tryReserve(v, 1)) {
+      | Ok ok   => { Result.Ok { value: Vec.push(v, move x) } }
+      | Err err => { Result.Err { error: AllocError { value: x } } }
+    };
+  }
+
+  // The call checks `i` (`insert`: at most the length; `remove`: below
+  // it), so an abort names the caller's line, as the interpreter's does.
+  let insert(v, i, x) {
+    Vec.reserve(v, 1);
+    RawBuffer.shift(mut v.items, i, i + 1, v.count - i);
+    RawBuffer.write(mut v.items, i, move x);
+    v.count = v.count + 1;
+  }
+
+  let tryInsert(v, i, x) {
+    return match (Vec.tryReserve(v, 1)) {
+      | Ok ok   => { Result.Ok { value: Vec.insert(v, i, move x) } }
+      | Err err => { Result.Err { error: AllocError { value: x } } }
+    };
+  }
+
+  // Room for `n` more: at least double, and at least 4.
+  let reserve(v, n) {
+    if (n > 0 && v.capacity - v.count < n) {
+      let grown = growth(v.capacity, v.count + n, 4);
+      RawBuffer.resize(mut v.items, v.capacity, grown);
+      v.capacity = grown;
+    }
+  }
+
+  // `reserve`'s growth.
+  let tryReserve(v, n) {
+    if (n > 0 && v.capacity - v.count < n) {
+      let grown = growth(v.capacity, v.count + n, 4);
+
+      if (!RawBuffer.tryResize(mut v.items, v.capacity, grown)) {
+        return Result.Err { error: AllocError { value: () } };
+      }
+
+      v.capacity = grown;
+    }
+
+    return Result.Ok { value: () };
+  }
+
+  let remove(v, i) {
+    let x = RawBuffer.read(v.items, i);
+    RawBuffer.shift(mut v.items, i + 1, i, v.count - i - 1);
+    v.count = v.count - 1;
+    return x;
+  }
+
+  let swapRemove(v, i) {
+    let x = RawBuffer.read(v.items, i);
+    v.count = v.count - 1;
+
+    if (i < v.count) {
+      RawBuffer.write(mut v.items, i, RawBuffer.read(v.items, v.count));
+    }
+
+    return x;
+  }
+
+  // Stable (02 §07.06): each key is computed once, in index order; the
+  // elements move so that slot `i` holds the one `order` names, each
+  // cycle followed once (an element already in place is a cycle of one,
+  // read and written back); the keys are destroyed last first.
+  let sortBy<K, F>(v, key) {
+    let n = v.count;
+    let mut keys: RawBuffer<K> = RawBuffer.scratch(n);
+
+    for (let mut i: usize = 0; i < n; i = i + 1) {
+      RawBuffer.write(mut keys, i, key(RawBuffer.at(v.items, i)));
+    }
+
+    let mut order = sortedOrder(keys, n);
+
+    for (let mut i: usize = 0; i < n; i = i + 1) {
+      let first = RawBuffer.read(order, i);
+      let held = RawBuffer.read(v.items, i);
+      let mut target = i;
+
+      for (let mut source = first; source != i; source = RawBuffer.read(order, target)) {
+        RawBuffer.write(mut v.items, target, RawBuffer.read(v.items, source));
+        RawBuffer.write(mut order, target, target);
+        target = source;
+      }
+
+      RawBuffer.write(mut order, target, target);
+      RawBuffer.write(mut v.items, target, move held);
+    }
+
+    for (let mut i = n; i > 0; i = i - 1) {
+      let gone = RawBuffer.read(keys, i - 1);
+    }
+
+    RawBuffer.freeScratch(mut keys, n);
+    RawBuffer.freeScratch(mut order, n);
+  }
+
+  // One pass: a kept element moves down over the slots the dropped ones
+  // left, and a dropped one is destroyed as soon as `keep` rejects it.
+  let retain<F>(v, keep) {
+    let mut kept: usize = 0;
+
+    for (let mut i: usize = 0; i < v.count; i = i + 1) {
+      let keeps = keep(RawBuffer.at(v.items, i));
+
+      if (keeps && kept != i) {
+        RawBuffer.shift(mut v.items, i, kept, 1);
+      }
+
+      if (keeps) {
+        kept = kept + 1;
+      }
+      else {
+        let gone = RawBuffer.read(v.items, i);
+      }
+    }
+
+    v.count = kept;
+  }
+
+  let extend<B>(v, other) {
+    let mut rest = other;
+    Vec.reserve(v, rest.count);
+
+    for (let mut k: usize = 0; k < rest.count; k = k + 1) {
+      RawBuffer.write(mut v.items, v.count, RawBuffer.read(rest.items, k));
+      v.count = v.count + 1;
+    }
+
+    rest.count = 0;
+  }
+
+  let tryExtend<B>(v, other) {
+    return match (Vec.tryReserve(v, other.count)) {
+      | Ok ok   => { Result.Ok { value: Vec.extend(v, move other) } }
+      | Err err => { Result.Err { error: AllocError { value: other } } }
+    };
+  }
+
+  // Destroys the elements last index first.
+  let clear(v) {
+    let held = v.count;
+    v.count = 0;
+
+    for (let mut k = held; k > 0; k = k - 1) {
+      let gone = RawBuffer.read(v.items, k - 1);
+    }
+  }
+
+  let reverse(v) {
+    Slice.reverse(mut v);
+  }
+
+  // A step that changes the element type builds a new `Vec` in `v`'s
+  // allocator: one allocation, none when it is empty.
+  let map<U, F>(v, f) {
+    let mut rest = v;
+    let n = rest.count;
+
+    let mut out: Vec<U, A> = Vec { items: RawBuffer.emptyLike(rest.items); count: 0; capacity: 0 };
+
+    if (n > 0) {
+      RawBuffer.resize(mut out.items, 0, n);
+      out.capacity = n;
+    }
+
+    rest.count = 0;
+
+    for (let mut i: usize = 0; i < n; i = i + 1) {
+      RawBuffer.write(mut out.items, i, f(RawBuffer.read(rest.items, i)));
+      out.count = i + 1;
+    }
+
+    return out;
+  }
+
+  // The consuming forms (03 §09.04) take the elements out of `rest` by
+  // index and leave it empty, so its end frees the buffer alone.
+  let filter<F>(v, keep) {
+    let mut rest = v;
+    Vec.retain(mut rest, move keep);
+    return rest;
+  }
+
+  // The longer input's other elements are destroyed in index order,
+  // `v`'s first.
+  let zip<U, B>(v, other) {
+    let mut rest = v;
+    let mut others = other;
+    let held = rest.count;
+    let otherHeld = others.count;
+    let mut n = held;
+
+    if (otherHeld < n) {
+      n = otherHeld;
+    }
+
+    let mut out: Vec<(T, U), A> = Vec {
+      items: RawBuffer.emptyLike(rest.items);
+      count: 0;
+      capacity: 0;
+    };
+
+    if (n > 0) {
+      RawBuffer.resize(mut out.items, 0, n);
+      out.capacity = n;
+    }
+
+    rest.count = 0;
+    others.count = 0;
+
+    for (let mut i: usize = 0; i < n; i = i + 1) {
+      RawBuffer.write(mut out.items, i, (RawBuffer.read(rest.items, i), RawBuffer.read(others.items, i)));
+      out.count = i + 1;
+    }
+
+    for (let mut i: usize = n; i < held; i = i + 1) {
+      let gone = RawBuffer.read(rest.items, i);
+    }
+
+    for (let mut i: usize = n; i < otherHeld; i = i + 1) {
+      let gone = RawBuffer.read(others.items, i);
+    }
+
+    return out;
+  }
+
+  let enumerate(v) {
+    let mut rest = v;
+    let n = rest.count;
+
+    let mut out: Vec<(usize, T), A> = Vec {
+      items: RawBuffer.emptyLike(rest.items);
+      count: 0;
+      capacity: 0;
+    };
+
+    if (n > 0) {
+      RawBuffer.resize(mut out.items, 0, n);
+      out.capacity = n;
+    }
+
+    rest.count = 0;
+
+    for (let mut i: usize = 0; i < n; i = i + 1) {
+      RawBuffer.write(mut out.items, i, (i, RawBuffer.read(rest.items, i)));
+      out.count = i + 1;
+    }
+
+    return out;
+  }
+
+  let fold<Acc, F>(v, init, f) {
+    let mut rest = v;
+    let mut acc = init;
+    let held = rest.count;
+    rest.count = 0;
+
+    for (let mut i: usize = 0; i < held; i = i + 1) {
+      acc = f(move acc, RawBuffer.read(rest.items, i));
+    }
+
+    return acc;
+  }
+
+  // The first `Err` stops the fold; the elements after it are destroyed
+  // in index order.
+  let tryFold<Acc, E, F>(v, init, f) {
+    let mut rest = v;
+    let mut acc = init;
+    let held = rest.count;
+    rest.count = 0;
+
+    for (let mut i: usize = 0; i < held; i = i + 1) {
+      match (f(move acc, RawBuffer.read(rest.items, i))) {
+        | Ok { value } => {
+            acc = value;
+          }
+        | Err { error } => {
+            for (let mut j: usize = i + 1; j < held; j = j + 1) {
+            let gone = RawBuffer.read(rest.items, j);
+          }
+
+            return Result.Err { error: error };
+          }
+      };
+    }
+
+    return Result.Ok { value: acc };
+  }
+
+  let tryForEach<E, F>(v, f) {
+    let mut rest = v;
+    let held = rest.count;
+    rest.count = 0;
+
+    for (let mut i: usize = 0; i < held; i = i + 1) {
+      match (f(RawBuffer.read(rest.items, i))) {
+        | Ok { value } => {}
+        | Err { error } => {
+            for (let mut j: usize = i + 1; j < held; j = j + 1) {
+            let gone = RawBuffer.read(rest.items, j);
+          }
+
+            return Result.Err { error: error };
+          }
+      };
+    }
+
+    return Result.Ok { value: () };
+  }
+
+  // The tests stop at the first element that passes; the others are
+  // then destroyed in index order.
+  let find<F>(v, keep) {
+    let mut rest = v;
+    let held = rest.count;
+    let mut at = held;
+
+    for (let mut i: usize = 0; i < held && at == held; i = i + 1) {
+      if (keep(RawBuffer.at(rest.items, i))) {
+        at = i;
+      }
+    }
+
+    rest.count = 0;
+    let mut found: Option<T> = Option.None;
+
+    for (let mut i: usize = 0; i < held; i = i + 1) {
+      if (i == at) {
+        found = Option.Some { value: RawBuffer.read(rest.items, i) };
+      }
+      else {
+        let gone = RawBuffer.read(rest.items, i);
+      }
+    }
+
+    return found;
+  }
+
+  let any<F>(v, keep) {
+    let mut found = false;
+
+    for (let mut i: usize = 0; i < v.count && !found; i = i + 1) {
+      if (keep(RawBuffer.at(v.items, i))) {
+        found = true;
+      }
+    }
+
+    let held = Vec.count(move v);
+    return found;
+  }
+
+  let all<F>(v, keep) {
+    let mut failed = false;
+
+    for (let mut i: usize = 0; i < v.count && !failed; i = i + 1) {
+      if (!keep(RawBuffer.at(v.items, i))) {
+        failed = true;
+      }
+    }
+
+    let held = Vec.count(move v);
+    return !failed;
+  }
+
+  // Destroys the elements in index order.
+  let count(v) {
+    let mut rest = v;
+    let held = rest.count;
+    rest.count = 0;
+
+    for (let mut i: usize = 0; i < held; i = i + 1) {
+      let gone = RawBuffer.read(rest.items, i);
+    }
+
+    return held;
+  }
+
+  let collect(v) { return v; }
+  let drain(v) { return Vec.drain(v); }
+
+  when Index<usize> {
+    let index(this, at) { return this[at]; }
+  }
+
+  when IndexMut<usize> {
+    let indexMut(this, at) { return this[at]; }
+  }
+}
+
+impl<T: Ord, A: Allocator> Vec<T, A> = {
+  let sort(v) {
+    Slice.sort(mut v);
+  }
+}
+
+// One pass, as `retain`'s: a kept element moves down over the slots the
+// dropped ones left.
+impl<T: Eq, A: Allocator> Vec<T, A> = {
+  let dedup(v) {
+    let mut kept: usize = 0;
+
+    for (let mut i: usize = 0; i < v.count; i = i + 1) {
+      if (kept > 0 && RawBuffer.at(v.items, i).eq(RawBuffer.at(v.items, kept - 1))) {
+        let gone = RawBuffer.read(v.items, i);
+      }
+      else {
+        if (kept != i) {
+          RawBuffer.shift(mut v.items, i, kept, 1);
+        }
+
+        kept = kept + 1;
+      }
+    }
+
+    v.count = kept;
+  }
+}
+
+impl<T: Sum, A: Allocator> Vec<T, A> = {
+  // Bound first: `return T.sum(v)` would read as a placeholder (04 §11.02).
+  let sum(v) {
+    let total = T.sum(v);
+    return total;
+  }
+}
+
+impl<T: Copy, N> Array<T, N> = {
+  let filled(x) { return Array.filled(x); }
+}
+
+impl<T: Hash, N> Array<T, N> = {
+  when Hash {
+    let hash(this, state) {
+      for (let x in this) {
+        x.hash(mut state);
+      }
+    }
+  }
+}
+
+impl<T, N> Array<T, N> = {
+  let len(a) { return Array.len(a); }
+
+  when Index<usize> {
+    let index(this, at) { return this[at]; }
+  }
+
+  when IndexMut<usize> {
+    let indexMut(this, at) { return this[at]; }
+  }
+}
+
+impl String = {
+  let new() { return String { bytes: RawBuffer.empty(); count: 0; capacity: 0 }; }
+
+  let from(s) {
+    let mut text = String.new();
+    String.push(mut text, s);
+    return text;
+  }
+
+  let len(s) { return String.len(s); }
+  let byteAt(s, at) { return String.byteAt(s, at); }
+  let fromUtf8Lossy(b) { return String.fromUtf8Lossy(b); }
+  let bytes(s) { return String.bytes(s); }
+  let chars(s) { return String.chars(s); }
+  let split(s, separator) { return String.split(s, separator); }
+  let lines(s) { return String.lines(s); }
+
+  let join(parts, separator) {
+    let mut out = String.new();
+
+    for (let mut i: usize = 0; i < Slice.len(parts); i = i + 1) {
+      if (i > 0) {
+        String.push(mut out, separator);
+      }
+
+      String.push(mut out, parts[i]);
+    }
+
+    return out;
+  }
+
+  let of<T>(value) {
+    let mut out = String.new();
+    value.show(mut out);
+    return out;
+  }
+
+  let with<T>(text, value) {
+    let mut out = text;
+    value.show(mut out);
+    return out;
+  }
+
+  let withText(text, more) {
+    let mut out = text;
+    String.push(mut out, more);
+    return out;
+  }
+
+  let padLeft(s, width) {
+    let mut out = String.new();
+    pushSpaces(mut out, s, width);
+    String.push(mut out, s);
+    return out;
+  }
+
+  let padRight(s, width) {
+    let mut out = String.from(s);
+    pushSpaces(mut out, s, width);
+    return out;
+  }
+
+  when Clone {
+    let clone(this) { return String.from(this); }
+  }
+}
+
+// The spaces that bring `s` to `width` characters (02 §07.06.14).
+let pushSpaces(mut out: String, s: str, width: usize): unit {
+  let count = String.chars(s) |> Sequence.count();
+
+  for (let mut i = count; i < width; i = i + 1) {
+    String.push(out, " ");
+  }
+}
+
+// `text` between double quotes, with `"`, `\`, a newline and a tab
+// escaped: a text part of a derived `show` (01 §05.04.07).
+let pushQuoted(mut out: String, text: str): unit {
+  String.push(out, "\"");
+
+  for (let b in String.bytes(text)) {
+    pushEscaped(out, b);
+  }
+
+  String.push(out, "\"");
+}
+
+// `c` between single quotes, escaped as `pushQuoted` escapes, with `'`
+// escaped in place of `"`.
+let pushQuotedChar(mut out: String, c: char): unit {
+  let code = u32.from(c);
+  String.push(out, "'");
+
+  if (code == 39) {
+    String.push(out, "\\'");
+  }
+  else {
+    if (code < 128 && code != 34) {
+      pushEscaped(out, u8.fromLossy(code));
+    }
+    else {
+      c.show(out);
+    }
+  }
+
+  String.push(out, "'");
+}
+
+// One byte of a quoted text.
+let pushEscaped(mut out: String, b: u8): unit {
+  if (b == 34) {
+    String.push(out, "\\\"");
+    return;
+  }
+
+  if (b == 92) {
+    String.push(out, "\\\\");
+    return;
+  }
+
+  if (b == 10) {
+    String.push(out, "\\n");
+    return;
+  }
+
+  if (b == 9) {
+    String.push(out, "\\t");
+    return;
+  }
+
+  reserveText(out, 1);
+  RawBuffer.write(mut out.bytes, out.count, b);
+  out.count = out.count + 1;
+}
+
+impl<A: Allocator> String<A> = {
+  // As its `str` (02 §07.06.12).
+  when Hash {
+    let hash(this, state) {
+      for (let b in String.bytes(this)) {
+        hashByte(mut state, b);
+      }
+      hashByte(mut state, 255);
+    }
+  }
+
+  // Byte by byte, then the shorter first: the order of the code points
+  // (02 §07.06.05).
+  when Ord {
+    let cmp(this, other) {
+      for (let pair in Sequence.zip(String.bytes(this), String.bytes(other))) {
+        let (mine, theirs) = pair;
+
+        if (mine != theirs) {
+          return mine.cmp(theirs);
+        }
+      }
+
+      return String.len(this).cmp(String.len(other));
+    }
+  }
+
+  let newIn(a) { return String { bytes: RawBuffer.emptyIn(a); count: 0; capacity: 0 }; }
+
+  let push(s, text) {
+    let n = String.len(text);
+
+    if (n > 0 && s.capacity - s.count < n) {
+      let grown = growth(s.capacity, s.count + n, 8);
+      RawBuffer.resize(mut s.bytes, s.capacity, grown);
+      s.capacity = grown;
+    }
+
+    RawBuffer.writeText(mut s.bytes, s.count, text);
+    s.count = s.count + n;
+  }
+
+  // `push`'s growth; `String.push(s, "")` does nothing and is the `unit`
+  // each result holds.
+  let tryPush(s, text) {
+    let n = String.len(text);
+
+    if (n > 0 && s.capacity - s.count < n) {
+      let grown = growth(s.capacity, s.count + n, 8);
+
+      if (!RawBuffer.tryResize(mut s.bytes, s.capacity, grown)) {
+        return Result.Err { error: AllocError { value: String.push(s, "") } };
+      }
+
+      s.capacity = grown;
+    }
+
+    return Result.Ok { value: String.push(s, text) };
+  }
+
+  let fromUtf8(b) { return String.fromUtf8(move b); }
+
+  when Show {
+    let show(this, out) {
+      String.push(out, this);
+    }
+  }
+}
+
+impl<T> Handle<T> = {
+  when Eq {
+    let eq(this, other) { return this.slot == other.slot && this.generation == other.generation; }
+  }
+}
+
+// The table primitives are compiler-known: native code lowers each to IR
+// column places and the runtime, the interpreter runs each. They never run.
+impl<T> RawTable<T> = {
+  let read<A>(t, i) { return RawTable.read(t, i); }
+  let write<A>(t, i, row) { return RawTable.write(t, i, move row); }
+  let shift<A>(t, source, target, n) { return RawTable.shift(t, source, target, n); }
+  let resize<A>(t, new) { return RawTable.resize(t, new); }
+  let tryResize<A>(t, new) { return RawTable.tryResize(t, new); }
+  let destroy<A>(t, n) { return RawTable.destroy(t, n); }
+  let compareKey<A, K>(t, i, prefix) { return RawTable.compareKey(t, i, prefix); }
+  let compareRow<A>(t, i, row) { return RawTable.compareRow(t, i, row); }
+  let isSorted<A>(t) { return RawTable.isSorted(t); }
+}
+
+impl<T> RawHandles<T> = {
+  let empty() { return RawHandles.empty(); }
+  let push(h, at) { return RawHandles.push(h, at); }
+  let issue(h, at) { return RawHandles.issue(h, at); }
+  let find(h, x) { return RawHandles.find(h, x); }
+  let insertAt(h, at, count) { return RawHandles.insertAt(h, at, count); }
+  let removeAt(h, at, count) { return RawHandles.removeAt(h, at, count); }
+  let permute(h, order, count) { return RawHandles.permute(h, order, count); }
+  let swapRemoveAt(h, at, count) { return RawHandles.swapRemoveAt(h, at, count); }
+  let clear(h, count) { return RawHandles.clear(h, count); }
+}
+
+// A `@handles` table's bookkeeping in native code (04 §11.02.18):
+// lowering calls these for `RawHandles`' operations, and the interpreter
+// keeps its own in Rust. `count` is the row count before the change. Its
+// memory is scratch memory, which no budget counts, as the interpreter
+// counts none for it.
+impl HandleBook = {
+  let drop(this) {
+    if (this.rowRoom > 0) {
+      RawBuffer.freeScratch(mut this.rows, this.rowRoom);
+    }
+
+    if (this.slotRoom > 0) {
+      RawBuffer.freeScratch(mut this.slots, this.slotRoom);
+    }
+  }
+}
+
+let handlesEmpty(): HandleBook {
+  return HandleBook {
+    rows: RawBuffer.empty();
+    slots: RawBuffer.empty();
+    rowRoom: 0;
+    slotRoom: 0;
+    used: 0;
+    free: 0
+  };
+}
+
+// A row or slot that isn't there.
+let handlesNone(): u32 {
+  return 4294967295;
+}
+
+// Room for `n` at least: double, and at least 4, as `Vec`.
+let handlesRoom(have: usize, n: usize): usize {
+  let mut room: usize = if (have < 4) { 4 } else { have * 2 };
+
+  while (room < n) {
+    room = room * 2;
+  }
+
+  return room;
+}
+
+// `b` with `room` slots in place of `have`, its first `kept` moved over.
+let handlesGrow<T>(mut b: RawBuffer<T>, kept: usize, have: usize, room: usize): unit {
+  let mut grown: RawBuffer<T> = RawBuffer.scratch(room);
+
+  for (let mut i: usize = 0; i < kept; i = i + 1) {
+    RawBuffer.write(mut grown, i, RawBuffer.read(b, i));
+  }
+
+  if (have > 0) {
+    RawBuffer.freeScratch(mut b, have);
+  }
+
+  b = grown;
+}
+
+// Room for `n` rows, of which the first `n - 1` are kept.
+let handlesRowRoom(mut h: HandleBook, n: usize): unit {
+  if (n > h.rowRoom) {
+    let room = handlesRoom(h.rowRoom, n);
+    handlesGrow(mut h.rows, n - 1, h.rowRoom, room);
+    h.rowRoom = room;
+  }
+}
+
+let handlesRow(h: HandleBook, at: usize): u32 {
+  return RawBuffer.read(h.rows, at);
+}
+
+let handlesSetRow(mut h: HandleBook, at: usize, slot: u32): unit {
+  RawBuffer.write(mut h.rows, at, slot);
+}
+
+let handlesSlot(h: HandleBook, slot: u32): HandleSlot {
+  return RawBuffer.read(h.slots, usize.fromLossy(slot));
+}
+
+let handlesSetSlot(mut h: HandleBook, slot: u32, entry: HandleSlot): unit {
+  RawBuffer.write(mut h.slots, usize.fromLossy(slot), entry);
+}
+
+// The slot's handle goes stale and the slot is freed, unless its
+// generation has reached the last, which retires it.
+let handlesEnd(mut h: HandleBook, slot: u32): unit {
+  let mut entry = handlesSlot(h, slot);
+  entry.row = handlesNone();
+
+  if (entry.generation != 4294967295) {
+    entry.generation = entry.generation + 1;
+    entry.next = h.free;
+    h.free = slot + 1;
+  }
+
+  handlesSetSlot(mut h, slot, entry);
+}
+
+// The slots of rows `start` up to `count` point at their rows again.
+let handlesRepoint(mut h: HandleBook, start: usize, count: usize): unit {
+  for (let mut at = start; at < count; at = at + 1) {
+    let slot = handlesRow(h, at);
+
+    if (slot != handlesNone()) {
+      let mut entry = handlesSlot(h, slot);
+      entry.row = u32.fromLossy(at);
+      handlesSetSlot(mut h, slot, entry);
+    }
+  }
+}
+
+let handlesPush(mut h: HandleBook, at: usize): unit {
+  handlesRowRoom(mut h, at + 1);
+  handlesSetRow(mut h, at, handlesNone());
+}
+
+// The handle, as `slot | generation << 32`.
+let handlesIssue(mut h: HandleBook, at: usize): u64 {
+  let mut slot: u32 = 0;
+
+  if (h.free != 0) {
+    slot = h.free - 1;
+    h.free = handlesSlot(h, slot).next;
+  }
+  else {
+    let n = usize.fromLossy(h.used) + 1;
+
+    if (n > h.slotRoom) {
+      let room = handlesRoom(h.slotRoom, n);
+      handlesGrow(mut h.slots, n - 1, h.slotRoom, room);
+      h.slotRoom = room;
+    }
+
+    slot = h.used;
+    h.used = h.used + 1;
+    handlesSetSlot(mut h, slot, HandleSlot { generation: 1; row: 0; next: 0 });
+  }
+
+  let mut entry = handlesSlot(h, slot);
+  entry.row = u32.fromLossy(at);
+  handlesSetSlot(mut h, slot, entry);
+  handlesRowRoom(mut h, at + 1);
+  handlesSetRow(mut h, at, slot);
+  return u64.from(slot) | u64.from(entry.generation) << 32;
+}
+
+// The row of the handle `slot`, `generation`, or the largest `usize` once
+// it is stale.
+let handlesFind(h: HandleBook, slot: u32, generation: u32): usize {
+  if (slot < h.used) {
+    let entry = handlesSlot(h, slot);
+
+    if (entry.generation == generation && entry.row != handlesNone()) {
+      return usize.fromLossy(entry.row);
+    }
+  }
+
+  return usize.fromLossy(18446744073709551615u64);
+}
+
+let handlesInsertAt(mut h: HandleBook, at: usize, count: usize): unit {
+  handlesRowRoom(mut h, count + 1);
+
+  for (let mut row = count; row > at; row = row - 1) {
+    handlesSetRow(mut h, row, handlesRow(h, row - 1));
+  }
+
+  handlesSetRow(mut h, at, handlesNone());
+  handlesRepoint(mut h, at, count + 1);
+}
+
+let handlesRemoveAt(mut h: HandleBook, at: usize, count: usize): unit {
+  let slot = handlesRow(h, at);
+
+  if (slot != handlesNone()) {
+    handlesEnd(mut h, slot);
+  }
+
+  for (let mut row = at; row + 1 < count; row = row + 1) {
+    handlesSetRow(mut h, row, handlesRow(h, row + 1));
+  }
+
+  handlesRepoint(mut h, at, count - 1);
+}
+
+let handlesSwapRemoveAt(mut h: HandleBook, at: usize, count: usize): unit {
+  let slot = handlesRow(h, at);
+
+  if (slot != handlesNone()) {
+    handlesEnd(mut h, slot);
+  }
+
+  let last = handlesRow(h, count - 1);
+  handlesSetRow(mut h, at, last);
+
+  if (at < count - 1 && last != handlesNone()) {
+    let mut entry = handlesSlot(h, last);
+    entry.row = u32.fromLossy(at);
+    handlesSetSlot(mut h, last, entry);
+  }
+}
+
+let handlesClear(mut h: HandleBook, count: usize): unit {
+  for (let mut row: usize = 0; row < count; row = row + 1) {
+    let slot = handlesRow(h, row);
+
+    if (slot != handlesNone()) {
+      handlesEnd(mut h, slot);
+    }
+  }
+}
+
+// `struck_handle_row` for C code that reads a table (04 §12.06): the row
+// of `handle`, packed as `slot | generation << 32`, or the largest `u64`
+// when the handle is stale or 0, or there are no handles (a row view's
+// record). Lowering exports it when a program has a `@handles` table.
+let handlesRowForC(handles: Option<View<HandleBook>>, handle: u64): u64 {
+  return match (handles) {
+    Some { value: h } => {
+      u64.from(handlesFind(h, u32.fromLossy(handle), u32.fromLossy(handle >> 32)))
+    }
+    None => { 18446744073709551615 }
+  };
+}
+
+// `sortBy`: row `i` is now the one that was at `order[i]`.
+let handlesPermute(mut h: HandleBook, order: RawBuffer<usize>, count: usize): unit {
+  if (count == 0) {
+    return;
+  }
+
+  let mut rows: RawBuffer<u32> = RawBuffer.scratch(count);
+
+  for (let mut row: usize = 0; row < count; row = row + 1) {
+    RawBuffer.write(mut rows, row, handlesRow(h, RawBuffer.read(order, row)));
+  }
+
+  for (let mut row: usize = 0; row < count; row = row + 1) {
+    handlesSetRow(mut h, row, RawBuffer.read(rows, row));
+  }
+
+  RawBuffer.freeScratch(mut rows, count);
+  handlesRepoint(mut h, 0, count);
+}
+
+// A table is Struck over its columns, as `Vec` is over its buffer (02
+// §07.04): every operation moves whole rows through `RawTable`, and keeps the
+// handles in step through `RawHandles`. `Table.row` and `Table.rowMut`
+// build a view at the call, and the call checks each index, so an abort
+// names the caller's line, as the interpreter's does.
+impl<T> Table<T> = {
+  let new() {
+    return Table { columns: RawBuffer.empty(); count: 0; capacity: 0; handles: RawHandles.empty() };
+  }
+}
+
+impl<T, A: Allocator> Table<T, A> = {
+  let newIn(a) {
+    return Table {
+      columns: RawBuffer.emptyIn(a);
+      count: 0;
+      capacity: 0;
+      handles: RawHandles.empty();
+    };
+  }
+
+  let len(t) { return t.count; }
+  let row(t, i) { return Table.row(t, i); }
+  let rowMut(t, i) { return Table.rowMut(t, i); }
+
+  let push(t, row) {
+    Table.reserve(t, 1);
+    let n = t.count;
+    RawTable.write(t, n, move row);
+    RawHandles.push(mut t.handles, n);
+    t.count = n + 1;
+  }
+
+  let pushHandle(t, row) {
+    Table.reserve(t, 1);
+    let n = t.count;
+    RawTable.write(t, n, move row);
+    let h = RawHandles.issue(mut t.handles, n);
+    t.count = n + 1;
+    return h;
+  }
+
+  let get(t, h) {
+    let at = RawHandles.find(t.handles, h);
+
+    if (at < t.count) {
+      return Option.Some { value: Table.row(t, at) };
+    }
+
+    return Option.None;
+  }
+
+  let getMut(t, h) {
+    let at = RawHandles.find(t.handles, h);
+
+    if (at < t.count) {
+      return Option.Some { value: Table.rowMut(t, at) };
+    }
+
+    return Option.None;
+  }
+
+  // A sorted table keeps its order, so its row is removed with a shift
+  // (02 §07.02.06).
+  let removeHandle(t, h) {
+    let at = RawHandles.find(t.handles, h);
+
+    if (at >= t.count) {
+      return Option.None;
+    }
+
+    if (RawTable.isSorted(t)) {
+      return Option.Some { value: Table.remove(t, at) };
+    }
+
+    return Option.Some { value: Table.swapRemove(t, at) };
+  }
+
+  // A `try` form reserves first and gives the row back if it can't.
+  let tryPush(t, row) {
+    return match (Table.tryReserve(t, 1)) {
+      | Ok ok   => { Result.Ok { value: Table.push(t, move row) } }
+      | Err err => { Result.Err { error: AllocError { value: row } } }
+    };
+  }
+
+  let tryPushHandle(t, row) {
+    return match (Table.tryReserve(t, 1)) {
+      | Ok ok   => { Result.Ok { value: Table.pushHandle(t, move row) } }
+      | Err err => { Result.Err { error: AllocError { value: row } } }
+    };
+  }
+
+  let insert(t, i, row) {
+    Table.reserve(t, 1);
+    let n = t.count;
+    RawTable.shift(t, i, i + 1, n - i);
+    RawTable.write(t, i, move row);
+    RawHandles.insertAt(mut t.handles, i, n);
+    t.count = n + 1;
+  }
+
+  let tryInsert(t, i, row) {
+    return match (Table.tryReserve(t, 1)) {
+      | Ok ok   => { Result.Ok { value: Table.insert(t, i, move row) } }
+      | Err err => { Result.Err { error: AllocError { value: row } } }
+    };
+  }
+
+  // Room for `n` more: at least double, and at least 4, as `Vec`.
+  let reserve(t, n) {
+    if (n > 0 && t.capacity - t.count < n) {
+      let grown = growth(t.capacity, t.count + n, 4);
+      RawTable.resize(t, grown);
+      t.capacity = grown;
+    }
+  }
+
+  let tryReserve(t, n) {
+    if (n > 0 && t.capacity - t.count < n) {
+      let grown = growth(t.capacity, t.count + n, 4);
+
+      if (!RawTable.tryResize(t, grown)) {
+        return Result.Err { error: AllocError { value: () } };
+      }
+
+      t.capacity = grown;
+    }
+
+    return Result.Ok { value: () };
+  }
+
+  let remove(t, i) {
+    let n = t.count;
+    let row = RawTable.read(t, i);
+    RawTable.shift(t, i + 1, i, n - i - 1);
+    RawHandles.removeAt(mut t.handles, i, n);
+    t.count = n - 1;
+    return row;
+  }
+
+  let swapRemove(t, i) {
+    let n = t.count;
+    let row = RawTable.read(t, i);
+
+    if (i < n - 1) {
+      let last = RawTable.read(t, n - 1);
+      RawTable.write(t, i, move last);
+    }
+
+    RawHandles.swapRemoveAt(mut t.handles, i, n);
+    t.count = n - 1;
+    return row;
+  }
+
+  // `Vec.sortBy` over whole rows; the handles follow their rows. A row
+  // already in place is read and written back.
+  let sortBy<K, F>(t, key) {
+    let n = t.count;
+    let mut keys: RawBuffer<K> = RawBuffer.scratch(n);
+
+    for (let mut i: usize = 0; i < n; i = i + 1) {
+      RawBuffer.write(mut keys, i, key(Table.row(t, i)));
+    }
+
+    let mut order = sortedOrder(keys, n);
+    RawHandles.permute(mut t.handles, order, n);
+
+    for (let mut i: usize = 0; i < n; i = i + 1) {
+      let first = RawBuffer.read(order, i);
+      let held = RawTable.read(t, i);
+      let mut target = i;
+
+      for (let mut source = first; source != i; source = RawBuffer.read(order, target)) {
+        let row = RawTable.read(t, source);
+        RawTable.write(t, target, move row);
+        RawBuffer.write(mut order, target, target);
+        target = source;
+      }
+
+      RawBuffer.write(mut order, target, target);
+      RawTable.write(t, target, move held);
+    }
+
+    for (let mut i = n; i > 0; i = i - 1) {
+      let gone = RawBuffer.read(keys, i - 1);
+    }
+
+    RawBuffer.freeScratch(mut keys, n);
+    RawBuffer.freeScratch(mut order, n);
+  }
+
+  // Each row is seen once, in index order; a dropped one is removed at
+  // once, as `remove` does, so its handle goes stale and it is destroyed.
+  let retain<F>(t, keep) {
+    let mut i: usize = 0;
+
+    for (let mut left = t.count; left > 0; left = left - 1) {
+      if (keep(Table.row(t, i))) {
+        i = i + 1;
+      }
+      else {
+        let gone = Table.remove(t, i);
+      }
+    }
+  }
+
+  // The rows move over; `other` is left empty, and dropping it frees its
+  // memory.
+  let extend<B>(t, other) {
+    let mut rest = other;
+    let added = rest.count;
+    Table.reserve(t, added);
+
+    for (let mut k: usize = 0; k < added; k = k + 1) {
+      let n = t.count;
+      RawTable.write(t, n, RawTable.read(mut rest, k));
+      RawHandles.push(mut t.handles, n);
+      t.count = n + 1;
+    }
+
+    rest.count = 0;
+  }
+
+  let tryExtend<B>(t, other) {
+    return match (Table.tryReserve(t, other.count)) {
+      | Ok ok   => { Result.Ok { value: Table.extend(t, move other) } }
+      | Err err => { Result.Err { error: AllocError { value: other } } }
+    };
+  }
+
+  let extendRows<B>(t, rows) {
+    let mut rest = rows;
+    let added = rest.count;
+    Table.reserve(t, added);
+
+    for (let mut k: usize = 0; k < added; k = k + 1) {
+      let n = t.count;
+      RawTable.write(t, n, RawBuffer.read(rest.items, k));
+      RawHandles.push(mut t.handles, n);
+      t.count = n + 1;
+    }
+
+    rest.count = 0;
+  }
+
+  let tryExtendRows<B>(t, rows) {
+    return match (Table.tryReserve(t, rows.count)) {
+      | Ok ok   => { Result.Ok { value: Table.extendRows(t, move rows) } }
+      | Err err => { Result.Err { error: AllocError { value: rows } } }
+    };
+  }
+
+  let clear(t) {
+    let n = t.count;
+    RawHandles.clear(mut t.handles, n);
+    t.count = 0;
+    RawTable.destroy(t, n);
+  }
+
+  let rows(t) { return Table.rows(t); }
+  let rowsMut(t) { return Table.rowsMut(t); }
+
+  // A row goes after every row with a key not above its own, so rows with
+  // equal keys keep the order they were added in (02 §07.02.06).
+  let add(t, row) {
+    let at = rowUpperBound(t, row);
+    Table.insert(t, at, move row);
+    return at;
+  }
+
+  let tryAdd(t, row) {
+    return match (Table.tryReserve(t, 1)) {
+      | Ok ok   => { Result.Ok { value: Table.add(t, move row) } }
+      | Err err => { Result.Err { error: AllocError { value: row } } }
+    };
+  }
+
+  // Appended with its handle, then moved to its place: the rows after it
+  // move up one, and the handles follow their rows.
+  let addHandle(t, row) {
+    let at = rowUpperBound(t, row);
+    let h = Table.pushHandle(t, move row);
+    let n = t.count;
+
+    if (at + 1 < n) {
+      let added = RawTable.read(t, n - 1);
+      RawTable.shift(t, at, at + 1, n - 1 - at);
+      RawTable.write(t, at, move added);
+      let mut order: RawBuffer<usize> = RawBuffer.scratch(n);
+
+      for (let mut i: usize = 0; i < n; i = i + 1) {
+        RawBuffer.write(mut order, i, if (i > at) { i - 1 } else { i });
+      }
+
+      RawBuffer.write(mut order, at, n - 1);
+      RawHandles.permute(mut t.handles, order, n);
+      RawBuffer.freeScratch(mut order, n);
+    }
+
+    return h;
+  }
+
+  let tryAddHandle(t, row) {
+    return match (Table.tryReserve(t, 1)) {
+      | Ok ok   => { Result.Ok { value: Table.addHandle(t, move row) } }
+      | Err err => { Result.Err { error: AllocError { value: row } } }
+    };
+  }
+
+  let find<K>(t, key) {
+    let at = keyLowerBound(t, key);
+
+    if (at < t.count) {
+      let equal = match (RawTable.compareKey(t, at, key)) {
+        | Less    => { false }
+        | Equal   => { true }
+        | Greater => { false }
+      };
+
+      if (equal) {
+        return Option.Some { value: Table.row(t, at) };
+      }
+    }
+
+    return Option.None;
+  }
+
+  let range<K>(t, prefix) { return (keyLowerBound(t, prefix), keyUpperBound(t, prefix)); }
+}
+
+impl<T: Clone> Row<T> = {
+  let toOwned(r) { return Row.toOwned(r); }
+}
+
+impl u8 = {
+  let write(into, value, order) {
+    pushBits(mut into, 1, u64.fromLossy(value), order);
+  }
+}
+
+impl u16 = {
+  let write(into, value, order) {
+    pushBits(mut into, 2, u64.fromLossy(value), order);
+  }
+}
+
+impl u32 = {
+  let write(into, value, order) {
+    pushBits(mut into, 4, u64.fromLossy(value), order);
+  }
+}
+
+impl u64 = {
+  let write(into, value, order) {
+    pushBits(mut into, 8, u64.fromLossy(value), order);
+  }
+}
+
+impl u128 = {
+  let write(into, value, order) {
+    pushBits128(mut into, 16, u128.fromLossy(value), order);
+  }
+}
+
+impl i8 = {
+  let write(into, value, order) {
+    pushBits(mut into, 1, u64.fromLossy(value), order);
+  }
+}
+
+impl i16 = {
+  let write(into, value, order) {
+    pushBits(mut into, 2, u64.fromLossy(value), order);
+  }
+}
+
+impl i32 = {
+  let write(into, value, order) {
+    pushBits(mut into, 4, u64.fromLossy(value), order);
+  }
+}
+
+impl i64 = {
+  let write(into, value, order) {
+    pushBits(mut into, 8, u64.fromLossy(value), order);
+  }
+}
+
+impl i128 = {
+  let write(into, value, order) {
+    pushBits128(mut into, 16, u128.fromLossy(value), order);
+  }
+}
+
+// Appends the low `width` bytes of `value` in `order` (02 §07.06.08).
+let pushBits(mut into: Vec<u8>, width: usize, value: u64, order: ByteOrder): unit {
+  let at = Vec.len(into);
+
+  for (let mut i: usize = 0; i < width; i = i + 1) {
+    Vec.push(mut into, 0);
+  }
+
+  writeBits(mut into, at, width, value, order);
+}
+
+// Appends the low `width` bytes of `value` in `order` (02 §07.06.08).
+let pushBits128(mut into: Vec<u8>, width: usize, value: u128, order: ByteOrder): unit {
+  let at = Vec.len(into);
+
+  for (let mut i: usize = 0; i < width; i = i + 1) {
+    Vec.push(mut into, 0);
+  }
+
+  writeBits128(mut into, at, width, value, order);
+}
+
+// The encodings' alphabets (02 §07.06.08), as the `alphabet` code of
+// `encodeWith` and `decodeWith`: 0 hex, 1 Base64, 2 Base64 for URLs,
+// 3 Base32, 4 Crockford's Base32.
+impl Hex = {
+  let encode(bytes) { return encodeWith(bytes, 0, 4, 1); }
+  let decode(text) { return decodeWith(text, 0, 4, 1); }
+}
+
+impl Base64 = {
+  let encode(bytes, alphabet) {
+    return match (alphabet) {
+      | Base64Alphabet.Standard => { encodeWith(bytes, 1, 6, 4) }
+      | Base64Alphabet.Url      => { encodeWith(bytes, 2, 6, 1) }
+    };
+  }
+
+  let decode(text, alphabet) {
+    return match (alphabet) {
+      | Base64Alphabet.Standard => { decodeWith(text, 1, 6, 4) }
+      | Base64Alphabet.Url      => { decodeWith(text, 2, 6, 4) }
+    };
+  }
+}
+
+impl Base32 = {
+  let encode(bytes, alphabet) {
+    return match (alphabet) {
+      | Base32Alphabet.Standard  => { encodeWith(bytes, 3, 5, 8) }
+      | Base32Alphabet.Crockford => { encodeWith(bytes, 4, 5, 1) }
+    };
+  }
+
+  let decode(text, alphabet) {
+    return match (alphabet) {
+      | Base32Alphabet.Standard  => { decodeWith(text, 3, 5, 8) }
+      | Base32Alphabet.Crockford => { decodeWith(text, 4, 5, 1) }
+    };
+  }
+}
+
+// 2 to the `n`, for `n` below 32.
+let twoTo(n: u32): u32 {
+  let mut out: u32 = 1;
+
+  for (let mut i: u32 = 0; i < n; i = i + 1) {
+    out = out * 2;
+  }
+
+  return out;
+}
+
+// `bytes` in `alphabet`, `bits` bits a symbol, padded with `=` to a
+// multiple of `group` symbols.
+let encodeWith(bytes: Slice<u8>, alphabet: u8, bits: u32, group: usize): String {
+  let mut out = String.new();
+  let mut held: u32 = 0;
+  let mut count: u32 = 0;
+
+  for (let mut i: usize = 0; i < Slice.len(bytes); i = i + 1) {
+    held = held * 256 + u32.from(bytes[i]);
+    count = count + 8;
+
+    while (count >= bits) {
+      count = count - bits;
+      let scale = twoTo(count);
+      pushAscii(mut out, symbolOf(alphabet, u8.fromLossy(held / scale)));
+      held = held % scale;
+    }
+  }
+
+  if (count > 0) {
+    pushAscii(mut out, symbolOf(alphabet, u8.fromLossy(held * twoTo(bits - count))));
+  }
+
+  while (out.count % group != 0) {
+    pushAscii(mut out, 61);
+  }
+
+  return out;
+}
+
+// `text` read as `encodeWith` writes it. Padding to `group` may be there
+// or not; when it is, it must be right. Bits after the last whole byte
+// are dropped.
+let decodeWith(text: str, alphabet: u8, bits: u32, group: usize): Result<Vec<u8>, DecodeError> {
+  let n = String.len(text);
+  let mut padding: usize = 0;
+
+  if (group > 1) {
+    for (let b in String.bytes(text)) {
+      if (b == 61) {
+        padding = padding + 1;
+      }
+      else {
+        padding = 0;
+      }
+    }
+  }
+
+  let symbols = n - padding;
+  let mut out: Vec<u8> = Vec.new();
+  let mut held: u32 = 0;
+  let mut count: u32 = 0;
+  let mut at: usize = 0;
+
+  for (let b in String.bytes(text)) {
+    if (at < symbols) {
+      let value = valueOf(alphabet, b);
+
+      if (value == 255) {
+        return Result.Err { error: DecodeError.InvalidCharacter { at: at } };
+      }
+
+      held = held * twoTo(bits) + value;
+      count = count + bits;
+
+      if (count >= 8) {
+        count = count - 8;
+        let scale = twoTo(count);
+        Vec.push(mut out, u8.fromLossy(held / scale));
+        held = held % scale;
+      }
+    }
+
+    at = at + 1;
+  }
+
+  // A last group whose symbols hold a whole symbol's bits past the last
+  // whole byte can't have come from `encodeWith`.
+  let width = usize.fromLossy(bits);
+
+  if (symbols % 8 * width % 8 >= width) {
+    return Result.Err { error: DecodeError.InvalidLength };
+  }
+
+  if (padding > 0 && (padding >= group || n % group != 0 || symbols % group == 0)) {
+    return Result.Err { error: DecodeError.InvalidPadding };
+  }
+
+  return Result.Ok { value: out };
+}
+
+// The character of symbol `v` in `alphabet`.
+let symbolOf(alphabet: u8, v: u8): u8 {
+  if (alphabet == 0) {
+    if (v < 10) {
+      return 48 + v;
+    }
+
+    return 87 + v;
+  }
+
+  if (alphabet == 3) {
+    if (v < 26) {
+      return 65 + v;
+    }
+
+    return 24 + v;
+  }
+
+  if (alphabet == 4) {
+    return crockfordSymbol(v);
+  }
+
+  if (v < 26) {
+    return 65 + v;
+  }
+
+  if (v < 52) {
+    return 71 + v;
+  }
+
+  if (v < 62) {
+    return v - 4;
+  }
+
+  if (v == 62) {
+    if (alphabet == 1) {
+      return 43;
+    }
+
+    return 45;
+  }
+
+  if (alphabet == 1) {
+    return 47;
+  }
+
+  return 95;
+}
+
+// Crockford's alphabet is the digits and the letters but `I`, `L`, `O`
+// and `U`.
+let crockfordSymbol(v: u8): u8 {
+  if (v < 10) {
+    return 48 + v;
+  }
+
+  let mut c = 55 + v;
+
+  if (c >= 73) {
+    c = c + 1;
+  }
+
+  if (c >= 76) {
+    c = c + 1;
+  }
+
+  if (c >= 79) {
+    c = c + 1;
+  }
+
+  if (c >= 85) {
+    c = c + 1;
+  }
+
+  return c;
+}
+
+// The value of the character `b` in `alphabet`, or 255 when it isn't one
+// of its symbols.
+let valueOf(alphabet: u8, b: u8): u32 {
+  let digit = b >= 48 && b <= 57;
+  let upper = b >= 65 && b <= 90;
+  let lower = b >= 97 && b <= 122;
+
+  if (alphabet == 0) {
+    if (digit) {
+      return u32.from(b - 48);
+    }
+
+    if (b >= 65 && b <= 70) {
+      return u32.from(b - 55);
+    }
+
+    if (b >= 97 && b <= 102) {
+      return u32.from(b - 87);
+    }
+
+    return 255;
+  }
+
+  if (alphabet == 3) {
+    if (upper) {
+      return u32.from(b - 65);
+    }
+
+    if (b >= 50 && b <= 55) {
+      return u32.from(b - 24);
+    }
+
+    return 255;
+  }
+
+  if (alphabet == 4) {
+    if (digit) {
+      return u32.from(b - 48);
+    }
+
+    if (lower) {
+      return crockfordValue(b - 32);
+    }
+
+    if (upper) {
+      return crockfordValue(b);
+    }
+
+    return 255;
+  }
+
+  if (upper) {
+    return u32.from(b - 65);
+  }
+
+  if (lower) {
+    return u32.from(b - 71);
+  }
+
+  if (digit) {
+    return u32.from(b + 4);
+  }
+
+  if (alphabet == 1 && b == 43 || alphabet == 2 && b == 45) {
+    return 62;
+  }
+
+  if (alphabet == 1 && b == 47 || alphabet == 2 && b == 95) {
+    return 63;
+  }
+
+  return 255;
+}
+
+// An upper-case letter's value in Crockford's alphabet: `O` reads as 0,
+// `I` and `L` as 1, and `U` is none.
+let crockfordValue(c: u8): u32 {
+  if (c == 79) {
+    return 0;
+  }
+
+  if (c == 73 || c == 76) {
+    return 1;
+  }
+
+  if (c == 85) {
+    return 255;
+  }
+
+  let mut v = u32.from(c) - 55;
+
+  if (c > 73) {
+    v = v - 1;
+  }
+
+  if (c > 76) {
+    v = v - 1;
+  }
+
+  if (c > 79) {
+    v = v - 1;
+  }
+
+  if (c > 85) {
+    v = v - 1;
+  }
+
+  return v;
+}
+
+// Appends the ASCII byte `b`.
+let pushAscii(mut out: String, b: u8): unit {
+  reserveText(out, 1);
+  RawBuffer.write(mut out.bytes, out.count, b);
+  out.count = out.count + 1;
+}
+
+// Takes one byte into the block, and the block into the state when it is
+// whole (02 §07.06.12).
+let shaHold(mut state: Sha256, byte: u8): unit {
+  state.block[state.held] = byte;
+  state.held += 1;
+
+  if (state.held == 64) {
+    shaCompress(mut state);
+    state.held = 0;
+  }
+}
+
+// The 64 rounds over one block (FIPS 180-4).
+let shaCompress(mut state: Sha256): unit {
+  let k: Array<u32, 64> = [
+    0x428A_2F98,
+    0x7137_4491,
+    0xB5C0_FBCF,
+    0xE9B5_DBA5,
+    0x3956_C25B,
+    0x59F1_11F1,
+    0x923F_82A4,
+    0xAB1C_5ED5,
+    0xD807_AA98,
+    0x1283_5B01,
+    0x2431_85BE,
+    0x550C_7DC3,
+    0x72BE_5D74,
+    0x80DE_B1FE,
+    0x9BDC_06A7,
+    0xC19B_F174,
+    0xE49B_69C1,
+    0xEFBE_4786,
+    0x0FC1_9DC6,
+    0x240C_A1CC,
+    0x2DE9_2C6F,
+    0x4A74_84AA,
+    0x5CB0_A9DC,
+    0x76F9_88DA,
+    0x983E_5152,
+    0xA831_C66D,
+    0xB003_27C8,
+    0xBF59_7FC7,
+    0xC6E0_0BF3,
+    0xD5A7_9147,
+    0x06CA_6351,
+    0x1429_2967,
+    0x27B7_0A85,
+    0x2E1B_2138,
+    0x4D2C_6DFC,
+    0x5338_0D13,
+    0x650A_7354,
+    0x766A_0ABB,
+    0x81C2_C92E,
+    0x9272_2C85,
+    0xA2BF_E8A1,
+    0xA81A_664B,
+    0xC24B_8B70,
+    0xC76C_51A3,
+    0xD192_E819,
+    0xD699_0624,
+    0xF40E_3585,
+    0x106A_A070,
+    0x19A4_C116,
+    0x1E37_6C08,
+    0x2748_774C,
+    0x34B0_BCB5,
+    0x391C_0CB3,
+    0x4ED8_AA4A,
+    0x5B9C_CA4F,
+    0x682E_6FF3,
+    0x748F_82EE,
+    0x78A5_636F,
+    0x84C8_7814,
+    0x8CC7_0208,
+    0x90BE_FFFA,
+    0xA450_6CEB,
+    0xBEF9_A3F7,
+    0xC671_78F2,
+  ];
+
+  let mut w: Array<u32, 64> = Array.filled(0);
+
+  for (let mut i: usize = 0; i < 16; i += 1) {
+    w[i] = u32.read(state.block, i * 4, ByteOrder.Big) |> Option.unwrapOr(0);
+  }
+
+  for (let mut i: usize = 16; i < 64; i += 1) {
+    let s0 = w[i - 15].rotateRight(7) ^ w[i - 15].rotateRight(18) ^ w[i - 15] >> 3;
+    let s1 = w[i - 2].rotateRight(17) ^ w[i - 2].rotateRight(19) ^ w[i - 2] >> 10;
+    w[i] = w[i - 16].wrappingAdd(s0).wrappingAdd(w[i - 7]).wrappingAdd(s1);
+  }
+
+  let mut a = state.h[0];
+  let mut b = state.h[1];
+  let mut c = state.h[2];
+  let mut d = state.h[3];
+  let mut e = state.h[4];
+  let mut f = state.h[5];
+  let mut g = state.h[6];
+  let mut h = state.h[7];
+
+  for (let mut i: usize = 0; i < 64; i += 1) {
+    let s1 = e.rotateRight(6) ^ e.rotateRight(11) ^ e.rotateRight(25);
+    let choice = e & f ^ !e & g;
+    let t1 = h.wrappingAdd(s1).wrappingAdd(choice).wrappingAdd(k[i]).wrappingAdd(w[i]);
+    let s0 = a.rotateRight(2) ^ a.rotateRight(13) ^ a.rotateRight(22);
+    let majority = a & b ^ a & c ^ b & c;
+    let t2 = s0.wrappingAdd(majority);
+    h = g;
+    g = f;
+    f = e;
+    e = d.wrappingAdd(t1);
+    d = c;
+    c = b;
+    b = a;
+    a = t1.wrappingAdd(t2);
+  }
+
+  state.h[0] = state.h[0].wrappingAdd(a);
+  state.h[1] = state.h[1].wrappingAdd(b);
+  state.h[2] = state.h[2].wrappingAdd(c);
+  state.h[3] = state.h[3].wrappingAdd(d);
+  state.h[4] = state.h[4].wrappingAdd(e);
+  state.h[5] = state.h[5].wrappingAdd(f);
+  state.h[6] = state.h[6].wrappingAdd(g);
+  state.h[7] = state.h[7].wrappingAdd(h);
+}
+
+impl Sha256 = {
+  let of(bytes) {
+    let mut state = Sha256.new();
+    state.update(bytes);
+    return state.finish();
+  }
+
+  let new() {
+    return Sha256 {
+      h: [
+        0x6A09_E667,
+        0xBB67_AE85,
+        0x3C6E_F372,
+        0xA54F_F53A,
+        0x510E_527F,
+        0x9B05_688C,
+        0x1F83_D9AB,
+        0x5BE0_CD19,
+      ];
+      block: Array.filled(0);
+      held: 0;
+      total: 0;
+    };
+  }
+
+  let update(this, bytes) {
+    this.total = this.total.wrappingAdd(u64.fromLossy(Slice.len(bytes)));
+
+    for (let byte in bytes) {
+      shaHold(mut this, byte);
+    }
+  }
+
+  let finish(this) {
+    let mut last = this;
+    let bits = this.total.wrappingMul(8);
+    shaHold(mut last, 0x80);
+
+    while (last.held != 56) {
+      shaHold(mut last, 0);
+    }
+
+    for (let mut i: u32 = 0; i < 8; i += 1) {
+      shaHold(mut last, u8.fromLossy(bits >> (56 - i * 8) & 0xFF));
+    }
+
+    let mut out: Array<u8, 32> = Array.filled(0);
+
+    for (let mut i: usize = 0; i < 32; i += 1) {
+      out[i] = u8.fromLossy(last.h[i / 4] >> u32.fromLossy(24 - i % 4 * 8) & 0xFF);
+    }
+
+    return out;
+  }
+}
+
+// The slot of position `i` from the front of a deque whose ring starts at
+// `head`: `head + i`, wrapped at `capacity`.
+// It is the prelude's own: no program can name it.
+let dequeSlot(head: usize, capacity: usize, i: usize): usize {
+  let slot = head + i;
+
+  if (slot >= capacity) {
+    return slot - capacity;
+  }
+
+  return slot;
+}
+
+// Room for `n` more: at least double, and at least 4. The elements past
+// the end of the old buffer move to the end of the new one, so the ring
+// stays in order.
+let dequeReserve<T, A: Allocator>(mut d: Deque<T, A>, n: usize): unit {
+  if (n > 0 && d.capacity - d.count < n) {
+    let old = d.capacity;
+    let grown = growth(old, d.count + n, 4);
+    RawBuffer.resize(mut d.items, old, grown);
+
+    if (d.head + d.count > old) {
+      let tail = old - d.head;
+      RawBuffer.shift(mut d.items, d.head, grown - tail, tail);
+      d.head = grown - tail;
+    }
+
+    d.capacity = grown;
+  }
+}
+
+impl<T> Deque<T> = {
+  let new() { return Deque { items: RawBuffer.empty(); head: 0; count: 0; capacity: 0 }; }
+
+  let withCapacity(n) {
+    let mut d: Deque<T> = Deque.new();
+    dequeReserve(mut d, n);
+    return d;
+  }
+}
+
+impl<T: Clone> Deque<T> = {
+  when Clone {
+    let clone(this) {
+      let mut out: Deque<T> = Deque.withCapacity(this.count);
+
+      for (let mut k: usize = 0; k < this.count; k = k + 1) {
+        out.pushBack(RawBuffer.at(this.items, dequeSlot(this.head, this.capacity, k)).clone());
+      }
+
+      return out;
+    }
+  }
+}
+
+impl<T, A: Allocator> Deque<T, A> = {
+  let newIn(a) { return Deque { items: RawBuffer.emptyIn(a); head: 0; count: 0; capacity: 0 }; }
+  let len(this) { return this.count; }
+
+  let get(this, i) {
+    if (i < this.count) {
+      return Option.Some { value: RawBuffer.at(this.items, dequeSlot(this.head, this.capacity, i)) };
+    }
+
+    return Option.None;
+  }
+
+  let front(this) {
+    if (this.count > 0) {
+      return Option.Some { value: RawBuffer.at(this.items, this.head) };
+    }
+
+    return Option.None;
+  }
+
+  let back(this) {
+    if (this.count > 0) {
+      return Option.Some { value: RawBuffer.at(this.items, dequeSlot(this.head, this.capacity, this.count - 1)) };
+    }
+
+    return Option.None;
+  }
+
+  let pushBack(this, x) {
+    dequeReserve(mut this, 1);
+    RawBuffer.write(mut this.items, dequeSlot(this.head, this.capacity, this.count), move x);
+    this.count = this.count + 1;
+  }
+
+  let pushFront(this, x) {
+    dequeReserve(mut this, 1);
+
+    if (this.head == 0) {
+      this.head = this.capacity - 1;
+    }
+    else {
+      this.head = this.head - 1;
+    }
+
+    RawBuffer.write(mut this.items, this.head, move x);
+    this.count = this.count + 1;
+  }
+
+  let popBack(this) {
+    if (this.count == 0) {
+      return Option.None;
+    }
+
+    this.count = this.count - 1;
+    return Option.Some { value: RawBuffer.read(this.items, dequeSlot(this.head, this.capacity, this.count)) };
+  }
+
+  let popFront(this) {
+    if (this.count == 0) {
+      return Option.None;
+    }
+
+    let x = RawBuffer.read(this.items, this.head);
+    this.head = dequeSlot(this.head, this.capacity, 1);
+    this.count = this.count - 1;
+    return Option.Some { value: x };
+  }
+
+  // A ring that wraps keeps its wrapped part in scratch memory while the
+  // rest moves down, then puts it after the rest.
+  let asSlice(this) {
+    if (this.head + this.count > this.capacity) {
+      let tail = this.capacity - this.head;
+      let wrapped = this.count - tail;
+      let mut held: RawBuffer<T> = RawBuffer.scratch(wrapped);
+
+      for (let mut k: usize = 0; k < wrapped; k = k + 1) {
+        RawBuffer.write(mut held, k, RawBuffer.read(this.items, k));
+      }
+
+      RawBuffer.shift(mut this.items, this.head, 0, tail);
+
+      for (let mut k: usize = 0; k < wrapped; k = k + 1) {
+        RawBuffer.write(mut this.items, tail + k, RawBuffer.read(held, k));
+      }
+
+      RawBuffer.freeScratch(mut held, wrapped);
+      this.head = 0;
+    }
+    else {
+      if (this.head > 0) {
+        RawBuffer.shift(mut this.items, this.head, 0, this.count);
+        this.head = 0;
+      }
+    }
+
+    return RawBuffer.slice(this.items, this.count);
+  }
+
+  // Destroys the elements back first.
+  let clear(this) {
+    while (this.count > 0) {
+      this.count = this.count - 1;
+      let gone = RawBuffer.read(this.items, dequeSlot(this.head, this.capacity, this.count));
+    }
+
+    this.head = 0;
+  }
+
+  // Destroys the elements front first, then frees the buffer.
+  let drop(this) {
+    while (this.count > 0) {
+      let gone = RawBuffer.read(this.items, this.head);
+      this.head = dequeSlot(this.head, this.capacity, 1);
+      this.count = this.count - 1;
+    }
+
+    RawBuffer.free(mut this.items, this.capacity);
+  }
+
+  when Index<usize> {
+    let index(this, at) {
+      if (at >= this.count) {
+        panic("index out of bounds");
+      }
+
+      return RawBuffer.at(this.items, dequeSlot(this.head, this.capacity, at));
+    }
+  }
+
+  when IndexMut<usize> {
+    let indexMut(this, at) {
+      if (at >= this.count) {
+        panic("index out of bounds");
+      }
+
+      return RawBuffer.atMut(mut this.items, dequeSlot(this.head, this.capacity, at));
+    }
+  }
+}
+
+// Whether `a` is above `b` by `Ord`.
+let heapAbove<T: Ord>(a: T, b: T): bool {
+  return match (a.cmp(b)) {
+    | Less    => { false }
+    | Equal   => { false }
+    | Greater => { true }
+  };
+}
+
+// Moves the element at `at` up while it is above its parent.
+let heapUp<T: Ord, A: Allocator>(mut v: Vec<T, A>, at: usize): unit {
+  let mut i = at;
+
+  while (i > 0) {
+    let parent = (i - 1) / 2;
+
+    if (!heapAbove(v[i], v[parent])) {
+      return;
+    }
+
+    Slice.swap(mut v, i, parent);
+    i = parent;
+  }
+}
+
+// Moves the element at `at` down, among the first `n`, while a child is
+// above it.
+let heapDown<T: Ord, A: Allocator>(mut v: Vec<T, A>, at: usize, n: usize): unit {
+  let mut i = at;
+
+  while (true) {
+    let left = 2 * i + 1;
+
+    if (left >= n) {
+      return;
+    }
+
+    let mut child = left;
+
+    if (left + 1 < n && heapAbove(v[left + 1], v[left])) {
+      child = left + 1;
+    }
+
+    if (!heapAbove(v[child], v[i])) {
+      return;
+    }
+
+    Slice.swap(mut v, i, child);
+    i = child;
+  }
+}
+
+impl<T: Ord> PriorityQueue<T> = {
+  let new() { return PriorityQueue { items: Vec.new() }; }
+  let withCapacity(n) { return PriorityQueue { items: Vec.withCapacity(n) }; }
+}
+
+impl<T: Ord, A: Allocator> PriorityQueue<T, A> = {
+  let newIn(a) { return PriorityQueue { items: Vec.newIn(a) }; }
+  let len(this) { return Vec.len(this.items); }
+  let peek(this) { return Vec.get(this.items, 0); }
+
+  let push(this, x) {
+    Vec.push(mut this.items, move x);
+    heapUp(mut this.items, Vec.len(this.items) - 1);
+  }
+
+  // The last element takes the top's place and moves down.
+  let pop(this) {
+    let n = Vec.len(this.items);
+
+    if (n == 0) {
+      return Option.None;
+    }
+
+    let top = Vec.swapRemove(mut this.items, 0);
+    heapDown(mut this.items, 0, n - 1);
+    return Option.Some { value: top };
+  }
+
+  let clear(this) { Vec.clear(mut this.items); }
+
+  // Heap sort: the top goes to the end of the heap, which shrinks by one.
+  let intoSortedVec(this) {
+    let mut v = this.items;
+
+    for (let mut end = Vec.len(v); end > 1; end = end - 1) {
+      Slice.swap(mut v, 0, end - 1);
+      heapDown(mut v, 0, end - 1);
+    }
+
+    return v;
+  }
+}
+
+// The number of bits set in `x`, by adding them in ever wider groups.
+let bitsSet(x: u64): usize {
+  let pairs = x - (x >> 1 & 0x5555_5555_5555_5555);
+  let nibbles = (pairs & 0x3333_3333_3333_3333) + (pairs >> 2 & 0x3333_3333_3333_3333);
+  let bytes = nibbles + (nibbles >> 4) & 0x0F0F_0F0F_0F0F_0F0F;
+  return usize.fromLossy(bytes.wrappingMul(0x0101_0101_0101_0101) >> 56);
+}
+
+// Bit `n % 64` of a word.
+let bitOf(n: usize): u64 {
+  let one: u64 = 1;
+  return one << u32.fromLossy(n % 64);
+}
+
+impl BitSet = {
+  let new() { return BitSet { words: Vec.new() }; }
+}
+
+impl<A: Allocator> BitSet<A> = {
+  let newIn(a) { return BitSet { words: Vec.newIn(a) }; }
+
+  let insert(this, n) {
+    let w = n / 64;
+
+    if (w >= Vec.len(this.words)) {
+      Vec.reserve(mut this.words, w + 1 - Vec.len(this.words));
+
+      while (Vec.len(this.words) <= w) {
+        Vec.push(mut this.words, 0);
+      }
+    }
+
+    let bit = bitOf(n);
+    let word: u64 = this.words[w];
+
+    if (word & bit != 0) {
+      return false;
+    }
+
+    this.words[w] = word | bit;
+    return true;
+  }
+
+  let remove(this, n) {
+    let w = n / 64;
+
+    if (w >= Vec.len(this.words)) {
+      return false;
+    }
+
+    let bit = bitOf(n);
+    let word: u64 = this.words[w];
+
+    if (word & bit == 0) {
+      return false;
+    }
+
+    this.words[w] = word ^ bit;
+    return true;
+  }
+
+  let contains(this, n) {
+    let w = n / 64;
+
+    if (w >= Vec.len(this.words)) {
+      return false;
+    }
+
+    let word: u64 = this.words[w];
+    return word & bitOf(n) != 0;
+  }
+
+  let count(this) {
+    let mut total: usize = 0;
+
+    for (let word in this.words) {
+      total = total + bitsSet(word);
+    }
+
+    return total;
+  }
+
+  // From word `start / 64`, shifted past the bits below `start`, to the
+  // first word with a bit set; then its lowest bit.
+  let next(this, start) {
+    let mut w = start / 64;
+    let mut shift = start % 64;
+
+    while (w < Vec.len(this.words)) {
+      let word: u64 = this.words[w];
+      let mut rest = word >> u32.fromLossy(shift);
+
+      if (rest != 0) {
+        while (rest & 1 == 0) {
+          rest = rest >> 1;
+          shift = shift + 1;
+        }
+
+        return Option.Some { value: w * 64 + shift };
+      }
+
+      w = w + 1;
+      shift = 0;
+    }
+
+    return Option.None;
+  }
+
+  let clear(this) { Vec.clear(mut this.words); }
+
+  let union<B>(this, other) {
+    let theirs = Vec.len(other.words);
+
+    if (theirs > Vec.len(this.words)) {
+      Vec.reserve(mut this.words, theirs - Vec.len(this.words));
+
+      while (Vec.len(this.words) < theirs) {
+        Vec.push(mut this.words, 0);
+      }
+    }
+
+    for (let mut i: usize = 0; i < theirs; i = i + 1) {
+      let word: u64 = this.words[i];
+      let otherWord: u64 = other.words[i];
+      this.words[i] = word | otherWord;
+    }
+  }
+
+  let intersection<B>(this, other) {
+    let theirs = Vec.len(other.words);
+
+    for (let mut i: usize = 0; i < Vec.len(this.words); i = i + 1) {
+      if (i < theirs) {
+        let word: u64 = this.words[i];
+        let otherWord: u64 = other.words[i];
+        this.words[i] = word & otherWord;
+      }
+      else {
+        this.words[i] = 0;
+      }
+    }
+  }
+
+  let difference<B>(this, other) {
+    let theirs = Vec.len(other.words);
+
+    for (let mut i: usize = 0; i < Vec.len(this.words) && i < theirs; i = i + 1) {
+      let word: u64 = this.words[i];
+      let otherWord: u64 = other.words[i];
+      this.words[i] = word ^ (word & otherWord);
+    }
+  }
+
+  // A word one set has and the other doesn't must be 0.
+  when Eq {
+    let eq(this, other) {
+      let mine = Vec.len(this.words);
+      let theirs = Vec.len(other.words);
+      let mut i: usize = 0;
+
+      while (i < mine || i < theirs) {
+        let mut a: u64 = 0;
+        let mut b: u64 = 0;
+
+        if (i < mine) {
+          a = this.words[i];
+        }
+
+        if (i < theirs) {
+          b = other.words[i];
+        }
+
+        if (a != b) {
+          return false;
+        }
+
+        i = i + 1;
+      }
+
+      return true;
+    }
+  }
+}
+
+impl str = {
+  // The parts between the matches, with `replacement` between each two;
+  // `String.split` aborts on an empty `pattern` (02 §07.06.15).
+  let replace(this, pattern, replacement) {
+    let mut out = String.new();
+    let mut first = true;
+
+    for (let part in String.split(this, pattern)) {
+      if (!first) {
+        String.push(mut out, replacement);
+      }
+
+      String.push(mut out, part);
+      first = false;
+    }
+
+    return out;
+  }
+
+  let repeat(this, count) {
+    let mut out = String.new();
+    reserveText(mut out, String.len(this) * count);
+
+    for (let mut i: usize = 0; i < count; i = i + 1) {
+      String.push(mut out, this);
+    }
+
+    return out;
+  }
+
+  let toAsciiUpper(this) { return textAsciiCase(this, true); }
+
+  let toAsciiLower(this) { return textAsciiCase(this, false); }
+}
+
+// `s` with its ASCII letters made upper or lower case (02 §07.06.15).
+let textAsciiCase(s: str, upper: bool): String {
+  let mut out = String.new();
+  reserveText(mut out, String.len(s));
+
+  for (let b in String.bytes(s)) {
+    let mut c = b;
+
+    if (upper && b >= 97u8 && b <= 122u8) {
+      c = b - 32u8;
+    }
+    else if (!upper && b >= 65u8 && b <= 90u8) {
+      c = b + 32u8;
+    }
+
+    RawBuffer.write(mut out.bytes, out.count, c);
+    out.count = out.count + 1;
+  }
+
+  return out;
+}
+
+// UTF-8 decoding for lowering (04 §11.02.15, §11.02.21); the interpreter
+// decodes in Rust, with the same results.
+
+// The code of the character at byte `index` of `text`, moving `index` past
+// it. The bytes are UTF-8 and `index` is on a character's first byte.
+let utf8CharNext(text: Slice<u8>, mut index: usize): u32 {
+  let at = index;
+  let first = u32.from(text[at]);
+
+  if (first < 0x80) {
+    index = at + 1;
+    return first;
+  }
+
+  if (first < 0xE0) {
+    index = at + 2;
+    return (first & 0x1F) << 6 | utf8Low(text, at + 1);
+  }
+
+  if (first < 0xF0) {
+    index = at + 3;
+    return (first & 0x0F) << 12 | utf8Low(text, at + 1) << 6 | utf8Low(text, at + 2);
+  }
+
+  index = at + 4;
+  return (first & 0x07) << 18
+    | utf8Low(text, at + 1) << 12
+    | utf8Low(text, at + 2) << 6
+    | utf8Low(text, at + 3);
+}
+
+// The six bits a continuation byte carries.
+let utf8Low(text: Slice<u8>, at: usize): u32 {
+  return u32.from(text[at]) & 0x3F;
+}
+
+// The byte at `at`, or 0 past the end.
+let utf8ByteAt(bytes: Slice<u8>, at: usize): u8 {
+  if (at < Slice.len(bytes)) {
+    return bytes[at];
+  }
+
+  return 0;
+}
+
+let utf8Continues(b: u8): bool {
+  return b >= 0x80 && b <= 0xBF;
+}
+
+// The sequence that starts at `start`: its length in bytes and whether it
+// is valid. An invalid one is the longest prefix that could start a valid
+// sequence, or one byte, as Rust's `String::from_utf8_lossy` counts it.
+let utf8Sequence(bytes: Slice<u8>, start: usize): (usize, bool) {
+  let first = bytes[start];
+
+  if (first < 0x80) {
+    return (1, true);
+  }
+
+  let second = utf8ByteAt(bytes, start + 1);
+
+  if (first >= 0xC2 && first <= 0xDF) {
+    return (if (utf8Continues(second)) { 2 } else { 1 }, utf8Continues(second));
+  }
+
+  if (first >= 0xE0 && first <= 0xEF) {
+    let ok = (first == 0xE0 && second >= 0xA0 && second <= 0xBF)
+      || (first >= 0xE1 && first <= 0xEC && utf8Continues(second))
+      || (first == 0xED && second >= 0x80 && second <= 0x9F)
+      || (first >= 0xEE && utf8Continues(second));
+
+    if (!ok) {
+      return (1, false);
+    }
+
+    if (!utf8Continues(utf8ByteAt(bytes, start + 2))) {
+      return (2, false);
+    }
+
+    return (3, true);
+  }
+
+  if (first >= 0xF0 && first <= 0xF4) {
+    let ok = (first == 0xF0 && second >= 0x90 && second <= 0xBF)
+      || (first >= 0xF1 && first <= 0xF3 && utf8Continues(second))
+      || (first == 0xF4 && second >= 0x80 && second <= 0x8F);
+
+    if (!ok) {
+      return (1, false);
+    }
+
+    if (!utf8Continues(utf8ByteAt(bytes, start + 2))) {
+      return (2, false);
+    }
+
+    if (!utf8Continues(utf8ByteAt(bytes, start + 3))) {
+      return (3, false);
+    }
+
+    return (4, true);
+  }
+
+  return (1, false);
+}
+
+// Whether every sequence of `bytes` is valid: `String.fromUtf8`.
+let utf8Valid(bytes: Slice<u8>): bool {
+  let mut at: usize = 0;
+
+  while (at < Slice.len(bytes)) {
+    let (width, valid) = utf8Sequence(bytes, at);
+
+    if (!valid) {
+      return false;
+    }
+
+    at = at + width;
+  }
+
+  return true;
+}
+
+// The length of `String.fromUtf8Lossy(bytes)`: an invalid sequence takes
+// the three bytes of U+FFFD.
+let utf8LossyLength(bytes: Slice<u8>): usize {
+  let mut at: usize = 0;
+  let mut length: usize = 0;
+
+  while (at < Slice.len(bytes)) {
+    let (width, valid) = utf8Sequence(bytes, at);
+    length = length + if (valid) { width } else { 3 };
+    at = at + width;
+  }
+
+  return length;
+}
+
+// Writes `String.fromUtf8Lossy(bytes)` into `out`, which has room for
+// `utf8LossyLength(bytes)` bytes.
+let utf8LossyWrite(bytes: Slice<u8>, mut out: Slice<u8>): unit {
+  let mut at: usize = 0;
+  let mut written: usize = 0;
+
+  while (at < Slice.len(bytes)) {
+    let (width, valid) = utf8Sequence(bytes, at);
+
+    if (valid) {
+      for (let mut k: usize = 0; k < width; k = k + 1) {
+        out[written + k] = bytes[at + k];
+      }
+
+      written = written + width;
+    }
+    else {
+      out[written] = 0xEF;
+      out[written + 1] = 0xBF;
+      out[written + 2] = 0xBD;
+      written = written + 3;
+    }
+
+    at = at + width;
+  }
+}
+
+// Maps and sets (02 §07.03.05, §07.06.17). A slot word holds the top 32
+// bits of its key's hash above the entry's index plus one, so a probe
+// compares hashes before keys, and growing re-places every word from its
+// hash bits alone. A key's home slot is those bits modulo the slot count.
+// Removing a slot shifts the run after it back, so no slot is ever a
+// tombstone.
+
+// The hash of `key` from `seed` (02 §07.06.12).
+let keyHash<K: Hash>(seed: u64, key: K): u64 {
+  let mut state = Hash64.seeded(seed);
+  key.hash(mut state);
+  return state.finish();
+}
+
+// The bits a slot word keeps of a hash.
+let hashBits(hash: u64): u64 {
+  return hash >> 32 << 32;
+}
+
+// The slot `bits` start probing at, in a table of `count` slots.
+let homeSlot(bits: u64, count: usize): usize {
+  return usize.fromLossy(bits >> 32) & (count - 1);
+}
+
+// The entry index a used slot word holds.
+let slotEntry(word: u64): usize {
+  return usize.fromLossy(word & 0xFFFF_FFFF) - 1;
+}
+
+// The slot that holds `key`, or `slotCount` when none does.
+let findSlot<K: Hash + Eq, V, A: Allocator>(m: UnorderedMap<K, V, A>, key: K, hash: u64): usize {
+  if (m.slotCount == 0) {
+    return 0;
+  }
+
+  let bits = hashBits(hash);
+  let mut at = homeSlot(bits, m.slotCount);
+  let mut word = RawBuffer.at(m.slots, at);
+
+  while (word != 0) {
+    if (hashBits(word) == bits && m.entries[slotEntry(word)].key == key) {
+      return at;
+    }
+
+    at = (at + 1) & (m.slotCount - 1);
+    word = RawBuffer.at(m.slots, at);
+  }
+
+  return m.slotCount;
+}
+
+// The slot that holds entry `index`.
+let slotOf<K: Hash + Eq, V, A: Allocator>(m: UnorderedMap<K, V, A>, index: usize): usize {
+  let bits = hashBits(keyHash(m.seed, m.entries[index].key));
+  let mut at = homeSlot(bits, m.slotCount);
+
+  while (slotEntry(RawBuffer.at(m.slots, at)) != index) {
+    at = (at + 1) & (m.slotCount - 1);
+  }
+
+  return at;
+}
+
+// Writes the word of entry `count - 1` into the first free slot from its
+// home.
+let placeSlot<A: Allocator>(mut slots: RawBuffer<u64, A>, slotCount: usize, bits: u64, count: usize): unit {
+  let mut at = homeSlot(bits, slotCount);
+
+  while (RawBuffer.at(slots, at) != 0) {
+    at = (at + 1) & (slotCount - 1);
+  }
+
+  RawBuffer.write(mut slots, at, bits | u64.fromLossy(count));
+}
+
+// Frees slot `at` and shifts back each word after it that may move
+// nearer its home, up to the next free slot.
+let unplaceSlot<A: Allocator>(mut slots: RawBuffer<u64, A>, slotCount: usize, at: usize): unit {
+  let mask = slotCount - 1;
+  let mut hole = at;
+  let mut next = (at + 1) & mask;
+  let mut word = RawBuffer.at(slots, next);
+
+  while (word != 0) {
+    let home = homeSlot(hashBits(word), slotCount);
+
+    // The word may fill the hole when its home is not within the run
+    // from just after the hole up to it.
+    if ((next.wrappingSub(home) & mask) >= (next.wrappingSub(hole) & mask)) {
+      RawBuffer.write(mut slots, hole, word);
+      hole = next;
+    }
+
+    next = (next + 1) & mask;
+    word = RawBuffer.at(slots, next);
+  }
+
+  RawBuffer.write(mut slots, hole, 0);
+}
+
+// The slot count for `needed` entries: a power of two, at least 8,
+// with at most seven in eight used.
+let slotsFor(needed: usize): usize {
+  let mut count: usize = 8;
+
+  while (needed * 8 > count * 7) {
+    count = count * 2;
+  }
+
+  return count;
+}
+
+// Puts every used word of `m`'s slots into `grown`, which has `count`
+// slots holding nothing, and frees the old ones.
+let moveSlots<K: Hash + Eq, V, A: Allocator>(mut m: UnorderedMap<K, V, A>, move grown: RawBuffer<u64, A>, count: usize): unit {
+  let mut fresh = grown;
+
+  for (let mut at: usize = 0; at < count; at = at + 1) {
+    RawBuffer.write(mut fresh, at, 0);
+  }
+
+  let old = m.slotCount;
+
+  for (let mut at: usize = 0; at < old; at = at + 1) {
+    let word = RawBuffer.at(m.slots, at);
+
+    if (word != 0) {
+      placeSlot(mut fresh, count, hashBits(word), slotEntry(word) + 1);
+    }
+  }
+
+  RawBuffer.free(mut m.slots, old);
+  m.slots = fresh;
+  m.slotCount = count;
+}
+
+let resizeSlots<K: Hash + Eq, V, A: Allocator>(mut m: UnorderedMap<K, V, A>, count: usize): unit {
+  let mut grown: RawBuffer<u64, A> = RawBuffer.emptyLike(m.slots);
+  RawBuffer.resize(mut grown, 0, count);
+  moveSlots(mut m, move grown, count);
+}
+
+impl<K: Hash + Eq, V> UnorderedMap<K, V> = {
+  let new() {
+    return UnorderedMap { entries: Vec.new(); slots: RawBuffer.empty(); slotCount: 0; seed: 0 };
+  }
+
+  let withSeed(seed) {
+    return UnorderedMap { entries: Vec.new(); slots: RawBuffer.empty(); slotCount: 0; seed: seed };
+  }
+
+  let withCapacity(n) {
+    let mut m: UnorderedMap<K, V> = UnorderedMap.new();
+    UnorderedMap.reserve(mut m, n);
+    return m;
+  }
+}
+
+impl<K: Hash + Eq, V, A: Allocator> UnorderedMap<K, V, A> = {
+  let newIn(a) {
+    return UnorderedMap { entries: Vec.newIn(a); slots: RawBuffer.emptyIn(a); slotCount: 0; seed: 0 };
+  }
+
+  let len(m) { return Vec.len(m.entries); }
+
+  let get(m, key) {
+    let at = findSlot(m, key, keyHash(m.seed, key));
+
+    if (at == m.slotCount) {
+      return Option.None;
+    }
+
+    let index = slotEntry(RawBuffer.at(m.slots, at));
+    return Option.Some { value: m.entries[index].value };
+  }
+
+  let getMut(m, key) {
+    let at = findSlot(m, key, keyHash(m.seed, key));
+
+    if (at == m.slotCount) {
+      return Option.None;
+    }
+
+    let index = slotEntry(RawBuffer.at(m.slots, at));
+    return Option.Some { value: m.entries[index].value };
+  }
+
+  let contains(m, key) {
+    return findSlot(m, key, keyHash(m.seed, key)) != m.slotCount;
+  }
+
+  // An equal key keeps its entry and its place: the value is traded and
+  // the given key destroyed.
+  let insert(m, key, value) {
+    let hash = keyHash(m.seed, key);
+    let at = findSlot(m, key, hash);
+
+    if (at != m.slotCount) {
+      let index = slotEntry(RawBuffer.at(m.slots, at));
+      let held = RawBuffer.read(m.entries.items, index);
+      RawBuffer.write(mut m.entries.items, index, MapEntry { key: held.key; value: value });
+      return Option.Some { value: held.value };
+    }
+
+    UnorderedMap.reserve(m, 1);
+    Vec.push(mut m.entries, MapEntry { key: key; value: value });
+    placeSlot(mut m.slots, m.slotCount, hashBits(hash), Vec.len(m.entries));
+    return Option.None;
+  }
+
+  let tryInsert(m, key, value) {
+    if (!UnorderedMap.contains(m, key)) {
+      match (UnorderedMap.tryReserve(m, 1)) {
+        | Ok ok   => { }
+        | Err err => { return Result.Err { error: AllocError { value: MapEntry { key: key; value: value } } }; }
+      };
+    }
+
+    return Result.Ok { value: UnorderedMap.insert(m, move key, move value) };
+  }
+
+  // The last entry moves into the removed one's place, and its slot word
+  // follows it.
+  let remove(m, key) {
+    let at = findSlot(m, key, keyHash(m.seed, key));
+
+    if (at == m.slotCount) {
+      return Option.None;
+    }
+
+    let index = slotEntry(RawBuffer.at(m.slots, at));
+    unplaceSlot(mut m.slots, m.slotCount, at);
+    let last = Vec.len(m.entries) - 1;
+
+    if (index != last) {
+      let moved = slotOf(m, last);
+      let word = RawBuffer.at(m.slots, moved);
+      RawBuffer.write(mut m.slots, moved, hashBits(word) | u64.fromLossy(index + 1));
+    }
+
+    let removed = Vec.swapRemove(mut m.entries, index);
+    return Option.Some { value: removed.value };
+  }
+
+  // Room for `n` more entries: at most seven slots in eight are used.
+  let reserve(m, n) {
+    let needed = Vec.len(m.entries) + n;
+    Vec.reserve(mut m.entries, n);
+
+    if (needed * 8 > m.slotCount * 7) {
+      resizeSlots(m, slotsFor(needed));
+    }
+  }
+
+  let tryReserve(m, n) {
+    let needed = Vec.len(m.entries) + n;
+
+    match (Vec.tryReserve(mut m.entries, n)) {
+      | Ok ok   => { }
+      | Err err => { return Result.Err { error: AllocError { value: () } }; }
+    };
+
+    if (needed * 8 > m.slotCount * 7) {
+      let count = slotsFor(needed);
+      let mut grown: RawBuffer<u64, A> = RawBuffer.emptyLike(m.slots);
+
+      if (!RawBuffer.tryResize(mut grown, 0, count)) {
+        return Result.Err { error: AllocError { value: () } };
+      }
+
+      moveSlots(m, move grown, count);
+    }
+
+    return Result.Ok { value: () };
+  }
+
+  let clear(m) {
+    for (let mut at: usize = 0; at < m.slotCount; at = at + 1) {
+      RawBuffer.write(mut m.slots, at, 0);
+    }
+
+    Vec.clear(mut m.entries);
+  }
+
+  let entries(m) { return Slice.sequence(m.entries); }
+
+  let keys(m) {
+    return Slice.sequence(m.entries) |> Sequence.map((e: MapEntry<K, V>) => e.key);
+  }
+
+  let values(m) {
+    return Slice.sequence(m.entries) |> Sequence.map((e: MapEntry<K, V>) => e.value);
+  }
+}
+
+impl<K, V, A: Allocator> UnorderedMap<K, V, A> = {
+  let drop(this) {
+    RawBuffer.free(mut this.slots, this.slotCount);
+  }
+}
+
+// A set is a map whose values are `unit` (02 §07.06.17). A new set from
+// two is in the first's allocator and keeps its seed.
+let emptySetLike<T: Hash + Eq, A: Allocator>(s: UnorderedSet<T, A>): UnorderedSet<T, A> {
+  let entries: Vec<MapEntry<T, unit>, A> = Vec { items: RawBuffer.emptyLike(s.map.entries.items); count: 0; capacity: 0 };
+  let map = UnorderedMap { entries: entries; slots: RawBuffer.emptyLike(s.map.slots); slotCount: 0; seed: s.map.seed };
+  return UnorderedSet { map: map };
+}
+
+impl<T: Hash + Eq> UnorderedSet<T> = {
+  let new() { return UnorderedSet { map: UnorderedMap.new() }; }
+  let withSeed(seed) { return UnorderedSet { map: UnorderedMap.withSeed(seed) }; }
+  let withCapacity(n) { return UnorderedSet { map: UnorderedMap.withCapacity(n) }; }
+}
+
+impl<T: Hash + Eq, A: Allocator> UnorderedSet<T, A> = {
+  let newIn(a) { return UnorderedSet { map: UnorderedMap.newIn(a) }; }
+  let len(s) { return UnorderedMap.len(s.map); }
+  let contains(s, x) { return UnorderedMap.contains(s.map, x); }
+
+  let insert(s, x) {
+    return Option.isNone(UnorderedMap.insert(mut s.map, move x, ()));
+  }
+
+  let remove(s, x) {
+    return Option.isSome(UnorderedMap.remove(mut s.map, x));
+  }
+
+  let clear(s) { UnorderedMap.clear(mut s.map); }
+  let items(s) { return UnorderedMap.keys(s.map); }
+
+  let isSubset(s, other) {
+    for (let entry in s.map.entries) {
+      if (!UnorderedMap.contains(other.map, entry.key)) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+}
+
+impl<T: Hash + Eq + Clone, A: Allocator> UnorderedSet<T, A> = {
+  let union(s, other) {
+    let mut out = emptySetLike(s);
+
+    for (let entry in s.map.entries) {
+      UnorderedSet.insert(mut out, entry.key.clone());
+    }
+
+    for (let entry in other.map.entries) {
+      UnorderedSet.insert(mut out, entry.key.clone());
+    }
+
+    return out;
+  }
+
+  let intersection(s, other) {
+    let mut out = emptySetLike(s);
+
+    for (let entry in s.map.entries) {
+      if (UnorderedMap.contains(other.map, entry.key)) {
+        UnorderedSet.insert(mut out, entry.key.clone());
+      }
+    }
+
+    return out;
+  }
+
+  let difference(s, other) {
+    let mut out = emptySetLike(s);
+
+    for (let entry in s.map.entries) {
+      if (!UnorderedMap.contains(other.map, entry.key)) {
+        UnorderedSet.insert(mut out, entry.key.clone());
+      }
+    }
+
+    return out;
+  }
+}
+
+// `OrderedMap` (02 §07.03.05, §07.06.17): a B-tree with at most 11
+// entries a node, at least 5 but at the root. Its nodes are laid out as
+// the type says; a place in the tree is a `MapEntry` of a node and a slot,
+// and node 0 is past the last entry.
+let countOf<K, V, A: Allocator>(m: OrderedMap<K, V, A>, n: usize): usize {
+  return m.nodes[n * 25];
+}
+
+let parentOf<K, V, A: Allocator>(m: OrderedMap<K, V, A>, n: usize): usize {
+  return m.nodes[n * 25 + 1];
+}
+
+let entryAt<K, V, A: Allocator>(m: OrderedMap<K, V, A>, n: usize, i: usize): usize {
+  return m.nodes[n * 25 + 2 + i];
+}
+
+let childAt<K, V, A: Allocator>(m: OrderedMap<K, V, A>, n: usize, i: usize): usize {
+  return m.nodes[n * 25 + 13 + i];
+}
+
+let isLeaf<K, V, A: Allocator>(m: OrderedMap<K, V, A>, n: usize): bool {
+  return m.nodes[n * 25 + 13] == 0;
+}
+
+let setCount<K, V, A: Allocator>(mut m: OrderedMap<K, V, A>, n: usize, count: usize): unit {
+  m.nodes[n * 25] = count;
+}
+
+let setParent<K, V, A: Allocator>(mut m: OrderedMap<K, V, A>, n: usize, parent: usize): unit {
+  m.nodes[n * 25 + 1] = parent;
+}
+
+let setEntry<K, V, A: Allocator>(mut m: OrderedMap<K, V, A>, n: usize, i: usize, entry: usize): unit {
+  m.nodes[n * 25 + 2 + i] = entry;
+}
+
+// A child's parent word follows it.
+let setChild<K, V, A: Allocator>(mut m: OrderedMap<K, V, A>, n: usize, i: usize, child: usize): unit {
+  m.nodes[n * 25 + 13 + i] = child;
+
+  if (child != 0) {
+    m.nodes[child * 25 + 1] = n;
+  }
+}
+
+// A node of zeros: from the free chain, or new at the end. The first one
+// made also makes node 0.
+let newNode<K, V, A: Allocator>(mut m: OrderedMap<K, V, A>): usize {
+  if (m.free != 0) {
+    let n = m.free;
+    m.free = parentOf(m, n);
+
+    for (let mut at: usize = n * 25; at < n * 25 + 25; at = at + 1) {
+      m.nodes[at] = 0;
+    }
+
+    return n;
+  }
+
+  if (Vec.len(m.nodes) == 0) {
+    for (let mut at: usize = 0; at < 25; at = at + 1) {
+      Vec.push(mut m.nodes, 0);
+    }
+  }
+
+  let n = Vec.len(m.nodes) / 25;
+
+  for (let mut at: usize = 0; at < 25; at = at + 1) {
+    Vec.push(mut m.nodes, 0);
+  }
+
+  return n;
+}
+
+let freeNode<K, V, A: Allocator>(mut m: OrderedMap<K, V, A>, n: usize): unit {
+  setCount(m, n, 0);
+  m.nodes[n * 25 + 1] = m.free;
+  m.free = n;
+}
+
+// The order of `key` against entry `index`'s key.
+let orderAt<K: Ord, V, A: Allocator>(m: OrderedMap<K, V, A>, key: K, index: usize): i32 {
+  return orderOf(key, m.entries[index].key);
+}
+
+// The slot of `n` whose entry is the first not below `key`, and whether
+// that entry's key equals it.
+let slotIn<K: Ord, V, A: Allocator>(m: OrderedMap<K, V, A>, n: usize, key: K): MapEntry<usize, bool> {
+  let count = countOf(m, n);
+  let mut i: usize = 0;
+
+  while (i < count) {
+    let order = orderAt(m, key, entryAt(m, n, i));
+
+    if (order <= 0) {
+      return MapEntry { key: i; value: order == 0 };
+    }
+
+    i = i + 1;
+  }
+
+  return MapEntry { key: count; value: false };
+}
+
+// The entry index whose key equals `key`, or the entry count.
+let findEntry<K: Ord, V, A: Allocator>(m: OrderedMap<K, V, A>, key: K): usize {
+  let mut n = m.root;
+
+  while (n != 0) {
+    let slot = slotIn(m, n, key);
+
+    if (slot.value) {
+      return entryAt(m, n, slot.key);
+    }
+
+    n = if (isLeaf(m, n)) { 0 } else { childAt(m, n, slot.key) };
+  }
+
+  return Vec.len(m.entries);
+}
+
+// Splits `x`'s full child `i`: its upper 5 entries and 6 children go to a
+// new node after it, and its middle entry up into `x`.
+let splitChild<K, V, A: Allocator>(mut m: OrderedMap<K, V, A>, x: usize, i: usize): unit {
+  let y = childAt(m, x, i);
+  let z = newNode(m);
+
+  for (let mut j: usize = 0; j < 5; j = j + 1) {
+    setEntry(m, z, j, entryAt(m, y, j + 6));
+  }
+
+  if (!isLeaf(m, y)) {
+    for (let mut j: usize = 0; j < 6; j = j + 1) {
+      setChild(m, z, j, childAt(m, y, j + 6));
+    }
+  }
+
+  setCount(m, z, 5);
+  setCount(m, y, 5);
+  let count = countOf(m, x);
+
+  for (let mut j = count; j > i; j = j - 1) {
+    setEntry(m, x, j, entryAt(m, x, j - 1));
+    setChild(m, x, j + 1, childAt(m, x, j));
+  }
+
+  setEntry(m, x, i, entryAt(m, y, 5));
+  setChild(m, x, i + 1, z);
+  setCount(m, x, count + 1);
+}
+
+// Puts entry `index`, whose key the tree doesn't hold, in its place,
+// splitting each full node on the way down.
+let placeEntry<K: Ord, V, A: Allocator>(mut m: OrderedMap<K, V, A>, index: usize): unit {
+  if (m.root == 0) {
+    m.root = newNode(m);
+  }
+
+  if (countOf(m, m.root) == 11) {
+    let top = newNode(m);
+    setChild(m, top, 0, m.root);
+    setParent(m, top, 0);
+    m.root = top;
+    splitChild(m, top, 0);
+  }
+
+  let mut x = m.root;
+
+  while (true) {
+    let count = countOf(m, x);
+    let mut i: usize = 0;
+
+    while (i < count && orderOf(m.entries[index].key, m.entries[entryAt(m, x, i)].key) > 0) {
+      i = i + 1;
+    }
+
+    if (isLeaf(m, x)) {
+      for (let mut j = count; j > i; j = j - 1) {
+        setEntry(m, x, j, entryAt(m, x, j - 1));
+      }
+
+      setEntry(m, x, i, index);
+      setCount(m, x, count + 1);
+      return;
+    }
+
+    if (countOf(m, childAt(m, x, i)) == 11) {
+      splitChild(m, x, i);
+
+      if (orderOf(m.entries[index].key, m.entries[entryAt(m, x, i)].key) > 0) {
+        i = i + 1;
+      }
+    }
+
+    x = childAt(m, x, i);
+  }
+}
+
+// Joins `x`'s children `i` and `i + 1`, 5 entries each, with entry `i`
+// between them, into child `i`.
+let mergeChildren<K, V, A: Allocator>(mut m: OrderedMap<K, V, A>, x: usize, i: usize): unit {
+  let y = childAt(m, x, i);
+  let z = childAt(m, x, i + 1);
+  setEntry(m, y, 5, entryAt(m, x, i));
+
+  for (let mut j: usize = 0; j < 5; j = j + 1) {
+    setEntry(m, y, j + 6, entryAt(m, z, j));
+  }
+
+  if (!isLeaf(m, y)) {
+    for (let mut j: usize = 0; j < 6; j = j + 1) {
+      setChild(m, y, j + 6, childAt(m, z, j));
+    }
+  }
+
+  setCount(m, y, 11);
+  let count = countOf(m, x);
+
+  for (let mut j = i; j + 1 < count; j = j + 1) {
+    setEntry(m, x, j, entryAt(m, x, j + 1));
+    setChild(m, x, j + 1, childAt(m, x, j + 2));
+  }
+
+  m.nodes[x * 25 + 13 + count] = 0;
+  setCount(m, x, count - 1);
+  freeNode(m, z);
+
+  if (x == m.root && count == 1) {
+    m.root = y;
+    setParent(m, y, 0);
+    freeNode(m, x);
+  }
+}
+
+// Makes `x`'s child `i` hold at least 6 entries, from a neighbour with
+// one to spare or by merging with one, and gives the node that now holds
+// that child's entries.
+let fillChild<K, V, A: Allocator>(mut m: OrderedMap<K, V, A>, x: usize, i: usize): usize {
+  let c = childAt(m, x, i);
+  let count = countOf(m, c);
+
+  if (count >= 6) {
+    return c;
+  }
+
+  if (i > 0 && countOf(m, childAt(m, x, i - 1)) >= 6) {
+    let left = childAt(m, x, i - 1);
+    let spare = countOf(m, left) - 1;
+
+    for (let mut j = count; j > 0; j = j - 1) {
+      setEntry(m, c, j, entryAt(m, c, j - 1));
+    }
+
+    if (!isLeaf(m, c)) {
+      for (let mut j = count + 1; j > 0; j = j - 1) {
+        setChild(m, c, j, childAt(m, c, j - 1));
+      }
+
+      setChild(m, c, 0, childAt(m, left, spare + 1));
+      m.nodes[left * 25 + 13 + spare + 1] = 0;
+    }
+
+    setEntry(m, c, 0, entryAt(m, x, i - 1));
+    setEntry(m, x, i - 1, entryAt(m, left, spare));
+    setCount(m, left, spare);
+    setCount(m, c, count + 1);
+    return c;
+  }
+
+  if (i < countOf(m, x) && countOf(m, childAt(m, x, i + 1)) >= 6) {
+    let right = childAt(m, x, i + 1);
+    let held = countOf(m, right);
+    setEntry(m, c, count, entryAt(m, x, i));
+    setEntry(m, x, i, entryAt(m, right, 0));
+
+    if (!isLeaf(m, c)) {
+      setChild(m, c, count + 1, childAt(m, right, 0));
+
+      for (let mut j: usize = 0; j < held; j = j + 1) {
+        setChild(m, right, j, childAt(m, right, j + 1));
+      }
+
+      m.nodes[right * 25 + 13 + held] = 0;
+    }
+
+    for (let mut j: usize = 0; j + 1 < held; j = j + 1) {
+      setEntry(m, right, j, entryAt(m, right, j + 1));
+    }
+
+    setCount(m, right, held - 1);
+    setCount(m, c, count + 1);
+    return c;
+  }
+
+  if (i < countOf(m, x)) {
+    mergeChildren(m, x, i);
+    return c;
+  }
+
+  let left = childAt(m, x, i - 1);
+  mergeChildren(m, x, i - 1);
+  return left;
+}
+
+// Takes the last entry out of the tree under `n`, which holds at least
+// 6 entries, and gives its index; `first` takes the first instead.
+let takeEnd<K, V, A: Allocator>(mut m: OrderedMap<K, V, A>, n: usize, first: bool): usize {
+  let mut x = n;
+
+  while (!isLeaf(m, x)) {
+    x = fillChild(m, x, if (first) { 0 } else { countOf(m, x) });
+  }
+
+  let count = countOf(m, x);
+
+  if (!first) {
+    setCount(m, x, count - 1);
+    return entryAt(m, x, count - 1);
+  }
+
+  let taken = entryAt(m, x, 0);
+
+  for (let mut j: usize = 0; j + 1 < count; j = j + 1) {
+    setEntry(m, x, j, entryAt(m, x, j + 1));
+  }
+
+  setCount(m, x, count - 1);
+  return taken;
+}
+
+// Takes slot `i` out of leaf `x`; a root left empty goes.
+let dropSlot<K, V, A: Allocator>(mut m: OrderedMap<K, V, A>, x: usize, i: usize): unit {
+  let count = countOf(m, x);
+
+  for (let mut j = i; j + 1 < count; j = j + 1) {
+    setEntry(m, x, j, entryAt(m, x, j + 1));
+  }
+
+  setCount(m, x, count - 1);
+
+  if (count == 1 && x == m.root) {
+    freeNode(m, x);
+    m.root = 0;
+  }
+}
+
+// Takes the entry whose key equals `key` out of the tree, filling each
+// node on the way down first, and gives its index, or the entry count.
+let unplaceEntry<K: Ord, V, A: Allocator>(mut m: OrderedMap<K, V, A>, key: K): usize {
+  let mut x = m.root;
+
+  while (x != 0) {
+    let slot = slotIn(m, x, key);
+    let i = slot.key;
+
+    if (slot.value) {
+      let found = entryAt(m, x, i);
+
+      if (isLeaf(m, x)) {
+        dropSlot(m, x, i);
+        return found;
+      }
+
+      if (countOf(m, childAt(m, x, i)) >= 6) {
+        let taken = takeEnd(m, childAt(m, x, i), false);
+        setEntry(m, x, i, taken);
+        return found;
+      }
+
+      if (countOf(m, childAt(m, x, i + 1)) >= 6) {
+        let taken = takeEnd(m, childAt(m, x, i + 1), true);
+        setEntry(m, x, i, taken);
+        return found;
+      }
+
+      let below = childAt(m, x, i);
+      mergeChildren(m, x, i);
+      x = below;
+    }
+    else if (isLeaf(m, x)) {
+      return Vec.len(m.entries);
+    }
+    else {
+      x = fillChild(m, x, i);
+    }
+  }
+
+  return Vec.len(m.entries);
+}
+
+// The slot that names entry `was` names `now` instead.
+let renumberEntry<K: Ord, V, A: Allocator>(mut m: OrderedMap<K, V, A>, was: usize, now: usize): unit {
+  let mut n = m.root;
+
+  while (n != 0) {
+    let slot = slotIn(m, n, m.entries[was].key);
+
+    if (slot.value) {
+      setEntry(m, n, slot.key, now);
+      return;
+    }
+
+    n = if (isLeaf(m, n)) { 0 } else { childAt(m, n, slot.key) };
+  }
+}
+
+// The place of the first entry, or of the last when `first` is `false`.
+let endPlace<K, V, A: Allocator>(m: OrderedMap<K, V, A>, first: bool): MapEntry<usize, usize> {
+  let mut n = m.root;
+
+  if (n == 0) {
+    return MapEntry { key: 0; value: 0 };
+  }
+
+  while (!isLeaf(m, n)) {
+    n = childAt(m, n, if (first) { 0 } else { countOf(m, n) });
+  }
+
+  return MapEntry { key: n; value: if (first) { 0 } else { countOf(m, n) - 1 } };
+}
+
+// The place of the first entry whose key is not below `key`.
+let lowerPlace<K: Ord, V, A: Allocator>(m: OrderedMap<K, V, A>, key: K): MapEntry<usize, usize> {
+  let mut found = MapEntry { key: 0; value: 0 };
+  let mut n = m.root;
+
+  while (n != 0) {
+    let slot = slotIn(m, n, key);
+
+    if (slot.key < countOf(m, n)) {
+      found = MapEntry { key: n; value: slot.key };
+    }
+
+    if (slot.value || isLeaf(m, n)) {
+      return found;
+    }
+
+    n = childAt(m, n, slot.key);
+  }
+
+  return found;
+}
+
+// The slot of `n` among its parent's children.
+let childSlot<K, V, A: Allocator>(m: OrderedMap<K, V, A>, parent: usize, n: usize): usize {
+  let mut i: usize = 0;
+
+  while (childAt(m, parent, i) != n) {
+    i = i + 1;
+  }
+
+  return i;
+}
+
+// Moves `at` to the next place in key order.
+let nextPlace<K, V, A: Allocator>(m: OrderedMap<K, V, A>, mut at: MapEntry<usize, usize>): unit {
+  if (!isLeaf(m, at.key)) {
+    let mut n = childAt(m, at.key, at.value + 1);
+
+    while (!isLeaf(m, n)) {
+      n = childAt(m, n, 0);
+    }
+
+    at.key = n;
+    at.value = 0;
+    return;
+  }
+
+  at.value = at.value + 1;
+
+  while (at.value >= countOf(m, at.key)) {
+    let parent = parentOf(m, at.key);
+
+    if (parent == 0) {
+      at.key = 0;
+      at.value = 0;
+      return;
+    }
+
+    at.value = childSlot(m, parent, at.key);
+    at.key = parent;
+  }
+}
+
+// Moves `at` to the place before it in key order.
+let previousPlace<K, V, A: Allocator>(m: OrderedMap<K, V, A>, mut at: MapEntry<usize, usize>): unit {
+  if (!isLeaf(m, at.key)) {
+    let mut n = childAt(m, at.key, at.value);
+
+    while (!isLeaf(m, n)) {
+      n = childAt(m, n, countOf(m, n));
+    }
+
+    at.key = n;
+    at.value = countOf(m, n) - 1;
+    return;
+  }
+
+  if (at.value > 0) {
+    at.value = at.value - 1;
+    return;
+  }
+
+  while (true) {
+    let parent = parentOf(m, at.key);
+
+    if (parent == 0) {
+      at.key = 0;
+      at.value = 0;
+      return;
+    }
+
+    let slot = childSlot(m, parent, at.key);
+    at.key = parent;
+
+    if (slot > 0) {
+      at.value = slot - 1;
+      return;
+    }
+  }
+}
+
+// The entries from place `start` up to place `end`, in key order. The
+// state is the place reached and the place to stop at.
+let placesBetween<K, V, A: Allocator>(m: OrderedMap<K, V, A>, start: MapEntry<usize, usize>, end: MapEntry<usize, usize>): Sequence<View<MapEntry<K, V>>> {
+  let state = MapEntry { key: MapEntry { key: start.key; value: start.value }; value: MapEntry { key: end.key; value: end.value } };
+  return Sequence.unfold(m, move state, (w, at) => {
+    if (at.key.key == 0 || (at.key.key == at.value.key && at.key.value == at.value.value)) {
+      return Option.None;
+    }
+
+    let index: usize = entryAt(w, at.key.key, at.key.value);
+    nextPlace(w, mut at.key);
+    return Option.Some { value: w.entries[index] };
+  });
+}
+
+// Destroys every entry, the highest key first, and empties the tree.
+let destroyEntries<K, V, A: Allocator>(mut m: OrderedMap<K, V, A>): unit {
+  let mut at = endPlace(m, false);
+  m.entries.count = 0;
+
+  while (at.key != 0) {
+    let gone = RawBuffer.read(m.entries.items, entryAt(m, at.key, at.value));
+    previousPlace(m, mut at);
+  }
+
+  Vec.clear(mut m.nodes);
+  m.root = 0;
+  m.free = 0;
+}
+
+impl<K: Ord, V> OrderedMap<K, V> = {
+  let new() {
+    return OrderedMap { entries: Vec.new(); nodes: Vec.new(); root: 0; free: 0 };
+  }
+}
+
+impl<K: Ord, V, A: Allocator> OrderedMap<K, V, A> = {
+  let newIn(a) {
+    let nodes: Vec<usize, A> = Vec.newIn(a);
+    let entries: Vec<MapEntry<K, V>, A> = Vec { items: RawBuffer.emptyLike(nodes.items); count: 0; capacity: 0 };
+    return OrderedMap { entries: entries; nodes: nodes; root: 0; free: 0 };
+  }
+
+  let len(m) { return Vec.len(m.entries); }
+
+  let get(m, key) {
+    let index = findEntry(m, key);
+
+    if (index == Vec.len(m.entries)) {
+      return Option.None;
+    }
+
+    return Option.Some { value: m.entries[index].value };
+  }
+
+  let getMut(m, key) {
+    let index = findEntry(m, key);
+
+    if (index == Vec.len(m.entries)) {
+      return Option.None;
+    }
+
+    return Option.Some { value: m.entries[index].value };
+  }
+
+  let contains(m, key) {
+    return findEntry(m, key) != Vec.len(m.entries);
+  }
+
+  // An equal key keeps its entry: the value is traded and the given key
+  // destroyed.
+  let insert(m, key, value) {
+    let index = findEntry(m, key);
+
+    if (index != Vec.len(m.entries)) {
+      let held = RawBuffer.read(m.entries.items, index);
+      RawBuffer.write(mut m.entries.items, index, MapEntry { key: held.key; value: value });
+      return Option.Some { value: held.value };
+    }
+
+    Vec.push(mut m.entries, MapEntry { key: key; value: value });
+    placeEntry(m, Vec.len(m.entries) - 1);
+    return Option.None;
+  }
+
+  let tryInsert(m, key, value) {
+    if (!OrderedMap.contains(m, key)) {
+      match (OrderedMap.tryReserve(m, 1)) {
+        | Ok ok   => { }
+        | Err err => { return Result.Err { error: AllocError { value: MapEntry { key: key; value: value } } }; }
+      };
+    }
+
+    return Result.Ok { value: OrderedMap.insert(m, move key, move value) };
+  }
+
+  // The last entry moves into the removed one's place, and the slot that
+  // named it follows it.
+  let remove(m, key) {
+    let index = unplaceEntry(m, key);
+    let last = Vec.len(m.entries);
+
+    if (index == last) {
+      return Option.None;
+    }
+
+    if (index != last - 1) {
+      renumberEntry(m, last - 1, index);
+    }
+
+    let removed = Vec.swapRemove(mut m.entries, index);
+    return Option.Some { value: removed.value };
+  }
+
+  // Room for `n` more entries: one node for each 5 entries, and a path of
+  // splits from the root.
+  let reserve(m, n) {
+    Vec.reserve(mut m.entries, n);
+    Vec.reserve(mut m.nodes, (n / 5 + treeHeight(m) + 3) * 25);
+  }
+
+  let tryReserve(m, n) {
+    match (Vec.tryReserve(mut m.entries, n)) {
+      | Ok ok   => { }
+      | Err err => { return Result.Err { error: AllocError { value: () } }; }
+    };
+
+    match (Vec.tryReserve(mut m.nodes, (n / 5 + treeHeight(m) + 3) * 25)) {
+      | Ok ok   => { }
+      | Err err => { return Result.Err { error: AllocError { value: () } }; }
+    };
+
+    return Result.Ok { value: () };
+  }
+
+  let clear(m) { destroyEntries(m); }
+
+  let entries(m) {
+    return placesBetween(m, endPlace(m, true), MapEntry { key: 0; value: 0 });
+  }
+
+  let keys(m) {
+    return OrderedMap.entries(m) |> Sequence.map((e: MapEntry<K, V>) => e.key);
+  }
+
+  let values(m) {
+    return OrderedMap.entries(m) |> Sequence.map((e: MapEntry<K, V>) => e.value);
+  }
+
+  let first(m) {
+    let at = endPlace(m, true);
+
+    if (at.key == 0) {
+      return Option.None;
+    }
+
+    return Option.Some { value: m.entries[entryAt(m, at.key, at.value)] };
+  }
+
+  let last(m) {
+    let at = endPlace(m, false);
+
+    if (at.key == 0) {
+      return Option.None;
+    }
+
+    return Option.Some { value: m.entries[entryAt(m, at.key, at.value)] };
+  }
+
+  // Nothing when `low` is not below `high`.
+  let range(m, low, high) {
+    let end = lowerPlace(m, high);
+    let start = if (orderOf(low, high) < 0) { lowerPlace(m, low) } else { MapEntry { key: end.key; value: end.value } };
+    return placesBetween(m, start, end);
+  }
+}
+
+// The number of nodes from the root to a leaf.
+let treeHeight<K, V, A: Allocator>(m: OrderedMap<K, V, A>): usize {
+  let mut height: usize = 0;
+  let mut n = m.root;
+
+  while (n != 0) {
+    height = height + 1;
+    n = childAt(m, n, 0);
+  }
+
+  return height;
+}
+
+impl<K, V, A: Allocator> OrderedMap<K, V, A> = {
+  let drop(this) {
+    destroyEntries(mut this);
+  }
+}
+
+// A new set from two is in the first's allocator.
+let emptyOrderedLike<T: Ord, A: Allocator>(s: OrderedSet<T, A>): OrderedSet<T, A> {
+  let entries: Vec<MapEntry<T, unit>, A> = Vec { items: RawBuffer.emptyLike(s.map.entries.items); count: 0; capacity: 0 };
+  let nodes: Vec<usize, A> = Vec { items: RawBuffer.emptyLike(s.map.nodes.items); count: 0; capacity: 0 };
+  return OrderedSet { map: OrderedMap { entries: entries; nodes: nodes; root: 0; free: 0 } };
+}
+
+impl<T: Ord> OrderedSet<T> = {
+  let new() { return OrderedSet { map: OrderedMap.new() }; }
+}
+
+impl<T: Ord, A: Allocator> OrderedSet<T, A> = {
+  let newIn(a) { return OrderedSet { map: OrderedMap.newIn(a) }; }
+  let len(s) { return OrderedMap.len(s.map); }
+  let contains(s, x) { return OrderedMap.contains(s.map, x); }
+
+  let insert(s, x) {
+    return Option.isNone(OrderedMap.insert(mut s.map, move x, ()));
+  }
+
+  let remove(s, x) {
+    return Option.isSome(OrderedMap.remove(mut s.map, x));
+  }
+
+  let clear(s) { OrderedMap.clear(mut s.map); }
+  let items(s) { return OrderedMap.keys(s.map); }
+
+  let first(s) {
+    return match (OrderedMap.first(s.map)) {
+      | Some { value } => { Option.Some { value: value.key } }
+      | None           => { Option.None }
+    };
+  }
+
+  let last(s) {
+    return match (OrderedMap.last(s.map)) {
+      | Some { value } => { Option.Some { value: value.key } }
+      | None           => { Option.None }
+    };
+  }
+
+  let range(s, low, high) {
+    return OrderedMap.range(s.map, low, high) |> Sequence.map((e: MapEntry<T, unit>) => e.key);
+  }
+
+  let isSubset(s, other) {
+    for (let entry in s.map.entries) {
+      if (!OrderedMap.contains(other.map, entry.key)) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+}
+
+impl<T: Ord + Clone, A: Allocator> OrderedSet<T, A> = {
+  let union(s, other) {
+    let mut out = emptyOrderedLike(s);
+
+    for (let entry in s.map.entries) {
+      OrderedSet.insert(mut out, entry.key.clone());
+    }
+
+    for (let entry in other.map.entries) {
+      OrderedSet.insert(mut out, entry.key.clone());
+    }
+
+    return out;
+  }
+
+  let intersection(s, other) {
+    let mut out = emptyOrderedLike(s);
+
+    for (let entry in s.map.entries) {
+      if (OrderedMap.contains(other.map, entry.key)) {
+        OrderedSet.insert(mut out, entry.key.clone());
+      }
+    }
+
+    return out;
+  }
+
+  let difference(s, other) {
+    let mut out = emptyOrderedLike(s);
+
+    for (let entry in s.map.entries) {
+      if (!OrderedMap.contains(other.map, entry.key)) {
+        OrderedSet.insert(mut out, entry.key.clone());
+      }
+    }
+
+    return out;
+  }
+}
+
+impl<K: Hash + Eq + Clone, V: Clone> UnorderedMap<K, V> = {
+  when Clone {
+    let clone(this) {
+      let mut out: UnorderedMap<K, V> = UnorderedMap.withCapacity(Vec.len(this.entries));
+
+      for (let entry in this.entries) {
+        let _ = UnorderedMap.insert(mut out, entry.key.clone(), entry.value.clone());
+      }
+
+      return out;
+    }
+  }
+}
+
+impl<T: Hash + Eq + Clone> UnorderedSet<T> = {
+  when Clone {
+    let clone(this) {
+      return UnorderedSet { map: this.map.clone() };
+    }
+  }
+}
+
+impl<K: Ord + Clone, V: Clone> OrderedMap<K, V> = {
+  when Clone {
+    let clone(this) {
+      let mut out: OrderedMap<K, V> = OrderedMap.new();
+
+      for (let entry in this.entries) {
+        let _ = OrderedMap.insert(mut out, entry.key.clone(), entry.value.clone());
+      }
+
+      return out;
+    }
+  }
+}
+
+impl<T: Ord + Clone> OrderedSet<T> = {
+  when Clone {
+    let clone(this) {
+      return OrderedSet { map: this.map.clone() };
+    }
+  }
+}

@@ -1,0 +1,1372 @@
+// `struck package add`, `remove`, `update` and `install` (05 §14.01.10): the
+// only code that uses the network. Each command changes the manifest and the
+// lock together, or neither.
+import diagnostic:catalog(ruleOf);
+import project:manifest(isCommit, isRelease, isRepositoryUrl, manifestFile, parseManifest);
+import project:packages(cacheFolder, compilerLine, lockFile, relativePath, topLevelModules);
+import project:packages:git(githubFolder, head, tags, versions);
+import project:packages:hash(folderHash);
+import project:packages:strings(hasFileName, ioMessage, joinPath, parentPath, trimEndMatches);
+import project:scan(loadProjectWithCache);
+
+
+impl CommandError = {
+  // An error with a code of the catalog.
+  let new(code: str, move message: String): CommandError {
+    return CommandError { code: Option.Some { value: String.from(code) }; message: message };
+  }
+
+  // An error with no code.
+  let plain(move message: String): CommandError {
+    return CommandError { code: Option.None; message: message };
+  }
+
+  // The error as the command line shows it.
+  let text(this): String {
+    let code: View<Option<String>> = this.code;
+
+    if (code is .Some(found)) {
+      return "error[{found}]: {this.message}";
+    }
+
+    return "error: {this.message}";
+  }
+}
+
+impl CommandsChange = {
+  // The line of a command's report.
+  let text(this): String {
+    let old: View<Option<String>> = this.old;
+    let new: View<Option<String>> = this.new;
+
+    if (old is .Some(before)) {
+      if (new is .Some(after)) {
+        return "updated {this.name} {before} -> {after}";
+      }
+
+      return "removed {this.name} {before}";
+    }
+
+    if (new is .Some(after)) {
+      return "added {this.name} {after}";
+    }
+
+    return this.name.clone();
+  }
+}
+
+impl Files = {
+  let read(root: str): Result<Files, CommandError> {
+    let file = manifestFile();
+    let path = joinPath(root, file);
+
+    let .Ok(text) = File.readText(path) else {
+      return Result.Err { error: CommandError.plain("couldn't read `{path}`") };
+    };
+
+    let mut parsed: Option<Manifest> = Option.None;
+    let mut failure: Option<CommandError> = Option.None;
+
+    match (parseManifest(text)) {
+      | Ok { value } => {
+          parsed = Option.Some { value: value };
+        }
+      | Err { error } => {
+          failure = Option.Some { value: problemOf(error, "`{file}` has errors: ") };
+        }
+    };
+
+    if (failure is .Some(problem)) {
+      return Result.Err { error: problem.clone() };
+    }
+
+    let manifest = Option.unwrap(move parsed);
+    let mut lock = Lock.empty();
+
+    if (File.readText(joinPath(root, lockFile())) is .Ok(lockText)) {
+      if (Lock.parse(lockText) is .Some(found)) {
+        lock = found.clone();
+      }
+    }
+
+    return Result.Ok {
+      value: Files { root: String.from(root); text: text; manifest: manifest; lock: lock };
+    };
+  }
+
+  // Takes `name` out of the manifest's `dependencies` or `dev_dependencies`.
+  let removeRequirement(mut this, dev: bool, name: str): unit {
+    this.text = changeTable(this.text, tableName(dev), name, Option.None);
+  }
+
+  // Sets `name` in the manifest's `dependencies` or `dev_dependencies`.
+  let putRequirement(mut this, dev: bool, name: str, source: Source): unit {
+    this.text = changeTable(this.text, tableName(dev), name, Option.Some {
+      value: requirementJson(source);
+    });
+  }
+
+  // Writes the `struck` field when the manifest lacks it, after `version`
+  // (05 §14.01.10 "`add`").
+  let addCompilerLine(mut this): unit {
+    this.text = withCompilerLine(this.text);
+  }
+
+  // The manifest as the JSON now states it.
+  let reparse(mut this): Result<unit, CommandError> {
+    let json = Result.expect(Json.parse(this.text), "a valid manifest is JSON");
+    let text = manifestText(json);
+    let mut failure: Option<CommandError> = Option.None;
+
+    match (parseManifest(text)) {
+      | Ok { value } => {
+          this.manifest = value;
+          this.text = text.clone();
+        }
+      | Err { error } => {
+          failure = Option.Some { value: problemOf(error, "") };
+        }
+    };
+
+    if (Option.isSome(failure)) {
+      return Result.Err { error: Option.unwrap(move failure) };
+    }
+
+    return Result.Ok { value: () };
+  }
+
+  // Writes the manifest and the lock.
+  let write(this, lock: Lock): Result<unit, CommandError> {
+    writeFile(this.root, manifestFile(), this.text) |> try;
+    return writeFile(this.root, lockFile(), lock.toText());
+  }
+}
+
+impl CommandsSession = {
+  // Removes the clones the command made.
+  let cleanup(mut this): unit {
+    for (let entry in OrderedMap.entries(this.repositories)) {
+      entry.value.remove();
+    }
+  }
+
+  let new(cache: str): CommandsSession {
+    return CommandsSession {
+      cache: String.from(cache);
+      repositories: OrderedMap.new();
+      tags: OrderedMap.new();
+    };
+  }
+
+  // The package's folder at `commit`, from the cache or fetched into it.
+  let fetchFolder(mut this, url: str, folder: Option<String>, commit: str): Result<String, CommandError> {
+    let cached = cacheFolder(this.cache, url, folder, commit);
+
+    if (File.exists(joinPath(cached, manifestFile()))) {
+      return Result.Ok { value: cached };
+    }
+
+    let key = (String.from(url), folder.clone());
+
+    if (!OrderedMap.contains(this.repositories, key.clone())) {
+      let repository = plainly(Repository.cloneOf(this.cache, url, folder)) |> try;
+      OrderedMap.insert(mut this.repositories, key.clone(), move repository);
+    }
+
+    let .Some(repository) = OrderedMap.get(this.repositories, key) else {
+      return Result.Err { error: CommandError.plain("the clone of `{url}` is missing") };
+    };
+
+    return plainly(repository.fetchFolder(this.cache, commit));
+  }
+
+  // The versions the package's tags name.
+  let versions(mut this, url: str, folder: Option<String>, name: str): Result<OrderedMap<Version, String>, CommandError> {
+    if (!OrderedMap.contains(this.tags, String.from(url))) {
+      let listing = plainly(tags(url)) |> try;
+      OrderedMap.insert(mut this.tags, String.from(url), move listing);
+    }
+
+    let .Some(listing) = OrderedMap.get(this.tags, String.from(url)) else {
+      return Result.Err { error: CommandError.plain("the tags of `{url}` are missing") };
+    };
+
+    return Result.Ok { value: versions(listing, name, Option.isSome(folder)) };
+  }
+}
+
+// The error of a rejected manifest: its first diagnostic's code and message
+// after `prefix`.
+let problemOf(diagnostics: Vec<Diagnostic>, prefix: str): CommandError {
+  let first = diagnostics[0].clone();
+  return CommandError { code: catalogCode(first.code); message: "{prefix}{first.message}" };
+}
+
+// The code itself when the catalog has it.
+let catalogCode(code: str): Option<String> {
+  if (Option.isSome(ruleOf(code))) {
+    return Option.Some { value: String.from(code) };
+  }
+
+  return Option.None;
+}
+
+// A result whose error is a text, with the text as a `CommandError`.
+let plainly<T>(move result: Result<T, String>): Result<T, CommandError> {
+  return Result.mapErr(move result, (message) => CommandError.plain(move message));
+}
+
+let writeFile(root: str, name: str, text: str): Result<unit, CommandError> {
+  return match (File.writeText(joinPath(root, name), text)) {
+    | Ok { value } => {
+        Result.Ok { value: () }
+      }
+    | Err { error } => {
+        Result.Err { error: CommandError.plain("couldn't write `{name}`: {ioMessage(error)}") }
+      }
+  };
+}
+
+// The name of the manifest's object for `dependencies` or
+// `dev_dependencies`.
+let tableName(dev: bool): str {
+  if (dev) {
+    return "dev_dependencies";
+  }
+
+  return "dependencies";
+}
+
+// The fields of a JSON object; none for any other value.
+let fieldsOf(move json: Json): Vec<JsonField> {
+  return match (json) {
+    | Object { fields }  => { fields }
+    | Null               => { Vec.new() }
+    | Bool { value: _ }  => { Vec.new() }
+    | Int { value: _ }   => { Vec.new() }
+    | UInt { value: _ }  => { Vec.new() }
+    | Float { value: _ } => { Vec.new() }
+    | Text { value: _ }  => { Vec.new() }
+    | Array { items: _ } => { Vec.new() }
+  };
+}
+
+// The manifest's text: two-space indentation and a final newline, the
+// fields in their order.
+let manifestText(json: Json): String {
+  let mut text = Result.expect(json.writeIndented(2), "JSON serializes");
+  String.push(mut text, "\n");
+  return text;
+}
+
+// The manifest's text with the object `tableField` changed: it is made when
+// the manifest has none, and `name` is taken out of it, or set to `value`
+// (in place when it is there, else last).
+let changeTable(text: str, tableField: str, name: str, move value: Option<Json>): String {
+  let mut top = fieldsOf(Result.expect(Json.parse(text), "a valid manifest is JSON"));
+  let mut at: Option<usize> = Option.None;
+  let mut index: usize = 0;
+
+  while (index < Vec.len(top)) {
+    if (top[index].key == tableField) {
+      at = Option.Some { value: index };
+    }
+
+    index = index + 1;
+  }
+
+  if (Option.isNone(at)) {
+    Vec.push(mut top, JsonField {
+      key: String.from(tableField);
+      value: Json.Object { fields: Vec.new() };
+    });
+
+    at = Option.Some { value: Vec.len(top) - 1 };
+  }
+
+  let position = Option.unwrap(at);
+  let removed = Vec.remove(mut top, position);
+  let mut fields = fieldsOf(move removed.value);
+  let mut found: Option<usize> = Option.None;
+  index = 0;
+
+  while (index < Vec.len(fields)) {
+    if (fields[index].key == name) {
+      found = Option.Some { value: index };
+    }
+
+    index = index + 1;
+  }
+
+  if (Option.isSome(value)) {
+    let field = JsonField { key: String.from(name); value: Option.unwrap(move value) };
+
+    if (found is .Some(slot)) {
+      Vec.remove(mut fields, slot);
+      Vec.insert(mut fields, slot, move field);
+    }
+    else {
+      Vec.push(mut fields, move field);
+    }
+  }
+  else if (found is .Some(slot)) {
+    // The removal moves the last field into the gap, as the JSON map does.
+    Vec.swapRemove(mut fields, slot);
+  }
+
+  Vec.insert(mut top, position, JsonField {
+    key: String.from(tableField);
+    value: Json.Object { fields: fields };
+  });
+
+  return manifestText(Json.Object { fields: top });
+}
+
+// The manifest's text with the `struck` field, after `version`; the text
+// itself when it has one.
+let withCompilerLine(text: str): String {
+  let mut fields = fieldsOf(Result.expect(Json.parse(text), "a valid manifest is JSON"));
+
+  for (let field in fields) {
+    if (field.key == "struck") {
+      return String.from(text);
+    }
+  }
+
+  let mut ordered: Vec<JsonField> = Vec.new();
+  let mut placed = false;
+
+  for (let field in Vec.drain(mut fields)) {
+    let afterVersion = field.key == "version";
+    Vec.push(mut ordered, move field);
+
+    if (afterVersion) {
+      Vec.push(mut ordered, JsonField {
+        key: String.from("struck");
+        value: Json.Text { value: compilerLine() };
+      });
+
+      placed = true;
+    }
+  }
+
+  if (!placed) {
+    Vec.push(mut ordered, JsonField {
+      key: String.from("struck");
+      value: Json.Text { value: compilerLine() };
+    });
+  }
+
+  return manifestText(Json.Object { fields: ordered });
+}
+
+// The requirement's JSON.
+let requirementJson(source: Source): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+  let view: View<Source> = source;
+
+  match (view) {
+    | Path { path } => {
+        putText(mut fields, "path", path);
+      }
+    | Git { url, folder, pin } => {
+        putText(mut fields, "url", url);
+
+        if (folder is .Some(inner)) {
+        putText(mut fields, "folder", inner);
+      }
+
+        match (pin) {
+        | Version { version } => { putText(mut fields, "version", version); }
+        | Commit { commit }   => { putText(mut fields, "commit", commit); }
+      };
+      }
+  };
+
+  return Json.Object { fields: fields };
+}
+
+let putText(mut fields: Vec<JsonField>, key: str, value: str): unit {
+  Vec.push(mut fields, JsonField {
+    key: String.from(key);
+    value: Json.Text { value: String.from(value) };
+  });
+}
+
+// The lines that tell two locks apart, one per package.
+let changes(old: Lock, new: Lock): Vec<CommandsChange> {
+  let mut known: OrderedSet<String> = OrderedSet.new();
+
+  for (let package in old.packages) {
+    OrderedSet.insert(mut known, package.name.clone());
+  }
+
+  for (let package in new.packages) {
+    OrderedSet.insert(mut known, package.name.clone());
+  }
+
+  let mut result: Vec<CommandsChange> = Vec.new();
+
+  for (let name in OrderedSet.items(known)) {
+    let before = lockedOf(old, name);
+    let after = lockedOf(new, name);
+
+    if (before != after) {
+      let oldText = versionOf(before);
+      let newText = versionOf(after);
+
+      if (!(oldText == newText && Option.isSome(before) && Option.isSome(after))) {
+        Vec.push(mut result, CommandsChange { name: name.clone(); old: oldText; new: newText });
+      }
+    }
+  }
+
+  return result;
+}
+
+// A copy of the lock's package of this name.
+let lockedOf(lock: Lock, name: str): Option<LockedPackage> {
+  if (Lock.package(lock, name) is .Some(found)) {
+    return Option.Some { value: found.clone() };
+  }
+
+  return Option.None;
+}
+
+let versionOf(package: Option<LockedPackage>): Option<String> {
+  if (package is .Some(found)) {
+    return Option.Some { value: found.versionText() };
+  }
+
+  return Option.None;
+}
+
+// Whether a requirement is pinned to a commit.
+let pinsCommit(source: Source): bool {
+  let view: View<Source> = source;
+
+  return match (view) {
+    | Git { url: _, folder: _, pin } => {
+        match (pin) {
+          | Commit { commit: _ }   => { true }
+          | Version { version: _ } => { false }
+        }
+      }
+    | Path { path: _ } => {
+        false
+      }
+  };
+}
+
+// Whether a requirement is pinned to a version.
+let pinsVersion(source: Source): bool {
+  let view: View<Source> = source;
+
+  return match (view) {
+    | Git { url: _, folder: _, pin } => {
+        match (pin) {
+          | Commit { commit: _ }   => { false }
+          | Version { version: _ } => { true }
+        }
+      }
+    | Path { path: _ } => {
+        false
+      }
+  };
+}
+
+// The requirement of the first dependency of this name, `dependencies`
+// before `dev_dependencies`.
+let existingSource(manifest: Manifest, name: str): Option<Source> {
+  for (let dependency in manifest.dependencies) {
+    if (dependency.name == name) {
+      return Option.Some { value: dependency.source.clone() };
+    }
+  }
+
+  for (let dependency in manifest.devDependencies) {
+    if (dependency.name == name) {
+      return Option.Some { value: dependency.source.clone() };
+    }
+  }
+
+  return Option.None;
+}
+
+// `struck package add`.
+let addWith(root: str, request: AddRequest, mut session: CommandsSession): Result<Vec<CommandsChange>, CommandError> {
+  let mut files = Files.read(root) |> try;
+  let requested = locateNew(root, request, mut session) |> try;
+  let manifest = readPackageManifest(requested.folder) |> try;
+  let name = manifest.name.clone();
+  let existing = existingSource(files.manifest, name);
+  // `add` of a version replaces a commit (05 §14.01.09 "Versions").
+  let mut replacesCommit = false;
+
+  if (existing is .Some(found)) {
+    replacesCommit = pinsCommit(found.clone()) && pinsVersion(requested.source.clone());
+  }
+
+  if (Option.isSome(existing) && !replacesCommit) {
+    return Result.Err {
+      error: CommandError.new("M0013", "`{name}` is a dependency of the project already; `struck package update` raises its version");
+    };
+  }
+
+  let project = match (loadProjectWithCache(root, session.cache)) {
+    | Ok { value }  => { value }
+    | Err { error } => { return Result.Err { error: CommandError.plain(error.message()) }; }
+  };
+
+  if (OrderedSet.contains(topLevelModules(project.modules), name.clone())) {
+    return Result.Err {
+      error: CommandError.new("M0015", "the package `{name}` is named like the project's module `{name}`, so `{name}:…` would have two meanings; rename the module");
+    };
+  }
+
+  if (replacesCommit) {
+    files.removeRequirement(false, name);
+    files.removeRequirement(true, name);
+  }
+
+  files.addCompilerLine();
+  files.putRequirement(request.dev, name, requested.source);
+  files.reparse() |> try;
+  let lock = select(files.root, files.manifest, mut session) |> try;
+  files.write(lock) |> try;
+  return Result.Ok { value: changes(files.lock, lock) };
+}
+
+// Where `add`'s target is, as the requirement to write and the folder of
+// the package at the selected version.
+let locateNew(root: str, request: AddRequest, mut session: CommandsSession): Result<Requested, CommandError> {
+  let target = request.target.trim();
+  let requestedVersion: View<Option<String>> = request.version;
+  let requestedCommit: View<Option<String>> = request.commit;
+  let mut gitSource = githubFolder(target);
+
+  if (Option.isNone(gitSource) && isRepositoryUrl(target)) {
+    gitSource = Option.Some { value: (String.from(trimEndMatches(target, "/")), Option.None) };
+  }
+
+  let .Some(found) = gitSource else {
+    if (Option.isSome(requestedVersion) || Option.isSome(requestedCommit)) {
+      return Result.Err {
+        error: CommandError.plain(String.from("`--version` and `--commit` name a version of a repository, not of a folder on disk"));
+      };
+    }
+
+    let mut path = joinPath(root, target);
+
+    if (hasFileName(path, manifestFile())) {
+      path = parentPath(path);
+    }
+
+    let .Ok(folder) = Path.canonical(Path.of(path)) else {
+      return Result.Err {
+        error: CommandError.new("M0011", "`{target}` is neither a repository URL nor a folder that exists");
+      };
+    };
+
+    let written = relativePath(folder.text, root);
+
+    return Result.Ok {
+      value: Requested { source: Source.Path { path: written }; folder: folder.text.clone() };
+    };
+  };
+
+  let (url, folder) = found;
+
+  if (requestedVersion is .Some(version)) {
+    if (!isRelease(version)) {
+      return Result.Err {
+        error: CommandError.plain("`{version}` isn't a version such as `1.2.0`");
+      };
+    }
+  }
+
+  if (requestedCommit is .Some(commit)) {
+    if (!isCommit(commit)) {
+      return Result.Err {
+        error: CommandError.plain("`{commit}` isn't a full commit id (40 hexadecimal digits)");
+      };
+    }
+  }
+
+  // A package in a folder is versioned by `<name>-v` tags, so its name is
+  // read first, at the default branch.
+  let mut name = String.new();
+
+  if (Option.isSome(folder)) {
+    let headCommit = plainly(head(url)) |> try;
+    let atHead = session.fetchFolder(url, folder, headCommit) |> try;
+    let headManifest = readPackageManifest(atHead) |> try;
+    name = headManifest.name.clone();
+  }
+
+  if (requestedCommit is .Some(commit)) {
+    let exported = session.fetchFolder(url, folder, commit) |> try;
+    let pin = Pin.Commit { commit: commit.clone() };
+
+    return Result.Ok {
+      value: Requested {
+        source: Source.Git { url: url; folder: folder; pin: pin };
+        folder: exported;
+      };
+    };
+  }
+
+  let known = session.versions(url, folder, name) |> try;
+  let mut chosen: Option<Version> = Option.None;
+  let mut chosenCommit = String.new();
+
+  if (requestedVersion is .Some(version)) {
+    let wanted = Option.expect(Version.parse(version), "checked above");
+
+    if (OrderedMap.get(known, wanted) is .Some(commit)) {
+      chosen = Option.Some { value: wanted };
+      chosenCommit = commit.clone();
+    }
+    else {
+      return Result.Err {
+        error: CommandError.new("M0020", "`{url}` has no tag for version {wanted.text()}");
+      };
+    }
+  }
+  else if (OrderedMap.last(known) is .Some(entry)) {
+    chosen = Option.Some { value: entry.key };
+    chosenCommit = entry.value.clone();
+  }
+  else {
+    return Result.Err {
+      error: CommandError.new("M0020", "`{url}` has no version tag for the package; release a version first, or name a commit with `--commit`");
+    };
+  }
+
+  let version = Option.unwrap(chosen);
+  let exported = session.fetchFolder(url, folder, chosenCommit) |> try;
+  checkTagVersion(exported, version) |> try;
+  let pin = Pin.Version { version: version.text() };
+
+  return Result.Ok {
+    value: Requested {
+      source: Source.Git { url: url; folder: folder; pin: pin };
+      folder: exported;
+    };
+  };
+}
+
+// Reads and checks a package's manifest: there, valid, a `library`.
+let readPackageManifest(folder: str): Result<Manifest, CommandError> {
+  let file = manifestFile();
+
+  let .Ok(text) = File.readText(joinPath(folder, file)) else {
+    return Result.Err {
+      error: CommandError.new("M0011", "`{folder}` holds no `{file}`, so it is no package");
+    };
+  };
+
+  let mut parsed: Option<Manifest> = Option.None;
+  let mut failure: Option<CommandError> = Option.None;
+
+  match (parseManifest(text)) {
+    | Ok { value } => {
+        parsed = Option.Some { value: value };
+      }
+    | Err { error } => {
+        failure = Option.Some { value: problemOf(error, "the package's `{file}` has errors: ") };
+      }
+  };
+
+  if (failure is .Some(problem)) {
+    return Result.Err { error: problem.clone() };
+  }
+
+  let manifest = Option.unwrap(move parsed);
+
+  if (manifest.kind != ProjectKind.Library) {
+    return Result.Err {
+      error: CommandError.new("M0012", "`{manifest.name}` is a `binary`, not a package: a package's `{file}` has `\"kind\": \"library\"`");
+    };
+  }
+
+  return Result.Ok { value: manifest };
+}
+
+// M0019 when the manifest at a version tag states another version.
+let checkTagVersion(folder: str, version: Version): Result<unit, CommandError> {
+  let manifest = readPackageManifest(folder) |> try;
+
+  if (manifest.version != version.text()) {
+    return Result.Err {
+      error: CommandError.new("M0019", "the tag of `{manifest.name}` {version.text()} holds a `{manifestFile()}` with version {manifest.version}; a tag and its manifest agree");
+    };
+  }
+
+  return Result.Ok { value: () };
+}
+
+// `struck package remove`: by name, URL or path.
+let removeWith(root: str, target: str, mut session: CommandsSession): Result<Vec<CommandsChange>, CommandError> {
+  let mut files = Files.read(root) |> try;
+  let trimmed = target.trim();
+  let github = githubFolder(trimmed);
+  let mut path: Option<String> = Option.None;
+
+  if (Path.canonical(Path.of(joinPath(root, trimmed))) is .Ok(resolved)) {
+    path = Option.Some { value: resolved.text.clone() };
+  }
+
+  let mut name = String.new();
+  let mut dev = false;
+  let mut matched = false;
+
+  for (let dependency in files.manifest.dependencies) {
+    if (!matched && matchesTarget(dependency, trimmed, github, path, root)) {
+      matched = true;
+      name = dependency.name.clone();
+    }
+  }
+
+  if (!matched) {
+    for (let dependency in files.manifest.devDependencies) {
+      if (!matched && matchesTarget(dependency, trimmed, github, path, root)) {
+        matched = true;
+        dev = true;
+        name = dependency.name.clone();
+      }
+    }
+  }
+
+  if (!matched) {
+    return Result.Err {
+      error: CommandError.plain("`{trimmed}` is not a dependency of the project");
+    };
+  }
+
+  files.removeRequirement(dev, name);
+  files.reparse() |> try;
+  let lock = select(files.root, files.manifest, mut session) |> try;
+  files.write(lock) |> try;
+  return Result.Ok { value: changes(files.lock, lock) };
+}
+
+// Whether `target` names the dependency: by its name, its URL (and folder),
+// or its path.
+let matchesTarget(dependency: Dependency, target: str, github: Option<(String, Option<String>)>, path: Option<String>, root: str): bool {
+  if (dependency.name == target) {
+    return true;
+  }
+
+  let source: View<Source> = dependency.source;
+
+  return match (source) {
+    | Git { url, folder, pin: _ } => {
+        let mut same = url == trimEndMatches(target, "/");
+
+        if (github is .Some(pair)) {
+        let (address, inner) = pair.clone();
+        same = same || (address == url && inner == folder);
+      }
+
+        same
+      }
+    | Path { path: written } => {
+        let mut folder = joinPath(root, written);
+
+        if (hasFileName(folder, manifestFile())) {
+        folder = parentPath(folder);
+      }
+
+        let resolved = canonicalText(folder);
+        let mut matches = false;
+
+        if (resolved is .Some(real)) {
+        if (path is .Some(given)) {
+          matches = real == given || (real == parentPath(given) && target.endsWith(manifestFile()));
+        }
+      }
+
+        matches
+      }
+  };
+}
+
+// The real absolute path, `None` when there is none.
+let canonicalText(path: str): Option<String> {
+  if (Path.canonical(Path.of(path)) is .Ok(resolved)) {
+    return Option.Some { value: resolved.text.clone() };
+  }
+
+  return Option.None;
+}
+
+// `struck package install`: fetches what the lock names; a lock that
+// doesn't match the manifest is written again first.
+let installWith(root: str, mut session: CommandsSession): Result<Vec<CommandsChange>, CommandError> {
+  let files = Files.read(root) |> try;
+
+  for (let package in files.lock.packages) {
+    let url: View<Option<String>> = package.url;
+    let commit: View<Option<String>> = package.commit;
+
+    if (url is .Some(address)) {
+      if (commit is .Some(id)) {
+        let folder = session.fetchFolder(address, package.folder, id) |> try;
+
+        if (Option.isSome(package.hash) && folderHash(folder) != package.hash) {
+          return Result.Err {
+            error: CommandError.new("M0017", "the files of `{package.name}` at {id} don't match the lock's content hash");
+          };
+        }
+      }
+    }
+  }
+
+  let project = match (loadProjectWithCache(root, session.cache)) {
+    | Ok { value }  => { value }
+    | Err { error } => { return Result.Err { error: CommandError.plain(error.message()) }; }
+  };
+
+  let mut stale = false;
+
+  for (let diagnostic in project.packages.diagnostics) {
+    if (diagnostic.code == "M0016" || diagnostic.code == "M0017") {
+      stale = true;
+    }
+  }
+
+  if (!stale) {
+    if (Vec.get(project.packages.diagnostics, 0) is .Some(problem)) {
+      return Result.Err {
+        error: CommandError { code: catalogCode(problem.code); message: problem.message.clone() };
+      };
+    }
+
+    return Result.Ok { value: Vec.new() };
+  }
+
+  let lock = select(files.root, files.manifest, mut session) |> try;
+  files.write(lock) |> try;
+  return Result.Ok { value: changes(files.lock, lock) };
+}
+
+// `struck package update`: raises the project's own minimums, then selects
+// again.
+let updateWith(root: str, name: Option<String>, mode: CommandsMode, mut session: CommandsSession): Result<Vec<CommandsChange>, CommandError> {
+  let mut files = Files.read(root) |> try;
+  let mut requirements: Vec<(Dependency, bool)> = Vec.new();
+
+  for (let dependency in files.manifest.dependencies) {
+    Vec.push(mut requirements, (dependency.clone(), false));
+  }
+
+  for (let dependency in files.manifest.devDependencies) {
+    Vec.push(mut requirements, (dependency.clone(), true));
+  }
+
+  if (name is .Some(wanted)) {
+    let mut known = false;
+
+    for (let item in requirements) {
+      let (dependency, _) = item.clone();
+
+      if (dependency.name == wanted) {
+        known = true;
+      }
+    }
+
+    if (!known) {
+      return Result.Err {
+        error: CommandError.plain("`{wanted}` is not a dependency of the project");
+      };
+    }
+  }
+
+  for (let item in requirements) {
+    let (dependency, dev) = item.clone();
+    let mut selected = true;
+
+    if (name is .Some(wanted)) {
+      selected = wanted == dependency.name;
+    }
+
+    if (selected) {
+      let raised = raisedSource(dependency, files.lock, mode, mut session) |> try;
+
+      if (raised is .Some(source)) {
+        files.putRequirement(dev, dependency.name, source.clone());
+      }
+    }
+  }
+
+  files.reparse() |> try;
+  let lock = select(files.root, files.manifest, mut session) |> try;
+  files.write(lock) |> try;
+  return Result.Ok { value: changes(files.lock, lock) };
+}
+
+// The requirement of a git dependency with a version, raised to the newest
+// version `mode` allows; `None` when it stays.
+let raisedSource(dependency: Dependency, lock: Lock, mode: CommandsMode, mut session: CommandsSession): Result<Option<Source>, CommandError> {
+  let source: View<Source> = dependency.source;
+  let .Git { url, folder, pin } = source else { return Result.Ok { value: Option.None }; };
+  let .Version { version: minimumText } = pin else { return Result.Ok { value: Option.None }; };
+  let minimum = Option.expect(Version.parse(minimumText), "a checked requirement");
+  let current = lockedAtLeast(lock, dependency.name, minimum);
+  let known = session.versions(url, folder, dependency.name) |> try;
+
+  if (newestAllowed(known, current, mode) is .Some(top)) {
+    if (top > minimum) {
+      return Result.Ok {
+        value: Option.Some {
+          value: Source.Git {
+            url: url.clone();
+            folder: folder.clone();
+            pin: Pin.Version { version: top.text() };
+          };
+        };
+      };
+    }
+  }
+
+  return Result.Ok { value: Option.None };
+}
+
+// The version the lock selected for the package when it is not below
+// `minimum`, else `minimum`.
+let lockedAtLeast(lock: Lock, name: str, minimum: Version): Version {
+  if (Lock.package(lock, name) is .Some(entry)) {
+    let locked: View<Option<String>> = entry.version;
+
+    if (locked is .Some(text)) {
+      if (Version.parse(text) is .Some(found)) {
+        if (found >= minimum) {
+          return found;
+        }
+      }
+    }
+  }
+
+  return minimum;
+}
+
+// The newest of the versions that `mode` allows over `current`.
+let newestAllowed(known: OrderedMap<Version, String>, current: Version, mode: CommandsMode): Option<Version> {
+  let mut newest: Option<Version> = Option.None;
+
+  for (let entry in OrderedMap.entries(known)) {
+    let version = entry.key;
+
+    let allowed = match (mode) {
+      | Safe     => { version.major == current.major && version.minor == current.minor }
+      | Minor    => { version.major == current.major }
+      | Breaking => { true }
+    };
+
+    if (allowed && (Option.isNone(newest) || version > Option.unwrap(newest))) {
+      newest = Option.Some { value: version };
+    }
+  }
+
+  return newest;
+}
+
+// The identity of a requirement's source and the requirement as the lock
+// writes it: a path is made relative to the project.
+let selectionSource(root: str, base: str, dependency: Dependency): Result<(String, Source), CommandError> {
+  let source: View<Source> = dependency.source;
+
+  return match (source) {
+    | Path { path } => {
+        let mut folder = joinPath(base, path);
+
+        if (hasFileName(folder, manifestFile())) {
+        folder = parentPath(folder);
+      }
+
+        match (Path.canonical(Path.of(folder))) {
+        | Ok { value } => {
+            let written = relativePath(value.text, root);
+            Result.Ok { value: (value.text.clone(), Source.Path { path: written }) }
+          }
+        | Err { error } => {
+            Result.Err {
+              error: CommandError.new("M0011", "`{dependency.name}` names the folder `{path}`, which doesn't exist");
+            }
+          }
+      }
+      }
+    | Git { url, folder, pin: _ } => {
+        let mut identity = url.clone();
+
+        if (folder is .Some(inner)) {
+        identity = "{url} ({inner})";
+      }
+
+        Result.Ok { value: (identity, dependency.source.clone()) }
+      }
+  };
+}
+
+// The key of a visited package version and its folder: a path package by
+// its written path, a git one by its commit, fetched.
+let selectionNode(source: Source, name: str, root: str, mut session: CommandsSession): Result<(String, String), CommandError> {
+  let view: View<Source> = source;
+
+  return match (view) {
+    | Path { path } => {
+        Result.Ok { value: (path.clone(), joinPath(root, path)) }
+      }
+    | Git { url, folder, pin } => {
+        let commit = match (pin) {
+        | Commit { commit } => {
+            Result.Ok { value: commit.clone() }
+          }
+        | Version { version: minimumText } => {
+            commitMeeting(url, folder, name, minimumText, mut session)
+          }
+      } |> try;
+
+        let exported = session.fetchFolder(url, folder, commit) |> try;
+        Result.Ok { value: (commit, exported) }
+      }
+  };
+}
+
+// The commit of the first tag of the package that meets the minimum.
+let commitMeeting(url: str, folder: Option<String>, name: str, minimumText: str, mut session: CommandsSession): Result<String, CommandError> {
+  let minimum = Option.expect(Version.parse(minimumText), "a checked requirement");
+  let known = session.versions(url, folder, name) |> try;
+
+  for (let entry in OrderedMap.entries(known)) {
+    if (entry.key.satisfies(minimum)) {
+      let exported = session.fetchFolder(url, folder, entry.value) |> try;
+      checkTagVersion(exported, entry.key) |> try;
+      return Result.Ok { value: entry.value.clone() };
+    }
+  }
+
+  return Result.Err {
+    error: CommandError.new("M0020", "`{url}` has no tag of `{name}` that meets version {minimum.text()}");
+  };
+}
+
+// Minimal version selection (05 §14.01.09 "Versions"): every package gets
+// the highest minimum stated for it anywhere in the graph, each version's
+// requirements read at the minimum that names it. The result never changes
+// because a newer tag was pushed.
+let select(root: str, manifest: Manifest, mut session: CommandsSession): Result<Lock, CommandError> {
+  let mut asked: OrderedMap<String, Vec<Asked>> = OrderedMap.new();
+  let mut nodes: OrderedMap<(String, String), CommandsNode> = OrderedMap.new();
+  let mut queue: Vec<(String, String, Dependency)> = Vec.new();
+
+  for (let dependency in manifest.dependencies) {
+    Vec.push(mut queue, (String.from("the project"), String.from(root), dependency.clone()));
+  }
+
+  for (let dependency in manifest.devDependencies) {
+    Vec.push(mut queue, (String.from("the project"), String.from(root), dependency.clone()));
+  }
+
+  let mut sources: OrderedMap<String, String> = OrderedMap.new();
+
+  while (Vec.len(queue) > 0) {
+    let (by, base, dependency) = Vec.remove(mut queue, Vec.len(queue) - 1);
+    let name = dependency.name.clone();
+    let (identity, source) = selectionSource(root, base, dependency) |> try;
+
+    if (OrderedMap.get(sources, name.clone()) is .Some(known)) {
+      if (known != identity) {
+        return Result.Err {
+          error: CommandError.new("M0013", "two packages named `{name}` come from different sources, `{known}` and `{identity}`");
+        };
+      }
+    }
+
+    OrderedMap.insert(mut sources, name.clone(), identity.clone());
+
+    if (!OrderedMap.contains(asked, name.clone())) {
+      OrderedMap.insert(mut asked, name.clone(), Vec.new());
+    }
+
+    if (OrderedMap.getMut(mut asked, name.clone()) is .Some(requests)) {
+      Vec.push(mut requests, Asked { by: by; source: source.clone() });
+    }
+
+    let (key, folder) = selectionNode(source, name, root, mut session) |> try;
+
+    if (!OrderedMap.contains(nodes, (name.clone(), key.clone()))) {
+      let package = readPackageManifest(folder) |> try;
+
+      if (package.name != name) {
+        return Result.Err {
+          error: CommandError.new("M0013", "the requirement is named `{name}`, but its package's `{manifestFile()}` names it `{package.name}`");
+        };
+      }
+
+      for (let inner in package.dependencies) {
+        Vec.push(mut queue, (name.clone(), folder.clone(), inner.clone()));
+      }
+
+      OrderedMap.insert(mut nodes, (name.clone(), key), CommandsNode {
+        folder: folder;
+        manifest: package;
+      });
+    }
+  }
+
+  let mut lock = Lock.empty();
+
+  for (let entry in OrderedMap.entries(asked)) {
+    let package = lockEntry(entry.key, entry.value, nodes, mut session) |> try;
+    Vec.push(mut lock.packages, move package);
+  }
+
+  // A package only an older version needed is left out: the lock holds what
+  // the selected versions reach.
+  let reached = reachable(manifest, lock);
+  Vec.retain(mut lock.packages, (package) => OrderedSet.contains(reached, package.name.clone()));
+  lock.normalize();
+  return Result.Ok { value: lock };
+}
+
+// The lock's entry for one package, from every requirement made of it.
+let lockEntry(name: str, requests: Vec<Asked>, nodes: OrderedMap<(String, String), CommandsNode>, mut session: CommandsSession): Result<LockedPackage, CommandError> {
+  let first: View<Source> = requests[0].source;
+
+  if (first is .Path { path }) {
+    let node = Option.unwrap(OrderedMap.get(nodes, (String.from(name), path.clone())));
+    let mut entry = LockedPackage.new(String.from(name));
+    entry.path = Option.Some { value: path.clone() };
+    entry.dependencies = names(node.manifest);
+    return Result.Ok { value: entry };
+  }
+
+  let mut commits: Vec<usize> = Vec.new();
+  let mut pinned: Vec<usize> = Vec.new();
+  let mut index: usize = 0;
+
+  while (index < Vec.len(requests)) {
+    if (pinsCommit(requests[index].source.clone())) {
+      Vec.push(mut commits, index);
+    }
+    else if (pinsVersion(requests[index].source.clone())) {
+      Vec.push(mut pinned, index);
+    }
+
+    index = index + 1;
+  }
+
+  if (Vec.len(commits) > 0) {
+    return commitEntry(name, requests, commits, pinned, nodes);
+  }
+
+  return versionEntry(name, requests, pinned, mut session);
+}
+
+// The entry of a package pinned to a commit.
+let commitEntry(name: str, requests: Vec<Asked>, commits: Vec<usize>, pinned: Vec<usize>, nodes: OrderedMap<(String, String), CommandsNode>): Result<LockedPackage, CommandError> {
+  let firstRequest = requests[commits[0]].clone();
+
+  if (Vec.len(pinned) > 0) {
+    let other = requests[pinned[0]].clone();
+    let required = pinnedVersion(other.source);
+
+    return Result.Err {
+      error: CommandError.new("M0014", "`{name}` is pinned to a commit by {firstRequest.by}, and {other.by} requires version {required.text()}; a commit satisfies no version requirement");
+    };
+  }
+
+  let source: View<Source> = firstRequest.source;
+
+  let .Git { url, folder, pin } = source else {
+    return Result.Err { error: CommandError.plain(String.from("a commit requirement")) };
+  };
+
+  let .Commit { commit } = pin else {
+    return Result.Err { error: CommandError.plain(String.from("a commit requirement")) };
+  };
+
+  for (let at in commits) {
+    if (!(commitOf(requests[at].source.clone()) == commit)) {
+      return Result.Err {
+        error: CommandError.new("M0014", "`{name}` is pinned to two commits, by {firstRequest.by} and by {requests[at].by}");
+      };
+    }
+  }
+
+  let node = Option.unwrap(OrderedMap.get(nodes, (String.from(name), commit.clone())));
+  let mut entry = LockedPackage.new(String.from(name));
+  entry.url = Option.Some { value: url.clone() };
+  entry.folder = folder.clone();
+  entry.commit = Option.Some { value: commit.clone() };
+  entry.hash = folderHash(node.folder);
+  entry.dependencies = names(node.manifest);
+  return Result.Ok { value: entry };
+}
+
+// The entry of a package required by version.
+let versionEntry(name: str, requests: Vec<Asked>, pinned: Vec<usize>, mut session: CommandsSession): Result<LockedPackage, CommandError> {
+  let mut highestAt = pinned[0];
+
+  for (let at in pinned) {
+    if (pinnedVersion(requests[at].source.clone()) >= pinnedVersion(requests[highestAt].source.clone())) {
+      highestAt = at;
+    }
+  }
+
+  let highest = pinnedVersion(requests[highestAt].source.clone());
+
+  for (let at in pinned) {
+    let version = pinnedVersion(requests[at].source.clone());
+
+    if (version.line() != highest.line()) {
+      let mut topAt = pinned[0];
+      let mut topFound = false;
+
+      for (let candidate in pinned) {
+        if (!topFound && pinnedVersion(requests[candidate].source.clone()) == highest) {
+          topAt = candidate;
+          topFound = true;
+        }
+      }
+
+      return Result.Err {
+        error: CommandError.new("M0014", "`{name}` is required in two major pinned: {highest.lineName()} by {requests[topAt].by} and {version.lineName()} by {requests[at].by}; a build has one version of each package");
+      };
+    }
+  }
+
+  let source: View<Source> = requests[pinned[0]].source;
+
+  let .Git { url, folder, pin: _ } = source else {
+    return Result.Err { error: CommandError.plain(String.from("a version requirement")) };
+  };
+
+  let found = session.versions(url, folder, name) |> try;
+  let mut selected: Option<Version> = Option.None;
+  let mut commit = String.new();
+
+  for (let entry in OrderedMap.entries(found)) {
+    if (Option.isNone(selected) && entry.key.satisfies(highest)) {
+      selected = Option.Some { value: entry.key };
+      commit = entry.value.clone();
+    }
+  }
+
+  if (Option.isNone(selected)) {
+    return Result.Err {
+      error: CommandError.new("M0020", "`{url}` has no tag of `{name}` that meets version {highest.text()}");
+    };
+  }
+
+  let exported = session.fetchFolder(url, folder, commit) |> try;
+  let manifest = readPackageManifest(exported) |> try;
+  let mut entry = LockedPackage.new(String.from(name));
+  entry.url = Option.Some { value: url.clone() };
+  entry.folder = folder.clone();
+  entry.version = Option.Some { value: Option.unwrap(selected).text() };
+  entry.commit = Option.Some { value: commit };
+  entry.hash = folderHash(exported);
+  entry.dependencies = names(manifest);
+  return Result.Ok { value: entry };
+}
+
+// The minimum a version requirement states.
+let pinnedVersion(source: Source): Version {
+  let view: View<Source> = source;
+
+  return match (view) {
+    | Git { url: _, folder: _, pin } => {
+        match (pin) {
+          | Version { version }  => { Option.expect(Version.parse(version), "checked") }
+          | Commit { commit: _ } => { Version { major: 0; minor: 0; patch: 0 } }
+        }
+      }
+    | Path { path: _ } => {
+        Version { major: 0; minor: 0; patch: 0 }
+      }
+  };
+}
+
+// The commit a requirement pins; the empty text for any other.
+let commitOf(source: Source): String {
+  return match (source) {
+    | Git { url: _, folder: _, pin } => {
+        match (pin) {
+          | Commit { commit }      => { commit.clone() }
+          | Version { version: _ } => { String.new() }
+        }
+      }
+    | Path { path: _ } => {
+        String.new()
+      }
+  };
+}
+
+let names(manifest: Manifest): Vec<String> {
+  let mut result: Vec<String> = Vec.new();
+
+  for (let dependency in manifest.dependencies) {
+    Vec.push(mut result, dependency.name.clone());
+  }
+
+  return result;
+}
+
+// The names the project reaches through the selected versions.
+let reachable(manifest: Manifest, lock: Lock): OrderedSet<String> {
+  let mut reached: OrderedSet<String> = OrderedSet.new();
+  let mut queue: Vec<String> = Vec.new();
+
+  for (let dependency in manifest.dependencies) {
+    Vec.push(mut queue, dependency.name.clone());
+  }
+
+  for (let dependency in manifest.devDependencies) {
+    Vec.push(mut queue, dependency.name.clone());
+  }
+
+  while (Vec.len(queue) > 0) {
+    let name = Vec.remove(mut queue, Vec.len(queue) - 1);
+
+    if (OrderedSet.insert(mut reached, name.clone())) {
+      if (Lock.package(lock, name) is .Some(package)) {
+        for (let inner in package.dependencies) {
+          Vec.push(mut queue, inner.clone());
+        }
+      }
+    }
+  }
+
+  return reached;
+}
+
+export let add(root: str, request: AddRequest, cache: str): Result<Vec<CommandsChange>, CommandError> {
+  let mut session = CommandsSession.new(cache);
+  let result = addWith(root, request, mut session);
+  session.cleanup();
+  return result;
+}
+
+export let remove(root: str, target: str, cache: str): Result<Vec<CommandsChange>, CommandError> {
+  let mut session = CommandsSession.new(cache);
+  let result = removeWith(root, target, mut session);
+  session.cleanup();
+  return result;
+}
+
+export let install(root: str, cache: str): Result<Vec<CommandsChange>, CommandError> {
+  let mut session = CommandsSession.new(cache);
+  let result = installWith(root, mut session);
+  session.cleanup();
+  return result;
+}
+
+export let update(root: str, name: Option<String>, mode: CommandsMode, cache: str): Result<Vec<CommandsChange>, CommandError> {
+  let mut session = CommandsSession.new(cache);
+  let result = updateWith(root, name, mode, mut session);
+  session.cleanup();
+  return result;
+}

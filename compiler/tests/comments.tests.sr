@@ -1,0 +1,98 @@
+import docs:test_helpers(filesWith, shown);
+
+
+// Comments and messages in `compiler/`, the scripts, the packages and the
+// examples cite a design section or nothing: plans are deleted when their
+// row is done, so a reference to one, to its steps or to a development phase
+// leads nowhere.
+
+let isLetterOrDigit(byte: u8): bool {
+  return
+    (byte >= b'a' && byte <= b'z')
+    || (byte >= b'A' && byte <= b'Z')
+    || (byte >= b'0' && byte <= b'9');
+}
+
+// Whether `text` holds `word`, a space or a zero, then a digit: the word
+// and a number, as in a reference to one step of a plan.
+let cites(text: str, word: str): bool {
+  let length = String.len(text);
+  let mut start: usize = 0;
+  let mut more = true;
+
+  while (more) {
+    let rest = String.from(Option.unwrapOr(text.slice(start, length), ""));
+    let found = rest.find(word);
+    more = false;
+
+    if (Option.isSome(found)) {
+      let at = start + Option.unwrap(move found);
+      let after = at + String.len(word);
+      let beforeOk = at == 0 || !isLetterOrDigit(String.byteAt(text, at - 1));
+
+      if (beforeOk && after + 1 < length) {
+        let first = String.byteAt(text, after);
+        let second = String.byteAt(text, after + 1);
+
+        if ((first == b' ' || first == b'0') && second >= b'0' && second <= b'9') {
+          return true;
+        }
+      }
+
+      start = at + 1;
+      more = start < length;
+    }
+  }
+
+  return false;
+}
+
+// The files whose comments are checked, and the extensions of each place.
+let checkedFiles(): Vec<String> {
+  let mut files: Vec<String> = Vec.new();
+  let skip = "fixtures node_modules out .out target";
+  filesWith("../compiler", "sr srd c h", skip, mut files);
+  filesWith("../packages", "sr srd", skip, mut files);
+  filesWith("../examples", "sr srd", skip, mut files);
+  filesWith("../scripts", "sh py", skip, mut files);
+  return files;
+}
+
+test "rejectsReferencesToPlansStepsAndPhases" {
+  let files = checkedFiles();
+  let words: Array<str, 7> = ["Plan", "plan", "Step", "Steps", "Phase", "Slice", "slice"];
+  let mut found: Vec<String> = Vec.new();
+
+  for (let file in files) {
+    if (File.readText(file) is .Ok { value: text }) {
+      let place = shown(file);
+      let mut number: usize = 0;
+
+      for (let line in text.lines()) {
+        number = number + 1;
+        let mut cited = false;
+
+        for (let word in words) {
+          if (cites(line, word)) {
+            cited = true;
+          }
+        }
+
+        if (cited) {
+          let written = line.trim();
+          Vec.push(mut found, "{place}:{number}: {written}");
+        }
+      }
+    }
+  }
+
+  for (let problem in found) {
+    print(problem);
+  }
+
+  // The compiler's own sources were found.
+  assert(Vec.len(files) > 100);
+
+  // Cite a design section instead of a plan, a step or a phase.
+  assert(Vec.len(found) == 0);
+}

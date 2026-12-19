@@ -1,0 +1,512 @@
+// What the syntax tree says about each token: whether an operator is
+// binary, whether a `:` joins a path, and which tokens the formatter leaves
+// out (06 §15.15).
+
+export let roles(tokens: Vec<Token>, module: Module): Roles {
+  let mut walk = Walk { starts: Vec.new(); symbols: Vec.new(); role: Vec.new(); skip: Vec.new() };
+
+  for (let token in tokens) {
+    Vec.push(mut walk.starts, token.span.start);
+    Vec.push(mut walk.role, Role.Plain);
+    Vec.push(mut walk.skip, false);
+
+    if (token.kind is .Symbol { symbol }) {
+      Vec.push(mut walk.symbols, Option.Some { value: symbol });
+    }
+    else {
+      Vec.push(mut walk.symbols, Option.None);
+    }
+  }
+
+  for (let declaration in module.declarations) {
+    walk.declaration(declaration);
+  }
+
+  // A trailing comma before a closing bracket.
+  let count = Vec.len(tokens);
+  let mut last: usize = 0;
+
+  if (count > 0) {
+    last = count - 1;
+  }
+
+  for (let at in 0..last) {
+    if (walk.isSymbol(at, Symbol.Comma) && (walk.isSymbol(at + 1, Symbol.RightParen) || walk.isSymbol(at + 1, Symbol.RightBracket) || walk.isSymbol(at + 1, Symbol.RightBrace) || walk.isSymbol(at + 1, Symbol.Greater))) {
+      walk.skip[at] = true;
+    }
+  }
+
+  return Roles { role: walk.role; skip: walk.skip };
+}
+
+impl Walk = {
+  let isSymbol(this, at: usize, symbol: Symbol): bool {
+    if (at >= Vec.len(this.symbols)) {
+      return false;
+    }
+
+    return this.symbols[at] is .Some { value: found } && found == symbol;
+  }
+
+  let first(this, position: u32): usize {
+    let mut low: usize = 0;
+    let mut high = Vec.len(this.starts);
+
+    while (low < high) {
+      let middle = low + (high - low) / 2;
+
+      if (this.starts[middle] < position) {
+        low = middle + 1;
+      }
+      else {
+        high = middle;
+      }
+    }
+
+    return low;
+  }
+
+  let mark(mut this, at: usize, role: Role): unit {
+    if (at < Vec.len(this.role)) {
+      this.role[at] = role;
+    }
+  }
+
+  let skipSemicolonAfter(mut this, end: u32): unit {
+    let at = this.first(end);
+
+    if (at > 0 && this.isSymbol(at - 1, Symbol.RightBrace) && this.isSymbol(at, Symbol.Semicolon)) {
+      this.skip[at] = true;
+    }
+  }
+
+  let shiftAssignment(mut this, end: u32): unit {
+    let at = this.first(end);
+
+    if ((this.isSymbol(at, Symbol.Less) && this.isSymbol(at + 1, Symbol.LessEqual)) || (this.isSymbol(at, Symbol.Greater) && this.isSymbol(at + 1, Symbol.GreaterEqual))) {
+      this.mark(at, Role.Binary);
+      this.mark(at + 1, Role.Joined);
+    }
+  }
+
+  let colonsIn(mut this, span: Span): unit {
+    let start = this.first(span.start);
+    let end = this.first(span.end);
+
+    for (let at in start..end) {
+      if (this.isSymbol(at, Symbol.Colon)) {
+        this.mark(at, Role.PathColon);
+      }
+    }
+  }
+
+  let declarationClose(this, span: Span): u32 {
+    let end = this.first(span.end);
+
+    if (end > 0 && this.isSymbol(end - 1, Symbol.Semicolon)) {
+      return this.starts[end - 1];
+    }
+
+    return span.end;
+  }
+
+  let declaration(mut this, declaration: Declaration): unit {
+    let kind: View<DeclarationKind> = declaration.kind;
+
+    match (kind) {
+      | Type { declaration: written } => {
+          this.typeParameters(written.typeParameters);
+          let definition: View<TypeDefinition> = written.definition;
+
+          match (definition) {
+          | Record { fields } => {
+              this.fields(fields);
+            }
+          | Schema { fields } => {
+              this.fields(fields);
+            }
+          | Nominal { ty } => {
+              this.typeExpression(ty);
+            }
+          | Alias { ty } => {
+              this.typeExpression(ty);
+            }
+          | Union { variants } => {
+              for (let variant in variants) {
+              if (variant.fields is .Some { value: fields }) {
+                this.fields(fields);
+                // A variant's record is on one line: no `;` after its
+                // last field.
+                let mut close: usize = 0;
+                let after = this.first(variant.span.end);
+
+                if (after > 0) {
+                  close = after - 1;
+                }
+
+                if (this.isSymbol(close, Symbol.RightBrace) && close > 0 && this.isSymbol(close - 1, Symbol.Semicolon)) {
+                  this.skip[close - 1] = true;
+                }
+              }
+            }
+            }
+        };
+
+          let close = this.declarationClose(declaration.span);
+          this.skipSemicolonAfter(close);
+        }
+      | Function { function } => {
+          this.function(function);
+        }
+      | Binding { binding } => {
+          this.binding(binding);
+        }
+      | Impl { declaration: written } => {
+          this.typeParameters(written.typeParameters);
+
+          if (written.traitRef is .Some { value: traitRef }) {
+          this.typeExpression(traitRef);
+        }
+
+          this.typeExpression(written.target);
+
+          for (let binding in written.associatedTypes) {
+          this.typeExpression(binding.ty);
+        }
+
+          for (let method in written.methods) {
+          this.function(method);
+        }
+
+          let close = this.declarationClose(declaration.span);
+          this.skipSemicolonAfter(close);
+        }
+      | Trait { declaration: written } => {
+          this.typeParameters(written.typeParameters);
+
+          for (let associated in written.associatedTypes) {
+          for (let bound in associated.bounds) {
+            this.typeExpression(bound);
+          }
+        }
+
+          for (let method in written.methods) {
+          this.function(method);
+        }
+
+          let close = this.declarationClose(declaration.span);
+          this.skipSemicolonAfter(close);
+        }
+      | Import { declaration: written } => {
+          let start = this.first(written.span.start);
+          let end = this.first(written.span.end);
+          let mut more = true;
+
+          for (let at in start..end) {
+          if (more && this.isSymbol(at, Symbol.LeftParen)) {
+            more = false;
+          }
+
+          if (more && this.isSymbol(at, Symbol.Colon)) {
+            this.mark(at, Role.PathColon);
+          }
+        }
+        }
+      | Extern { declaration: written } => {
+          for (let item in written.items) {
+          match (item) {
+            | Function { function } => {
+                for (let parameter in function.parameters) {
+                if (parameter.ty is .Some { value: ty }) {
+                  this.typeExpression(ty);
+                }
+              }
+
+                this.typeExpression(function.result);
+              }
+            | Data { data } => {
+                this.typeExpression(data.ty);
+              }
+          };
+        }
+
+          let close = this.declarationClose(declaration.span);
+          this.skipSemicolonAfter(close);
+        }
+    };
+  }
+
+  let fields(mut this, fields: Vec<FieldDeclaration>): unit {
+    for (let field in fields) {
+      this.typeExpression(field.ty);
+    }
+  }
+
+  let typeParameters(mut this, parameters: Vec<TypeParameter>): unit {
+    for (let parameter in parameters) {
+      for (let bound in parameter.bounds) {
+        this.typeExpression(bound);
+      }
+
+      if (parameter.default is .Some { value: default }) {
+        this.typeExpression(default);
+      }
+    }
+  }
+
+  let typeExpression(mut this, ty: TypeExpression): unit {
+    this.colonsIn(ty.pathSpan);
+
+    for (let argument in ty.arguments) {
+      this.typeExpression(argument);
+    }
+
+    for (let associated in ty.associated) {
+      this.typeExpression(associated.ty);
+    }
+
+    if (ty.callable is .Some { value: callable }) {
+      for (let parameter in callable.parameters) {
+        this.typeExpression(parameter);
+      }
+
+      this.typeExpression(callable.result);
+    }
+  }
+
+  let function(mut this, function: Function): unit {
+    this.typeParameters(function.typeParameters);
+
+    for (let parameter in function.parameters) {
+      if (parameter.ty is .Some { value: ty }) {
+        this.typeExpression(ty);
+      }
+    }
+
+    if (function.result is .Some { value: result }) {
+      this.typeExpression(result);
+    }
+
+    for (let predicate in function.whereClause) {
+      this.typeExpression(predicate.ty);
+
+      for (let bound in predicate.bounds) {
+        this.typeExpression(bound);
+      }
+    }
+
+    if (function.body is .Some { value: body }) {
+      this.block(body);
+      this.skipSemicolonAfter(body.span.end);
+    }
+  }
+
+  let binding(mut this, binding: Binding): unit {
+    if (binding.annotation is .Some { value: annotation }) {
+      this.typeExpression(annotation);
+    }
+
+    this.expression(binding.value);
+  }
+
+  let block(mut this, block: Block): unit {
+    for (let statement in block.statements) {
+      this.statement(statement);
+    }
+
+    if (block.tail is .Some { value: tail }) {
+      this.expression(tail);
+    }
+  }
+
+  let assignment(mut this, target: Expression, value: Expression): unit {
+    this.shiftAssignment(target.span.end);
+    this.expression(target);
+    this.expression(value);
+  }
+
+  let statement(mut this, statement: Statement): unit {
+    match (statement) {
+      | Binding { binding } => {
+          this.binding(binding);
+        }
+      | Function { function } => {
+          this.function(function);
+        }
+      | Return { value, span: _ } => {
+          if (value is .Some { value: inner }) {
+            this.expression(inner);
+          }
+        }
+      | Assignment { target, value, span: _ } => {
+          this.assignment(target, value);
+        }
+      | CompoundAssignment { operator: _, target, value, span: _ } => {
+          this.assignment(target, value);
+        }
+      | Expression { expression, discarded: _, span: _ } => {
+          this.expression(expression);
+        }
+      | Unsafe { block, span: _ } => {
+          this.block(block);
+        }
+      | If { condition, thenBlock, elseBlock, span: _ } => {
+          this.expression(condition);
+          this.block(thenBlock);
+
+          if (elseBlock is .Some { value: otherwise }) {
+          this.block(otherwise);
+        }
+        }
+      | ForEach { bindingId: _, binding: _, bindingSpan: _, mutable: _, iterable, body, isParallel: _, span: _ } => {
+          this.expression(iterable);
+          this.block(body);
+        }
+      | ForC { statement: loop } => {
+          this.binding(loop.binding);
+          this.expression(loop.condition);
+          this.shiftAssignment(loop.updateTarget.span.end);
+          this.expression(loop.updateTarget);
+          this.expression(loop.updateValue);
+          this.block(loop.body);
+        }
+      | Destructure { pattern: _, value, span: _ } => {
+          this.expression(value);
+        }
+      | While { condition, body, span: _ } => {
+          this.expression(condition);
+          this.block(body);
+        }
+    };
+  }
+
+  let initializers(mut this, fields: Vec<RecordInitializer>): unit {
+    for (let field in fields) {
+      match (field) {
+        | Field { name: _, nameSpan: _, value } => { this.expression(value); }
+        | Update { value }                      => { this.expression(value); }
+      };
+    }
+  }
+
+  let expression(mut this, expression: Expression): unit {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    match (kind) {
+      | Literal { literal: _ } => {}
+      | Name { name: _ } => {}
+      | Placeholder => {}
+      | Unary { operator, operand } => {
+          if (operator == UnaryOperator.Positive) {
+          let at = this.first(operand.span.start);
+
+          if (at > 0) {
+            this.mark(at - 1, Role.UnaryPlus);
+          }
+        }
+
+          this.expression(operand);
+        }
+      | Binary { operator, left, right } => {
+          let at = this.first(left.span.end);
+          this.mark(at, Role.Binary);
+
+          if (operator == BinaryOperator.ShiftLeft || operator == BinaryOperator.ShiftRight) {
+          this.mark(at + 1, Role.Joined);
+        }
+
+          this.expression(left);
+          this.expression(right);
+        }
+      | Call { callee, arguments } => {
+          this.expression(callee);
+
+          for (let argument in arguments) {
+          this.expression(argument);
+        }
+        }
+      | Field { value, name: _ } => {
+          this.expression(value);
+        }
+      | Index { value, index } => {
+          this.expression(value);
+          this.expression(index);
+        }
+      | Range { start, end } => {
+          this.expression(start);
+          this.expression(end);
+        }
+      | Tuple { elements } => {
+          for (let element in elements) {
+            this.expression(element);
+          }
+        }
+      | ArrayLiteral { elements } => {
+          for (let element in elements) {
+            this.expression(element);
+          }
+        }
+      | Record { typePath: _, fields } => {
+          this.initializers(fields);
+        }
+      | Lambda { isMove: _, parameters, body, parameterSpans: _ } => {
+          for (let parameter in parameters) {
+          if (parameter.ty is .Some { value: ty }) {
+            this.typeExpression(ty);
+          }
+        }
+
+          if (body.expressionBody() is .Some { value: value }) {
+          this.expression(value);
+        }
+        else {
+          this.block(body);
+        }
+        }
+      | If { condition, thenBlock, elseBlock } => {
+          this.expression(condition);
+          this.block(thenBlock);
+          this.block(elseBlock);
+        }
+      | Match { scrutinee, arms } => {
+          this.expression(scrutinee);
+
+          for (let arm in arms) {
+          if (arm.guard is .Some { value: guard }) {
+            this.expression(guard);
+          }
+
+          this.block(arm.block);
+
+          // A let-else's `;` ends its statement (06 §15.10).
+          if (!arm.fromLetElse) {
+            this.skipSemicolonAfter(arm.block.span.end);
+          }
+        }
+        }
+      | Turbofish { value, arguments } => {
+          this.expression(value);
+
+          for (let argument in arguments) {
+          this.typeExpression(argument);
+        }
+        }
+      | Variant { name: _, payload } => {
+          match (payload) {
+            | None => {}
+            | Positional { arguments } => {
+                for (let argument in arguments) {
+                  this.expression(argument);
+                }
+              }
+            | Record { fields } => {
+                this.initializers(fields);
+              }
+          };
+        }
+      | Is { value, pattern: _ } => {
+          this.expression(value);
+        }
+    };
+  }
+}

@@ -1,0 +1,122 @@
+import driver:test_helpers(checkCodes, checkSource);
+
+
+// Argument marks against parameter modes (02 §06.01.06).
+
+let point(): str { return "type P = \{ v: i32; }"; }
+
+let codesOf(source: str): String { return checkCodes(point(), source); }
+
+test "rejectsAMissingMutMark" {
+  // The call changes `b`.
+  assert(codesOf("let bump(mut p: P) \{ p.v = 2; }let main() \{ let mut b = P \{ v: 1; }; bump(b); }")
+    == "T0083");
+}
+
+test "rejectsAMarkOnAReadParameter" {
+  let calls: Array<str, 2> = ["read(mut b)", "read(move b)"];
+
+  for (let call in calls) {
+    let source = "let read(p: P): i32 \{ return p.v; }let main(): i32 \{ let mut b = P \{ v: 1; }; return {call}; }";
+    assert(codesOf(source) == "T0083");
+  }
+}
+
+test "rejectsAMutMarkOnAByValueParameter" {
+  assert(codesOf("let take(move p: P): i32 \{ return p.v; }let main(): i32 \{ let mut b = P \{ v: 1; }; return take(mut b); }")
+    == "T0083");
+}
+
+test "rejectsAMutArgumentThatCantBeWritten" {
+  // `b` is not `mut`.
+  assert(codesOf("let bump(mut p: P) \{ p.v = 2; }let main() \{ let b = P \{ v: 1; }; bump(mut b); }")
+    == "T0013");
+}
+
+test "rejectsAWriteThroughAReadParameter" {
+  assert(codesOf("let set(p: P) \{ p.v = 2; }") == "T0013");
+}
+
+// `read` reads `b`, so `b` stays.
+test "acceptsABareParameterWhoseTypeIsntCopyAsARead" {
+  assert(codesOf("let read(p: P): i32 \{ return p.v; }let main(): i32 \{ let b = P \{ v: 1; }; let n = read(b); return n + read(b); }")
+    == "");
+}
+
+// A bare parameter reads.
+test "rejectsAMoveMarkOnABareParameterWhoseTypeIsntCopy" {
+  assert(codesOf("let read(p: P): i32 \{ return p.v; }let main(): i32 \{ let b = P \{ v: 1; }; return read(move b); }")
+    == "T0083");
+}
+
+// Each bare parameter reads.
+test "acceptsABareGenericParameterAndFunctionTypeParameterAsReads" {
+  let source = "let look<T>(x: T): i32 \{ return 1; }let apply<F: Fn(P) -> i32>(f: F, p: P): i32 \{ return f(p); }let main(): i32 \{ let b = P \{ v: 1; }; let n = look(b) + look(b); return n + apply((q: P) => \{ return q.v; }, b) + b.v; }";
+  assert(codesOf(source) == "");
+}
+
+// `p` is read, so it can't be returned owned.
+test "rejectsReturningABareParameterWhoseTypeIsntCopyAsOwned" {
+  assert(String.len(codesOf("let keep(p: P): P \{ return p; }")) > 0);
+}
+
+// A read of `f32` is its copy. The signature and the body's types say what
+// the trait's do, so they are W0007 and W0009, and no T0042 (01 §05.04.06).
+test "acceptsAnImplTakingByValueACopyTypeTheTraitReads" {
+  let types = "type Meters = \{ value: f32; } trait Conv<T> = \{ let conv(value: T): Self; } impl Meters = \{ when Conv<f32> \{ let conv(value: f32): Meters; } }";
+  let source = "impl Meters = \{ when Conv<f32> \{ let conv(value: f32): Meters \{ return Meters \{ value: value; }; } } }let make<S: Conv<U>, U>(u: U): S \{ return S.conv(u); }let main(): f32 \{ let m: Meters = make(2.0); return m.value + Meters.conv(1.0).value; }";
+  let found = checkCodes(types, source);
+
+  assert(found == "W0007,W0009,W0009"
+    || found == "W0009,W0007,W0009"
+    || found == "W0009,W0009,W0007");
+}
+
+// `map` gives the value, so `p` takes it.
+test "acceptsATypedLambdaParameterTakingTheModeOfItsFunctionType" {
+  let source = "let main(): i32 \{ let o = Option.Some \{ value: P \{ v: 4; } }; return Option.map(move o, (p: P) => \{ return p.v; }) |> Option.unwrapOr($, 0); }";
+  assert(codesOf(source) == "");
+}
+
+// 01 §05.07: nominal types that are each other's base are T0030, and a
+// `let` of one still checks: whether it is `Copy` ends at the cycle.
+test "rejectsNominalTypesThatAreEachOthersBase" {
+  let found = checkCodes("type A = nominal B;\ntype B = nominal A;", "let f(a: A): unit \{ let c = a; }");
+  assert(found.contains("T0030"));
+}
+
+// 06 §15.06 "The declaration decides the call form": a function without `this` is called
+// through its type.
+test "rejectsAFunctionWithoutThisCalledOnAValue" {
+  let types = "type Rect = \{ w: f32; }\nimpl Rect = \{ let unit(): Rect; let area(this): f32; }";
+  let source = "impl Rect = \{ let unit() \{ return Rect \{ w: 1.0; }; } let area(this) \{ return this.w; } }\nlet main(): f32 \{ let r = Rect.unit(); let s = r.unit(); return s.area() + Rect.area(r); }";
+  let diagnostics = checkSource(types, source);
+  let mut count = 0;
+  let mut replacement = String.new();
+
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.code == "T0099") {
+      count = count + 1;
+      replacement = diagnostic.repairs[0].edits[0].replacement.clone();
+    }
+  }
+
+  // One T0099, at `r.unit`; the repair writes the type.
+  assert(count == 1);
+  assert(replacement == "Rect");
+}
+
+test "rejectsAMissingMoveMarkWithARepair" {
+  let source = "let take(move p: P): i32 \{ return p.v; }let main(): i32 \{ let b = P \{ v: 1; }; return take(b); }";
+  let diagnostics = checkSource(point(), source);
+  assert(Vec.len(diagnostics) == 1);
+  assert(diagnostics[0].code == "T0083");
+  assert(Vec.len(diagnostics[0].repairs[0].edits) == 1);
+  assert(diagnostics[0].repairs[0].edits[0].replacement == "move ");
+}
+
+// A temporary and a `Copy` value need no mark.
+test "acceptsAByValueArgumentThatIsATemporaryOrCopy" {
+  let source = "let take(move p: P): i32 \{ return p.v; }let twice(move n: i32): i32 \{ return n * 2; }let main(): i32 \{ let n = 3; return take(P \{ v: 1; }) + twice(n); }";
+  assert(codesOf(source) == "");
+}

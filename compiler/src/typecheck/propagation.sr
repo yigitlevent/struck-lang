@@ -1,0 +1,208 @@
+import project:prelude(preludeModule);
+import typecheck(displayType);
+
+
+// `|> try` and the unused-`Result` rule (03 §09.05). `e |> try` is the
+// `Ok`/`Some` value of `e`, or an early return of its `Err`/`None`; the
+// enclosing function must return the same kind, with exactly the same
+// error type. There is no implicit conversion.
+
+impl TypeChecker = {
+  let inferTry(mut this, project: ResolvedProject, moduleIndex: usize, expression: Expression, operand: Expression): Type {
+    let typed = this.inferExpression(project, moduleIndex, operand, Option.None);
+    // A `Copy` `Option` or `Result` read through its reference.
+    let operandType = this.readOperand(project, moduleIndex, operand, move typed);
+    let module = project.modules[moduleIndex];
+    // `operand |> try` is reported at its `try` (03 §09.05 "Propagation
+    // with `try`"); written in parentheses, at the whole stage.
+    let mut span = expression.span;
+
+    if (module.source.slice(expression.span) is Some { value: text }) {
+      if (text.endsWith("try") && expression.span.start == operand.span.start) {
+        span = Span { start: expression.span.end - 3; end: expression.span.end };
+      }
+    }
+
+    let range = module.source.range(span);
+    let mut returnedState: Option<Type> = Option.None;
+
+    if (this.state.returnState is Some { value: state }) {
+      returnedState = Option.Some(state.ty.clone());
+    }
+
+    let .Some { value: returnedType } = returnedState else {
+      this.error("T0057", String.from("`try` returns early from a function, so it is valid only inside one"), move range);
+      return Type.Error;
+    };
+
+    let returned = this.variantUnion(project, returnedType.clone());
+    let operandResolved = this.resolveType(project, operandType.clone());
+    let mut value: Type = Type.Error;
+    let mut unwrapped: Fallible = Fallible.Option;
+    let found = this.fallible(project, operandType.clone());
+
+    if (found is Some { value: pair }) {
+      let (pairValue, pairKind) = pair.clone();
+      value = pairValue;
+      unwrapped = pairKind;
+    }
+    else if (operandResolved is Variable { id: _ }) {
+      // An operand of unknown type takes the function's kind.
+      let fresh = this.freshVariable();
+
+      if (this.fallible(project, returned.clone()) is Some { value: returnedPair }) {
+        let (returnedValue, returnedShellKind) = returnedPair.clone();
+        let shell = fallibleType(returnedShellKind, fresh.clone());
+        this.unify(project, move shell, operandType.clone(), range.clone(), "`try` operand");
+      }
+
+      return fresh;
+    }
+    else {
+      if (!(operandResolved is Error)) {
+        let text = displayType(operandResolved.clone());
+        let message = "`try` needs an `Option` or a `Result`, not `{text}`";
+        this.error("T0056", move message, module.source.range(operand.span));
+      }
+
+      return Type.Error;
+    }
+
+    let returnedResolved = this.resolveType(project, returned.clone());
+    let returnedFallible = this.fallible(project, returned.clone());
+    let mut handled = false;
+
+    // A function whose result is still inferred returns this kind.
+    if (returnedResolved is Variable { id: _ }) {
+      let shell = fallibleType(unwrapped.clone(), this.freshVariable());
+      this.unify(project, returned.clone(), move shell, range.clone(), "`try` early return");
+      handled = true;
+    }
+
+    if (!handled && Option.isSome(returnedFallible) && unwrapped is Fallible.Option && this.isPrelude(project, returned.clone(), "Option")) {
+      handled = true;
+    }
+
+    if (!handled && returnedFallible is Some { value: returnedPair }) {
+      let (returnedValue, returnedFallibleKind) = returnedPair.clone();
+      let returnedKind: View<Fallible> = returnedFallibleKind;
+
+      if (returnedKind is Fallible.Result { error: wantError } && unwrapped is Fallible.Result { error: haveError }) {
+        let want = this.resolveType(project, wantError.clone());
+        let have = this.resolveType(project, haveError.clone());
+
+        if (want is Variable { id: _ } || have is Variable { id: _ }) {
+          this.unify(project, want.clone(), have.clone(), range.clone(), "`try` error type");
+        }
+        // A variant's errors are its union's (01 §05.03 "Cheap variants").
+        else if (want != have && want != this.variantUnion(project, have.clone()) && !(want is Error) && !(have is Error)) {
+          let haveText = displayType(have.clone());
+          let wantText = displayType(want.clone());
+          let message = "`try` propagates errors of type `{haveText}`, but the function returns errors of type `{wantText}`; convert them with `Result.mapErr`";
+          this.error("T0057", move message, range.clone());
+        }
+
+        handled = true;
+      }
+    }
+
+    if (!handled && returnedResolved is Error) {
+      handled = true;
+    }
+
+    if (!handled) {
+      let mut operandKind = String.from("a `Result`");
+      let mut needed = String.from("a `Result<_, E>` with the same `E`");
+
+      if (unwrapped is Fallible.Option) {
+        operandKind = String.from("an `Option`");
+        needed = String.from("an `Option<_>`");
+      }
+
+      let returnedText = displayType(returnedResolved.clone());
+      let message = "`try` on {operandKind} returns it early, so the function must return {needed}, not `{returnedText}`";
+      this.error("T0057", move message, move range);
+    }
+
+    return value;
+  }
+
+  let checkUnusedResult(mut this, project: ResolvedProject, moduleIndex: usize, ty: Type, span: Span): unit {
+    if (!this.isPrelude(project, this.variantUnion(project, ty.clone()), "Result")) {
+      return;
+    }
+
+    let module = project.modules[moduleIndex];
+    let mut diagnostic = Diagnostic.error("T0058", String.from("this `Result` is unused; handle it, propagate it with `try`, or discard it with `let _ = …;`"), module.source.range(span));
+    let mut edits: Vec<TextEdit> = Vec.new();
+
+    Vec.push(mut edits, TextEdit {
+      range: module.source.range(Span { start: span.start; end: span.start });
+      replacement: String.from("let _ = ");
+    });
+
+    Vec.push(mut diagnostic.repairs, Repair {
+      label: String.from("discard the `Result` with `let _ =`");
+      certainty: RepairCertainty.Proven;
+      edits: edits;
+    });
+
+    Vec.push(mut this.output.diagnostics, move diagnostic);
+  }
+
+  let fallible(this, project: ResolvedProject, ty: Type): Option<(Type, Fallible)> {
+    let named = this.variantUnion(project, ty.clone());
+
+    if (named is Named { key: key, arguments: arguments }) {
+      if (isPreludeKey(key, "Option") && Vec.len(arguments) > 0) {
+        return Option.Some((arguments[0].clone(), Fallible.Option));
+      }
+
+      if (isPreludeKey(key, "Result") && Vec.len(arguments) > 1) {
+        return Option.Some((arguments[0].clone(), Fallible.Result { error: arguments[1].clone() }));
+      }
+    }
+
+    return Option.None;
+  }
+
+  let isPrelude(this, project: ResolvedProject, ty: Type, name: str): bool {
+    let resolved = this.resolveType(project, ty.clone());
+
+    if (resolved is Named { key: key, arguments: _ }) {
+      return isPreludeKey(key, name);
+    }
+
+    return false;
+  }
+}
+
+let isPreludeKey(key: SymbolKey, name: str): bool {
+  return
+    key.kind == SymbolKind.Type
+    && key.name == String.from(name)
+    && Vec.len(key.module) == 1
+    && key.module[0] == String.from(preludeModule());
+}
+
+// `Option<value>`, or `Result<value, E>` with the given error type.
+let fallibleType(kind: Fallible, move value: Type): Type {
+  let mut module: Vec<String> = Vec.new();
+  Vec.push(mut module, String.from(preludeModule()));
+  let mut arguments: Vec<Type> = Vec.new();
+  Vec.push(mut arguments, move value);
+
+  if (kind is Fallible.Result { error: error }) {
+    Vec.push(mut arguments, error.clone());
+
+    return Type.Named {
+      key: SymbolKey { module: module; name: String.from("Result"); kind: SymbolKind.Type };
+      arguments: arguments;
+    };
+  }
+
+  return Type.Named {
+    key: SymbolKey { module: module; name: String.from("Option"); kind: SymbolKind.Type };
+    arguments: arguments;
+  };
+}

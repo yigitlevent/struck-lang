@@ -1,0 +1,139 @@
+import driver:test_helpers(freshRoot, writeFile);
+import sai:test_helpers(at, call, lenAt, offsetOf, readAt, saiAt, textAt);
+
+
+// `tokens.classify` (04 §11.03.16).
+
+let tokenTypes(): str {
+  return "type Point = \{ x: i64; }\ntype Shape = | Circle \{ r: i64 } | Dot;\ntrait Size = \{ let size(this): i64; }\nimpl Point = \{\n  let scaled(this, k: i64): Point;\n  when Size;\n}\n";
+}
+
+let tokenSource(): str {
+  return "import geo(twice, ten as k10);\n\nimpl Point = \{\n  let scaled(this, k) \{ return Point \{ x: this.x * k }; }\n  when Size \{ let size(this) \{ return this.x; } }\n}\n\nlet pick<T>(move a: T, move b: T): T \{ return a; }\n\nlet main(): i64 \{\n  let p = Point \{ x: 2 };\n  let mut total = p.scaled(3).x;\n  let s: Shape = .Dot;\n  let c = Shape.Circle \{ r: 1 };\n  let d: Shape = .Circle \{ r: 2 };\n  let mut xs: Vec<Point> = Vec.new();\n  let n = xs |> len;\n  let big = xs |> filter(.x > 1);\n  total += pick(p.size(), twice(1)) + missing;\n  for (let mut q in xs) \{ q.x = k10(); }\n  let line = \"\{total}\";\n  print(line);\n  return total;\n}\n";
+}
+
+// The project of `types/main.srd` (left out when `types` is empty) and
+// `src/main.sr`, in a folder of its own for `label`.
+let projectFor(label: str, types: str, source: str): String {
+  let root = freshRoot("sai-tokens-{label}");
+
+  if (String.len(types) > 0) {
+    writeFile(root, "types/main.srd", types);
+  }
+
+  writeFile(root, "src/main.sr", source);
+  return root;
+}
+
+// Each token as `name kind modifier…`, in order.
+let classified(root: str): Vec<String> {
+  let result = call(saiAt(root), "tokens.classify", "\{\"path\": \"src/main.sr\"}");
+  let text = readAt(root, "src/main.sr");
+  let tokens = at(result, "tokens");
+  assert(tokens is .Array { items: _ });
+  let mut lines: Vec<String> = Vec.new();
+  let count = lenAt(tokens, "");
+  let mut index: usize = 0;
+
+  while (index < count) {
+    let start = usize.fromLossy(Option.unwrap(at(tokens, "{index}.range.start_byte").asU64()));
+    let end = usize.fromLossy(Option.unwrap(at(tokens, "{index}.range.end_byte").asU64()));
+    let kind = textAt(tokens, "{index}.kind");
+    let name = String.from(Option.unwrap(text.slice(start, end)));
+    let mut line = "{name} {kind}";
+    let modifiers = lenAt(tokens, "{index}.modifiers");
+    let mut each: usize = 0;
+
+    while (each < modifiers) {
+      let modifier = textAt(tokens, "{index}.modifiers.{each}");
+      String.push(mut line, " {modifier}");
+      each = each + 1;
+    }
+
+    Vec.push(mut lines, move line);
+    index = index + 1;
+  }
+
+  return lines;
+}
+
+// The lines, each ended by `\n`.
+let joined(lines: Vec<String>): String {
+  let mut text = String.new();
+
+  for (let line in lines) {
+    String.push(mut text, "{line}\n");
+  }
+
+  return text;
+}
+
+// Whether `lines` has `wanted`.
+let hasLine(lines: Vec<String>, wanted: str): bool {
+  let mut seen = false;
+
+  for (let line in lines) {
+    if (line == wanted) {
+      seen = true;
+    }
+  }
+
+  return seen;
+}
+
+test "acceptsClassifyingEveryKindOfName" {
+  let root = projectFor("acceptsClassifyingEveryKindOfName", tokenTypes(), tokenSource());
+  writeFile(root, "types/geo.srd", "");
+  writeFile(root, "src/geo.sr", "export let twice(n: i64): i64 \{ return n * 2; }\nexport let ten(): i64 \{ return 10; }\n");
+  let tokens = classified(root);
+  let expected = "geo namespace\ntwice function\nten function\nk10 function\nPoint type\nscaled method declaration\nk parameter declaration readonly\nPoint type\nx property\nx property\nk parameter readonly\nSize interface\nsize method declaration\nx property\npick function declaration\nT type_parameter declaration\na parameter declaration readonly\nT type_parameter\nb parameter declaration readonly\nT type_parameter\nT type_parameter\na parameter readonly\nmain function declaration\ni64 type default_library\np variable declaration readonly\nPoint type\nx property\ntotal variable declaration\np variable readonly\nscaled method\nx property\ns variable declaration readonly\nShape type\nDot enum_member\nc variable declaration readonly\nShape type\nCircle enum_member\nr property\nd variable declaration readonly\nShape type\nCircle enum_member\nr property\nxs variable declaration\nVec type default_library\nPoint type\nVec type default_library\nnew method default_library\nn variable declaration readonly\nxs variable\nlen method default_library\nbig variable declaration readonly\nxs variable\nfilter method default_library\nx property\ntotal variable\npick function\np variable readonly\nsize method\ntwice function\nq variable declaration\nxs variable\nq variable\nx property\nk10 namespace\nline variable declaration readonly\ntotal variable\nprint function default_library\nline variable readonly\ntotal variable\n";
+  // `missing` resolves to nothing and has no token; `total +=` is
+  // desugared, and its `total` has one; in `Shape.Circle { r: 1 }`,
+  // `Shape` is the type and `r` the variant's field.
+  assert(joined(tokens) == expected);
+}
+
+test "acceptsAFileThatDoesNotParseWithNoTokens" {
+  let root = projectFor("acceptsAFileThatDoesNotParseWithNoTokens", tokenTypes(), "let main(): i64 \{ let p = ; return 0; }\n");
+  // A broken file has no tokens.
+  assert(Vec.len(classified(root)) == 0);
+}
+
+// 06 "String literals": a part holds any expression, and tools see the
+// names in it, not its keywords or numbers.
+test "acceptsTheNamesInsideAnExpressionPart" {
+  let source = "let progress(done: i32, total: i32): String \{\n  return \"\{done + 1} of \{total} (\{done * 100 / total}% \{true})\";\n}\nlet main(): i32 \{ let line = progress(1, 4); print(line); return 0; }\n";
+  let root = projectFor("acceptsTheNamesInsideAnExpressionPart", "", source);
+  let tokens = classified(root);
+  let mut inside = String.new();
+  let mut literal = false;
+
+  for (let token in tokens) {
+    if (token.startsWith("done ") || token.startsWith("total ")) {
+      String.push(mut inside, "{token}\n");
+    }
+
+    if (token.startsWith("true ")) {
+      literal = true;
+    }
+  }
+
+  assert(inside
+    == "done parameter declaration readonly\ntotal parameter declaration readonly\ndone parameter readonly\ntotal parameter readonly\ndone parameter readonly\ntotal parameter readonly\n");
+
+  assert(!literal);
+  let offset = offsetOf(source, "done * 100", 0);
+  let found = call(saiAt(root), "symbol.at", "\{\"path\": \"src/main.sr\", \"offset\": {offset}}");
+  assert(textAt(found, "target.kind") == "local");
+  assert(textAt(found, "target.name") == "done");
+}
+
+// 04 §11.03.16: a local that holds a function is called like one, so it is
+// a `function`, at its `let` and at each use.
+test "acceptsClassifyingALocalThatHoldsAFunctionAsAFunction" {
+  let root = projectFor("acceptsClassifyingALocalThatHoldsAFunctionAsAFunction", "", "let main() \{\n  let add = (x: i32, y: i32) => x + y;\n  let a = add(2, 3);\n  print(\"\{a}\");\n}\n");
+  let tokens = classified(root);
+  assert(hasLine(tokens, "add function declaration readonly"));
+  assert(hasLine(tokens, "add function readonly"));
+  assert(hasLine(tokens, "a variable declaration readonly"));
+}

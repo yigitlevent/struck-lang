@@ -1,0 +1,1059 @@
+// Changes the tree as the type checker decided (02 §06.01.06): a `mut` mark
+// becomes a `&mut` borrow, a place given to a `&T` parameter is borrowed, a
+// value wanted through a reference is read with `*`, and a `move` mark is
+// dropped. The stages after the type checker see only the forms they saw
+// before modes.
+
+import typecheck(readThrough);
+import typecheck(nominalField);
+import typecheck:let_views(decide);
+
+
+// Applies `types.elaborations` to `resolved`, and records the types of the
+// nodes it adds.
+export let elaborate(mut resolved: ResolvedProject, mut types: TypeCheckOutput): unit {
+  decide(resolved, mut types);
+
+  // A read parameter typed `&T` is in every module with a body.
+  let mut modules: OrderedSet<ModuleId> = OrderedSet.new();
+
+  for (let key in OrderedMap.keys(types.elaborations)) {
+    OrderedSet.insert(mut modules, key.module);
+  }
+
+  for (let key in OrderedMap.keys(types.localTypes)) {
+    OrderedSet.insert(mut modules, key.module);
+  }
+
+  for (let key in OrderedMap.keys(types.writtenVariants)) {
+    OrderedSet.insert(mut modules, key.module);
+  }
+
+  for (let key in OrderedMap.keys(types.positionalPatterns)) {
+    OrderedSet.insert(mut modules, key.module);
+  }
+
+  // The last record of a node wins, as in the stages that read them.
+  let mut known: Known = UnorderedMap.new();
+
+  for (let expression in types.expressions) {
+    UnorderedMap.insert(mut known, expression.node, (expression.ty.clone(), expression.range.clone()));
+  }
+
+  // The qualifiers of short pipeline stages (06 §15.08 "Pipeline-directed
+  // names") took fresh nodes in the checker.
+  let mut taken: UnorderedMap<ModuleId, u32> = UnorderedMap.new();
+
+  for (let entry in OrderedMap.entries(types.pipelineNames)) {
+    let qualifier = u32.from(entry.value.qualifier);
+    let mut last = qualifier;
+
+    if (entry.value.call is .Some { value: call }) {
+      let callId = u32.from(call);
+
+      if (callId > qualifier) {
+        last = callId;
+      }
+    }
+
+    let mut following = last + 1;
+
+    if (UnorderedMap.get(taken, entry.key.module) is .Some { value: existing }) {
+      if (existing > following) {
+        following = existing;
+      }
+    }
+
+    UnorderedMap.insert(mut taken, entry.key.module, following);
+  }
+
+  let mut qualifiers: Vec<(NodeKey, ReferenceTarget)> = Vec.new();
+  let mut written: Vec<ResolvedReference> = Vec.new();
+
+  for (let mut module in resolved.modules) {
+    if (OrderedSet.contains(modules, module.id)) {
+      let mut start = module.ast.nodeCount;
+
+      if (UnorderedMap.get(taken, module.id) is .Some { value: existing }) {
+        if (existing > start) {
+          start = existing;
+        }
+      }
+
+      let mut walker = Walker {
+        module: module.id;
+        next: start;
+        added: UnorderedMap.new();
+        qualifiers: Vec.new();
+        written: Vec.new();
+      };
+
+      for (let mut item in module.ast.declarations) {
+        match (item.kind) {
+          | Function { function: mut function } => {
+              walker.function(known, mut types, mut function);
+            }
+          | Binding { binding: mut binding } => {
+              walker.expression(known, mut types, mut binding.value);
+            }
+          | Impl { declaration: mut declaration } => {
+              for (let mut method in declaration.methods) {
+                walker.function(known, mut types, mut method);
+              }
+            }
+          | Trait { declaration: mut declaration } => {
+              for (let mut method in declaration.methods) {
+                walker.function(known, mut types, mut method);
+              }
+            }
+          | Type { declaration: _ } => {}
+          | Import { declaration: _ } => {}
+          | Extern { declaration: _ } => {}
+        };
+      }
+
+      module.ast.nodeCount = walker.next;
+
+      for (let pair in Vec.drain(mut walker.qualifiers)) {
+        Vec.push(mut qualifiers, move pair);
+      }
+
+      for (let reference in Vec.drain(mut walker.written)) {
+        Vec.push(mut written, move reference);
+      }
+    }
+  }
+
+  for (let pair in Vec.drain(mut qualifiers)) {
+    let (key, target) = pair;
+    OrderedMap.insert(mut resolved.referenceIndex, key, move target);
+  }
+
+  for (let reference in Vec.drain(mut written)) {
+    Vec.push(mut resolved.references, move reference);
+  }
+
+  for (let reference in OrderedMap.values(types.patternReferences)) {
+    Vec.push(mut resolved.references, reference.clone());
+  }
+}
+
+// The elaboration recorded for `key`.
+let elaborationOf(types: TypeCheckOutput, key: NodeKey): Option<Elaboration> {
+  if (OrderedMap.get(types.elaborations, key) is .Some { value: found }) {
+    return Option.Some { value: found };
+  }
+
+  return Option.None;
+}
+
+let isViewBinding(types: TypeCheckOutput, key: NodeKey): bool {
+  if (elaborationOf(types, key) is .Some { value: found }) {
+    return found is .ViewBinding;
+  }
+
+  return false;
+}
+
+let isBindAsIs(types: TypeCheckOutput, key: NodeKey): bool {
+  if (elaborationOf(types, key) is .Some { value: found }) {
+    return found is .BindAsIs;
+  }
+
+  return false;
+}
+
+// Whether the node is lent as a `&mut`, which a `for` over it says.
+let isMutableLend(types: TypeCheckOutput, key: NodeKey): bool {
+  if (elaborationOf(types, key) is .Some { value: found }) {
+    if (found is .Borrow { mutable: mutable }) {
+      return mutable;
+    }
+
+    if (found is .Reborrow { mutable: mutable, through: _ }) {
+      return mutable;
+    }
+  }
+
+  return false;
+}
+
+let nominalCallOf(types: TypeCheckOutput, key: NodeKey): Option<NominalCall> {
+  if (OrderedMap.get(types.nominalCalls, key) is .Some { value: found }) {
+    return Option.Some { value: found };
+  }
+
+  return Option.None;
+}
+
+let isSharedReference(ty: Type): bool {
+  if (ty is .Reference { mutable: mutable, target: _ }) {
+    return !mutable;
+  }
+
+  return false;
+}
+
+let isMarked(expression: Expression): bool {
+  if (expression.kind is .Unary { operator: operator, operand: _ }) {
+    return operator is .Mut || operator is .Move;
+  }
+
+  return false;
+}
+
+let borrowOperator(mutable: bool): UnaryOperator {
+  if (mutable) {
+    return UnaryOperator.BorrowMutable;
+  }
+
+  return UnaryOperator.BorrowShared;
+}
+
+// The first argument of a type that has any, or the type.
+let firstArgument(ty: Type): Type {
+  if (ty is .Named { key: _, arguments: arguments }) {
+    if (Vec.len(arguments) > 0) {
+      return arguments[0].clone();
+    }
+  }
+
+  return ty.clone();
+}
+
+// What a read through one reference, or through a type that reads as its
+// first argument, gives.
+let readTarget(ty: Type): Type {
+  if (ty is .Reference { mutable: _, target: target }) {
+    return target.clone();
+  }
+
+  if (ty is .Named { key: key, arguments: arguments }) {
+    if (Option.isSome(readThrough(key)) && Vec.len(arguments) > 0) {
+      return arguments[0].clone();
+    }
+  }
+
+  return ty.clone();
+}
+
+let emptySpan(): Span { return Span { start: 0; end: 0 }; }
+
+let qualifyCallee(mut callee: Expression, qualifier: NodeId, ownerName: String): unit {
+  let isName = callee.kind is .Name { name: _ };
+
+  if (!isName) {
+    return;
+  }
+
+  let span = callee.span;
+  let old = Mem.replace(mut callee.kind, ExpressionKind.Placeholder);
+  let .Name { name: name } = old else { return; };
+
+  let owner = Expression {
+    id: qualifier;
+    kind: ExpressionKind.Name { name: ownerName.clone() };
+    span: span;
+  };
+
+  callee.kind = ExpressionKind.Field { value: Box.new(move owner); name: name };
+}
+
+// The one field a positional payload gives.
+let positionalFields(move mut values: Vec<Expression>, field: Option<String>): Vec<RecordInitializer> {
+  let value = Vec.remove(mut values, 0);
+  let mut name = String.from("");
+
+  if (field is .Some { value: given }) {
+    name = given.clone();
+  }
+
+  let mut fields: Vec<RecordInitializer> = Vec.new();
+  Vec.push(mut fields, RecordInitializer.Field { name: name; nameSpan: emptySpan(); value: value });
+  return fields;
+}
+
+// A coercion recorded for `from` applies to `to`.
+let moveCoercions(mut types: TypeCheckOutput, fromKey: NodeKey, to: NodeKey): unit {
+  if (OrderedSet.remove(mut types.viewCoercions, fromKey)) {
+    OrderedSet.insert(mut types.viewCoercions, to);
+  }
+
+  for (let mut coercion in types.dynamicCoercions) {
+    if (coercion.node == fromKey) {
+      coercion.node = to;
+    }
+  }
+}
+
+impl Walker = {
+  let key(this, node: NodeId): NodeKey { return NodeKey { module: this.module; node: node }; }
+
+  let function(mut this, known: Known, mut types: TypeCheckOutput, mut function: Function): unit {
+    this.parameters(types, mut function.parameters);
+
+    match (function.body) {
+      | Some { value: mut value } => { this.block(known, mut types, mut value); }
+      | None                      => {}
+    };
+  }
+
+  let parameters(this, types: TypeCheckOutput, mut parameters: Vec<Parameter>): unit {
+    for (let mut parameter in parameters) {
+      let key = this.key(parameter.id);
+
+      let shared =
+        parameter.mode is .Read
+        && OrderedMap.get(types.localTypes, key) is .Some { value: local }
+        && isSharedReference(local);
+
+      if (shared) {
+        match (parameter.ty) {
+          | Some { value: mut value } => {
+              if (Vec.len(value.references) == 0) {
+                Vec.push(mut value.references, ReferenceKind.Shared);
+              }
+            }
+          | None => {}
+        };
+      }
+    }
+  }
+
+  let block(mut this, known: Known, mut types: TypeCheckOutput, mut block: Block): unit {
+    for (let mut statement in block.statements) {
+      this.statement(known, mut types, mut statement);
+    }
+
+    match (block.tail) {
+      | Some { value: mut value } => { this.expression(known, mut types, mut value); }
+      | None                      => {}
+    };
+  }
+
+  let statement(mut this, known: Known, mut types: TypeCheckOutput, mut statement: Statement): unit {
+    match (statement) {
+      | Binding { binding: mut binding } => {
+          this.expression(known, mut types, mut binding.value);
+
+          if (isViewBinding(types, this.key(binding.id))) {
+          binding.mode = BindingMode.SharedBorrow;
+        }
+        }
+      | Destructure { pattern: mut pattern, value: mut value, span: _ } => {
+          this.pattern(known, mut types, mut pattern);
+          this.expression(known, mut types, mut value);
+        }
+      | Function { function: mut function } => {
+          this.function(known, mut types, mut function);
+        }
+      | Return { value: mut value, span: _ } => {
+          match (value) {
+            | Some { value: mut inner } => { this.expression(known, mut types, mut inner); }
+            | None                      => {}
+          };
+        }
+      | Assignment { target: mut target, value: mut value, span: _ } => {
+          this.expression(known, mut types, mut target);
+          this.expression(known, mut types, mut value);
+        }
+      | CompoundAssignment { operator: _, target: mut target, value: mut value, span: _ } => {
+          this.expression(known, mut types, mut target);
+          this.expression(known, mut types, mut value);
+        }
+      | Expression { expression: mut expression, discarded: _, span: _ } => {
+          this.expression(known, mut types, mut expression);
+        }
+      | Unsafe { block: mut block, span: _ } => {
+          this.block(known, mut types, mut block);
+        }
+      | If { condition: mut condition, thenBlock: mut thenBlock, elseBlock: mut elseBlock, span: _ } => {
+          this.expression(known, mut types, mut condition);
+          this.block(known, mut types, mut thenBlock);
+
+          match (elseBlock) {
+          | Some { value: mut inner } => { this.block(known, mut types, mut inner); }
+          | None                      => {}
+        };
+        }
+      | ForEach { bindingId: _, binding: _, bindingSpan: _, mutable: mut mutable, iterable: mut iterable, body: mut body, isParallel: _, span: _ } => {
+          // `let mut` on a loop that writes its elements is said by the `&mut`
+          // it becomes (02 §06.01.06 "`for` bindings and patterns").
+          if (isMutableLend(types, this.key(iterable.id))) {
+          mutable = false;
+        }
+
+          this.expression(known, mut types, mut iterable);
+          this.block(known, mut types, mut body);
+        }
+      | ForC { statement: mut forC } => {
+          this.expression(known, mut types, mut forC.binding.value);
+          this.expression(known, mut types, mut forC.condition);
+          this.expression(known, mut types, mut forC.updateTarget);
+          this.expression(known, mut types, mut forC.updateValue);
+          this.block(known, mut types, mut forC.body);
+        }
+      | While { condition: mut condition, body: mut body, span: _ } => {
+          this.expression(known, mut types, mut condition);
+          this.block(known, mut types, mut body);
+        }
+    };
+  }
+
+  let pattern(mut this, known: Known, mut types: TypeCheckOutput, mut target: Pattern): unit {
+    let key = this.key(target.id);
+
+    if (target.kind is .Reference { mutable: _, name: _ } && isBindAsIs(types, key)) {
+      let old = Mem.replace(mut target.kind, PatternKind.Ignore);
+      let .Reference { mutable: _, name: name } = old else { return; };
+      target.kind = PatternKind.Binding { name: name };
+      return;
+    }
+
+    if (target.kind is .Binding { name: _ } && isViewBinding(types, key)) {
+      let old = Mem.replace(mut target.kind, PatternKind.Ignore);
+      let .Binding { name: name } = old else { return; };
+      target.kind = PatternKind.Reference { mutable: false; name: name };
+      return;
+    }
+
+    match (target.kind) {
+      | Tuple { elements: mut elements } => {
+          for (let mut element in elements) {
+            this.pattern(known, mut types, mut element);
+          }
+        }
+      | Or { patterns: mut patterns } => {
+          for (let mut element in patterns) {
+            this.pattern(known, mut types, mut element);
+          }
+        }
+      | Variant { path: _, payload: mut payload } => {
+          this.variantPayload(known, mut types, key, mut payload);
+        }
+      | Record { fields: mut fields } => {
+          this.recordFields(known, mut types, mut fields);
+        }
+      | Move { pattern: mut pattern } => {
+          this.pattern(known, mut types, mut pattern);
+        }
+      | Copy { pattern: mut pattern } => {
+          this.pattern(known, mut types, mut pattern);
+        }
+      | Reference { mutable: _, name: _ } => {}
+      | Binding { name: _ } => {}
+      | Literal { literal: _ } => {}
+      | Ignore => {}
+    };
+  }
+
+  let variantPayload(mut this, known: Known, mut types: TypeCheckOutput, key: NodeKey, mut payload: VariantPayload): unit {
+    if (payload is .Positional { patterns: _ }) {
+      // `Some(n)` is `Some { value: n }` (01 §05.03 "Cheap variants").
+      let found = OrderedMap.get(types.positionalPatterns, key);
+
+      if (!Option.isSome(found)) {
+        return;
+      }
+
+      let field = Option.unwrap(found).clone();
+      let taken = Mem.replace(mut payload, VariantPayload.None);
+      let .Positional { patterns: given } = taken else { return; };
+      let mut elements = given;
+      let element = Vec.remove(mut elements, 0);
+      let id = NodeId.from(this.next);
+      this.next = this.next + 1;
+      let span = element.span;
+      let mut fields: Vec<FieldPattern> = Vec.new();
+
+      Vec.push(mut fields, FieldPattern {
+        id: id;
+        name: field;
+        pattern: Option.Some { value: element };
+        span: span;
+      });
+
+      this.recordFields(known, mut types, mut fields);
+      payload = VariantPayload.Record { fields: fields };
+      return;
+    }
+
+    match (payload) {
+      | Record { fields: mut fields }       => { this.recordFields(known, mut types, mut fields); }
+      | None                                => {}
+      | Binding { name: _, id: _, span: _ } => {}
+      | Positional { patterns: _ }          => {}
+    };
+  }
+
+  let recordFields(mut this, known: Known, mut types: TypeCheckOutput, mut fields: Vec<FieldPattern>): unit {
+    for (let mut field in fields) {
+      if (Option.isSome(field.pattern)) {
+        match (field.pattern) {
+          | Some { value: mut value } => { this.pattern(known, mut types, mut value); }
+          | None                      => {}
+        };
+      }
+      else if (isViewBinding(types, this.key(field.id))) {
+        let shorthand = Pattern {
+          id: field.id;
+          kind: PatternKind.Reference { mutable: false; name: field.name.clone() };
+          span: field.span;
+        };
+
+        field.pattern = Option.Some { value: shorthand };
+      }
+    }
+  }
+
+  let expression(mut this, known: Known, mut types: TypeCheckOutput, mut expression: Expression): unit {
+    let mut piped = false;
+
+    if (expression.kind is .Binary { operator: operator, left: _, right: _ }) {
+      piped = operator is .Pipeline;
+    }
+
+    if (piped) {
+      let old = Mem.replace(mut expression.kind, ExpressionKind.Placeholder);
+      let .Binary { operator: operator, left: left, right: right } = old else { return; };
+      let mut stage = right;
+      this.qualifyStage(types, mut stage);
+      expression.kind = ExpressionKind.Binary { operator: operator; left: left; right: stage };
+    }
+
+    this.writeVariant(known, types, mut expression);
+    this.children(known, mut types, mut expression);
+    let key = this.key(expression.id);
+    let call = nominalCallOf(types, key);
+
+    if (call is .Some { value: nominalKey }) {
+      this.nominalCall(known, mut types, mut expression, nominalKey);
+    }
+
+    let marked = isMarked(expression);
+    let elaboration = elaborationOf(types, key);
+
+    if (elaboration is .Some { value: found }) {
+      this.applyElaboration(known, mut types, mut expression, found, marked);
+    }
+    else if (marked) {
+      this.unmark(mut types, mut expression);
+    }
+  }
+
+  let applyElaboration(mut this, known: Known, mut types: TypeCheckOutput, mut expression: Expression, elaboration: Elaboration, marked: bool): unit {
+    match (elaboration) {
+      | Borrow { mutable } => {
+          this.borrow(known, mut types, mut expression, mutable, marked);
+        }
+      | BorrowThrough { mutable } => {
+          this.borrowThrough(known, mut types, mut expression, mutable);
+        }
+      | Reborrow { mutable, through } => {
+          this.reborrow(known, mut types, mut expression, mutable, through, marked);
+        }
+      | Read => {
+          this.readOnce(known, mut types, mut expression);
+        }
+      | ReadThrough { count } => {
+          this.readThroughDepth(known, mut types, mut expression, count);
+        }
+      | Unmark => {
+          if (marked) {
+            this.unmark(mut types, mut expression);
+          }
+        }
+      | ViewBinding => {
+          if (marked) {
+            this.unmark(mut types, mut expression);
+          }
+        }
+      | BindAsIs => {
+          if (marked) {
+            this.unmark(mut types, mut expression);
+          }
+        }
+    };
+  }
+
+  let borrow(mut this, known: Known, mut types: TypeCheckOutput, mut expression: Expression, mutable: bool, marked: bool): unit {
+    let operator = borrowOperator(mutable);
+
+    if (marked) {
+      if (expression.kind is .Unary { operator: _, operand: _ }) {
+        let old = Mem.replace(mut expression.kind, ExpressionKind.Placeholder);
+        let .Unary { operator: _, operand: operand } = old else { return; };
+        expression.kind = ExpressionKind.Unary { operator: operator; operand: operand };
+      }
+
+      return;
+    }
+
+    let key = this.key(expression.id);
+
+    let mut ty: Type = Type.Reference {
+      mutable: mutable;
+      target: Box.new(this.typeOf(known, key));
+    };
+
+    if (OrderedMap.get(types.lentTypes, key) is .Some { value: lent }) {
+      ty = lent.clone();
+    }
+
+    this.wrap(known, mut types, mut expression, operator, ty);
+  }
+
+  let borrowThrough(mut this, known: Known, mut types: TypeCheckOutput, mut expression: Expression, mutable: bool): unit {
+    let key = this.key(expression.id);
+    let value = firstArgument(this.typeOf(known, key));
+    this.wrap(known, mut types, mut expression, UnaryOperator.Dereference, value.clone());
+    let borrowed: Type = Type.Reference { mutable: mutable; target: Box.new(move value) };
+    this.wrap(known, mut types, mut expression, borrowOperator(mutable), borrowed);
+  }
+
+  let reborrow(mut this, known: Known, mut types: TypeCheckOutput, mut expression: Expression, mutable: bool, through: bool, marked: bool): unit {
+    let key = this.key(expression.id);
+    let reference = this.typeOf(known, key);
+    let mut target = reference.clone();
+
+    if (reference is .Reference { mutable: _, target: inner }) {
+      target = inner.clone();
+    }
+
+    if (marked) {
+      this.unmark(mut types, mut expression);
+    }
+
+    if (through) {
+      this.wrap(known, mut types, mut expression, UnaryOperator.Dereference, target.clone());
+      target = firstArgument(target);
+    }
+
+    this.wrap(known, mut types, mut expression, UnaryOperator.Dereference, target.clone());
+    let borrowed: Type = Type.Reference { mutable: mutable; target: Box.new(move target) };
+    this.wrap(known, mut types, mut expression, borrowOperator(mutable), borrowed);
+  }
+
+  let readOnce(mut this, known: Known, mut types: TypeCheckOutput, mut expression: Expression): unit {
+    let key = this.key(expression.id);
+    let ty = readTarget(this.typeOf(known, key));
+    this.wrap(known, mut types, mut expression, UnaryOperator.Dereference, ty);
+  }
+
+  let readThroughDepth(mut this, known: Known, mut types: TypeCheckOutput, mut expression: Expression, depth: u32): unit {
+    let key = this.key(expression.id);
+    let mut ty = this.typeOf(known, key);
+    let mut step: u32 = 0;
+
+    while (step < depth) {
+      ty = readTarget(ty);
+      this.wrap(known, mut types, mut expression, UnaryOperator.Dereference, ty.clone());
+      step = step + 1;
+    }
+  }
+
+  let qualifyStage(mut this, types: TypeCheckOutput, mut stage: Expression): unit {
+    let mut calleeId = stage.id;
+
+    if (stage.kind is .Call { callee: callee, arguments: _ }) {
+      calleeId = callee.id;
+    }
+
+    let found = OrderedMap.get(types.pipelineNames, this.key(calleeId));
+
+    if (!Option.isSome(found)) {
+      return;
+    }
+
+    let entry = Option.unwrap(found);
+    let owner = entry.owner.clone();
+    let qualifier = entry.qualifier;
+    let call = entry.call;
+
+    if (stage.kind is .Call { callee: _, arguments: _ }) {
+      let old = Mem.replace(mut stage.kind, ExpressionKind.Placeholder);
+      let .Call { callee: callee, arguments: arguments } = old else { return; };
+      let mut named = callee;
+      qualifyCallee(mut named, qualifier, owner.name.clone());
+      stage.kind = ExpressionKind.Call { callee: named; arguments: arguments };
+    }
+    else if (call is .Some { value: callId }) {
+      let span = stage.span;
+
+      let mut callee = Mem.replace(mut stage, Expression {
+        id: callId;
+        kind: ExpressionKind.Placeholder;
+        span: span;
+      });
+
+      qualifyCallee(mut callee, qualifier, owner.name.clone());
+      stage.kind = ExpressionKind.Call { callee: Box.new(move callee); arguments: Vec.new() };
+    }
+    else {
+      return;
+    }
+
+    Vec.push(mut this.qualifiers, (this.key(qualifier), ReferenceTarget.Global { key: owner }));
+  }
+
+  let writeVariant(mut this, known: Known, types: TypeCheckOutput, mut expression: Expression): unit {
+    let key = this.key(expression.id);
+    let found = OrderedMap.get(types.writtenVariants, key);
+
+    if (!Option.isSome(found)) {
+      return;
+    }
+
+    let written = Option.unwrap(found);
+    let variantKey = written.variant.clone();
+    let field: Option<String> = written.field.clone();
+    let split = variantKey.splitMember();
+
+    if (!Option.isSome(split)) {
+      return;
+    }
+
+    let (owner, name) = Option.unwrap(move split);
+    let isVariant = expression.kind is .Variant { name: _, payload: _ };
+
+    if (isVariant) {
+      if (UnorderedMap.get(known, key) is .Some { value: entry }) {
+        let start = expression.span.start + 1;
+        let (entryType, entryRange) = entry.clone();
+
+        let range = SourceRange {
+          path: entryRange.path.clone();
+          startByte: start;
+          endByte: start + u32.fromLossy(String.len(name));
+        };
+
+        Vec.push(mut this.written, ResolvedReference {
+          name: variantKey.name.clone();
+          range: range;
+          node: key;
+          target: ReferenceTarget.Global { key: variantKey.clone() };
+        });
+      }
+    }
+
+    let ownerKey = SymbolKey {
+      module: variantKey.module.clone();
+      name: owner.clone();
+      kind: SymbolKind.Type;
+    };
+
+    // 1: a variant with no payload; 2: a record payload; 3: a positional
+    // payload, written as a variant or a call.
+    let mut shape = 0;
+
+    if (expression.kind is .Variant { name: _, payload: payload }) {
+      if (payload is .None) {
+        shape = 1;
+      }
+      else if (payload is .Record { fields: _ }) {
+        shape = 2;
+      }
+      else {
+        shape = 3;
+      }
+    }
+    else if (expression.kind is .Call { callee: _, arguments: _ }) {
+      shape = 3;
+    }
+
+    if (shape == 0) {
+      return;
+    }
+
+    let old = Mem.replace(mut expression.kind, ExpressionKind.Placeholder);
+
+    if (shape == 1) {
+      let id = NodeId.from(this.next);
+      this.next = this.next + 1;
+
+      let qualifier = Expression {
+        id: id;
+        kind: ExpressionKind.Name { name: owner };
+        span: expression.span;
+      };
+
+      expression.kind = ExpressionKind.Field { value: Box.new(move qualifier); name: name };
+      Vec.push(mut this.qualifiers, (this.key(id), ReferenceTarget.Global { key: ownerKey }));
+      return;
+    }
+
+    let mut fields: Vec<RecordInitializer> = Vec.new();
+
+    if (shape == 2) {
+      let .Variant { name: _, payload: payload } = old else { return; };
+      let .Record { fields: given } = payload else { return; };
+      fields = given;
+    }
+    else if (old is .Call { callee: _, arguments: _ }) {
+      let .Call { callee: _, arguments: values } = old else { return; };
+      fields = positionalFields(move values, field);
+    }
+    else {
+      let .Variant { name: _, payload: payload } = old else { return; };
+      let .Positional { arguments: values } = payload else { return; };
+      fields = positionalFields(move values, field);
+    }
+
+    let mut path: Vec<String> = Vec.new();
+    Vec.push(mut path, move owner);
+    Vec.push(mut path, move name);
+
+    expression.kind = ExpressionKind.Record {
+      typePath: Option.Some { value: path };
+      fields: fields;
+    };
+
+    Vec.push(mut this.qualifiers, (key, ReferenceTarget.Global { key: variantKey }));
+  }
+
+  let typeOf(this, known: Known, key: NodeKey): Type {
+    if (UnorderedMap.get(known, key) is .Some { value: entry }) {
+      let (entryType, entryRange) = entry.clone();
+      return entryType;
+    }
+
+    return Type.Error;
+  }
+
+  let nominalCall(mut this, known: Known, mut types: TypeCheckOutput, mut expression: Expression, call: NominalCall): unit {
+    let mut count = 0;
+
+    if (expression.kind is .Call { callee: _, arguments: arguments }) {
+      count = Vec.len(arguments);
+    }
+
+    if (count == 0) {
+      return;
+    }
+
+    let old = Mem.replace(mut expression.kind, ExpressionKind.Placeholder);
+    let .Call { callee: _, arguments: given } = old else { return; };
+    let mut arguments = given;
+    let argument = Vec.remove(mut arguments, count - 1);
+
+    match (call) {
+      | Wrap => {
+          let mut fields: Vec<RecordInitializer> = Vec.new();
+
+          Vec.push(mut fields, RecordInitializer.Field {
+          name: String.from(nominalField());
+          nameSpan: emptySpan();
+          value: argument;
+        });
+
+          expression.kind = ExpressionKind.Record { typePath: Option.None; fields: fields };
+        }
+      | Unwrap => {
+          expression.kind = ExpressionKind.Field {
+            value: Box.new(move argument);
+            name: String.from(nominalField());
+          };
+        }
+      | View => {
+          let key = this.key(expression.id);
+          let mut base = this.typeOf(known, key);
+
+          if (base is .Reference { mutable: _, target: inner }) {
+          base = inner.clone();
+        }
+
+          let id = NodeId.from(this.next);
+          this.next = this.next + 1;
+
+          let inner = Expression {
+          id: id;
+          kind: ExpressionKind.Field {
+            value: Box.new(move argument);
+            name: String.from(nominalField());
+          };
+          span: expression.span;
+        };
+
+          let fresh = this.key(id);
+          OrderedSet.insert(mut types.elaborated, fresh);
+
+          if (UnorderedMap.get(known, key) is .Some { value: entry }) {
+          let (entryType, entryRange) = entry.clone();
+          UnorderedMap.insert(mut this.added, fresh, entryRange.clone());
+
+          Vec.push(mut types.expressions, TypedExpression {
+            node: fresh;
+            range: entryRange;
+            ty: base;
+          });
+        }
+
+          expression.kind = ExpressionKind.Unary {
+          operator: UnaryOperator.BorrowShared;
+          operand: Box.new(move inner);
+        };
+        }
+    };
+  }
+
+  let wrap(mut this, known: Known, mut types: TypeCheckOutput, mut expression: Expression, operator: UnaryOperator, ty: Type): unit {
+    let id = NodeId.from(this.next);
+    this.next = this.next + 1;
+    let span = expression.span;
+
+    let inner = Mem.replace(mut expression, Expression {
+      id: id;
+      kind: ExpressionKind.Placeholder;
+      span: span;
+    });
+
+    let old = this.key(inner.id);
+    expression.kind = ExpressionKind.Unary { operator: operator; operand: Box.new(move inner) };
+    let fresh = this.key(id);
+    OrderedSet.insert(mut types.elaborated, fresh);
+    let mut range: Option<SourceRange> = Option.None;
+
+    if (UnorderedMap.get(known, old) is .Some { value: entry }) {
+      let (entryType, entryRange) = entry.clone();
+      range = Option.Some { value: entryRange };
+    }
+    else if (UnorderedMap.get(this.added, old) is .Some { value: addedRange }) {
+      range = Option.Some { value: addedRange.clone() };
+    }
+
+    if (range is .Some { value: found }) {
+      UnorderedMap.insert(mut this.added, fresh, found.clone());
+
+      Vec.push(mut types.expressions, TypedExpression {
+        node: fresh;
+        range: found.clone();
+        ty: ty.clone();
+      });
+    }
+
+    moveCoercions(mut types, old, fresh);
+  }
+
+  let unmark(this, mut types: TypeCheckOutput, mut expression: Expression): unit {
+    let mut taken: Option<Expression> = Option.None;
+
+    if (expression.kind is .Unary { operator: _, operand: _ }) {
+      let old = Mem.replace(mut expression.kind, ExpressionKind.Placeholder);
+      let .Unary { operator: _, operand: operand } = old else { return; };
+      let mut boxed = operand;
+
+      let placeholder = Expression {
+        id: expression.id;
+        kind: ExpressionKind.Placeholder;
+        span: expression.span;
+      };
+
+      taken = Option.Some { value: Mem.replace::<Expression>(mut boxed, move placeholder) };
+    }
+
+    let .Some { value: operand } = taken else { return; };
+    let old = this.key(expression.id);
+    let fresh = this.key(operand.id);
+    expression = operand;
+    moveCoercions(mut types, old, fresh);
+  }
+
+  let children(mut this, known: Known, mut types: TypeCheckOutput, mut expression: Expression): unit {
+    match (expression.kind) {
+      | Name { name: _ } => {}
+      | Literal { literal: _ } => {}
+      | Placeholder => {}
+      | Call { callee: mut callee, arguments: mut arguments } => {
+          this.expression(known, mut types, mut callee);
+          this.expressions(known, mut types, mut arguments);
+        }
+      | Unary { operator: _, operand: mut operand } => {
+          this.expression(known, mut types, mut operand);
+        }
+      | Field { value: mut value, name: _ } => {
+          this.expression(known, mut types, mut value);
+        }
+      | Turbofish { value: mut value, arguments: _ } => {
+          this.expression(known, mut types, mut value);
+        }
+      | Index { value: mut value, index: mut index } => {
+          this.expression(known, mut types, mut value);
+          this.expression(known, mut types, mut index);
+        }
+      | Range { start: mut start, end: mut end } => {
+          this.expression(known, mut types, mut start);
+          this.expression(known, mut types, mut end);
+        }
+      | Binary { operator: _, left: mut left, right: mut right } => {
+          this.expression(known, mut types, mut left);
+          this.expression(known, mut types, mut right);
+        }
+      | Tuple { elements: mut elements } => {
+          this.expressions(known, mut types, mut elements);
+        }
+      | ArrayLiteral { elements: mut elements } => {
+          this.expressions(known, mut types, mut elements);
+        }
+      | Record { typePath: _, fields: mut fields } => {
+          this.initializers(known, mut types, mut fields);
+        }
+      | If { condition: mut condition, thenBlock: mut thenBlock, elseBlock: mut elseBlock } => {
+          this.expression(known, mut types, mut condition);
+          this.block(known, mut types, mut thenBlock);
+          this.block(known, mut types, mut elseBlock);
+        }
+      | Match { scrutinee: mut scrutinee, arms: mut arms } => {
+          this.expression(known, mut types, mut scrutinee);
+
+          for (let mut arm in arms) {
+          this.pattern(known, mut types, mut arm.pattern);
+
+          match (arm.guard) {
+            | Some { value: mut value } => { this.expression(known, mut types, mut value); }
+            | None                      => {}
+          };
+
+          this.block(known, mut types, mut arm.block);
+        }
+        }
+      | Is { value: mut value, pattern: mut pattern } => {
+          this.expression(known, mut types, mut value);
+          this.pattern(known, mut types, mut pattern);
+        }
+      | Variant { name: _, payload: mut payload } => {
+          match (payload) {
+            | None => {}
+            | Positional { arguments: mut arguments } => {
+                this.expressions(known, mut types, mut arguments);
+              }
+            | Record { fields: mut fields } => {
+                this.initializers(known, mut types, mut fields);
+              }
+          };
+        }
+      | Lambda { isMove: _, parameters: mut parameters, body: mut body, parameterSpans: _ } => {
+          this.parameters(types, mut parameters);
+          this.block(known, mut types, mut body);
+        }
+    };
+  }
+
+  let expressions(mut this, known: Known, mut types: TypeCheckOutput, mut items: Vec<Expression>): unit {
+    for (let mut item in items) {
+      this.expression(known, mut types, mut item);
+    }
+  }
+
+  let initializers(mut this, known: Known, mut types: TypeCheckOutput, mut fields: Vec<RecordInitializer>): unit {
+    for (let mut field in fields) {
+      match (field) {
+        | Field { name: _, nameSpan: _, value: mut value } => {
+            this.expression(known, mut types, mut value);
+          }
+        | Update { value: mut value } => {
+            this.expression(known, mut types, mut value);
+          }
+      };
+    }
+  }
+}

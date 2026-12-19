@@ -1,0 +1,123 @@
+import driver(checkProject, onLargeStack);
+import native(clangAvailable, llvmIr);
+import native:test_helpers(compareChecked, eachPassAloneChecked);
+import project:packages:strings(stripPrefix, stripSuffix);
+import project:scan(loadProject);
+
+
+// The `inputs.json` of the fixture folder `dir`, or the defaults when it
+// has none.
+let fixtureInputs(dir: str): RunInputs {
+  let path = Path.of(dir).join("inputs.json").text;
+  let .Ok(text) = File.readText(path) else { return RunInputs.empty(); };
+  let parsed = Result.expect(Json.parse(text), "inputs.json is JSON");
+
+  return match (RunInputs.fromJson(parsed)) {
+    | Ok { value }  => { value }
+    | Err { error } => { panic("{path}: {error}") }
+  };
+}
+
+// The text of the field `key` of `json`.
+let textField(json: Json, key: str): Option<String> {
+  if (json.get(key) is .Some(found)) {
+    if (found.asText() is .Some(text)) {
+      return Option.Some { value: String.from(text) };
+    }
+  }
+
+  return Option.None;
+}
+
+// Why the program at `checked` can't be built natively, or `None` when it
+// can.
+let notLowerable(checked: CheckedProject): Option<String> {
+  let ir = llvmIr(checked, "main");
+
+  if (ir is .Err(error)) {
+    if (error is .Lower { error: lowered }) {
+      return Option.Some { value: lowered.message.clone() };
+    }
+
+    if (error is .Emit { message }) {
+      return Option.Some { value: message.clone() };
+    }
+
+    panic(error.text());
+  }
+
+  return Option.None;
+}
+
+// What one conformance fixture gives: `ok:<id>` when it ran natively,
+// `later:<reason>` when it needs a construct native code lacks.
+let runFixture(id: String, dir: String, budget: Option<usize>): String {
+  let project = Result.expect(loadProject(dir), "the project loads");
+  let checked = checkProject(move project);
+
+  if (notLowerable(checked) is .Some(reason)) {
+    return "later:{id}: {reason}";
+  }
+
+  let inputs = fixtureInputs(dir);
+  let _ = compareChecked(checked, budget, inputs);
+  let passes = eachPassAloneChecked(checked, budget, inputs);
+
+  if (passes is .Err(why)) {
+    panic("{id}: {why}");
+  }
+
+  return "ok:{id}";
+}
+
+// Every conformance program that pins a run and lowers in the current
+// slices verifies and runs natively with the interpreter's result. A
+// program with a construct of a later slice is counted, not run.
+test "acceptsEveryLowerableConformanceRunNatively" {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  let text = Result.expect(File.readText("../tests/fixtures/conformance/manifest.json"), "the manifest reads");
+  let manifest = Result.expect(Json.parse(text), "the manifest is JSON");
+  let projects = Option.unwrap(manifest.get("projects"));
+  let mut ran: Vec<String> = Vec.new();
+  let mut later: Vec<String> = Vec.new();
+  let mut index: usize = 0;
+
+  while (Option.isSome(projects.at(index))) {
+    let fixture: View<Json> = Option.unwrap(projects.at(index));
+    index = index + 1;
+
+    if (Option.isSome(fixture.get("run"))) {
+      let run: View<Json> = Option.unwrap(fixture.get("run"));
+      let mut budget: Option<usize> = Option.None;
+
+      if (run.get("budget") is .Some(found)) {
+        if (found.asU64() is .Some(limit)) {
+          budget = Option.Some { value: usize.fromLossy(limit) };
+        }
+      }
+
+      let id = Option.unwrap(textField(fixture, "id"));
+      let source = Option.unwrap(textField(fixture, "source"));
+      let stripped = String.from(Option.unwrap(stripPrefix(source, "tests/fixtures/conformance/")));
+      let inner = String.from(Option.unwrap(stripSuffix(stripped, "/src/main.sr")));
+      let dir = "../tests/fixtures/conformance/{inner}";
+      let id2 = id.clone();
+      let work = dir.clone();
+
+      // Each program is checked on a large stack, as the checks recurse.
+      let outcome = onLargeStack(move () => { return runFixture(id2, work, budget); });
+
+      if (outcome.startsWith("ok:")) {
+        Vec.push(mut ran, move outcome);
+      }
+      else {
+        Vec.push(mut later, move outcome);
+      }
+    }
+  }
+
+  assert(Vec.len(ran) >= 39);
+}

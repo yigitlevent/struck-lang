@@ -1,0 +1,163 @@
+import interp:test_helpers(drops, outcomeText, returns, runWithBudget);
+
+
+// Fused chains and sequences, run in the interpreter (03 §09.04).
+
+// The lines of `log`, joined by ` | `.
+let joined(log: Vec<String>): String {
+  let mut text = String.new();
+
+  for (let line in log) {
+    if (String.len(text) > 0) {
+      String.push(mut text, " | ");
+    }
+
+    String.push(mut text, line);
+  }
+
+  return text;
+}
+
+// The value `outcome` returned, or `(no return)`.
+let returnedValue(outcome: InterpOutcome): String {
+  if (outcome is .Returned(value)) {
+    return value.clone();
+  }
+
+  return String.from("(no return)");
+}
+
+// Whether `outcome` is an abort for want of memory.
+let isOutOfMemory(outcome: InterpOutcome): bool {
+  if (outcome is .Aborted(abort)) {
+    return abort is .OutOfMemory(_);
+  }
+
+  return false;
+}
+
+// `for` over a chain binds each element by value, and a tuple pattern in
+// the header destructures it (02 §07.04 "Iteration", 03 §09.04).
+test "acceptsAForLoopOverAChainWithATuplePattern" {
+  let got = returns("", "let main(): usize \{let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 5); Vec.push(mut v, 7);let mut w: Vec<i32> = Vec.new(); Vec.push(mut w, 1); Vec.push(mut w, 2);let mut total: usize = 0;for (let (i, x) in Slice.enumerate(v)) \{ let add: usize = if (x == 7) \{ 10 } else \{ 1 }; total = total + i * 100 + add; }for (let (a, b) in Slice.zipMut(mut w, v)) \{ a = a + b; }let ok: usize = if (w[0] == 6 && w[1] == 9) \{ 1 } else \{ 0 }; return total * 1000 + ok;}");
+  // (0 + 1 + 100 + 10) * 1000 + 1
+  assert(got == "111001");
+}
+
+// A fused chain runs one element at a time, and a consumer that can stop
+// early stops pulling (03 §09.04): a `map` that would divide by zero on an
+// element after the found one never runs, in either namespace.
+test "acceptsAFusedFindThatNeverMapsLaterElements" {
+  let got = returns("", "let make(): Vec<i32> \{ let mut v: Vec<i32> = Vec.new();Vec.push(mut v, 1); Vec.push(mut v, 2); Vec.push(mut v, 3); return v; }let main(): i32 \{let v = make();let found = match (Slice.map(v, (x: i32) => \{ return 10 / (x - 3); }) |> Vec.find((y: i32) => \{ return y < 0; })) \{Some \{ value: r } => \{ r } None => \{ 0 } };let any = make() |> Vec.map((x: i32) => \{ return 10 / (x - 3); }) |> Vec.any((y: i32) => \{ return y < 0; });return if (any) \{ found } else \{ 0 }; }");
+  // 10 / (1 - 3), and element 3 is never mapped.
+  assert(got == "-5");
+}
+
+// Fused, `filter` and `find` see each element in turn: 0 passes the filter
+// and fails `find`, 1 fails the filter, 2 is found, and 3, never reached,
+// is destroyed afterwards. Eager order would be 1, then 0 and 3.
+test "acceptsAFusedChainDroppingElementsAsItReachesThem" {
+  let (outcome, log) = drops("", "let make(): Vec<Guard> \{ let mut v: Vec<Guard> = Vec.new();for (let mut k = 0; k < 4; k = k + 1) \{ Vec.push(mut v, Guard \{ id: k; }); } return v; }let main(): i32 \{let chain = make() |> Vec.filter((g: Guard) => \{ return g.id != 1; }) |> Vec.find((g: Guard) => \{ return g.id == 2; });return match (chain) \{ Some \{ value: g } => \{ g.id } None => \{ 9 } }; }");
+  assert(returnedValue(outcome) == "2");
+
+  assert(joined(log)
+    == "Guard \{ id: 0 } | Guard \{ id: 1 } | Guard \{ id: 3 } | Guard \{ id: 2 }");
+}
+
+// `main` with a vector of 2 and 3, then `body`.
+let budgetSource(body: str): String {
+  return "let main(): i32 \{ let mut v: Vec<i32> = Vec.new();Vec.push(mut v, 2); Vec.push(mut v, 3); {body} }";
+}
+
+// The run of a chain bound to a name within `budget`.
+let boundRun(budget: usize): Run {
+  let source = budgetSource("let m: Vec<i32> = Slice.map(v, (x: i32) => \{ return x * 10; }); return m |> Vec.sum(move $);");
+  return runWithBudget("", source, budget);
+}
+
+// A fused chain builds no intermediate collection: with room for one
+// allocation, the source fits and the chain needs nothing more. Bound to a
+// name, the intermediate needs a second.
+test "acceptsAFusedChainWithoutAllocating" {
+  let source = budgetSource("return Slice.map(v, (x: i32) => \{ return x * 10; }) |> Vec.filter((y: i32) => \{ return y > 20; }) |> Vec.sum();");
+  let fused = runWithBudget("", source, 1);
+  assert(outcomeText(fused) == "returned 30");
+  let over = boundRun(1);
+  assert(isOutOfMemory(over.outcome));
+  assert(outcomeText(boundRun(2)) == "returned 50");
+}
+
+// A fused owned `zip` pairs as it pulls and ends when the shorter side
+// runs out; a `for` that returns early leaves the rest to be destroyed in
+// index order.
+test "acceptsAFusedZipAndAnEarlyReturnFromAFusedFor" {
+  let (outcome, log) = drops("", "let make(low: i32, high: i32): Vec<Guard> \{ let mut v: Vec<Guard> = Vec.new();for (let mut k = low; k < high; k = k + 1) \{ Vec.push(mut v, Guard \{ id: k; }); } return v; }let main(): i32 \{let pairs: i32 = if ((make(0, 4) |> Vec.zip(make(10, 12)) |> Vec.count()) == 2) \{ 200 } else \{ 0 };for (let (i, g) in make(20, 24) |> Vec.enumerate()) \{ if (i == 1) \{ return g.id + pairs; } }return 9; }");
+  assert(returnedValue(outcome) == "221");
+  // `zip` and `count`, one element at a time (a pair destroys its second
+  // element first); 2 finds no partner, and 3 is never reached.
+  let zipped = "Guard \{ id: 10 } | Guard \{ id: 0 } | Guard \{ id: 11 } | Guard \{ id: 1 } | Guard \{ id: 2 } | Guard \{ id: 3 }";
+  // The loop: 20 at the end of its pass, 21 as it returns, then the rest.
+  let looped = "Guard \{ id: 20 } | Guard \{ id: 21 } | Guard \{ id: 22 } | Guard \{ id: 23 }";
+  assert(joined(log) == "{zipped} | {looped}");
+}
+
+// A sequence's stages run when it is consumed, not when it is built
+// (03 §09.04). Built eagerly, the map would destroy 0 and 1 before the
+// marker 99; lazily, 99 goes first.
+test "acceptsASequenceWhoseStagesRunAtConsumption" {
+  let (outcome, log) = drops("", "let mark() \{ let m = Guard \{ id: 99; }; }let main(): i32 \{ let mut v: Vec<Guard> = Vec.new();Vec.push(mut v, Guard \{ id: 0; }); Vec.push(mut v, Guard \{ id: 1; });let q = Vec.drain(mut v) |> Sequence.map((move g: Guard) => \{ return g.id + 5; });mark();return q |> Sequence.sum(move $); }");
+  assert(returnedValue(outcome) == "11");
+  assert(joined(log) == "Guard \{ id: 99 } | Guard \{ id: 0 } | Guard \{ id: 1 }");
+}
+
+// A sequence never consumed runs no stage (the map would divide by zero),
+// and destroys the drained elements in index order when it is destroyed.
+test "acceptsAnUnconsumedDrainDestroyingItsElementsInOrder" {
+  let (outcome, log) = drops("", "let main(): i32 \{ let mut v: Vec<Guard> = Vec.new();for (let mut k = 0; k < 3; k = k + 1) \{ Vec.push(mut v, Guard \{ id: k; }); }let q = Vec.drain(mut v) |> Sequence.map((move g: Guard) => \{ return g.id / 0; });return 7; }");
+  assert(returnedValue(outcome) == "7");
+  assert(joined(log) == "Guard \{ id: 0 } | Guard \{ id: 1 } | Guard \{ id: 2 }");
+}
+
+// Each creator and consumer: the sums are 1+2+3+4 (sequence), the first of
+// each chunk 1+3, 10*(2+3+4+5) after `sequenceMut`, the chars of "hé" (2),
+// its bytes past 127 (the two of "é"), a `zip` of an `enumerate` (3
+// pairs), a `find`, `all`, and a `collect`.
+test "acceptsTheSequenceOperations" {
+  let got = returns("", "let main(): usize \{ let mut v: Vec<usize> = Vec.new();Vec.push(mut v, 1); Vec.push(mut v, 2); Vec.push(mut v, 3); Vec.push(mut v, 4);let a: usize = Slice.sequence(v) |> Sequence.map((x: usize) => \{ return x; }) |> Sequence.sum();let mut b: usize = 0; for (let c in Slice.chunks(v, 2)) \{ b = b + c[0]; }for (let x in Slice.sequenceMut(mut v)) \{ x = x + 1; }for (let c in Slice.chunksMut(mut v, 3)) \{ c[0] = c[0] * 1; }let m: Vec<usize> = Slice.sequence(v) |> Sequence.map((x: usize) => \{ return x * 10; }) |> Sequence.collect();let s = String.from(\"hé\");let chars = String.chars(s) |> Sequence.count();let high = String.bytes(s) |> Sequence.filter((byte: u8) => \{ return byte > 127; }) |> Sequence.count();let pairs = Slice.sequence(v) |> Sequence.enumerate() |> Sequence.zip(String.chars(\"xyz\")) |> Sequence.count();let found: usize = match (Slice.sequence(v) |> Sequence.find((x: usize) => \{ return x > 3; })) \{ Some \{ value: x } => \{ x } None => \{ Vec.len(m) } };let all = Slice.sequence(v) |> Sequence.all((x: usize) => \{ return x > 1; });return a * 100000 + b * 10000 + Slice.sum(m) + chars * 1000 + high * 100+ pairs * 10 + (if (all) \{ found } else \{ Vec.len(m) }); }");
+  // 10*100000 + 4*10000 + 140 + 2*1000 + 2*100 + 3*10 + 4 (all > 1)
+  assert(got == "1042374");
+}
+
+// A fused chain destroys its steps' functions when it ends: the `move`
+// capture 7 goes after the elements.
+test "acceptsAFusedChainDestroyingItsStepFunctions" {
+  let (outcome, log) = drops("", "let main(): i32 \{ let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1);let g = Guard \{ id: 7; };return v |> Vec.map(move $, move (x: i32) => \{ return x + g.id; }) |> Vec.sum(); }");
+  assert(returnedValue(outcome) == "8");
+  assert(joined(log) == "Guard \{ id: 7 }");
+}
+
+// What `main` of the `sequences/valid/<name>` fixture returns.
+let fixtureReturns(name: str): String {
+  let root = "../tests/fixtures/conformance/sequences/valid/{name}";
+  let types = Result.unwrapOr(File.readText("{root}/types/main.srd"), String.new());
+  let source = Result.expect(File.readText("{root}/src/main.sr"), "the fixture has a source");
+  return returns(types, source);
+}
+
+// `Sequence.unfold` calls its step until the first `None`, one element at a
+// time (02 §07.06.04).
+test "acceptsAnUnfoldedCounter" {
+  assert(fixtureReturns("unfold-counter") == "12755");
+}
+
+test "acceptsAnUnfoldedWalkOverAVec" {
+  assert(fixtureReturns("unfold-walks-a-vec") == "6458");
+}
+
+test "acceptsAnUnfoldedSequenceThatStopsEarly" {
+  assert(fixtureReturns("unfold-stops-early") == "72");
+}
+
+test "acceptsAnUnfoldedSequenceReturnedFromItsFunction" {
+  assert(fixtureReturns("unfold-returned") == "20");
+}

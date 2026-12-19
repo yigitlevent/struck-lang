@@ -400,7 +400,7 @@ A warning means the program is valid. Each one points at a way to improve it.
 | Code | Meaning | Usual repair |
 | --- | --- | --- |
 | W0001 | A pipeline builds a list that the compiler would otherwise skip. | The message says which condition failed; chapter 9 lists them. |
-| W0003 | Blocks nested 4 or 5 levels deep. | Return early, or move the inner part into a function. |
+| W0003 | Blocks nested 6 or 7 levels deep. | Return early, or move the inner part into a function. |
 | W0004 | `move` on a `let` that moves without it. | Delete `move`. `struck fix` does it. |
 | W0006 | `@effects` on a function that has a body. | Delete it: the compiler computes the effects. `struck fix` does it. |
 

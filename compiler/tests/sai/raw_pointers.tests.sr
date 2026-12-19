@@ -1,0 +1,57 @@
+import sai:test_helpers(at, call, lenAt, offsetOf, saiAt, saiProject, sameJson, textAt);
+
+
+// Raw pointers (02 §06.06) in the semantic model.
+
+let pointerSource(): str {
+  return "let sum(): i32 \{\nlet mut cells: Array<i32, 3> = Array.filled(1);\nlet first = PointerMut.of(mut cells[0]);\nlet mut total = 0;\nunsafe \{\ntotal = PointerMut.read(first);\n}\nreturn total;\n}\nlet main(): i32 \{ return sum(); }\n";
+}
+
+// `symbol.at` at the first `needle` of the source.
+let symbolAt(sai: Sai, needle: str): Json {
+  let offset = offsetOf(pointerSource(), needle, 0);
+  return call(sai, "symbol.at", "\{\"path\": \"src/main.sr\", \"offset\": {offset}}");
+}
+
+// Whether the array at `path` holds the string `text`.
+let holdsText(value: Json, path: str, text: str): bool {
+  let count = lenAt(value, path);
+  let mut index: usize = 0;
+  let mut found = false;
+
+  while (index < count) {
+    if (textAt(value, "{path}.{index}") == text) {
+      found = true;
+    }
+
+    index = index + 1;
+  }
+
+  return found;
+}
+
+test "acceptsHoverOnAPointerWithTheTypeItPointsAt" {
+  let root = saiProject("", pointerSource());
+  let sai = saiAt(root);
+  let found = symbolAt(sai, "first =");
+
+  assert(textAt(found, "target.type.name") == "PointerMut"
+    && textAt(found, "target.type.arguments.0.name") == "i32");
+}
+
+test "acceptsThePointerOperationsAsUnsafe" {
+  let root = saiProject("", pointerSource());
+  let sai = saiAt(root);
+  let readTarget = symbolAt(sai, "read(first)");
+
+  assert(textAt(readTarget, "target.symbol.name") == "PointerMut.read"
+    && sameJson(readTarget, "target.effects", "[\"unsafe\"]"));
+
+  let ofTarget = symbolAt(sai, "of(mut");
+
+  assert(textAt(ofTarget, "target.symbol.name") == "PointerMut.of"
+    && !holdsText(ofTarget, "target.effects", "unsafe"));
+
+  let inspected = call(sai, "symbol.inspect", "\{\"symbol\": \{\"module\": \"main\", \"name\": \"sum\", \"kind\": \"function\"}}");
+  assert(sameJson(inspected, "effects.names", "[\"unsafe\"]"));
+}

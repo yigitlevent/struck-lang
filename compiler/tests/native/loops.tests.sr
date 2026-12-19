@@ -1,0 +1,166 @@
+import driver:test_helpers(mainRoot);
+import native:test_helpers(compare, eachPassAlone, returns, returnsProject);
+
+
+// A checked loop's fast copy (04 §11.04) does what the interpreter does: the
+// same result, or the same abort report at the same place.
+
+// A program that fills two vectors of the given lengths and adds the second
+// to the first.
+let twoVectors(xLength: usize, yLength: usize): String {
+  return "let main(): i32 \{let mut x: Vec<i32> = Vec.new();let mut y: Vec<i32> = Vec.new();for (let k in 0..{xLength}) \{ Vec.push(mut x, i32.fromLossy(k)); }for (let k in 0..{yLength}) \{ Vec.push(mut y, 2); }for (let i in 0..Vec.len(y)) \{ y[i] = x[i] + y[i]; }return y[0] + y[Vec.len(y) - 1];}";
+}
+
+// Each IR pass alone, over the program `source`.
+let eachPass(source: str): unit {
+  eachPassAlone(mainRoot("", source), Option.None);
+}
+
+// The report of an abort, or the empty text for any other end.
+let reportOf(did: Did): String {
+  if (did is .Aborted(report)) {
+    return report.clone();
+  }
+
+  return String.new();
+}
+
+test "acceptsALoopCopyReturningWhatTheInterpreterDoes" {
+  let source = twoVectors(5, 5);
+  returns(source, "8");
+  eachPass(source);
+}
+
+test "rejectsAShorterSecondVectorWithTheSameReport" {
+  let source = twoVectors(3, 5);
+  let found = compare(source);
+
+  if (found is .Some(ran)) {
+    if (ran is (did, _)) {
+      assert(reportOf(did).contains("index 3, length 3"));
+    }
+  }
+  else {
+    return;
+  }
+
+  eachPass(source);
+}
+
+// `y[i] = body` over two `i32` vectors holding `x` and `y`.
+let vectorsLoop(x: Vec<i32>, y: Vec<i32>, body: str): String {
+  let mut text = String.from("let main(): i32 \{let mut x: Vec<i32> = Vec.new();let mut y: Vec<i32> = Vec.new();");
+
+  for (let value in x) {
+    String.push(mut text, "Vec.push(mut x, {value});");
+  }
+
+  for (let value in y) {
+    String.push(mut text, "Vec.push(mut y, {value});");
+  }
+
+  String.push(mut text, "for (let i in 0..Vec.len(y)) \{ {body} }return y[0];}");
+  return text;
+}
+
+// Two overflow checks, in two statements so their reports differ.
+let scaled(x: Vec<i32>, y: Vec<i32>): String {
+  return vectorsLoop(x, y, "let scaled = x[i] * 3; y[i] = scaled + y[i];");
+}
+
+// The report of the abort `source` ends with, natively and interpreted;
+// `None` when `clang` is missing.
+let overflowReport(source: str): Option<String> {
+  let found = compare(source);
+
+  if (Option.isNone(found)) {
+    return Option.None;
+  }
+
+  eachPass(source);
+  let .Some(ran) = found else { return Option.None; };
+  let (did, _) = ran;
+
+  if (did is .Aborted(report)) {
+    return Option.Some { value: report.clone() };
+  }
+
+  panic("the loop overflows");
+}
+
+test "rejectsAnOverflowInOneIterationWithTheReportOfO0" {
+  // One overflow check, which the loop's copy delays.
+  let max: i32 = 2147483647;
+
+  let source = vectorsLoop(Vec.from([1, 2, 3, 4, 5]), Vec.from([
+    0,
+    0,
+    0,
+    max,
+    0,
+  ]), "y[i] = x[i] + y[i];");
+
+  if (overflowReport(source) is .Some(report)) {
+    assert(report.startsWith("overflow"));
+  }
+}
+
+test "rejectsTwoOverflowingSitesWithTheEarlierIteration" {
+  // The add overflows in iteration 1, the multiply in iteration 3.
+  let big: i32 = 1000000000;
+  let max: i32 = 2147483647;
+  let first = overflowReport(scaled(Vec.from([1, 1, 1, big]), Vec.from([0, max, 0, 0])));
+
+  // Both in iteration 2: the multiply comes first in the body.
+  let second = overflowReport(scaled(Vec.from([1, 1, big, 1]), Vec.from([0, 0, max, 0])));
+
+  if (first is .Some(addFirst)) {
+    if (second is .Some(same)) {
+      assert(addFirst != same);
+    }
+  }
+}
+
+let bodies(): str {
+  return "type Vec2 = \{ x: f32; y: f32; }\nimpl Vec2 = \{ when Copy; }\ntable Body \{ position: Vec2; velocity: Vec2; mass: f32; }\n";
+}
+
+// A `rowsMut` loop whose body is `body`, over four rows, returning the sum
+// of the positions.
+let rowsLoop(body: str): String {
+  return "let main(): i64 \{let mut bodies: Table<Body> = Table.new();for (let k in 0..4) \{let p = Vec2 \{ x: f32.fromLossy(k); y: 0.5; };let v = Vec2 \{ x: 1.0; y: f32.fromLossy(k) * 2.0; };Table.push(mut bodies, Body \{ position: p; velocity: v; mass: 1.0; });}for (let s in 0..3) \{for (let r in Table.rowsMut(mut bodies)) \{ {body} }}let mut total: f64 = 0.0;for (let r in Table.rows(bodies)) \{ total = total + f64.from(r.position.x) + f64.from(r.position.y); }return i64.fromLossy(total * 10.0);}";
+}
+
+let rowsEachPass(source: str): unit {
+  eachPassAlone(mainRoot(bodies(), source), Option.None);
+}
+
+test "acceptsARowsLoopWritingOneColumnFromAnother" {
+  let source = rowsLoop("r.position = Vec2 \{ x: r.position.x + r.velocity.x; y: r.position.y + r.velocity.y; };");
+
+  // x: 0+1+2+3 + 4·3 = 18; y: 4·0.5 + 3·(0+2+4+6) = 38; (18 + 38)·10.
+  returnsProject(bodies(), source, "560");
+  rowsEachPass(source);
+}
+
+test "acceptsARowsLoopWithACall" {
+  // `swapped` isn't inlined at `-O0`, so its loop is left as written.
+  let rows = rowsLoop("r.position = swapped(r.velocity);");
+  let source = "let swapped(v: Vec2): Vec2 \{ return Vec2 \{ x: v.y; y: v.x; }; }{rows}";
+
+  // x is each velocity's y (0 + 2 + 4 + 6), y its x (4 · 1): (12 + 4) · 10.
+  returnsProject(bodies(), source, "160");
+  rowsEachPass(source);
+}
+
+// Two elements at a loop index and an offset are lent to one call: the
+// proof makes them two addresses that don't alias (07 §16.03).
+test "acceptsALoopIndexAndAnOffsetLentTogetherNatively" {
+  returns("let order(mut low: i32, mut high: i32): unit \{if (low > high) \{ let kept: i32 = low + 0; low = high; high = kept; }}let pass(mut v: Vec<i32>): unit \{let mut i: usize = 0;while (i + 1 < Vec.len(v)) \{ order(mut v[i], mut v[i + 1]); i = i + 1; }}let main(): i32 \{let mut v: Vec<i32> = Vec.new();Vec.push(mut v, 3); Vec.push(mut v, 1); Vec.push(mut v, 2);pass(mut v);return v[0] * 100 + v[1] * 10 + v[2];}", "123");
+}
+
+// 02 §06.01.07: a loop over a slice of `str` binds each element as a `str`,
+// which a native build passes on as it is.
+test "acceptsALoopOverStrsNatively" {
+  returns("let joined(parts: Slice<str>): String \{let mut text = String.new();for (let part in parts) \{ let s: str = part; String.push(mut text, \"\{part}\{s}\"); String.push(mut text, part); }String.push(mut text, parts[1]);return text;}let main(): i32 \{ return i32.fromLossy(String.len(joined([\"a\", \"bc\"]))); }", "11");
+}

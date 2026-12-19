@@ -1,0 +1,57 @@
+import command_line:test_helpers(mainRange);
+import driver:test_helpers(mainRoot);
+import project:packages:strings(joinPath);
+
+
+// `struck build`'s errors from the backend (05 §14.01.02).
+
+// A construct the backend can't lower yet is placed at its line and column,
+// and counts as an error in the summary.
+test "acceptsABackendErrorAtItsLineAndColumnCountedAsAnError" {
+  let root = mainRoot("", "let a = 1;\nlet main() \{ }\n");
+  let range = SourceRange { path: String.from("src/main.sr"); startByte: 15; endByte: 19 };
+
+  let error = NativeError.Lower {
+    error: LowerError { range: Option.Some { value: range }; message: String.from("a thing") };
+  };
+
+  let line = error.located(root);
+  assert(line.startsWith("src/main.sr:2:5: a thing"));
+  let mut errors: Vec<String> = Vec.new();
+  Vec.push(mut errors, move line);
+
+  let outcome = Outcome {
+    diagnostics: Vec.new();
+    errors: errors;
+    artifact: Option.None;
+    rebuilt: false;
+    note: Option.None;
+  };
+
+  assert(buildSummary(outcome) == "1 error");
+}
+
+// `--emit ll` writes the program's LLVM text for any target of the table,
+// on any machine: another machine's `clang` compiles it with the runtime
+// (04 §11.01.01).
+test "acceptsTheLlvmTextOfAProgramForAnotherMachine" {
+  let root = mainRoot("", "let main(): i32 \{ return 7; }\n");
+  let out = joinPath(root, "main.ll");
+
+  let request = Request {
+    root: Option.Some { value: root.clone() };
+    target: Option.Some { value: String.from("aarch64-apple-darwin") };
+    mode: NativeMode.Debug;
+    emit: Option.Some { value: Emit.Ll };
+    out: Option.Some { value: out.clone() };
+    link: Vec.new();
+    libraries: Vec.new();
+    json: false;
+    clean: false;
+  };
+
+  assert(runBuild(request) == 0);
+  let text = Result.expect(File.readText(out), "the LLVM text is written");
+  assert(text.contains("target triple = \"aarch64-apple-darwin\""));
+  assert(text.contains("define"));
+}

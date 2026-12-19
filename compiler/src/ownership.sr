@@ -1,3 +1,634 @@
-export let checkOwnership(tree: Module, typing: Typing): OwnershipOutput {
-  return OwnershipOutput { diagnostics: Vec.new() };
+// Ownership, move and borrow checking (02 §06.01): each function body is
+// lowered to a small control-flow graph, and one forward dataflow pass
+// tracks moves and loans over it, with each loan live only while a
+// reference that holds it is still used.
+import ownership:borrow_ops(normalizeFacts, placeInfo);
+import ownership:build(buildFunction, nestedFunction);
+import ownership:method_fields(methodFields);
+import ownership:parallels(checkParallelLoops);
+import ownership:setup(declaredReceiverModes, declaredResultSources, genericSignatures, hasReceiverParameter, inferredSourceCandidates, recordFieldMap, writtenType);
+import progress(phaseOwnership);
+import project:known(knownTable);
+import project:prelude(preludeModule);
+import resolver:destructors(destructorMap);
+import typecheck(methodOwner);
+import workers(checkThreads, inParallel);
+
+
+// Two places are the same place when they have the same declaring node, name
+// and projections; `declaredAt` is only reported.
+impl Place = {
+  when Eq {
+    let eq(this, other) { return this.cmp(other) == Ordering.Equal; }
+  }
+
+  when Ord {
+    let cmp(this, other) {
+      let byDeclaration = this.declaration.cmp(other.declaration);
+
+      if (byDeclaration != Ordering.Equal) {
+        return byDeclaration;
+      }
+
+      let byName = this.name.cmp(other.name);
+
+      if (byName != Ordering.Equal) {
+        return byName;
+      }
+
+      return this.projections.cmp(other.projections);
+    }
+  }
+}
+
+impl BorrowAccess = {
+  // The access in words, as a borrow-conflict message names it.
+  let verb(this) {
+    if (this is .Read) {
+      return "read";
+    }
+
+    if (this is .Write) {
+      return "assign to";
+    }
+
+    if (this is .Move) {
+      return "move";
+    }
+
+    if (this is .SharedBorrow) {
+      return "borrow";
+    }
+
+    return "mutably borrow";
+  }
+
+  let operation(this) {
+    if (this is .Read) {
+      return SafetyOperation.Read;
+    }
+
+    if (this is .Write) {
+      return SafetyOperation.Write;
+    }
+
+    if (this is .Move) {
+      return SafetyOperation.Move;
+    }
+
+    if (this is .SharedBorrow) {
+      return SafetyOperation.BorrowShared;
+    }
+
+    return SafetyOperation.BorrowMutable;
+  }
+}
+
+// The project-wide lookups shared by the ownership pass and the effects pass.
+// The driver builds them once, after the type checker, and hands them to
+// both.
+impl Lookups = {
+  let new(project, types) {
+    let mut expressionTypes: OrderedMap<NodeKey, Type> = OrderedMap.new();
+
+    for (let expression in types.expressions) {
+      let _ = OrderedMap.insert(mut expressionTypes, expression.node, expression.ty.clone());
+    }
+
+    return Lookups { expressionTypes: expressionTypes; destructors: destructorMap(project) };
+  }
+
+  let path(this, project, module) {
+    let found: View<ResolvedModule> = project.modules[usize.fromLossy(u32.from(module))];
+    return found.sourcePath.clone();
+  }
+
+  let skips(this, project, types, module, offset) {
+    return types.broken.at(this.path(project, module), offset);
+  }
+
+  let key(this, module, node) { return NodeKey { module: module; node: node }; }
+
+  let writtenType(this, project, types, module, expression) {
+    return writtenType(project, project.referenceIndex, types.aliasExpansions, module, expression);
+  }
+
+  let expressionType(this, module, expression) {
+    return OrderedMap.get(this.expressionTypes, this.key(module, expression.id));
+  }
+}
+
+impl OwnershipContext = {
+  let new(lookups, project, types) {
+    let (functionSources, methodSources) = declaredResultSources(project);
+    let mut localDeclarations: OrderedMap<NodeKey, SourceRange> = OrderedMap.new();
+
+    for (let entry in OrderedMap.entries(project.referenceIndex)) {
+      let target: View<ReferenceTarget> = entry.value;
+
+      if (target is .Local { name: _, declaration: declaration, node: node }) {
+        let _ = OrderedMap.insert(mut localDeclarations, node, declaration.clone());
+      }
+    }
+
+    return OwnershipContext {
+      recordFields: recordFieldMap(project, project.referenceIndex, types.aliasExpansions);
+      genericSignatures: genericSignatures(project, project.referenceIndex);
+      localDeclarations: localDeclarations;
+      receiverModes: declaredReceiverModes(project);
+      functionSources: functionSources;
+      methodSources: methodSources;
+      methodFields: OrderedMap.new();
+      lookups: lookups;
+      catalog: knownTable();
+    };
+  }
+}
+
+export let spanRange(path: str, span: Span): SourceRange {
+  return SourceRange { path: String.from(path); startByte: span.start; endByte: span.end };
+}
+
+// The node that declares a method's `this`: its first parameter when the
+// method declares a receiver, otherwise the function itself.
+export let receiverNode(function: Function): NodeId {
+  if (Vec.len(function.parameters) > 0 && Option.isSome(function.declaredReceiver())) {
+    return function.parameters[0].id;
+  }
+
+  return function.id;
+}
+
+// A name expression for each capture, made from the capture's first use
+// inside the lambda (same node and span), so checking it checks that use.
+export let captureUses(captures: Vec<Capture>): Vec<Expression> {
+  let mut uses: Vec<Expression> = Vec.new();
+
+  for (let capture in captures) {
+    Vec.push(mut uses, Expression {
+      id: capture.reference.node;
+      kind: ExpressionKind.Name { name: capture.name.clone() };
+      span: Span { start: capture.range.startByte; end: capture.range.endByte };
+    });
+  }
+
+  return uses;
+}
+
+// A safety fact; the reference kind follows from the operation.
+export let fact(range: SourceRange, place: Option<View<Place>>, operation: SafetyOperation, state: OwnershipState, lifetime: Option<LifetimeRegion>, related: Vec<SourceRange>): SafetyFact {
+  let mut info: Option<SafetyPlaceInfo> = Option.None;
+
+  if (place is .Some { value: found }) {
+    info = Option.Some { value: placeInfo(found) };
+  }
+
+  let mut referenceKind: Option<SafetyReferenceKind> = Option.None;
+
+  if (operation is .BorrowShared) {
+    referenceKind = Option.Some { value: SafetyReferenceKind.Shared };
+  }
+  else if (operation is .BorrowMutable) {
+    referenceKind = Option.Some { value: SafetyReferenceKind.Mutable };
+  }
+  else if (operation is .ReturnBorrow || operation is .Reborrow) {
+    if (state is .BorrowedMutable) {
+      referenceKind = Option.Some { value: SafetyReferenceKind.Mutable };
+    }
+    else if (state is .BorrowedShared) {
+      referenceKind = Option.Some { value: SafetyReferenceKind.Shared };
+    }
+  }
+
+  return SafetyFact {
+    range: range.clone();
+    place: info;
+    operation: operation;
+    state: state;
+    referenceKind: referenceKind;
+    lifetime: lifetime.clone();
+    related: related.clone();
+  };
+}
+
+// A borrow-check diagnostic: `O0005` is a reference escape, every other code
+// a borrow conflict.
+export let borrowDiagnostic(code: str, move message: String, move range: SourceRange, move related: Option<RelatedLocation>): Diagnostic {
+  let mut diagnostic = Diagnostic.error(code, move message, move range);
+
+  if (Option.isSome(related)) {
+    Vec.push(mut diagnostic.related, Option.unwrap(move related));
+  }
+
+  return diagnostic;
+}
+
+// The record type key of `ty`, through one reference.
+export let namedTypeKey(ty: Option<View<Type>>): Option<SymbolKey> {
+  let .Some { value: found } = ty else { return Option.None; };
+
+  if (found is .Named { key: key, arguments: _ }) {
+    return Option.Some { value: key.clone() };
+  }
+
+  let owned: Type = found.clone();
+
+  if (owned is .Reference { mutable: _, target: target }) {
+    return namedKeyOf(target);
+  }
+
+  return Option.None;
+}
+
+// The key of `ty` when it is a named type.
+let namedKeyOf(ty: Type): Option<SymbolKey> {
+  if (ty is .Named { key: key, arguments: _ }) {
+    return Option.Some { value: key.clone() };
+  }
+
+  return Option.None;
+}
+
+// The type whose impl holds a method called on a value of `ty`, through one
+// reference: a record type, or a primitive such as `str`, whose methods the
+// prelude declares (02 §07.06.15).
+export let methodTypeKey(ty: Option<View<Type>>): Option<SymbolKey> {
+  let .Some { value: found } = ty else { return Option.None; };
+
+  let owned: Type = found.clone();
+
+  if (owned is .Reference { mutable: _, target: target }) {
+    return methodOwner(target);
+  }
+
+  return methodOwner(owned);
+}
+
+// The function a candidate names.
+let candidateFunction(project: ResolvedProject, candidate: SourceCandidate): View<Function> {
+  let module: View<ResolvedModule> = project.modules[candidate.moduleIndex];
+  let declaration: View<Declaration> = module.ast.declarations[candidate.declarationIndex];
+  let kind: View<DeclarationKind> = declaration.kind;
+
+  if (kind is .Impl { declaration: implementation }) {
+    if (candidate.methodIndex is .Some { value: at }) {
+      return implementation.methods[at];
+    }
+  }
+
+  if (kind is .Function { function: function }) {
+    return function;
+  }
+
+  panic("a source candidate names no function");
+}
+
+// The parameters of the candidate's function that its returns use (02
+// §06.01.01 rule 1), by index.
+let candidateSources(project: ResolvedProject, types: TypeCheckOutput, context: OwnershipContext, candidate: SourceCandidate): Vec<usize> {
+  let module: View<ResolvedModule> = project.modules[candidate.moduleIndex];
+  let function = candidateFunction(project, candidate);
+  let built = buildFunction(project, types, context, module, function, candidate.hasReceiver);
+  let mut sources: Vec<usize> = Vec.new();
+  let mut index: usize = 0;
+
+  for (let parameter in function.parameters) {
+    if (OrderedSet.contains(built.usedSources, module.key(parameter.id))) {
+      Vec.push(mut sources, index);
+    }
+
+    index = index + 1;
+  }
+
+  return sources;
+}
+
+// Narrows each candidate's result sources to the parameters its returns use
+// (02 §06.01.01 rule 1). A caller lends only those. Each round checks every
+// candidate against the last round's sources, so a callee's narrower sources
+// reach its callers; a round that changes nothing ends it.
+let inferResultSources(project: ResolvedProject, types: TypeCheckOutput, mut context: OwnershipContext): unit {
+  let mut all = inferredSourceCandidates(project);
+  let mut candidates: Vec<SourceCandidate> = Vec.new();
+
+  for (let candidate in Vec.drain(mut all)) {
+    let module: View<ResolvedModule> = project.modules[candidate.moduleIndex];
+    let function = candidateFunction(project, candidate);
+
+    if (!types.broken.file(module.sourcePath) && !context.lookups.skips(project, types, module.id, function.span.start)) {
+      Vec.push(mut candidates, move candidate);
+    }
+  }
+
+  let mut round: usize = 0;
+  let mut changed = true;
+
+  while (changed && round < 4) {
+    changed = false;
+    round = round + 1;
+
+    // 04 §11.01.03 "Parallel checking": each candidate is built on its own
+    // from the last round's sources, in the candidates' order.
+    let mut found = inParallel(checkThreads(), Vec.len(candidates), (at: usize) => {
+      let candidate: View<SourceCandidate> = candidates[at];
+      return (candidate.key.clone(), candidateSources(project, types, context, candidate));
+    });
+
+    for (let entry in Vec.drain(mut found)) {
+      let (key, sources) = entry;
+
+      if (key is .Function { key: functionKey }) {
+        if (sourcesDiffer(context.functionSources, functionKey, sources)) {
+          let _ = OrderedMap.insert(mut context.functionSources, functionKey.clone(), move sources);
+          changed = true;
+        }
+      }
+      else if (key is .Method { key: methodKey }) {
+        if (sourcesDiffer(context.methodSources, methodKey, sources)) {
+          let _ = OrderedMap.insert(mut context.methodSources, methodKey.clone(), move sources);
+          changed = true;
+        }
+      }
+    }
+  }
+}
+
+// Whether `key` is in `slots` with other sources than `sources`.
+let sourcesDiffer<K: Ord>(slots: OrderedMap<K, Vec<usize>>, key: K, sources: Vec<usize>): bool {
+  if (OrderedMap.get(slots, key) is .Some { value: current }) {
+    return current != sources;
+  }
+
+  return false;
+}
+
+// The sources `inferResultSources` settled, keyed by symbol.
+let inferredSources(context: OwnershipContext): OrderedMap<SymbolKey, Vec<usize>> {
+  let mut found: OrderedMap<SymbolKey, Vec<usize>> = OrderedMap.new();
+
+  for (let entry in OrderedMap.entries(context.functionSources)) {
+    if (Vec.len(entry.value) != 0) {
+      let (module, name) = entry.key.clone();
+      let key = SymbolKey { module: module; name: name; kind: SymbolKind.Function };
+      let _ = OrderedMap.insert(mut found, move key, entry.value.clone());
+    }
+  }
+
+  for (let entry in OrderedMap.entries(context.methodSources)) {
+    if (Vec.len(entry.value) != 0) {
+      let (owner, name) = entry.key.clone();
+      let _ = OrderedMap.insert(mut found, owner.member(name, SymbolKind.Method), entry.value.clone());
+    }
+  }
+
+  return found;
+}
+
+// Adds each drop of `more` that `list` doesn't have.
+let addDrops(mut list: Vec<(Dropped, SourceRange)>, move mut more: Vec<(Dropped, SourceRange)>): unit {
+  for (let drop in Vec.drain(mut more)) {
+    let mut present = false;
+
+    for (let known in list) {
+      if (known == drop) {
+        present = true;
+      }
+    }
+
+    if (!present) {
+      Vec.push(mut list, move drop);
+    }
+  }
+}
+
+// Checks one function, then the functions declared inside its body, each on
+// its own from a fresh state. `owner` is the top-level function whose drops
+// they count for.
+let checkFunction(project: ResolvedProject, types: TypeCheckOutput, context: OwnershipContext, mut run: SafetyRun, module: ResolvedModule, function: Function, hasReceiver: bool, owner: NodeKey): unit {
+  let (rejected, accepted) = checkParallelLoops(context, project, types, module, function);
+  Vec.extend(mut run.diagnostics, move rejected);
+
+  if (!run.toolchain) {
+    Vec.extend(mut run.parallelLoops, move accepted);
+  }
+
+  let mut lowered = buildFunction(project, types, context, module, function, hasReceiver);
+  Vec.extend(mut run.diagnostics, Mem.replace(mut lowered.diagnostics, Vec.new()));
+
+  for (let key in OrderedSet.items(lowered.calledOnce)) {
+    let _ = OrderedSet.insert(mut run.calledOnce, key);
+  }
+
+  let mut analyzer = Analyzer.new(true);
+  analyzer.runFunction(context, project, types, lowered.graph, module, function);
+
+  if (!run.toolchain) {
+    Vec.extend(mut run.indexDisjointness, Mem.replace(mut analyzer.indexFacts, Vec.new()));
+  }
+
+  Vec.extend(mut run.diagnostics, Mem.replace(mut analyzer.diagnostics, Vec.new()));
+  Vec.extend(mut run.localDrops, Mem.replace(mut analyzer.localDrops, Vec.new()));
+
+  if (!OrderedMap.contains(run.drops, owner)) {
+    let _ = OrderedMap.insert(mut run.drops, owner, Vec.new());
+  }
+
+  if (OrderedMap.getMut(mut run.drops, owner) is .Some(dropped)) {
+    addDrops(mut dropped, Mem.replace(mut analyzer.dropped, Vec.new()));
+  }
+
+  // The prelude is checked like project code, but its facts are the
+  // toolchain's, not the project's.
+  if (!run.toolchain) {
+    Vec.extend(mut run.facts, Mem.replace(mut analyzer.facts, Vec.new()));
+  }
+
+  // Last declared, first checked.
+  let nested = Mem.replace(mut lowered.nested, Vec.new());
+  let mut at = Vec.len(nested);
+
+  while (at > 0) {
+    at = at - 1;
+
+    if (nestedFunction(function, nested[at]) is .Some { value: inner }) {
+      checkFunction(project, types, context, mut run, module, inner, false, owner);
+    }
+  }
+}
+
+// Checks `function` unless an error makes what the pass would say of it
+// uncertain.
+let checkTopLevel(project: ResolvedProject, types: TypeCheckOutput, context: OwnershipContext, mut run: SafetyRun, module: ResolvedModule, function: Function, hasReceiver: bool): unit {
+  if (!context.lookups.skips(project, types, module.id, function.span.start)) {
+    checkFunction(project, types, context, mut run, module, function, hasReceiver, module.key(function.id));
+  }
+}
+
+// Checks the functions of one module: the functions of its declarations,
+// each impl's methods and each trait's default bodies, last declared first.
+let checkModule(project: ResolvedProject, types: TypeCheckOutput, context: OwnershipContext, mut run: SafetyRun, module: ResolvedModule): unit {
+  run.toolchain = Vec.len(module.modulePath) == 1 && module.modulePath[0] == preludeModule();
+
+  for (let declaration in module.ast.declarations) {
+    let kind: View<DeclarationKind> = declaration.kind;
+
+    if (kind is .Impl { declaration: implementation }) {
+      if (implementation.isUnsafe) {
+        Vec.push(mut run.facts, SafetyFact {
+          range: module.source.range(implementation.span);
+          place: Option.None;
+          operation: SafetyOperation.UnsafeImpl;
+          state: OwnershipState.Unknown;
+          referenceKind: Option.None;
+          lifetime: Option.None;
+          related: Vec.new();
+        });
+      }
+    }
+  }
+
+  let declarations: View<Vec<Declaration>> = module.ast.declarations;
+  let mut at = Vec.len(declarations);
+
+  while (at > 0) {
+    at = at - 1;
+
+    let declaration: View<Declaration> = declarations[at];
+    let kind: View<DeclarationKind> = declaration.kind;
+
+    if (kind is .Function { function: function }) {
+      checkTopLevel(project, types, context, mut run, module, function, false);
+    }
+    // Only a method declared with `this` has a receiver;
+    // `Option.isSome(option)` is called qualified.
+    else if (kind is .Impl { declaration: implementation }) {
+      let mut index = Vec.len(implementation.methods);
+
+      while (index > 0) {
+        index = index - 1;
+
+        let method: View<Function> = implementation.methods[index];
+        checkTopLevel(project, types, context, mut run, module, method, hasReceiverParameter(method));
+      }
+    }
+    // A trait's default bodies, checked once with `Self` as a type
+    // parameter.
+    else if (kind is .Trait { declaration: traitDeclaration }) {
+      let mut index = Vec.len(traitDeclaration.methods);
+
+      while (index > 0) {
+        index = index - 1;
+
+        let method: View<Function> = traitDeclaration.methods[index];
+
+        if (Option.isSome(method.body)) {
+          checkTopLevel(project, types, context, mut run, module, method, hasReceiverParameter(method));
+        }
+      }
+    }
+  }
+}
+
+// A run that has found nothing.
+let emptyRun(): SafetyRun {
+  return SafetyRun {
+    diagnostics: Vec.new();
+    facts: Vec.new();
+    drops: OrderedMap.new();
+    localDrops: Vec.new();
+    calledOnce: OrderedSet.new();
+    parallelLoops: Vec.new();
+    indexDisjointness: Vec.new();
+    toolchain: false;
+  };
+}
+
+// Adds what `one` found after what `run` found.
+let joinRun(mut run: SafetyRun, move one: SafetyRun): unit {
+  let mut part = move one;
+  Vec.extend(mut run.diagnostics, Mem.replace(mut part.diagnostics, Vec.new()));
+  Vec.extend(mut run.facts, Mem.replace(mut part.facts, Vec.new()));
+  Vec.extend(mut run.localDrops, Mem.replace(mut part.localDrops, Vec.new()));
+  Vec.extend(mut run.parallelLoops, Mem.replace(mut part.parallelLoops, Vec.new()));
+  Vec.extend(mut run.indexDisjointness, Mem.replace(mut part.indexDisjointness, Vec.new()));
+
+  for (let key in OrderedSet.items(part.calledOnce)) {
+    OrderedSet.insert(mut run.calledOnce, key.clone());
+  }
+
+  let mut owners: Vec<NodeKey> = Vec.new();
+
+  for (let owner in OrderedMap.keys(part.drops)) {
+    Vec.push(mut owners, owner.clone());
+  }
+
+  for (let owner in Vec.drain(mut owners)) {
+    let dropped = Option.unwrap(OrderedMap.remove(mut part.drops, owner.clone()));
+
+    if (OrderedMap.getMut(mut run.drops, owner.clone()) is .Some(held)) {
+      addDrops(mut held, move dropped);
+    }
+    else {
+      let _ = OrderedMap.insert(mut run.drops, move owner, move dropped);
+    }
+  }
+}
+
+// Checks moves and borrows in every module of `project`.
+export let analyzeSafety(project: ResolvedProject, types: TypeCheckOutput): SafetyAnalysis {
+  return analyzeSafetyWith(project, types, Arc.new(CheckProgress.new()));
+}
+
+// `analyzeSafety`, advancing `progress` a module at a time.
+export let analyzeSafetyWith(project: ResolvedProject, types: TypeCheckOutput, progress: Arc<CheckProgress>): SafetyAnalysis {
+  let lookups = Lookups.new(project, types);
+  let mut context = OwnershipContext.new(move lookups, project, types);
+  inferResultSources(project, types, mut context);
+
+  let fields = methodFields(context, project, types);
+  context.methodFields = fields;
+
+  // 04 §11.01.03 "Parallel checking": each module is checked on its own, and
+  // what it found joins in the modules' order.
+  progress.begin(phaseOwnership(), Vec.len(project.modules));
+
+  let mut runs = inParallel(checkThreads(), Vec.len(project.modules), (at: usize) => {
+    let module: View<ResolvedModule> = project.modules[at];
+    let mut one = emptyRun();
+
+    if (!types.broken.file(module.sourcePath)) {
+      checkModule(project, types, context, mut one, module);
+    }
+
+    progress.step();
+    return one;
+  });
+
+  let mut run = emptyRun();
+
+  for (let one in Vec.drain(mut runs)) {
+    joinRun(mut run, move one);
+  }
+
+  normalizeFacts(mut run.facts, checkThreads());
+
+  let sources = inferredSources(context);
+
+  let shared = Mem.replace(mut context.lookups, Lookups {
+    expressionTypes: OrderedMap.new();
+    destructors: OrderedMap.new();
+  });
+
+  return SafetyAnalysis {
+    diagnostics: run.diagnostics;
+    facts: run.facts;
+    drops: run.drops;
+    localDrops: run.localDrops;
+    calledOnce: run.calledOnce;
+    parallelLoops: run.parallelLoops;
+    resultSources: sources;
+    lookups: shared;
+    indexDisjointness: run.indexDisjointness;
+    methodFields: context.methodFields;
+  };
 }

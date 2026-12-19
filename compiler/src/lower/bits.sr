@@ -1,0 +1,182 @@
+// Bit operators and rotation on integers (01 §05.04.08):
+// `&`, `|` and `^` are one IR operation; a shift checks its `u32` amount
+// against the width first and aborts with `overflow` past it.
+
+// The IR operation behind a bit operator.
+export let bitOp(operator: BinaryOperator): Option<BinOp> {
+  if (operator == BinaryOperator.BitAnd) {
+    return Option.Some { value: BinOp.And };
+  }
+
+  if (operator == BinaryOperator.BitOr) {
+    return Option.Some { value: BinOp.Or };
+  }
+
+  if (operator == BinaryOperator.BitXor) {
+    return Option.Some { value: BinOp.Xor };
+  }
+
+  if (operator == BinaryOperator.ShiftLeft) {
+    return Option.Some { value: BinOp.Shl };
+  }
+
+  if (operator == BinaryOperator.ShiftRight) {
+    return Option.Some { value: BinOp.Shr };
+  }
+
+  return Option.None;
+}
+
+// The unsigned type of `kind`'s width.
+let unsignedKind(kind: IntKind): IntKind {
+  if (kind == IntKind.I8) {
+    return IntKind.U8;
+  }
+
+  if (kind == IntKind.I16) {
+    return IntKind.U16;
+  }
+
+  if (kind == IntKind.I32) {
+    return IntKind.U32;
+  }
+
+  if (kind == IntKind.I64) {
+    return IntKind.U64;
+  }
+
+  if (kind == IntKind.I128) {
+    return IntKind.U128;
+  }
+
+  if (kind == IntKind.Isize) {
+    return IntKind.Usize;
+  }
+
+  return kind;
+}
+
+let intConstant(value: i128, kind: IntKind): Operand {
+  return Operand.Const { value: Constant.Int { value: value; kind: kind } };
+}
+
+impl FnLowerer = {
+  // `a op b` for a bit operator on integers of `kind`; a shift's `b` is
+  // a `u32`.
+  let bitOperation(mut this, cx: Lowerer, op: BinOp, kind: IntKind, move a: Operand, move b: Operand, loc: Loc): Operand {
+    let ty = IrType.Int { kind: kind };
+
+    if (op != BinOp.Shl && op != BinOp.Shr) {
+      return this.temp(cx, ty.clone(), Rvalue.Binary {
+        op: op;
+        left: a.clone();
+        right: b.clone();
+      }, loc);
+    }
+
+    let width = intConstant(i128.from(kind.bits()), IntKind.U32);
+
+    let tooFar = this.temp(cx, IrType.Bool, Rvalue.Compare {
+      op: CmpOp.Ge;
+      left: b.clone();
+      right: width.clone();
+    }, loc);
+
+    this.abortIf(tooFar.clone(), AbortKind.Overflow, loc);
+
+    let shifted = this.amount(cx, b.clone(), kind, loc);
+
+    return this.temp(cx, ty.clone(), Rvalue.Binary {
+      op: op;
+      left: a.clone();
+      right: shifted.clone();
+    }, loc);
+  }
+
+  // A `u32` amount as an operand of `kind`, for the IR's shifts.
+  let amount(mut this, cx: Lowerer, move n: Operand, kind: IntKind, loc: Loc): Operand {
+    if (kind == IntKind.U32) {
+      return n;
+    }
+
+    return this.temp(cx, IrType.Int { kind: kind }, Rvalue.Cast {
+      kind: CastKind.IntToInt;
+      operand: n.clone();
+      target: IrType.Int { kind: kind };
+    }, loc);
+  }
+
+  // `a.rotateLeft(n)` or `a.rotateRight(n)`: the bits as an unsigned
+  // integer, `(x << m) | (x >> (width - m) % width)` with `m` the amount
+  // modulo the width, then the bits back as `kind`.
+  let rotate(mut this, cx: Lowerer, kind: IntKind, move a: Operand, move n: Operand, left: bool, loc: Loc): Operand {
+    let bits = i128.from(kind.bits());
+    let raw = unsignedKind(kind);
+    let rawType = IrType.Int { kind: raw };
+    let mut x = a.clone();
+
+    if (raw != kind) {
+      x = this.temp(cx, rawType.clone(), Rvalue.Cast {
+        kind: CastKind.IntToInt;
+        operand: a.clone();
+        target: rawType.clone();
+      }, loc);
+    }
+
+    let remainder = this.temp(cx, IrType.Int { kind: IntKind.U32 }, Rvalue.Binary {
+      op: BinOp.Rem;
+      left: n.clone();
+      right: intConstant(bits, IntKind.U32);
+    }, loc);
+
+    let m = this.amount(cx, remainder.clone(), raw, loc);
+
+    let difference = this.temp(cx, rawType.clone(), Rvalue.Binary {
+      op: BinOp.Sub;
+      left: intConstant(bits, raw);
+      right: m.clone();
+    }, loc);
+
+    let rest = this.temp(cx, rawType.clone(), Rvalue.Binary {
+      op: BinOp.Rem;
+      left: difference.clone();
+      right: intConstant(bits, raw);
+    }, loc);
+
+    let mut toward: BinOp = BinOp.Shr;
+    let mut away: BinOp = BinOp.Shl;
+
+    if (left) {
+      toward = BinOp.Shl;
+      away = BinOp.Shr;
+    }
+
+    let near = this.temp(cx, rawType.clone(), Rvalue.Binary {
+      op: toward;
+      left: x.clone();
+      right: m.clone();
+    }, loc);
+
+    let far = this.temp(cx, rawType.clone(), Rvalue.Binary {
+      op: away;
+      left: x.clone();
+      right: rest.clone();
+    }, loc);
+
+    let rotated = this.temp(cx, rawType.clone(), Rvalue.Binary {
+      op: BinOp.Or;
+      left: near.clone();
+      right: far.clone();
+    }, loc);
+
+    if (raw == kind) {
+      return rotated;
+    }
+
+    return this.temp(cx, IrType.Int { kind: kind }, Rvalue.Cast {
+      kind: CastKind.IntToInt;
+      operand: rotated.clone();
+      target: IrType.Int { kind: kind };
+    }, loc);
+  }
+}

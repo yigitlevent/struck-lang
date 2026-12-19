@@ -1,0 +1,460 @@
+// `code.check` results as LSP diagnostics.
+
+import lsp:position(positionOf);
+import lsp:uri(fileUri);
+import project:prelude(preludeCodePath, preludeLayers, preludePath, preludeText);
+
+
+let copyPart(part: DiagnosticsPart): DiagnosticsPart {
+  return DiagnosticsPart { path: part.path.clone(); start: part.start; end: part.end };
+}
+
+// A copy of `parts`.
+export let copyParts(parts: Parts): Parts {
+  let mut layers: OrderedMap<String, Vec<DiagnosticsPart>> = OrderedMap.new();
+
+  for (let entry in OrderedMap.entries(parts.layers)) {
+    let mut files: Vec<DiagnosticsPart> = Vec.new();
+
+    for (let part in entry.value) {
+      Vec.push(mut files, copyPart(part));
+    }
+
+    OrderedMap.insert(mut layers, entry.key.clone(), move files);
+  }
+
+  return Parts { layers: layers };
+}
+
+impl Parts = {
+  let empty(): Parts { return Parts { layers: OrderedMap.new() }; }
+
+  let joined(this, file: str): Option<(String, DiagnosticsPart)> {
+    for (let entry in OrderedMap.entries(this.layers)) {
+      for (let part in entry.value) {
+        if (part.path == file) {
+          return Option.Some { value: (entry.key.clone(), copyPart(part)) };
+        }
+      }
+    }
+
+    return Option.None;
+  }
+
+  let at(this, path: str, offset: usize): Option<DiagnosticsPart> {
+    let .Some(parts) = OrderedMap.get(this.layers, String.from(path)) else { return Option.None; };
+
+    for (let part in parts) {
+      if (offset < part.end) {
+        return Option.Some { value: copyPart(part) };
+      }
+    }
+
+    let count = Vec.len(parts);
+
+    if (count == 0) {
+      return Option.None;
+    }
+
+    return Option.Some { value: copyPart(parts[count - 1]) };
+  }
+
+  let files(this): Vec<String> {
+    let mut files: Vec<String> = Vec.new();
+
+    for (let parts in OrderedMap.values(this.layers)) {
+      for (let part in parts) {
+        Vec.push(mut files, part.path.clone());
+      }
+    }
+
+    return files;
+  }
+}
+
+impl Texts = {
+  let new(root: String, open: OrderedMap<String, String>, parts: Parts): Texts {
+    return Texts {
+      root: root.clone();
+      open: open.clone();
+      parts: copyParts(parts);
+      read: OrderedMap.new();
+    };
+  }
+
+  let text(mut this, path: str): Option<String> {
+    if (OrderedMap.get(this.open, String.from(path)) is .Some(text)) {
+      return Option.Some { value: text.clone() };
+    }
+
+    // The prelude is in the compiler, at a virtual path.
+    if (preludeText(path) is .Some(text)) {
+      return Option.Some { value: text.clone() };
+    }
+
+    if (OrderedMap.get(this.read, String.from(path)) is .Some(cached)) {
+      return cached.clone();
+    }
+
+    let read: Option<String> = match (File.readText(fileOf(this.root, path))) {
+      | Ok { value }  => { Option.Some { value: value } }
+      | Err { error } => { Option.None }
+    };
+
+    OrderedMap.insert(mut this.read, String.from(path), read.clone());
+    return read;
+  }
+
+  let range(mut this, range: SourceRange, encoding: Encoding): Option<(String, LspRange)> {
+    let (path, found) = this.located(range, encoding) |> try;
+    let uri = fileUri(fileOf(this.root, path));
+    return Option.Some { value: (uri, found) };
+  }
+
+  // For the compiler's own prelude, the layer file that holds the range's
+  // start.
+  let located(mut this, range: SourceRange, encoding: Encoding): Option<(String, LspRange)> {
+    // No path for a command-line diagnostic; a virtual one (`<core>/…`)
+    // for the prelude, which has no file to open unless the prelude
+    // itself is what is checked.
+    let hidden = range.path.startsWith("<") && !OrderedMap.contains(this.open, range.path.clone());
+
+    if (String.len(range.path) == 0 || hidden) {
+      return Option.None;
+    }
+
+    let text = this.text(range.path) |> try;
+    let start = usize.fromLossy(range.startByte);
+    let end = usize.fromLossy(range.endByte);
+
+    let .Some(part) = this.parts.at(range.path, start) else {
+      let found = LspRange.new(positionOf(text, start, encoding), positionOf(text, end, encoding));
+      return Option.Some { value: (range.path.clone(), found) };
+    };
+
+    let own = text.slice(part.start, part.end) |> try;
+    let within = Math.clamp(start, part.start, part.end) - part.start;
+    let until = Math.clamp(end, part.start, part.end) - part.start;
+    let found = LspRange.new(positionOf(own, within, encoding), positionOf(own, until, encoding));
+    return Option.Some { value: (part.path.clone(), found) };
+  }
+}
+
+// Whether the file `name` under `folder` is there.
+let holds(folder: Path, name: str): bool {
+  let joined = folder.join(name);
+  return File.exists(joined.text);
+}
+
+// The project a file belongs to: the nearest folder above it with a
+// `struck.json`, else the folder holding the `src/`, `types/` or `tests/`
+// tree it is in. `None` for a file outside any project, and for one in the
+// `src/` of a Rust crate (a `Cargo.toml` and no `struck.json`): the
+// compiler's own prelude is checked as the prelude, not as a module of a
+// project (`preludePlace`).
+export let projectRoot(file: str): Option<String> {
+  let mut treeParent: Option<String> = Option.None;
+  let mut folder = Path.of(file).parent();
+
+  while (Option.isSome(folder)) {
+    let current = Option.unwrap(move folder);
+
+    if (holds(current, "struck.json")) {
+      return Option.Some { value: current.text };
+    }
+
+    if (Option.isNone(treeParent)) {
+      if (current.fileName() is .Some(name)) {
+        if (name == "src" || name == "types" || name == "tests") {
+          if (current.parent() is .Some(above)) {
+            treeParent = Option.Some { value: above.text.clone() };
+          }
+        }
+      }
+    }
+
+    folder = current.parent();
+  }
+
+  let .Some(found) = treeParent else { return Option.None; };
+
+  if (holds(Path.of(found), "Cargo.toml")) {
+    return Option.None;
+  }
+
+  return Option.Some { value: found };
+}
+
+// The folders of the compiler's own prelude under `stl/`, each with its
+// files' extension and the prelude path their joined text is checked at
+// (05 §14.01.06).
+// The folder and extension of a `preludeFolders` entry.
+let folderOf(entry: (String, String, String)): Option<(String, String)> {
+  if (entry is (folder, extension, path)) {
+    return Option.Some { value: (folder.clone(), extension.clone()) };
+  }
+
+  return Option.None;
+}
+
+let preludeFolders(): Vec<(String, String, String)> {
+  let folders: Vec<(String, String, String)> = Vec.from([
+    (String.from("types"), String.from("srd"), String.from(preludePath())),
+    (String.from("src"), String.from("sr"), String.from(preludeCodePath())),
+  ]);
+
+  return folders;
+}
+
+// Whether the last part of `path` is `name`.
+let isNamed(path: Path, name: str): bool {
+  if (path.fileName() is .Some(found)) {
+    return found == name;
+  }
+
+  return false;
+}
+
+// The compiler's `stl/` folder, for the folder its prelude is checked in:
+// `stl/types/core`, which has no `types/` or `src/` of its own, so the
+// check sees a project with no modules.
+let stlOf(root: str): Option<String> {
+  let core = Path.of(root);
+  let types = core.parent() |> try;
+  let stl = types.parent() |> try;
+
+  if (isNamed(core, "core") && isNamed(types, "types") && isNamed(stl, "stl")) {
+    return Option.Some { value: stl.text };
+  }
+
+  return Option.None;
+}
+
+// The folder whose files a check of the project at `root` reads: the
+// project's, and for the compiler's prelude the `stl` folder of its layer
+// files (05 §14.01.06 "Files changed outside the editor").
+export let watchArea(root: str): String {
+  if (isPreludeFolder(root)) {
+    if (stlOf(root) is .Some(stl)) {
+      return stl.clone();
+    }
+  }
+
+  return String.from(root);
+}
+
+// Whether `root` is the `stl/types/core` of the compiler: the `core`
+// layer's two files are there, and no Struck project holds them but the
+// one whose `assets/` folder they are in, as `compiler/` holds them.
+export let isPreludeFolder(root: str): bool {
+  let .Some(stlText) = stlOf(root) else { return false; };
+  let stl = Path.of(stlText);
+  let mut holder: Option<String> = Option.None;
+
+  if (stl.parent() is .Some(assets)) {
+    if (isNamed(assets, "assets")) {
+      if (assets.parent() is .Some(above)) {
+        holder = Option.Some { value: above.text.clone() };
+      }
+    }
+  }
+
+  if (!holds(stl, "types/core/core.srd") || !holds(stl, "src/core/core.sr")) {
+    return false;
+  }
+
+  let mut folder: Option<Path> = Option.Some { value: Path.of(stlText) };
+
+  while (Option.isSome(folder)) {
+    let current = Option.unwrap(move folder);
+
+    if (holds(current, "struck.json")) {
+      let isHolder = if (holder is .Some(held)) {
+        held == current.text
+      }
+      else {
+        false
+      };
+
+      if (!isHolder) {
+        return false;
+      }
+    }
+
+    folder = current.parent();
+  }
+
+  return true;
+}
+
+// The name of `path` without its extension: Rust's `file_stem`.
+let stemOf(path: Path): Option<String> {
+  let name = path.fileName() |> try;
+
+  if (path.extension() is .Some(extension)) {
+    let end = String.len(name) - String.len(extension) - 1;
+    return Option.Some { value: String.from(Option.unwrap(name.slice(0, end))) };
+  }
+
+  return Option.Some { value: name };
+}
+
+// For one of the compiler's own prelude files (a layer's file in
+// `stl/types/core/` or `stl/src/core/`): the folder the prelude is
+// checked in, and the file's own path, which names it among the open
+// files.
+export let preludePlace(file: str): Option<(String, String)> {
+  let path = Path.of(file);
+  let core = path.parent() |> try;
+  let layers = core.parent() |> try;
+  let stl = layers.parent() |> try;
+  let root = stl.join("types/core");
+  let mut layer = false;
+  let folders = preludeFolders();
+  let names = preludeLayers();
+
+  for (let entry in folders) {
+    let .Some((folder, extension)) = folderOf(entry) else { return Option.None; };
+
+    let extensionMatches = if (path.extension() is .Some(found)) {
+      found == extension
+    }
+    else {
+      false
+    };
+
+    let inFolder = core.text == stl.join(folder).join("core").text;
+    let mut named = false;
+
+    if (stemOf(path) is .Some(stem)) {
+      for (let known in names) {
+        if (stem == known) {
+          named = true;
+        }
+      }
+    }
+
+    if (extensionMatches && inFolder && named) {
+      layer = true;
+    }
+  }
+
+  if (layer && isPreludeFolder(root.text)) {
+    return Option.Some { value: (root.text, String.from(file)) };
+  }
+
+  return Option.None;
+}
+
+// The compiler's own prelude as the check takes it: each prelude path's
+// text, joined from its layer files in the order the compiler joins them
+// (02 §08.02), and where each file's text is in it. A file's text is the
+// editor's when it is in `open` (by the file's path), else the working
+// tree's, never the binary's.
+export let preludeParts(root: str, open: OrderedMap<String, String>): (Parts, OrderedMap<String, String>) {
+  let mut parts = Parts.empty();
+  let mut texts: OrderedMap<String, String> = OrderedMap.new();
+
+  let .Some(stl) = stlOf(root) else { return (parts, texts); };
+
+  let folders = preludeFolders();
+  let layers = preludeLayers();
+
+  for (let entry in folders) {
+    let mut folder = String.new();
+    let mut extension = String.new();
+    let mut path = String.new();
+
+    if (entry is (named, extended, checked)) {
+      folder = named.clone();
+      extension = extended.clone();
+      path = checked.clone();
+    }
+
+    let mut joined = String.new();
+    let mut files: Vec<DiagnosticsPart> = Vec.new();
+
+    for (let layer in layers) {
+      let mut leaf = layer.clone();
+      String.push(mut leaf, ".");
+      String.push(mut leaf, extension);
+      let file = Path.of(stl).join(folder).join("core").join(leaf);
+      let name = file.text.clone();
+
+      let text: Option<String> = if (OrderedMap.get(open, name.clone()) is .Some(found)) {
+        Option.Some { value: found.clone() }
+      }
+      else {
+        File.readText(file.text) |> Result.ok
+      };
+
+      if (text is .Some(read)) {
+        let start = String.len(joined);
+        String.push(mut joined, read);
+        Vec.push(mut files, DiagnosticsPart { path: name; start: start; end: String.len(joined) });
+      }
+    }
+
+    OrderedMap.insert(mut parts.layers, path.clone(), move files);
+    OrderedMap.insert(mut texts, path.clone(), move joined);
+  }
+
+  return (parts, texts);
+}
+
+// The file a checked path names. A layer file of the compiler's prelude
+// is named by its absolute path, which joining leaves as it is.
+export let fileOf(root: str, path: str): String { return Path.of(root).join(path).text; }
+
+// The scheme of a link to a code's `code.explain` text, which the editor
+// client opens as a read-only document (05 §14.01.06).
+let explainScheme(): str { return "struck-explain"; }
+
+// The link a diagnostic's code opens: `struck-explain:T0002.md`.
+let explanation(code: str): Option<String> {
+  return Option.Some { value: "{explainScheme()}:{code}.md" };
+}
+
+// `diagnostic` as an LSP diagnostic, with the project-relative path it
+// belongs to; `None` for a diagnostic with no place in a file (one about
+// the command line).
+export let convert(diagnostic: Diagnostic, mut texts: Texts, encoding: Encoding): Option<(String, LspDiagnostic)> {
+  let (path, range) = texts.located(diagnostic.primary, encoding) |> try;
+  let mut related: Vec<LspRelatedInformation> = Vec.new();
+
+  for (let location in diagnostic.related) {
+    if (texts.range(location.range, encoding) is .Some(pair)) {
+      if (pair is (uri, found)) {
+        Vec.push(mut related, LspRelatedInformation {
+          location: LspLocation { uri: uri.clone(); range: found };
+          message: location.message.clone();
+        });
+      }
+    }
+  }
+
+  let severity: LspDiagnosticSeverity = match (diagnostic.severity) {
+    | Error   => { LspDiagnosticSeverity.Error }
+    | Warning => { LspDiagnosticSeverity.Warning }
+    | Note    => { LspDiagnosticSeverity.Information }
+  };
+
+  let relatedInformation: Option<Vec<LspRelatedInformation>> = if (Vec.len(related) > 0) {
+    Option.Some { value: related }
+  }
+  else {
+    Option.None
+  };
+
+  let converted = LspDiagnostic {
+    range: range;
+    severity: Option.Some { value: severity };
+    code: Option.Some { value: diagnostic.code.clone() };
+    codeDescription: explanation(diagnostic.code);
+    source: Option.Some { value: String.from("struck") };
+    message: "{diagnostic.message} ({diagnostic.rule})";
+    relatedInformation: relatedInformation;
+  };
+
+  return Option.Some { value: (path, converted) };
+}

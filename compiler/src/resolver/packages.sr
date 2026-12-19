@@ -1,0 +1,173 @@
+import project(mirroredModule);
+import project:prelude(preludeModule);
+
+
+// Names across packages (06 §15.12 "Names from other packages"): which
+// package each module of the build belongs to, and which packages it may
+// name. A dependency's modules have its name as their first segment.
+
+// Whether `list` holds `name`.
+let holdsName(list: Vec<String>, name: str): bool {
+  let mut found = false;
+
+  for (let item in list) {
+    if (item == name) {
+      found = true;
+    }
+  }
+
+  return found;
+}
+
+// Whether `module` is the prelude's or the builtin types'.
+let isToolchainName(module: Vec<String>): bool {
+  return Vec.len(module) == 1 && (module[0] == preludeModule() || module[0] == "builtin");
+}
+
+impl PackageScope = {
+  let new(packages: Packages): PackageScope {
+    let mut known: OrderedMap<String, Vec<String>> = OrderedMap.new();
+
+    for (let package in packages.packages) {
+      OrderedMap.insert(mut known, package.name.clone(), package.dependencies.clone());
+    }
+
+    return PackageScope {
+      packages: known;
+      direct: packages.direct.clone();
+      directDev: packages.directDev.clone();
+      types: Option.None;
+    };
+  }
+
+  // Keeps the type symbols of `index` by name, for `typesNamed`.
+  let indexTypes(mut this, index: SymbolIndex): unit {
+    let mut types: OrderedMap<String, Vec<SymbolKey>> = OrderedMap.new();
+
+    for (let entry in OrderedMap.entries(index)) {
+      let (module, namespace, name) = entry.key.clone();
+
+      if (namespace is .Type && module != preludeModule() && module != "builtin") {
+        if (!OrderedMap.contains(types, name.clone())) {
+          OrderedMap.insert(mut types, name.clone(), Vec.new());
+        }
+
+        if (OrderedMap.getMut(mut types, name) is .Some(keys)) {
+          Vec.push(mut keys, entry.value.key.clone());
+        }
+      }
+    }
+
+    this.types = Option.Some { value: types };
+  }
+
+  // The types named `name` outside the prelude and the builtins, in module
+  // order; `None` before `indexTypes`.
+  let typesNamed(this, name: str): Option<Vec<SymbolKey>> {
+    if (this.types is .Some(types)) {
+      let mut found: Vec<SymbolKey> = Vec.new();
+
+      if (OrderedMap.get(types, String.from(name)) is .Some(keys)) {
+        for (let key in keys) {
+          Vec.push(mut found, key.clone());
+        }
+      }
+
+      return Option.Some { value: found };
+    }
+
+    return Option.None;
+  }
+
+  // The owner of a module, by its path.
+  let owner(this, module: Vec<String>): Owner {
+    if (isToolchainName(module.clone())) {
+      return Owner.Toolchain;
+    }
+
+    if (Vec.len(module) > 0 && OrderedMap.contains(this.packages, module[0].clone())) {
+      return Owner.Package { name: module[0].clone() };
+    }
+
+    return Owner.Project;
+  }
+
+  // Whether `module` belongs to a package other than `origin`'s.
+  let foreign(this, module: Vec<String>, origin: Vec<String>): bool {
+    return this.owner(module) != this.owner(origin);
+  }
+
+  // The packages `origin` may name, sorted.
+  let visible(this, origin: Vec<String>): Vec<String> {
+    let mut names: Vec<String> = Vec.new();
+
+    for (let entry in OrderedMap.entries(this.packages)) {
+      if (this.sees(origin.clone(), entry.key)) {
+        Vec.push(mut names, entry.key.clone());
+      }
+    }
+
+    return names;
+  }
+
+  // Whether a package of this name is in the build.
+  let isPackage(this, name: str): bool {
+    return OrderedMap.contains(this.packages, String.from(name));
+  }
+
+  // Whether a module may name the package `name`: its package's own
+  // dependency, or the project's, and in `tests/` its dev dependency.
+  let sees(this, origin: Vec<String>, name: str): bool {
+    let owner = this.owner(origin.clone());
+
+    if (owner is Package { name: package }) {
+      if (OrderedMap.get(this.packages, package.clone()) is .Some(dependencies)) {
+        return holdsName(dependencies, name);
+      }
+
+      return false;
+    }
+
+    if (owner is .Project) {
+      let inTest = Option.isSome(mirroredModule(origin));
+      return holdsName(this.direct, name) || (inTest && holdsName(this.directDev, name));
+    }
+
+    return false;
+  }
+
+  // The module path `written` in an import names, seen from `origin`: a module
+  // of the importer's own package first, then a module of a package it may
+  // name. `Unseen` when it names a package it can't see.
+  let moduleOfImport(this, origin: Vec<String>, written: Vec<String>): ModuleTarget {
+    let fromOwner = this.owner(origin.clone());
+    let mut own: Vec<String> = Vec.new();
+
+    if (fromOwner is Package { name: package }) {
+      Vec.push(mut own, package.clone());
+    }
+
+    for (let segment in written) {
+      Vec.push(mut own, segment.clone());
+    }
+
+    if (Vec.len(written) > 0) {
+      let first = written[0].clone();
+      let mut ownPackage = false;
+
+      if (fromOwner is Package { name: package }) {
+        ownPackage = package == first;
+      }
+
+      if (this.isPackage(first) && !ownPackage) {
+        if (this.sees(origin, first)) {
+          return ModuleTarget.Module { path: written.clone(); own: Option.Some { value: own } };
+        }
+
+        return ModuleTarget.Unseen { name: first };
+      }
+    }
+
+    return ModuleTarget.Module { path: own; own: Option.None };
+  }
+}

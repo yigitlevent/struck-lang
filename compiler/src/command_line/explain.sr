@@ -1,0 +1,461 @@
+// `struck explain`: SAI `code.explain` for one code, and `symbol.inspect`
+// for one symbol.
+import command_line(projectRoot, usageError, writeStdout);
+import command_line:graph(targetOf);
+import project:packages:strings(joinStrings);
+import project:prelude(preludeCodePath, preludeModule, preludePath);
+import sai(jsonFlag, jsonObject, jsonPut, jsonText, saiError);
+import semantic(typeExprText);
+
+
+// `struck explain CODE`: the exit status.
+export let runExplain(code: str, asJson: bool): i32 {
+  let current = Directory.current();
+
+  if (current is .Err(error)) {
+    Console.error("struck explain: can't read the working directory: {ioText(error)}");
+    return usageError();
+  }
+
+  let root = Result.unwrap(move current);
+  let sai = Sai.new(root.text.clone());
+  let shown = explainText(sai, code, asJson);
+
+  if (shown is .Ok(text)) {
+    writeStdout("{text}\n");
+    return 0;
+  }
+
+  let .Err { error } = shown else { return 1; };
+
+  if (isOperation(error, "diagnostic.not_found")) {
+    Console.error("struck explain: `{code}` isn't a diagnostic code in the catalog; codes look like `O0008`");
+    return 1;
+  }
+
+  Console.error("struck explain: {saiError(error)}");
+  return usageError();
+}
+
+// An I/O failure as Rust words it, as far as the error says.
+let ioText(error: IoError): String {
+  return match (error) {
+    | NotFound         => { String.from("No such file or directory (os error 2)") }
+    | PermissionDenied => { String.from("Permission denied (os error 13)") }
+    | EndOfInput       => { String.from("unexpected end of file") }
+    | Interrupted      => { String.from("Interrupted system call (os error 4)") }
+    | InvalidData      => { String.from("stream did not contain valid UTF-8") }
+    | AlreadyExists    => { String.from("File exists (os error 17)") }
+    | IsADirectory     => { String.from("Is a directory (os error 21)") }
+    | Other { code }   => { "os error {code}" }
+  };
+}
+
+// Whether `error` is the SAI operation failure `saiCode`.
+let isOperation(error: SaiCallError, saiCode: str): bool {
+  if (error is .Operation { error: failure }) {
+    return failure.saiCode == saiCode;
+  }
+
+  return false;
+}
+
+let explainParams(code: str): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+  jsonPut(mut fields, "diagnostic_code", jsonText(code));
+  return jsonObject(move fields);
+}
+
+// The explanation as the command prints it: the SAI result as JSON, or text.
+let explainText(sai: Sai, code: str, asJson: bool): Result<String, SaiCallError> {
+  if (!asJson) {
+    return explanation(sai, code);
+  }
+
+  let value = sai.dispatch("code.explain", explainParams(code)) |> try;
+  return Result.Ok { value: Result.expect(value.write(), "the SAI result holds no float") };
+}
+
+// `CODE: summary`, the rule, the cause, then the repairs if any.
+export let explanation(sai: Sai, code: str): Result<String, SaiCallError> {
+  let value = sai.dispatch("code.explain", explainParams(code)) |> try;
+  let parsed = CodeExplainResult.fromJson(value);
+
+  if (parsed is .Err(message)) {
+    return Result.Err { error: SaiCallError.Internal { message: message.clone() } };
+  }
+
+  let result = Result.unwrap(move parsed);
+  let mut text = "{result.code}: {result.summary}\nrule: {result.rule}\n\n{result.cause}";
+
+  if (Vec.len(result.repairs) > 0) {
+    String.push(mut text, "\n\nrepairs:");
+
+    for (let repair in result.repairs) {
+      String.push(mut text, "\n- {repair.label}");
+    }
+  }
+
+  return Result.Ok { value: text };
+}
+
+export let explainUsage(message: str): i32 {
+  Console.error("struck explain: {message}");
+  return usageError();
+}
+
+// The byte offset of the last `:` in `text`.
+let lastColon(text: str): Option<usize> {
+  let mut found: Option<usize> = Option.None;
+  let mut index: usize = 0;
+
+  for (let byte in String.bytes(text)) {
+    if (byte == 58u8) {
+      found = Option.Some { value: index };
+    }
+
+    index = index + 1;
+  }
+
+  return found;
+}
+
+// `kind` as SAI writes it.
+let kindName(kind: SemanticSymbolKind): str {
+  return match (kind) {
+    | Type     => { "type" }
+    | Function => { "function" }
+    | Value    => { "value" }
+    | Method   => { "method" }
+    | Variant  => { "variant" }
+    | Trait    => { "trait" }
+  };
+}
+
+// `struck explain symbol NAME`: the symbol's signature, effects and
+// constraints, and with `examples` a checked usage example, common mistakes
+// and related symbols (05 §13.04 "Project context").
+export let explainSymbol(root: Option<String>, name: str, examples: bool, asJson: bool): i32 {
+  let located = projectRoot(root, "explain");
+
+  if (located is .Err(code)) {
+    return code;
+  }
+
+  let rootPath = Result.unwrap(move located);
+  let sai = Sai.newest(rootPath.clone());
+  let mut candidates: Vec<(String, String)> = Vec.new();
+  let found = targetOf(sai, rootPath, name);
+
+  if (found is .Ok(target)) {
+    if (target is .Symbol { symbol }) {
+      Vec.push(mut candidates, (symbol.module.clone(), symbol.name.clone()));
+    }
+    else {
+      return explainUsage("`{name}` is not a symbol");
+    }
+  }
+  else if (found is .Err(reason)) {
+    if (lastColon(name) is .Some(at)) {
+      let module = Option.unwrap(name.slice(0, at));
+      let bare = Option.unwrap(name.slice(at + 1, String.len(name)));
+      Vec.push(mut candidates, (String.from(module), String.from(bare)));
+    }
+    else if (reason.startsWith("no symbol")) {
+      // Not the project's: the prelude's, by its bare name.
+      Vec.push(mut candidates, (String.from(preludeModule()), String.from(name)));
+      Vec.push(mut candidates, (String.from("builtin"), String.from(name)));
+    }
+    else {
+      Console.error("struck explain: {reason}");
+      return usageError();
+    }
+  }
+
+  let kinds: Array<SemanticSymbolKind, 4> = [
+    SemanticSymbolKind.Function,
+    SemanticSymbolKind.Method,
+    SemanticSymbolKind.Value,
+    SemanticSymbolKind.Type,
+  ];
+
+  for (let candidate in candidates) {
+    if (candidate is (module, bare)) {
+      for (let kind in kinds) {
+        let mut symbolFields: Vec<JsonField> = Vec.new();
+        jsonPut(mut symbolFields, "module", jsonText(module));
+        jsonPut(mut symbolFields, "name", jsonText(bare));
+        jsonPut(mut symbolFields, "kind", jsonText(kindName(kind)));
+        let mut fields: Vec<JsonField> = Vec.new();
+        jsonPut(mut fields, "symbol", jsonObject(move symbolFields));
+        jsonPut(mut fields, "examples", jsonFlag(examples));
+        let answered = sai.dispatch("symbol.inspect", jsonObject(move fields));
+
+        if (answered is .Ok(value)) {
+          if (asJson) {
+            let text = Result.expect(value.write(), "the SAI result holds no float");
+            writeStdout("{text}\n");
+            return 0;
+          }
+
+          let parsed = SymbolInspectResult.fromJson(value);
+
+          if (parsed is .Err(message)) {
+            Console.error("struck explain: {message}");
+            return 1;
+          }
+
+          let result = Result.unwrap(move parsed);
+          let text = symbolText(result, rootPath);
+          writeStdout("{text}\n");
+          return 0;
+        }
+
+        if (answered is .Err(error)) {
+          if (!isOperation(error, "symbol.not_found") && !isOperation(error, "module.not_found")) {
+            Console.error("struck explain: {saiError(error)}");
+            return usageError();
+          }
+        }
+      }
+    }
+  }
+
+  return explainUsage("no symbol `{name}` in the project or the prelude");
+}
+
+// `path:line:column` of `range`'s start, or `path` alone when the file can't
+// be read.
+let place(root: str, range: SourceRange): String {
+  let read = File.readText(joinPathText(root, range.path));
+
+  if (read is .Err(_)) {
+    return range.path.clone();
+  }
+
+  let text = Result.unwrap(move read);
+  let start = usize.fromLossy(range.startByte);
+
+  let .Some { value: before } = text.slice(0, start) else { return range.path.clone(); };
+
+  let mut line: usize = 1;
+  let mut lineStart: usize = 0;
+  let mut index: usize = 0;
+
+  for (let byte in String.bytes(before)) {
+    index = index + 1;
+
+    if (byte == 10u8) {
+      line = line + 1;
+      lineStart = index;
+    }
+  }
+
+  let mut column: usize = 1;
+  let last = Option.unwrap(before.slice(lineStart, String.len(before)));
+
+  for (let character in String.chars(last)) {
+    column = column + 1;
+  }
+
+  return "{range.path}:{line}:{column}";
+}
+
+let joinPathText(base: str, part: str): String { return Path.join(Path.of(base), part).text; }
+
+// `ty` with its prelude names bare and a trailing `Global` allocator left
+// out.
+let bareType(ty: TypeExpr): TypeExpr {
+  if (ty is .Named { module, name, arguments }) {
+    let mut shownModule = module.clone();
+
+    if (module == preludeModule()) {
+      shownModule = String.new();
+    }
+
+    return TypeExpr.Named {
+      module: shownModule;
+      name: name.clone();
+      arguments: bareArguments(arguments);
+    };
+  }
+
+  if (ty is .Reference { mutable, target }) {
+    return TypeExpr.Reference { mutable: mutable; target: Box.new(bareType(target)) };
+  }
+
+  if (ty is .Tuple { elements }) {
+    return TypeExpr.Tuple { elements: bareTypes(elements) };
+  }
+
+  if (ty is .Function { parameters, result }) {
+    return TypeExpr.Function {
+      parameters: bareTypes(parameters);
+      result: Box.new(bareType(result));
+    };
+  }
+
+  return ty.clone();
+}
+
+let bareTypes(types: Vec<TypeExpr>): Vec<TypeExpr> {
+  let mut out: Vec<TypeExpr> = Vec.new();
+
+  for (let one in types) {
+    Vec.push(mut out, bareType(one));
+  }
+
+  return out;
+}
+
+let bareArguments(arguments: Vec<TypeArgument>): Vec<TypeArgument> {
+  let mut out: Vec<TypeArgument> = Vec.new();
+
+  for (let argument in arguments) {
+    if (argument is .Type { typeExpr }) {
+      Vec.push(mut out, TypeArgument.Type { typeExpr: bareType(typeExpr) });
+    }
+    else {
+      Vec.push(mut out, argument.clone());
+    }
+  }
+
+  if (Vec.len(out) > 1) {
+    let last = Vec.len(out) - 1;
+
+    if (isGlobal(out[last])) {
+      let _ = Vec.remove(mut out, last);
+    }
+  }
+
+  return out;
+}
+
+// Whether `argument` is the bare type `Global`.
+let isGlobal(argument: TypeArgument): bool {
+  if (argument is .Type { typeExpr }) {
+    if (typeExpr is .Named { module, name, arguments: _ }) {
+      return String.len(module) == 0 && name == "Global";
+    }
+  }
+
+  return false;
+}
+
+// `ty` as source writes it: a prelude type bare, and a trailing `Global`
+// allocator left out (02 §08.02).
+let shownType(ty: TypeExpr): String { return typeExprText(bareType(ty)); }
+
+// The mode a parameter is written with, and a space.
+let modeText(parameter: SemanticSignatureParameter): String {
+  if (parameter.mode is .Some(written)) {
+    if (written == ParameterModeName.Mut) {
+      return String.from("mut ");
+    }
+
+    if (written == ParameterModeName.Move) {
+      return String.from("move ");
+    }
+
+    return String.new();
+  }
+
+  if (parameter.passing == PassingMode.MutableBorrow) {
+    return String.from("mut ");
+  }
+
+  if (parameter.passing == PassingMode.Value) {
+    return String.from("move ");
+  }
+
+  return String.new();
+}
+
+// The symbol's facts as text.
+let symbolText(result: SymbolInspectResult, root: str): String {
+  let symbol = result.symbol;
+  let mut text = "{symbol.module}:{symbol.name}";
+  let signature: View<Option<SemanticSignature>> = result.signature;
+
+  if (signature is .Some(found)) {
+    let mut parameters: Vec<String> = Vec.new();
+
+    for (let parameter in found.parameters) {
+      let mode = modeText(parameter);
+
+      // A read parameter's view is its mode, not its type (02 §06.01.06
+      // rule 6).
+      let mut shown = String.new();
+
+      if (parameter.typeName is .Reference { mutable: _, target }) {
+        shown = shownType(target);
+      }
+      else {
+        shown = shownType(parameter.typeName);
+      }
+
+      Vec.push(mut parameters, "{mode}{parameter.name}: {shown}");
+    }
+
+    let listed = joinStrings(parameters, ", ");
+    let returned = shownType(found.result);
+    String.push(mut text, "({listed}): {returned}");
+  }
+
+  if (result.effects.status == EffectStatus.Known) {
+    let mut effects = String.from("none");
+
+    if (Vec.len(result.effects.names) > 0) {
+      effects = joinStrings(result.effects.names, ", ");
+    }
+
+    String.push(mut text, "\neffects: {effects}");
+
+    // Where the body gets each effect (03 §09.03.02), in the program's own
+    // files.
+    for (let cause in result.effects.causes) {
+      if (cause.range.path != preludeCodePath() && cause.range.path != preludePath()) {
+        let spot = place(root, cause.range);
+        String.push(mut text, "\n  {cause.effect}: {cause.what} at {spot}");
+      }
+    }
+  }
+
+  if (Vec.len(result.constraints) > 0) {
+    let listed = joinStrings(result.constraints, ", ");
+    String.push(mut text, "\nconstraints: {listed}");
+  }
+
+  let usage: View<Option<UsageInfo>> = result.usage;
+
+  let .Some { value: info } = usage else { return text; };
+
+  if (info.example is .Some(example)) {
+    String.push(mut text, "\n\nexample:");
+
+    for (let line in example.lines()) {
+      String.push(mut text, "\n  {line}");
+    }
+  }
+  else if (info.reason is .Some(reason)) {
+    String.push(mut text, "\n\nno example: {reason}");
+  }
+
+  if (Vec.len(info.mistakes) > 0) {
+    String.push(mut text, "\n\ncommon mistakes:");
+
+    for (let mistake in info.mistakes) {
+      String.push(mut text, "\n  {mistake.code} {mistake.rule}: {mistake.summary}");
+    }
+  }
+
+  if (Vec.len(info.related) > 0) {
+    String.push(mut text, "\n\nrelated:");
+
+    for (let related in info.related) {
+      String.push(mut text, "\n  {related.module}:{related.name}");
+    }
+  }
+
+  return text;
+}

@@ -1,0 +1,350 @@
+// Fetching packages with the system's `git` (05 §14.01.10 "The cache and
+// the network"): tags from `git ls-remote`, and a commit's package folder
+// from a partial, sparse clone, copied into the read-only cache. Nothing of
+// the repository runs: no hooks, no submodules.
+import project:manifest(manifestFile);
+import project:packages(cacheFolder);
+import project:packages:strings(afterLastSeparator, hasFileName, ioMessage, joinPath, stripPrefix, trimEndMatches, withExtension);
+import project:packages:version(tagVersion);
+
+
+// Runs `git` with hooks turned off; its standard output, or its error.
+let git(arguments: Vec<String>, directory: Option<String>): Result<String, String> {
+  let mut command = Command.new("git").arg("-c").arg("core.hooksPath=/dev/null").arg("-c").arg("protocol.file.allow=always");
+  let mut shown = String.new();
+
+  for (let argument in arguments) {
+    command = command.arg(argument);
+
+    if (String.len(shown) > 0) {
+      String.push(mut shown, " ");
+    }
+
+    String.push(mut shown, argument);
+  }
+
+  command = command.env("GIT_TERMINAL_PROMPT", "0");
+
+  if (directory is .Some(folder)) {
+    command = command.folder(folder);
+  }
+
+  return match (command.output()) {
+    | Ok { value } => {
+        gitOutput(value, shown)
+      }
+    | Err { error } => {
+        Result.Err {
+          error: "couldn't run `git`: {ioMessage(error)}; install git to fetch packages";
+        }
+      }
+  };
+}
+
+// What a finished `git` gave: its standard output, or why it failed.
+let gitOutput(output: Output, shown: String): Result<String, String> {
+  if (output.status.success()) {
+    return Result.Ok { value: String.fromUtf8Lossy(output.stdout) };
+  }
+
+  let stderr = String.fromUtf8Lossy(output.stderr);
+  return Result.Err { error: "`git {shown}` failed: {stderr.trim()}" };
+}
+
+// The tags of a repository with the commit each names, peeled through
+// annotated tags.
+export let tags(url: str): Result<OrderedMap<String, String>, String> {
+  let mut arguments: Vec<String> = Vec.new();
+  Vec.push(mut arguments, String.from("ls-remote"));
+  Vec.push(mut arguments, String.from("--tags"));
+  Vec.push(mut arguments, String.from(url));
+  let listing = git(arguments, Option.None) |> try;
+  let mut found: OrderedMap<String, String> = OrderedMap.new();
+  let mut peeled: OrderedMap<String, String> = OrderedMap.new();
+
+  for (let line in listing.lines()) {
+    if (line.find("\t") is .Some(tab)) {
+      let commit = Option.unwrap(line.slice(0, tab));
+      let reference = Option.unwrap(line.slice(tab + 1, String.len(line)));
+
+      if (stripPrefix(reference, "refs/tags/") is .Some(tag)) {
+        if (tag.endsWith("^\{}")) {
+          let bare = Option.unwrap(tag.slice(0, String.len(tag) - 3));
+          OrderedMap.insert(mut peeled, String.from(bare), String.from(commit));
+        }
+        else {
+          OrderedMap.insert(mut found, String.from(tag), String.from(commit));
+        }
+      }
+    }
+  }
+
+  for (let entry in OrderedMap.entries(peeled)) {
+    OrderedMap.insert(mut found, entry.key.clone(), entry.value.clone());
+  }
+
+  return Result.Ok { value: found };
+}
+
+// The commit a repository's default branch is at.
+export let head(url: str): Result<String, String> {
+  let mut arguments: Vec<String> = Vec.new();
+  Vec.push(mut arguments, String.from("ls-remote"));
+  Vec.push(mut arguments, String.from(url));
+  Vec.push(mut arguments, String.from("HEAD"));
+  let listing = git(arguments, Option.None) |> try;
+
+  for (let line in listing.lines()) {
+    if (line.find("\t") is .Some(tab)) {
+      return Result.Ok { value: String.from(Option.unwrap(line.slice(0, tab))) };
+    }
+  }
+
+  return Result.Err { error: "`{url}` has no default branch" };
+}
+
+// The versions a package's tags name, with each one's commit; a package in
+// a folder reads only its own `<name>-v` tags.
+export let versions(listing: OrderedMap<String, String>, name: str, inFolder: bool): OrderedMap<Version, String> {
+  let mut named: OrderedMap<Version, String> = OrderedMap.new();
+
+  for (let entry in OrderedMap.entries(listing)) {
+    if (tagVersion(entry.key, name, inFolder) is .Some(version)) {
+      // The first tag that names a version keeps it: either form names it.
+      if (!OrderedMap.contains(named, version)) {
+        OrderedMap.insert(mut named, version, entry.value.clone());
+      }
+    }
+  }
+
+  return named;
+}
+
+impl Repository = {
+  // Clones `url` below the cache, without file contents until a commit is
+  // checked out.
+  let cloneOf(cache: str, url: str, folder: Option<String>): Result<Repository, String> {
+    let created = Directory.create(cache);
+
+    if (Result.isErr(created)) {
+      return Result.Err {
+        error: "couldn't create `{cache}`: {ioMessage(Option.unwrap(Result.err(move created)))}";
+      };
+    }
+
+    let mut random = Random.fromEntropy();
+    let clone = joinPath(cache, ".clone-{random.next()}");
+    let removed = Directory.remove(clone);
+    let mut arguments: Vec<String> = Vec.new();
+    Vec.push(mut arguments, String.from("clone"));
+    Vec.push(mut arguments, String.from("--quiet"));
+    Vec.push(mut arguments, String.from("--filter=blob:none"));
+    Vec.push(mut arguments, String.from("--no-checkout"));
+    Vec.push(mut arguments, String.from("--no-recurse-submodules"));
+
+    if (Option.isSome(folder)) {
+      Vec.push(mut arguments, String.from("--sparse"));
+    }
+
+    Vec.push(mut arguments, String.from("--"));
+    Vec.push(mut arguments, String.from(url));
+    Vec.push(mut arguments, clone.clone());
+    git(arguments, Option.None) |> try;
+
+    if (folder is .Some(inner)) {
+      let mut sparse: Vec<String> = Vec.new();
+      Vec.push(mut sparse, String.from("sparse-checkout"));
+      Vec.push(mut sparse, String.from("set"));
+      Vec.push(mut sparse, String.from("--"));
+      Vec.push(mut sparse, inner.clone());
+      git(sparse, Option.Some { value: clone.clone() }) |> try;
+    }
+
+    return Result.Ok {
+      value: Repository { url: String.from(url); folder: folder.clone(); clone: clone };
+    };
+  }
+
+  // The package's folder at `commit`, in the cache: copied there on the
+  // first request, read-only.
+  let fetchFolder(this, cache: str, commit: str): Result<String, String> {
+    let destination = cacheFolder(cache, this.url, this.folder, commit);
+
+    if (File.exists(joinPath(destination, manifestFile()))) {
+      return Result.Ok { value: destination };
+    }
+
+    let mut checkout: Vec<String> = Vec.new();
+    Vec.push(mut checkout, String.from("checkout"));
+    Vec.push(mut checkout, String.from("--quiet"));
+    Vec.push(mut checkout, String.from("--force"));
+    Vec.push(mut checkout, String.from("--detach"));
+    Vec.push(mut checkout, String.from(commit));
+    git(checkout, Option.Some { value: this.clone.clone() }) |> try;
+    let folder: View<Option<String>> = this.folder;
+    let mut source = this.clone.clone();
+    let mut shownFolder = String.from(".");
+
+    if (folder is .Some(inner)) {
+      source = joinPath(this.clone, inner);
+      shownFolder = inner.clone();
+    }
+
+    if (!Directory.exists(source)) {
+      return Result.Err { error: "`{this.url}` has no folder `{shownFolder}` at {commit}" };
+    }
+
+    let partial = withExtension(destination, "partial");
+    let cleared = removeTree(partial);
+    let copied = copyTree(source, partial);
+
+    if (Result.isErr(copied)) {
+      return Result.Err {
+        error: "couldn't copy into the cache: {ioMessage(Option.unwrap(Result.err(move copied)))}";
+      };
+    }
+
+    let removedOld = removeTree(destination);
+    let renamed = File.rename(partial, destination);
+
+    if (Result.isErr(renamed)) {
+      return Result.Err {
+        error: "couldn't write the cache: {ioMessage(Option.unwrap(Result.err(move renamed)))}";
+      };
+    }
+
+    makeReadOnly(destination);
+    return Result.Ok { value: destination };
+  }
+
+  // Removes the clone.
+  let remove(this): unit {
+    let removed = Directory.remove(this.clone);
+  }
+}
+
+// Copies a folder's files, leaving out `.git`.
+let copyTree(source: str, destination: str): Result<unit, IoError> {
+  Directory.create(destination) |> try;
+  let entries = Directory.list(source) |> try;
+
+  for (let entry in entries) {
+    if (entry.name != ".git") {
+      let target = joinPath(destination, entry.name);
+
+      if (entry.kind == EntryKind.Folder) {
+        copyTree(entry.path.text, target) |> try;
+      }
+      else if (entry.kind == EntryKind.Regular) {
+        let bytes = File.readBytes(entry.path.text) |> try;
+        File.writeBytes(target, bytes) |> try;
+      }
+    }
+  }
+
+  return Result.Ok { value: () };
+}
+
+let makeReadOnly(folder: str): unit {
+  let .Ok(entries) = Directory.list(folder) else { return; };
+
+  for (let entry in entries) {
+    if (entry.kind == EntryKind.Folder) {
+      makeReadOnly(entry.path.text);
+    }
+    else if (entry.kind == EntryKind.Regular) {
+      let changed = File.setPermissions(entry.path.text, 0o444);
+    }
+  }
+}
+
+// Removes a folder whose files may be read-only.
+export let removeTree(folder: str): Result<unit, IoError> {
+  if (!Directory.exists(folder)) {
+    return Result.Ok { value: () };
+  }
+
+  makeWritable(folder);
+  return Directory.remove(folder);
+}
+
+let makeWritable(folder: str): unit {
+  let .Ok(entries) = Directory.list(folder) else { return; };
+
+  for (let entry in entries) {
+    if (entry.kind == EntryKind.Folder) {
+      makeWritable(entry.path.text);
+    }
+    else if (entry.kind == EntryKind.Regular) {
+      let changed = File.setPermissions(entry.path.text, 0o644);
+    }
+  }
+}
+
+// A GitHub folder or file URL as a browser shows it, turned into the
+// repository and the folder (05 §14.01.10 "`add`"):
+// `https://github.com/o/r/tree/main/packages/color` and
+// `https://github.com/o/r/blob/main/packages/color/struck.json` are both
+// `https://github.com/o/r` with the folder `packages/color`. The branch is
+// dropped. `None` for any other text.
+export let githubFolder(text: str): Option<(String, Option<String>)> {
+  let .Some(rest) = githubRest(text) else { return Option.None; };
+  let mut parts: Vec<String> = Vec.new();
+
+  for (let part in trimEndMatches(rest, "/").split("/")) {
+    Vec.push(mut parts, String.from(part));
+  }
+
+  let count = Vec.len(parts);
+
+  if (count < 2) {
+    return Option.None;
+  }
+
+  let repository = trimEndMatches(parts[1], ".git");
+  let url = "https://github.com/{parts[0]}/{repository}";
+
+  if (count == 2) {
+    return Option.Some { value: (url, Option.None) };
+  }
+
+  if (parts[2] == "tree" && count >= 4) {
+    return Option.Some { value: (url, folderOf(parts, 4, count)) };
+  }
+
+  if (parts[2] == "blob" && count >= 5 && parts[count - 1] == manifestFile()) {
+    return Option.Some { value: (url, folderOf(parts, 4, count - 1)) };
+  }
+
+  return Option.None;
+}
+
+// What follows `https://github.com/` or `http://github.com/` in `text`.
+let githubRest(text: str): Option<str> {
+  if (stripPrefix(text, "https://github.com/") is .Some(rest)) {
+    return Option.Some { value: rest };
+  }
+
+  return stripPrefix(text, "http://github.com/");
+}
+
+// The parts from `from` before `to`, joined with `/`; `None` when empty.
+let folderOf(parts: Vec<String>, first: usize, end: usize): Option<String> {
+  let mut folder = String.new();
+  let mut index = first;
+
+  while (index < end) {
+    if (index > first) {
+      String.push(mut folder, "/");
+    }
+
+    String.push(mut folder, parts[index]);
+    index = index + 1;
+  }
+
+  if (String.len(folder) == 0) {
+    return Option.None;
+  }
+
+  return Option.Some { value: folder };
+}

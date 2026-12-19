@@ -1,8 +1,3 @@
-// Stage 5 (04 §11.01.01): moves, borrows and drops.
-type OwnershipOutput = {
-  pub diagnostics: Vec<Diagnostic>;
-}
-
 type Projection =
   | Field { name: String }
   | Index
@@ -14,11 +9,18 @@ type Projection =
 // reported.
 type Place = {
   // The node that declares the local this place is rooted at.
-  declaration: NodeKey;
+  pub declaration: NodeKey;
   // Where that declaration starts, for safety facts: `(path, startByte)`.
-  declaredAt: (String, u32);
-  name: String;
-  projections: Vec<Projection>;
+  pub declaredAt: (String, u32);
+  pub name: String;
+  pub projections: Vec<Projection>;
+}
+
+impl Place = {
+  // Two places are equal when their identity (declaring node, name and
+  // projections) is; `declaredAt` is not compared.
+  when Eq;
+  when Ord;
 }
 
 type BorrowAccess =
@@ -30,6 +32,9 @@ type BorrowAccess =
 
 impl BorrowAccess = {
   when Copy;
+  // The access in words, as a borrow-conflict message names it.
+  let verb(this): str;
+  let operation(this): SafetyOperation;
 }
 
 // The values each top-level function drops, where; a nested function's
@@ -56,6 +61,8 @@ type SafetyAnalysis = {
   pub indexDisjointness: Vec<DisjointnessFact>;
   // The fields of `this` each method of the package uses (02 §06.01.08).
   pub methodFields: OrderedMap<SymbolKey, FieldUse>;
+  // The lookups the pass built, for the effects pass to share.
+  pub lookups: Lookups;
 }
 
 // The project-wide lookups the ownership and effects passes share. Rust
@@ -70,28 +77,66 @@ type Lookups = {
   pub destructors: OrderedMap<SymbolKey, SourceRange>;
 }
 
+impl Lookups = {
+  // The lookups of `project` and the checker's output.
+  let new(project: ResolvedProject, types: TypeCheckOutput): Lookups;
+  // The file of `module`, for a diagnostic's range.
+  let path(this, project: ResolvedProject, module: ModuleId): String;
+  // Whether the passes skip the code at `offset` of `module`: an error makes
+  // what they would say of it uncertain (04 §11.01 "What an error switches
+  // off").
+  let skips(this, project: ResolvedProject, types: TypeCheckOutput, module: ModuleId, offset: u32): bool;
+  // The project-wide key of `node` in `module`.
+  let key(this, module: ModuleId, node: NodeId): NodeKey;
+  // The type a parameter or field writes (`writtenType`).
+  let writtenType(this, project: ResolvedProject, types: TypeCheckOutput, module: ModuleId, expression: TypeExpression): Option<Type>;
+  let expressionType(this, module: ModuleId, expression: Expression): Option<View<Type>>;
+}
+
 // Project-wide lookups shared by lowering and the dataflow pass: the shared
 // lookups and what only this stage reads. Rust borrows the shared lookups
 // and reaches them through `Deref`; here the record owns them in `lookups`
 // (a move into the context), and the methods take the project and the
 // checker's output as parameters.
 type OwnershipContext = {
-  lookups: Lookups;
+  pub lookups: Lookups;
   // Where each referenced local is declared, by its declaring node.
-  localDeclarations: OrderedMap<NodeKey, SourceRange>;
-  receiverModes: OrderedMap<(SymbolKey, String), ReceiverMode>;
+  pub localDeclarations: OrderedMap<NodeKey, SourceRange>;
+  pub receiverModes: OrderedMap<(SymbolKey, String), ReceiverMode>;
   // Record types mapped to their type parameters and fields.
-  recordFields: OrderedMap<SymbolKey, RecordFields>;
+  pub recordFields: OrderedMap<SymbolKey, RecordFields>;
   // The parameters each function's returned borrow comes from, keyed by
   // `(module, name)`.
-  functionSources: OrderedMap<(Vec<String>, String), Vec<usize>>;
+  pub functionSources: OrderedMap<(Vec<String>, String), Vec<usize>>;
   // The same for methods, keyed by type and name; index 0 is the receiver
   // when the method declares one.
-  methodSources: OrderedMap<(SymbolKey, String), Vec<usize>>;
+  pub methodSources: OrderedMap<(SymbolKey, String), Vec<usize>>;
   // Which type parameters each generic function's result and parameters
   // mention, for the generic-result rule (02 §06.01 rule 3).
-  genericSignatures: OrderedMap<(Vec<String>, String), GenericSignature>;
+  pub genericSignatures: OrderedMap<(Vec<String>, String), GenericSignature>;
   // The fields of `this` each method of the package uses, by the method's
   // member key (02 §06.01.08).
-  methodFields: OrderedMap<SymbolKey, FieldUse>;
+  pub methodFields: OrderedMap<SymbolKey, FieldUse>;
+  // The compiler's table of prelude operations, built once.
+  pub catalog: Vec<ProjectKnown>;
+}
+
+impl OwnershipContext = {
+  // The context of `project`, with the declared receiver modes, result
+  // sources and record fields read, and no method's fields yet.
+  let new(move lookups: Lookups, project: ResolvedProject, types: TypeCheckOutput): OwnershipContext;
+}
+
+// What the check of every function accumulates.
+type SafetyRun = {
+  diagnostics: Vec<Diagnostic>;
+  facts: Vec<SafetyFact>;
+  drops: Drops;
+  localDrops: Vec<FlowLocalDrop>;
+  calledOnce: OrderedSet<NodeKey>;
+  parallelLoops: Vec<ParallelLoop>;
+  indexDisjointness: Vec<DisjointnessFact>;
+  // Whether the module being checked is the prelude: its facts are the
+  // toolchain's, not the project's.
+  toolchain: bool;
 }

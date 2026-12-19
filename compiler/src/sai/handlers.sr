@@ -1,0 +1,1411 @@
+import ast(joinTexts);
+import diagnostic:catalog(explainDiagnosticCode);
+import disjoint(indexDisjointness);
+import layout(typeTable);
+import layout:c_columns(cTable);
+import layout:layouter(typeLayout);
+import parser(parseTypeText);
+import project:packages(compilerVersion);
+import project:path(normalizeSourcePath);
+import project:prelude(preludeCodePath, preludePath);
+import project:scan(loadProject);
+import sai(jsonCheckedPackages, jsonFieldsOf, jsonFlag, jsonItemsIn, jsonObject, jsonPut, jsonSet, jsonText, jsonTexts, jsonWithout, methods);
+import sai:helpers(canonical, moduleExists, outputOptions, outputPage, projectError, sessionRoot, validateProjectRoot, valueWithoutOptions);
+import sai:json(copyJson);
+import sai:usage(usages);
+import semantic(supportedSchemaVersions);
+import semantic:calls(allocationFacts, assetFacts, methodCallFacts, parallelLoopFacts, pipelineFacts, threadSiteFacts);
+import semantic:closures(closureFacts);
+import semantic:info(typeExprFromType);
+import target(supportedTriples, target as targetNamed);
+import typecheck(crossingTable, layoutTypeName, primitiveType);
+
+
+export let decodeParams<T>(move found: Result<T, String>): Result<T, SaiCallError> {
+  return match (found) {
+    | Ok { value }  => { Result.Ok { value: value } }
+    | Err { error } => { Result.Err { error: SaiCallError.InvalidParams { message: error } } }
+  };
+}
+
+export let decodeResult<T>(move found: Result<T, String>): Result<T, SaiCallError> {
+  return match (found) {
+    | Ok { value }  => { Result.Ok { value: value } }
+    | Err { error } => { Result.Err { error: SaiCallError.Internal { message: error } } }
+  };
+}
+
+export let initialize(move params: InitializeParams): Result<InitializeResult, SaiCallError> {
+  // The highest version both sides support, whatever the client's order.
+  let versions = supportedSchemaVersions();
+  let mut chosen: Option<String> = Option.None;
+
+  for (let version in versions) {
+    if (Option.isNone(chosen)) {
+      for (let client in params.supportedSchemaVersions) {
+        if (client == version) {
+          chosen = Option.Some { value: version.clone() };
+        }
+      }
+    }
+  }
+
+  if (Option.isNone(chosen)) {
+    let mut details: Vec<JsonField> = Vec.new();
+    jsonPut(mut details, "supported_schema_versions", jsonTexts(versions));
+
+    return Result.Err {
+      error: SaiCallError.Operation {
+        error: SaiError.new("sai.unsupported_version", jsonObject(move details));
+      };
+    };
+  }
+
+  return Result.Ok {
+    value: InitializeResult {
+      schemaVersion: Option.unwrap(move chosen);
+      compilerVersion: String.from(compilerVersion());
+      methods: methods();
+      limits: InitializeLimits {
+        defaultOutputBudget: OutputBudget.defaultBudget();
+        maximumOutputBudget: OutputBudget.maximumBudget();
+      };
+      meta: ResultMeta { truncated: false; continuation: Option.None; snapshot: Option.None };
+    };
+  };
+}
+
+let moduleNotFound(module: str): SaiCallError {
+  return SaiCallError.Operation {
+    error: SaiError.notFound("module.not_found", "module", jsonText(module));
+  };
+}
+
+// `{ "module": …, "name": … }`.
+let moduleAndName(module: str, name: str): Vec<JsonField> {
+  let mut details: Vec<JsonField> = Vec.new();
+  jsonPut(mut details, "module", jsonText(module));
+  jsonPut(mut details, "name", jsonText(name));
+  return details;
+}
+
+let symbolKindRank(kind: SemanticSymbolKind): u8 {
+  return match (kind) {
+    | Type     => { 0 }
+    | Function => { 1 }
+    | Value    => { 2 }
+    | Method   => { 3 }
+    | Variant  => { 4 }
+    | Trait    => { 5 }
+  };
+}
+
+export let symbolResolve(session: SaiSession, move params: SymbolResolveParams): Result<SymbolResolveResult, SaiCallError> {
+  let originalParams = params.toJson();
+  let (checked, snapshot) = session.load(params.expectedSnapshot.clone()) |> try;
+
+  if (!moduleExists(checked.model, params.module)) {
+    return Result.Err { error: moduleNotFound(params.module) };
+  }
+
+  let mut candidates: Vec<SymbolRef> = Vec.new();
+
+  for (let info in checked.model.symbols) {
+    if (info.symbol.module == params.module && info.symbol.name == params.name) {
+      Vec.push(mut candidates, info.symbol.clone());
+    }
+  }
+
+  // The candidates share a module and a name: they sort by kind.
+  Vec.sortBy(mut candidates, (symbol) => symbolKindRank(symbol.kind));
+
+  if (Vec.len(candidates) == 0) {
+    let details = moduleAndName(params.module, params.name);
+
+    return Result.Err {
+      error: SaiCallError.Operation {
+        error: SaiError.new("symbol.not_found", jsonObject(move details));
+      };
+    };
+  }
+
+  if (Vec.len(candidates) > 1) {
+    let mut details = moduleAndName(params.module, params.name);
+    let mut items: Vec<Json> = Vec.new();
+
+    for (let candidate in candidates) {
+      Vec.push(mut items, candidate.toJson());
+    }
+
+    jsonPut(mut details, "candidates", Json.Array { items: items });
+
+    return Result.Err {
+      error: SaiCallError.Operation {
+        error: SaiError.new("symbol.ambiguous", jsonObject(move details));
+      };
+    };
+  }
+
+  let mut declaration = Json.Null;
+  let mut found = false;
+
+  for (let info in checked.model.symbols) {
+    if (!found && info.symbol == candidates[0]) {
+      found = true;
+
+      if (info.declaration is .Some(range)) {
+        declaration = range.toJson();
+      }
+    }
+  }
+
+  let mut data: Vec<JsonField> = Vec.new();
+  jsonPut(mut data, "symbol", candidates[0].toJson());
+  jsonPut(mut data, "declaration", move declaration);
+
+  let options = session.query(params.outputBudget.clone(), params.continuation.clone(), Option.Some {
+    value: snapshot.clone();
+  });
+
+  let page = outputOptions("symbol.resolve", originalParams, options, jsonObject(move data)) |> try;
+  return decodeResult(SymbolResolveResult.fromJson(page));
+}
+
+// A signature as the negotiated schema states it: modes and the parameters
+// a result views arrive in 1.20.0.
+let signatureAt(session: SaiSession, move signature: Option<SemanticSignature>): Option<SemanticSignature> {
+  if (Option.isNone(signature)) {
+    return Option.None;
+  }
+
+  let mut stated = Option.unwrap(move signature);
+
+  if (!session.atLeast("1.20.0")) {
+    stated.views = Vec.new();
+
+    for (let index in 0..Vec.len(stated.parameters)) {
+      stated.parameters[index].mode = Option.None;
+    }
+  }
+
+  return Option.Some { value: stated };
+}
+
+// `closure`'s JSON with each environment field's type as a `TypeExpr`
+// (from 1.43.0).
+let closureJson(closure: ClosureInfo, typed: bool, checked: CheckedProject): Json {
+  let shown = closure.toJson();
+
+  if (!typed) {
+    return shown;
+  }
+
+  if (closure.environment is .Some(environment)) {
+    let mut types: Vec<Option<Type>> = Vec.new();
+
+    for (let field in environment.fields) {
+      Vec.push(mut types, field.fieldType.clone());
+    }
+
+    let mut layout = Json.Null;
+
+    if (shown.get("environment") is .Some(found)) {
+      layout = copyJson(found);
+    }
+
+    let mut fields = Json.Null;
+
+    if (layout.get("fields") is .Some(found)) {
+      fields = copyJson(found);
+    }
+
+    writeFieldTypes(mut fields, types, checked);
+    let written = jsonSet(move layout, "fields", move fields);
+    return jsonSet(move shown, "environment", move written);
+  }
+
+  return shown;
+}
+
+// `ownership` as the negotiated schema writes it.
+let ownershipAt(session: SaiSession, move ownership: Json): Json {
+  let mut shown = ownership;
+
+  // From 1.45.0 a method lists the fields of `this` it uses.
+  if (!session.atLeast("1.45.0")) {
+    shown = jsonWithout(move shown, "receiver_fields");
+  }
+
+  // From 1.44.0 a parameter says when it runs on another thread.
+  if (!session.atLeast("1.44.0")) {
+    let mut parameters = Json.Null;
+
+    if (shown.get("parameters") is .Some(found)) {
+      parameters = copyJson(found);
+    }
+
+    if (parameters is .Array { items: _ }) {
+      let mut items = jsonItemsIn(move parameters);
+      let mut kept: Vec<Json> = Vec.new();
+
+      for (let item in Vec.drain(mut items)) {
+        Vec.push(mut kept, jsonWithout(move item, "on_a_thread"));
+      }
+
+      shown = jsonSet(move shown, "parameters", Json.Array { items: kept });
+    }
+  }
+
+  return shown;
+}
+
+export let symbolInspect(session: SaiSession, move params: SymbolInspectParams): Result<SymbolInspectResult, SaiCallError> {
+  let originalParams = params.toJson();
+  let (checked, snapshot) = session.load(params.expectedSnapshot.clone()) |> try;
+
+  if (!moduleExists(checked.model, params.symbol.module)) {
+    return Result.Err { error: moduleNotFound(params.symbol.module) };
+  }
+
+  let mut position: Option<usize> = Option.None;
+
+  for (let index in 0..Vec.len(checked.model.symbols)) {
+    if (Option.isNone(position) && checked.model.symbols[index].symbol == params.symbol) {
+      position = Option.Some { value: index };
+    }
+  }
+
+  if (Option.isNone(position)) {
+    let details = moduleAndName(params.symbol.module, params.symbol.name);
+
+    return Result.Err {
+      error: SaiCallError.Operation {
+        error: SaiError.new("symbol.not_found", jsonObject(move details));
+      };
+    };
+  }
+
+  let info = checked.model.symbols[Option.unwrap(move position)].clone();
+  let mut closures: Vec<ClosureInfo> = Vec.new();
+
+  if (info.declaration is .Some(declaration)) {
+    let declared = typeTable(checked.resolved, checked.analysis.types);
+    closures = closureFacts(checked.analysis.types, declared, checked.analysis.closureEffects, declaration);
+  }
+
+  let mut result: Vec<JsonField> = Vec.new();
+  jsonPut(mut result, "symbol", info.symbol.toJson());
+
+  let ty = if (info.typeExpr is .Some(stated)) {
+    stated.toJson()
+  }
+  else {
+    Json.Null
+  };
+
+  jsonPut(mut result, "type", move ty);
+
+  let signature = if (signatureAt(session, info.signature.clone()) is .Some(stated)) {
+    stated.toJson()
+  }
+  else {
+    Json.Null
+  };
+
+  jsonPut(mut result, "signature", move signature);
+  jsonPut(mut result, "ownership", ownershipAt(session, info.ownership.toJson()));
+  let mut effects = info.effects.toJson();
+
+  // From 1.46.0 a computed set gives the cause of each effect.
+  if (!session.atLeast("1.46.0")) {
+    effects = jsonWithout(move effects, "causes");
+  }
+
+  jsonPut(mut result, "effects", move effects);
+  jsonPut(mut result, "constraints", jsonTexts(info.constraints));
+
+  let declaredAt = if (info.declaration is .Some(range)) {
+    range.toJson()
+  }
+  else {
+    Json.Null
+  };
+
+  jsonPut(mut result, "declaration", move declaredAt);
+
+  if (Vec.len(closures) > 0) {
+    // From 1.43.0 an environment field's type is a `TypeExpr` too.
+    let typed = session.atLeast("1.43.0");
+    let mut items: Vec<Json> = Vec.new();
+
+    for (let closure in closures) {
+      Vec.push(mut items, closureJson(closure, typed, checked));
+    }
+
+    jsonPut(mut result, "closures", Json.Array { items: items });
+  }
+
+  if (info.effects.status == EffectStatus.Known && session.atLeast("1.21.0")) {
+    jsonPut(mut result, "effects_declared", jsonFlag(!info.effectsComputed));
+  }
+
+  if (session.atLeast("1.9.0")) {
+    if (info.inheritedFrom is .Some(inheritedFrom)) {
+      jsonPut(mut result, "inherited_from", inheritedFrom.toJson());
+    }
+  }
+
+  if (session.atLeast("1.22.0")) {
+    if (info.signatureFrom is .Some(signatureFrom)) {
+      jsonPut(mut result, "signature_from", signatureFrom.toJson());
+    }
+  }
+
+  if (info.declaration is .Some(declaration)) {
+    let methodCalls = methodCallFacts(checked.analysis.types, declaration);
+
+    if (Vec.len(methodCalls) > 0) {
+      let mut items: Vec<Json> = Vec.new();
+
+      for (let item in methodCalls) {
+        Vec.push(mut items, item.toJson());
+      }
+
+      jsonPut(mut result, "method_calls", Json.Array { items: items });
+    }
+
+    let allocations = allocationFacts(checked.analysis.types, declaration);
+
+    if (Vec.len(allocations) > 0) {
+      let mut items: Vec<Json> = Vec.new();
+
+      for (let item in allocations) {
+        Vec.push(mut items, item.toJson());
+      }
+
+      jsonPut(mut result, "allocations", Json.Array { items: items });
+    }
+
+    if (session.atLeast("1.41.0")) {
+      let assets = assetFacts(checked.analysis.types, checked.resolved.manifest, checked.project.root, declaration);
+
+      if (Vec.len(assets) > 0) {
+        let mut items: Vec<Json> = Vec.new();
+
+        for (let item in assets) {
+          Vec.push(mut items, item.toJson());
+        }
+
+        jsonPut(mut result, "assets", Json.Array { items: items });
+      }
+    }
+
+    let pipelines = pipelineFacts(checked.analysis.pipelines, declaration);
+
+    if (Vec.len(pipelines) > 0) {
+      let mut items: Vec<Json> = Vec.new();
+
+      for (let item in pipelines) {
+        Vec.push(mut items, item.toJson());
+      }
+
+      jsonPut(mut result, "pipelines", Json.Array { items: items });
+    }
+
+    let spawns = threadSiteFacts(checked.analysis.threadSites, declaration, ThreadSite.Spawn);
+
+    if (Vec.len(spawns) > 0) {
+      let mut items: Vec<Json> = Vec.new();
+
+      for (let item in spawns) {
+        Vec.push(mut items, item.toJson());
+      }
+
+      jsonPut(mut result, "spawns", Json.Array { items: items });
+    }
+
+    let locks = threadSiteFacts(checked.analysis.threadSites, declaration, ThreadSite.Lock);
+
+    if (Vec.len(locks) > 0) {
+      let mut items: Vec<Json> = Vec.new();
+
+      for (let item in locks) {
+        Vec.push(mut items, item.toJson());
+      }
+
+      jsonPut(mut result, "locks", Json.Array { items: items });
+    }
+
+    let loops = parallelLoopFacts(checked.analysis.parallelLoops, declaration);
+
+    if (Vec.len(loops) > 0) {
+      let mut items: Vec<Json> = Vec.new();
+
+      for (let item in loops) {
+        Vec.push(mut items, item.toJson());
+      }
+
+      jsonPut(mut result, "parallel_loops", Json.Array { items: items });
+    }
+
+    // The index-disjointness prototype: a fact for each O0004 between two
+    // index projections; it never removes the O0004.
+    if (session.atLeast("1.7.0")) {
+      let disjointness = indexDisjointness(checked, declaration);
+
+      if (Vec.len(disjointness) > 0) {
+        let mut items: Vec<Json> = Vec.new();
+
+        for (let item in disjointness) {
+          Vec.push(mut items, item.toJson());
+        }
+
+        jsonPut(mut result, "index_disjointness", Json.Array { items: items });
+      }
+    }
+  }
+
+  if (params.examples) {
+    let mut found = usages(checked, Vec.from([info.clone()]));
+    let usage = Vec.remove(mut found, 0);
+    jsonPut(mut result, "usage", usage.toJson());
+  }
+
+  let options = session.query(params.outputBudget.clone(), params.continuation.clone(), Option.Some {
+    value: snapshot.clone();
+  });
+
+  let page = outputOptions("symbol.inspect", originalParams, options, jsonObject(move result)) |> try;
+  return decodeResult(SymbolInspectResult.fromJson(page));
+}
+
+let typeNotFound(typeRef: TypeRef): SaiCallError {
+  return SaiCallError.Operation {
+    error: SaiError.notFound("type.not_found", "type", typeRef.toJson());
+  };
+}
+
+export let typeInspect(session: SaiSession, move params: TypeInspectParams): Result<TypeInspectResult, SaiCallError> {
+  let originalParams = params.toJson();
+  let (checked, snapshot) = session.load(params.expectedSnapshot.clone()) |> try;
+
+  if (!moduleExists(checked.model, params.typeRef.module)) {
+    return Result.Err { error: moduleNotFound(params.typeRef.module) };
+  }
+
+  let mut position: Option<usize> = Option.None;
+
+  for (let index in 0..Vec.len(checked.model.types)) {
+    if (Option.isNone(position) && checked.model.types[index].typeName == params.typeRef) {
+      position = Option.Some { value: index };
+    }
+  }
+
+  if (Option.isNone(position)) {
+    return Result.Err { error: typeNotFound(params.typeRef) };
+  }
+
+  let mut info = checked.model.types[Option.unwrap(move position)].clone();
+
+  // An alias is a type from 1.42.0 (01 §05.08).
+  if (!session.atLeast("1.42.0") && info.kind == TypeDefinitionKind.Alias) {
+    return Result.Err { error: typeNotFound(params.typeRef) };
+  }
+
+  if (!session.atLeast("1.24.0")) {
+    info.derivedTraits = Vec.new();
+  }
+
+  if (!session.atLeast("1.25.0") && Option.isSome(info.tableArgument)) {
+    let mut options = Option.unwrap(Mem.replace(mut info.tableArgument, Option.None));
+    options.sorted = Vec.new();
+    info.tableArgument = Option.Some { value: options };
+  }
+
+  if (!session.atLeast("1.28.0") && info.kind == TypeDefinitionKind.Nominal) {
+    info.kind = TypeDefinitionKind.Record;
+    info.base = Option.None;
+  }
+
+  let options = session.query(params.outputBudget.clone(), params.continuation.clone(), Option.Some {
+    value: snapshot.clone();
+  });
+
+  let page = outputOptions("type.inspect", originalParams, options, info.toJson()) |> try;
+  return decodeResult(TypeInspectResult.fromJson(page));
+}
+
+export let layoutInspect(session: SaiSession, move params: LayoutInspectParams): Result<LayoutInspectResult, SaiCallError> {
+  let originalParams = params.toJson();
+  let (checked, snapshot) = session.load(params.expectedSnapshot.clone()) |> try;
+
+  if (!moduleExists(checked.model, params.typeRef.module)) {
+    return Result.Err { error: moduleNotFound(params.typeRef.module) };
+  }
+
+  let found = targetNamed(params.target);
+
+  if (Option.isNone(found)) {
+    let mut details: Vec<JsonField> = Vec.new();
+    jsonPut(mut details, "target", jsonText(params.target));
+    jsonPut(mut details, "supported_targets", jsonTexts(supportedTriples()));
+    jsonPut(mut details, "type", params.typeRef.toJson());
+
+    return Result.Err {
+      error: SaiCallError.Operation { error: SaiError.new("abi.target", jsonObject(move details)) };
+    };
+  }
+
+  let entry = Option.unwrap(move found);
+  // `name` is any type text: `Point`, `Pair<i32, f64>`, `(u8, i64)`,
+  // `Option<&i32>`.
+  let mut ty: Type = Type.Unit;
+
+  if (params.typeRef.module == "builtin") {
+    let primitive = primitiveType(params.typeRef.name);
+
+    if (Option.isNone(primitive)) {
+      return Result.Err { error: typeNotFound(params.typeRef) };
+    }
+
+    ty = Option.unwrap(move primitive);
+  }
+  else {
+    let parsed = parseTypeText(params.typeRef.name);
+
+    if (Option.isNone(parsed)) {
+      return Result.Err { error: typeNotFound(params.typeRef) };
+    }
+
+    let expression = Option.unwrap(move parsed);
+
+    match (typeOfText(checked, params.typeRef.module, expression)) {
+      | Ok { value } => {
+          ty = value;
+        }
+      | Err { error } => {
+          if (error is .Unresolved { reason }) {
+          let mut details: Vec<JsonField> = Vec.new();
+          jsonPut(mut details, "type", params.typeRef.toJson());
+          jsonPut(mut details, "reason", jsonText(reason));
+
+          return Result.Err {
+            error: SaiCallError.Operation {
+              error: SaiError.new("type.unresolved", jsonObject(move details));
+            };
+          };
+        }
+
+          return Result.Err { error: typeNotFound(params.typeRef) };
+        }
+    };
+  }
+
+  let mut declared = typeTable(checked.resolved, checked.analysis.types);
+  declared.target = entry;
+
+  let facts = match (typeLayout(ty, declared)) {
+    | Ok { value } => {
+        value
+      }
+    | Err { error } => {
+        let code = if (error.code == "B0002") {
+        "layout.invalid_alignment"
+      }
+      else {
+        "layout.unsupported_type"
+      };
+
+        let mut details: Vec<JsonField> = Vec.new();
+        jsonPut(mut details, "code", jsonText(error.code));
+        jsonPut(mut details, "type", params.typeRef.toJson());
+        jsonPut(mut details, "target", jsonText(params.target));
+        jsonPut(mut details, "reason", jsonText(error.reason));
+
+        return Result.Err {
+        error: SaiCallError.Operation { error: SaiError.new(code, jsonObject(move details)) };
+      };
+      }
+  };
+
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let field in facts.fields) {
+    Vec.push(mut items, field.toJson());
+  }
+
+  let mut fields = Json.Array { items: items };
+
+  // From 1.5.0 a field's type is a `TypeExpr`, not a type name.
+  if (session.atLeast("1.5.0")) {
+    let mut types: Vec<Option<Type>> = Vec.new();
+
+    for (let field in facts.fields) {
+      Vec.push(mut types, field.fieldType.clone());
+    }
+
+    writeFieldTypes(mut fields, types, checked);
+  }
+
+  let mut result: Vec<JsonField> = Vec.new();
+  // An instantiation is named with its arguments: `Pair<i32, f64>`.
+  let mut named: Vec<JsonField> = Vec.new();
+  jsonPut(mut named, "module", jsonText(params.typeRef.module));
+  jsonPut(mut named, "name", jsonText(layoutTypeName(ty)));
+  jsonPut(mut result, "type", jsonObject(move named));
+  jsonPut(mut result, "target", jsonText(params.target));
+  jsonPut(mut result, "representation", facts.representation.toJson());
+  jsonPut(mut result, "size", Json.UInt { value: facts.size });
+  jsonPut(mut result, "alignment", Json.UInt { value: facts.alignment });
+  jsonPut(mut result, "fields", move fields);
+  jsonPut(mut result, "padding", Json.UInt { value: facts.padding });
+
+  if (session.atLeast("1.6.0")) {
+    if (facts.unionFacts is .Some(unionFacts)) {
+      jsonPut(mut result, "union", unionFacts.toJson());
+    }
+
+    // A table of a union's facts are new in 1.11.0.
+    if (facts.tableFacts is .Some(columns)) {
+      if (Vec.len(columns.variants) == 0 || session.atLeast("1.11.0")) {
+        jsonPut(mut result, "table", columns.toJson());
+      }
+    }
+  }
+
+  // What C sees of a table (04 §12.06).
+  if (session.atLeast("1.23.0")) {
+    if (crossingTable(ty) is .Some((crossing, row))) {
+      if (crossing == TableCrossing.Table) {
+        if (cTable(row, declared) is .Ok(columns)) {
+          jsonPut(mut result, "c_declaration", jsonText(columns.declaration()));
+        }
+      }
+    }
+  }
+
+  let options = session.query(params.outputBudget.clone(), params.continuation.clone(), Option.Some {
+    value: snapshot.clone();
+  });
+
+  let page = outputOptions("layout.inspect", originalParams, options, jsonObject(move result)) |> try;
+  return decodeResult(LayoutInspectResult.fromJson(page));
+}
+
+// The index of the type declaration named `name` in `module`.
+let typeDeclarationIn(module: ResolvedModule, name: str): Option<usize> {
+  for (let index in 0..Vec.len(module.ast.declarations)) {
+    let kind: View<DeclarationKind> = module.ast.declarations[index].kind;
+
+    if (kind is .Type { declaration }) {
+      if (declaration.name == name) {
+        return Option.Some { value: index };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// Where the type `name` is declared, looked up first in `module` and then
+// anywhere: the module's index and the declaration's.
+let declaringModule(checked: CheckedProject, module: str, name: str): Option<(usize, usize)> {
+  for (let index in 0..Vec.len(checked.resolved.modules)) {
+    if (joinTexts(checked.resolved.modules[index].modulePath, ":") == module) {
+      if (typeDeclarationIn(checked.resolved.modules[index], name) is .Some(at)) {
+        return Option.Some { value: (index, at) };
+      }
+    }
+  }
+
+  for (let index in 0..Vec.len(checked.resolved.modules)) {
+    if (typeDeclarationIn(checked.resolved.modules[index], name) is .Some(at)) {
+      return Option.Some { value: (index, at) };
+    }
+  }
+
+  return Option.None;
+}
+
+let unresolvedText(reason: str): Result<Type, TextType> {
+  return Result.Err { error: TextType.Unresolved { reason: String.from(reason) } };
+}
+
+// The type `expression` names, its names looked up first in `module` and
+// then anywhere (types are global within a package), its omitted trailing
+// type arguments filled with their defaults.
+export let typeOfText(checked: CheckedProject, module: str, expression: TypeExpression): Result<Type, TextType> {
+  if (Option.isSome(expression.callable) || expression.dynamic) {
+    return unresolvedText("a `dyn` type has no size of its own");
+  }
+
+  let mut ty: Type = Type.Unit;
+
+  if (expression.tuple) {
+    let mut elements: Vec<Type> = Vec.new();
+
+    for (let element in expression.arguments) {
+      Vec.push(mut elements, typeOfText(checked, module, element) |> try);
+    }
+
+    ty = Type.Tuple { elements: elements };
+  }
+  else if (expression.constant is .Some(length)) {
+    ty = Type.Length { value: length };
+  }
+  else {
+    ty = namedTypeOfText(checked, module, expression) |> try;
+  }
+
+  for (let reference in expression.references) {
+    let target = Mem.replace(mut ty, Type.Unit);
+    ty = Type.Reference { mutable: reference is .Mutable; target: Box.new(move target) };
+  }
+
+  return Result.Ok { value: ty };
+}
+
+// `typeOfText` for a one-segment name: a primitive or a declared type.
+let namedTypeOfText(checked: CheckedProject, module: str, expression: TypeExpression): Result<Type, TextType> {
+  if (Vec.len(expression.path) != 1) {
+    return Result.Err { error: TextType.NotFound };
+  }
+
+  let name = expression.path[0].clone();
+  let primitive = primitiveType(name);
+
+  if (Option.isSome(primitive)) {
+    if (Vec.len(expression.arguments) > 0) {
+      return unresolvedText("a primitive type takes no type arguments");
+    }
+
+    return Result.Ok { value: Option.unwrap(move primitive) };
+  }
+
+  let found = declaringModule(checked, module, name);
+
+  if (Option.isNone(found)) {
+    return Result.Err { error: TextType.NotFound };
+  }
+
+  let (moduleIndex, declarationIndex) = Option.unwrap(move found);
+  let declaring: View<ResolvedModule> = checked.resolved.modules[moduleIndex];
+  let mut arguments: Vec<Type> = Vec.new();
+
+  for (let argument in expression.arguments) {
+    Vec.push(mut arguments, typeOfText(checked, module, argument) |> try);
+  }
+
+  // A bare generic name stays without arguments: layout reports that it
+  // needs them.
+  if (Vec.len(arguments) > 0) {
+    let kind: View<DeclarationKind> = declaring.ast.declarations[declarationIndex].kind;
+
+    if (kind is .Type { declaration }) {
+      fillDefaults(checked, joinTexts(declaring.modulePath, ":"), name, declaration, mut arguments) |> try;
+    }
+  }
+
+  return Result.Ok {
+    value: Type.Named {
+      key: SymbolKey { module: declaring.modulePath.clone(); name: name; kind: SymbolKind.Type };
+      arguments: arguments;
+    };
+  };
+}
+
+// Adds the defaults of the type parameters of `declaration` that
+// `arguments` leaves out; their names are looked up in `declaringPath`.
+let fillDefaults(checked: CheckedProject, declaringPath: str, name: str, declaration: TypeDeclaration, mut arguments: Vec<Type>): Result<unit, TextType> {
+  let given = Vec.len(arguments);
+  let count = Vec.len(declaration.typeParameters);
+
+  if (given >= count) {
+    return Result.Ok { value: () };
+  }
+
+  for (let index in given..count) {
+    let parameter: View<TypeParameter> = declaration.typeParameters[index];
+
+    if (parameter.default is .Some(stated)) {
+      Vec.push(mut arguments, typeOfText(checked, declaringPath, stated) |> try);
+    }
+    else {
+      return Result.Err {
+        error: TextType.Unresolved { reason: "`{name}` takes {count} type arguments" };
+      };
+    }
+  }
+
+  return Result.Ok { value: () };
+}
+
+// Loads and checks the session's project with `overlays` in place of its
+// files, as `code.check` does, and remembers its diagnostics: what an
+// editor needs, without the JSON page `code.check` encodes and decodes.
+export let checkWithOverlays(session: SaiSession, move overlays: Vec<SourceOverlay>): Result<(Arc<CheckedProject>, String), SaiCallError> {
+  let projectRoot = String.from(session.root());
+
+  match (validateProjectRoot(projectRoot)) {
+    | Ok { value: _ } => {}
+    | Err { error }   => { return Result.Err { error: SaiCallError.Operation { error: error } }; }
+  };
+
+  let mut project = match (loadProject(projectRoot)) {
+    | Ok { value } => {
+        value
+      }
+    | Err { error } => {
+        return Result.Err { error: SaiCallError.Operation { error: projectError(error) } };
+      }
+  };
+
+  applyOverlays(mut project, move overlays) |> try;
+  return session.check(move project, Option.None);
+}
+
+// The snapshot of the session's project with `overlays` in place of its
+// files, without checking it: what `checkWithOverlays` would give.
+export let snapshotWithOverlays(session: SaiSession, move overlays: Vec<SourceOverlay>): Result<String, SaiCallError> {
+  let projectRoot = String.from(session.root());
+
+  match (validateProjectRoot(projectRoot)) {
+    | Ok { value: _ } => {}
+    | Err { error }   => { return Result.Err { error: SaiCallError.Operation { error: error } }; }
+  };
+
+  let mut project = match (loadProject(projectRoot)) {
+    | Ok { value } => {
+        value
+      }
+    | Err { error } => {
+        return Result.Err { error: SaiCallError.Operation { error: projectError(error) } };
+      }
+  };
+
+  applyOverlays(mut project, move overlays) |> try;
+  return Result.Ok { value: session.snapshotOf(project) };
+}
+
+export let codeCheck(session: SaiSession, move params: CodeCheckParams): Result<CodeCheckResult, SaiCallError> {
+  let originalParams = params.toJson();
+  let projectRoot = String.from(session.root());
+  checkRequestedRoot(projectRoot, params.projectRoot.clone()) |> try;
+
+  match (validateProjectRoot(projectRoot)) {
+    | Ok { value: _ } => {}
+    | Err { error }   => { return Result.Err { error: SaiCallError.Operation { error: error } }; }
+  };
+
+  let mut project = match (loadProject(projectRoot)) {
+    | Ok { value } => {
+        value
+      }
+    | Err { error } => {
+        return Result.Err { error: SaiCallError.Operation { error: projectError(error) } };
+      }
+  };
+
+  if (params.sources is .Some(overlays)) {
+    applyOverlays(mut project, overlays.clone()) |> try;
+  }
+
+  let (checked, snapshot) = session.check(move project, params.expectedSnapshot.clone()) |> try;
+  // A base forgotten between two pages changes every page, so whether it
+  // was remembered is part of the request a continuation must repeat.
+  let mut base: Option<Option<Vec<Diagnostic>>> = Option.None;
+
+  if (params.sinceSnapshot is .Some(since)) {
+    base = Option.Some { value: session.diagnosticsAt(since) };
+  }
+
+  let mut original = originalParams;
+
+  if (base is .Some(remembered)) {
+    original = jsonSet(move original, "since_remembered", jsonFlag(Option.isSome(remembered)));
+  }
+
+  let mut checkedFiles: Vec<String> = Vec.new();
+
+  for (let module in checked.project.modules) {
+    Vec.push(mut checkedFiles, module.sourcePath.clone());
+  }
+
+  if (checked.project.manifest is .Some(file)) {
+    Vec.push(mut checkedFiles, String.from(file.path()));
+  }
+
+  Vec.sort(mut checkedFiles);
+  let mut packages: Vec<CheckedPackage> = Vec.new();
+
+  for (let package in checked.project.packages.packages) {
+    Vec.push(mut packages, CheckedPackage {
+      name: package.name.clone();
+      folder: package.folder.clone();
+      fromPath: package.fromPath;
+    });
+  }
+
+  // Every page of a result reads the same JSON: encoding the safety facts
+  // for each page made following the continuations quadratic in them.
+  let request = Result.expect(valueWithoutOptions(original).write(), "SAI parameters hold no float");
+  let key = "{snapshot}\n{request}";
+  let kept = session.keptPage(key);
+
+  let data = if (Option.isSome(kept)) {
+    Option.unwrap(move kept)
+  }
+  else {
+    let mut result: Vec<JsonField> = Vec.new();
+    jsonPut(mut result, "diagnostics", diagnosticsJson(checked.model.diagnostics));
+    let mut facts: Vec<Json> = Vec.new();
+
+    for (let fact in checked.model.safetyFacts) {
+      Vec.push(mut facts, fact.toJson());
+    }
+
+    jsonPut(mut result, "safety_facts", Json.Array { items: facts });
+    let mut externs: Vec<Json> = Vec.new();
+
+    for (let item in checked.model.externItems) {
+      Vec.push(mut externs, item.toJson());
+    }
+
+    jsonPut(mut result, "extern_items", Json.Array { items: externs });
+    jsonPut(mut result, "checked_files", jsonTexts(checkedFiles));
+
+    if (session.atLeast("1.49.0")) {
+      jsonPut(mut result, "packages", jsonCheckedPackages(packages));
+    }
+
+    if (checked.testsLeft > 0) {
+      jsonPut(mut result, "tests_left", Json.UInt { value: u64.fromLossy(checked.testsLeft) });
+    }
+
+    let mut value = jsonObject(move result);
+
+    if (Option.isSome(base)) {
+      let then = Option.unwrapOr(Option.unwrap(move base), Vec.new());
+      let (added, fixed) = changedSince(move then, checked.model.diagnostics);
+      value = jsonSet(move value, "diagnostics", diagnosticsJson(added));
+      value = jsonSet(move value, "fixed", diagnosticsJson(fixed));
+    }
+
+    session.keepPage(key.clone(), move value)
+  };
+
+  let options = session.query(params.outputBudget.clone(), params.continuation.clone(), Option.Some {
+    value: snapshot.clone();
+  });
+
+  let page = outputPage("code.check", original, options, data) |> try;
+  return decodeResult(CodeCheckResult.fromJson(page));
+}
+
+let diagnosticsJson(diagnostics: Vec<Diagnostic>): Json {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let diagnostic in diagnostics) {
+    Vec.push(mut items, diagnostic.toJson());
+  }
+
+  return Json.Array { items: items };
+}
+
+// The diagnostics of `now` that `then` doesn't have, and those of `then`
+// that `now` doesn't. A diagnostic is the same when its code, message and
+// file are, so one that an edit above it moved is not new.
+let changedSince(move then: Vec<Diagnostic>, now: Vec<Diagnostic>): (Vec<Diagnostic>, Vec<Diagnostic>) {
+  let mut gone = then;
+  let mut added: Vec<Diagnostic> = Vec.new();
+
+  for (let diagnostic in now) {
+    let mut position: Option<usize> = Option.None;
+
+    for (let index in 0..Vec.len(gone)) {
+      let old: View<Diagnostic> = gone[index];
+
+      if (Option.isNone(position) && old.code == diagnostic.code && old.message == diagnostic.message && old.primary.path == diagnostic.primary.path) {
+        position = Option.Some { value: index };
+      }
+    }
+
+    if (position is .Some(index)) {
+      let _ = Vec.remove(mut gone, index);
+    }
+    else {
+      Vec.push(mut added, diagnostic.clone());
+    }
+  }
+
+  return (added, gone);
+}
+
+export let checkRequestedRoot(projectRoot: str, requested: Option<String>): Result<unit, SaiCallError> {
+  if (requested is .Some(stated)) {
+    let resolved = sessionRoot(stated) |> try;
+
+    if (resolved != canonical(projectRoot)) {
+      let mut details: Vec<JsonField> = Vec.new();
+      jsonPut(mut details, "session_root", jsonText(projectRoot));
+      jsonPut(mut details, "requested", jsonText(resolved));
+
+      return Result.Err {
+        error: SaiCallError.Operation {
+          error: SaiError.new("project.root_mismatch", jsonObject(move details));
+        };
+      };
+    }
+  }
+
+  return Result.Ok { value: () };
+}
+
+// Applies the one proven repair of each current diagnostic and writes the
+// changed files. A diagnostic with several proven repairs is a choice, and
+// one whose edits overlap an earlier diagnostic's would apply against text
+// that has changed, so both are left for the next check.
+export let codeFix(session: SaiSession, move params: CodeFixParams): Result<CodeFixResult, SaiCallError> {
+  let projectRoot = String.from(session.root());
+  checkRequestedRoot(projectRoot, params.projectRoot.clone()) |> try;
+  let (checked, snapshot) = session.load(params.expectedSnapshot.clone()) |> try;
+  let mut texts: OrderedMap<String, String> = OrderedMap.new();
+
+  for (let module in checked.project.modules) {
+    OrderedMap.insert(mut texts, module.sourcePath.clone(), String.from(module.source.text()));
+  }
+
+  let mut edits: Vec<TextEdit> = Vec.new();
+  let mut fixed: Vec<Diagnostic> = Vec.new();
+
+  for (let diagnostic in checked.model.diagnostics) {
+    if (provenRepair(diagnostic) is .Some(index)) {
+      let repair: View<Repair> = diagnostic.repairs[index];
+
+      if (repairFits(repair, texts, edits)) {
+        for (let edit in repair.edits) {
+          if (!listed(edits, edit)) {
+            Vec.push(mut edits, edit.clone());
+          }
+        }
+
+        Vec.push(mut fixed, diagnostic.clone());
+      }
+    }
+  }
+
+  Vec.sortBy(mut edits, (edit) => (edit.range.path.clone(), edit.range.startByte));
+  let mut changed: OrderedMap<String, String> = OrderedMap.new();
+  let mut index = Vec.len(edits);
+
+  while (index > 0) {
+    index = index - 1;
+    let edit: View<TextEdit> = edits[index];
+    let mut current = String.new();
+
+    if (OrderedMap.remove(mut changed, edit.range.path) is .Some(text)) {
+      current = text.clone();
+    }
+    else if (OrderedMap.get(texts, edit.range.path) is .Some(text)) {
+      current = text.clone();
+    }
+
+    let before = String.from(Option.unwrap(current.slice(0, usize.fromLossy(edit.range.startByte))));
+    let after = String.from(Option.unwrap(current.slice(usize.fromLossy(edit.range.endByte), String.len(current))));
+    OrderedMap.insert(mut changed, edit.range.path.clone(), "{before}{edit.replacement}{after}");
+  }
+
+  for (let entry in OrderedMap.entries(changed)) {
+    let target = Path.of(projectRoot).join(entry.key).text;
+
+    if (Result.isErr(File.writeText(target, entry.value))) {
+      let mut details: Vec<JsonField> = Vec.new();
+      jsonPut(mut details, "operation", jsonText("write source"));
+      jsonPut(mut details, "path", jsonText(entry.key));
+
+      return Result.Err {
+        error: SaiCallError.Operation {
+          error: SaiError.new("io.failure", jsonObject(move details));
+        };
+      };
+    }
+  }
+
+  let mut after = checked;
+  let mut current = snapshot;
+
+  if (OrderedMap.len(changed) > 0) {
+    let (loaded, loadedSnapshot) = session.load(Option.None) |> try;
+    after = loaded;
+    current = loadedSnapshot;
+  }
+
+  // The result describes the project after the fix.
+  return Result.Ok {
+    value: CodeFixResult {
+      edits: edits;
+      fixed: fixed;
+      diagnostics: after.model.diagnostics.clone();
+      meta: ResultMeta {
+        truncated: false;
+        continuation: Option.None;
+        snapshot: session.metaSnapshot(current);
+      };
+      snapshot: current;
+    };
+  };
+}
+
+// The index of the one proven repair of `diagnostic`; none when it has
+// none or several.
+let provenRepair(diagnostic: Diagnostic): Option<usize> {
+  let mut proven: Vec<usize> = Vec.new();
+
+  for (let index in 0..Vec.len(diagnostic.repairs)) {
+    if (diagnostic.repairs[index].certainty is .Proven) {
+      Vec.push(mut proven, index);
+    }
+  }
+
+  if (Vec.len(proven) == 1) {
+    return Option.Some { value: proven[0] };
+  }
+
+  return Option.None;
+}
+
+// Whether `repair` has edits, each inside its file's text, clashing neither
+// with each other nor with the edits already `taken`.
+let repairFits(repair: Repair, texts: OrderedMap<String, String>, taken: Vec<TextEdit>): bool {
+  if (Vec.len(repair.edits) == 0) {
+    return false;
+  }
+
+  // Edits of one repair must not clash with each other either.
+  for (let index in 0..Vec.len(repair.edits)) {
+    for (let earlier in 0..index) {
+      if (repair.edits[earlier] != repair.edits[index] && overlaps(repair.edits[earlier], repair.edits[index])) {
+        return false;
+      }
+    }
+  }
+
+  for (let edit in repair.edits) {
+    let mut fits = false;
+
+    if (OrderedMap.get(texts, edit.range.path) is .Some(text)) {
+      fits = Option.isSome(text.slice(usize.fromLossy(edit.range.startByte), usize.fromLossy(edit.range.endByte)));
+    }
+
+    if (!fits) {
+      return false;
+    }
+
+    for (let other in taken) {
+      if (other != edit && overlaps(other, edit)) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+// Whether `edits` holds `edit`.
+let listed(edits: Vec<TextEdit>, edit: TextEdit): bool {
+  for (let other in edits) {
+    if (other == edit) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Whether two edits of one file overlap or insert at the same point, so
+// applying both would depend on their order.
+let overlaps(left: TextEdit, right: TextEdit): bool {
+  return
+    left.range.path == right.range.path
+    && (left.range.startByte == right.range.startByte
+      || (left.range.startByte < right.range.endByte
+        && right.range.startByte < left.range.endByte));
+}
+
+export let codeExplain(session: SaiSession, move params: ExplainParams): Result<CodeExplainResult, SaiCallError> {
+  let originalParams = params.toJson();
+  let snapshot = session.current(params.expectedSnapshot.clone()) |> try;
+
+  if (params.context is .Some(context)) {
+    if (normalizeSourcePath(context.range.path) is .Err(error)) {
+      return Result.Err {
+        error: SaiCallError.InvalidParams {
+          message: "invalid context source path: {error.message()}";
+        };
+      };
+    }
+
+    let source = match (SourceFile.new(context.range.path.clone(), context.source.clone())) {
+      | Ok { value } => {
+          value
+        }
+      | Err { error: _ } => {
+          return Result.Err {
+            error: SaiCallError.InvalidParams {
+              message: String.from("context source exceeds the source range limit");
+            };
+          };
+        }
+    };
+
+    let span = Span.new(context.range.startByte, context.range.endByte);
+
+    if (Option.isNone(span)) {
+      return Result.Err {
+        error: SaiCallError.InvalidParams {
+          message: String.from("context range has reversed offsets");
+        };
+      };
+    }
+
+    if (Option.isNone(source.slice(Option.unwrap(move span)))) {
+      return Result.Err {
+        error: SaiCallError.InvalidParams {
+          message: String.from("context range is outside the supplied source");
+        };
+      };
+    }
+  }
+
+  let explanation = explainDiagnosticCode(params.diagnosticCode);
+
+  if (Option.isNone(explanation)) {
+    return Result.Err {
+      error: SaiCallError.Operation {
+        error: SaiError.notFound("diagnostic.not_found", "diagnostic_code", jsonText(params.diagnosticCode));
+      };
+    };
+  }
+
+  let options = session.query(params.outputBudget.clone(), params.continuation.clone(), snapshot);
+  let page = outputOptions("code.explain", originalParams, options, Option.unwrap(move explanation).toJson()) |> try;
+  return decodeResult(CodeExplainResult.fromJson(page));
+}
+
+// Replaces the project's files with the overlays' text, as `code.check` and
+// `symbol.at` take it. An overlay at a prelude path replaces that prelude
+// file.
+export let applyOverlays(mut project: Project, move overlays: Vec<SourceOverlay>): Result<unit, SaiCallError> {
+  let mut seen: OrderedSet<String> = OrderedSet.new();
+  let mut replacements: OrderedMap<String, ModuleSource> = OrderedMap.new();
+  let mut pending = overlays;
+
+  for (let overlay in Vec.drain(mut pending)) {
+    // The prelude's own text, at its virtual path (05 §14.01).
+    let schemaPrelude = overlay.path == preludePath();
+    let codePrelude = overlay.path == preludeCodePath();
+
+    if (schemaPrelude || codePrelude) {
+      if (!OrderedSet.insert(mut seen, overlay.path.clone())) {
+        return Result.Err {
+          error: SaiCallError.InvalidParams { message: "duplicate overlay path `{overlay.path}`" };
+        };
+      }
+
+      if (schemaPrelude) {
+        project.prelude.schemaText = Option.Some { value: overlay.source.clone() };
+      }
+      else {
+        project.prelude.code = Option.Some { value: overlay.source.clone() };
+      }
+    }
+    else {
+      // The module's kind and path follow from its location, exactly as for
+      // a file loaded from disk.
+      let module = match (ModuleSource.new(overlay.path, overlay.source.clone())) {
+        | Ok { value } => {
+            value
+          }
+        | Err { error } => {
+            return Result.Err { error: SaiCallError.Operation { error: projectError(error) } };
+          }
+      };
+
+      if (!OrderedSet.insert(mut seen, module.sourcePath.clone())) {
+        return Result.Err {
+          error: SaiCallError.InvalidParams {
+            message: "duplicate overlay path `{module.sourcePath}`";
+          };
+        };
+      }
+
+      OrderedMap.insert(mut replacements, module.sourcePath.clone(), move module);
+    }
+  }
+
+  // A file that is on disk takes its overlay's text where it stands, so
+  // opening a file in an editor doesn't reorder the project: a project whose
+  // texts are the same then has the same sources as the disk's.
+  let count = Vec.len(project.modules);
+
+  for (let index in 0..count) {
+    let path = project.modules[index].sourcePath.clone();
+
+    let taken = OrderedMap.remove(mut replacements, path);
+
+    if (Option.isSome(taken)) {
+      project.modules[index] = Option.unwrap(move taken);
+    }
+  }
+
+  // A file that isn't on disk joins the sorted list.
+  if (OrderedMap.len(replacements) > 0) {
+    let mut paths: Vec<String> = Vec.new();
+
+    for (let path in OrderedMap.keys(replacements)) {
+      Vec.push(mut paths, path.clone());
+    }
+
+    for (let path in paths) {
+      if (OrderedMap.remove(mut replacements, path) is .Some(module)) {
+        Vec.push(mut project.modules, module.clone());
+      }
+    }
+
+    Vec.sortBy(mut project.modules, (module) => module.sourcePath.clone());
+  }
+
+  return Result.Ok { value: () };
+}
+
+// Writes each layout field's type in `shown` as a `TypeExpr` (11.03.12
+// `LayoutField`); a type the model can't write keeps its name.
+let writeFieldTypes(mut shown: Json, types: Vec<Option<Type>>, checked: CheckedProject): unit {
+  let old = Mem.replace(mut shown, Json.Null);
+
+  if (!(old is .Array { items: _ })) {
+    shown = old;
+    return;
+  }
+
+  let mut items = jsonItemsIn(move old);
+  let mut written: Vec<Json> = Vec.new();
+  let mut index: usize = 0;
+
+  for (let field in Vec.drain(mut items)) {
+    let mut item = field;
+
+    if (index < Vec.len(types)) {
+      if (types[index] is .Some(ty)) {
+        if (typeExprFromType(checked.analysis.types, ty) is .Some(expr)) {
+          item = jsonSet(move item, "type", expr.toJson());
+        }
+      }
+    }
+
+    Vec.push(mut written, move item);
+    index = index + 1;
+  }
+
+  shown = Json.Array { items: written };
+}

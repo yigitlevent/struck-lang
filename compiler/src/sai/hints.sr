@@ -1,0 +1,766 @@
+import project:path(normalizeSourcePath);
+import sai(jsonCheck, jsonInvalidType, jsonObject, jsonOverlays, jsonPut, jsonPutOptText, jsonReadItems, jsonReadMeta, jsonReadOptText, jsonReadOverlays, jsonReadRange, jsonReadText, jsonRequired, jsonText, jsonUnknownVariant);
+import sai:handlers(applyOverlays);
+import semantic(typeExprText);
+import semantic:info(typeExprFromType);
+
+
+// `hints.list`: what the compiler inferred, for an editor's inlay hints
+// (04 §11.03.17). A type hint follows each binding with no written type,
+// from the checker's type for its node; a chain hint follows each
+// transformation chain, from the fusion fact `symbol.inspect` reports
+// (03 §09.04). A hint is a label, never an edit.
+
+impl HintKind = {
+  let toJson(this): Json {
+    let name = match (this) {
+      | Type  => { "type" }
+      | Chain => { "chain" }
+    };
+
+    return jsonText(name);
+  }
+
+  let fromJson(value: Json): Result<HintKind, String> {
+    let .Some(text) = value.asText() else {
+      return Result.Err { error: jsonInvalidType(value, "variant identifier") };
+    };
+
+    if (text == "type") {
+      return Result.Ok { value: HintKind.Type };
+    }
+
+    if (text == "chain") {
+      return Result.Ok { value: HintKind.Chain };
+    }
+
+    return Result.Err { error: jsonUnknownVariant(text, "type chain") };
+  }
+}
+
+impl HintsListParams = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "path", jsonText(this.path));
+
+    if (this.range is .Some(range)) {
+      jsonPut(mut fields, "range", range.toJson());
+    }
+
+    jsonPut(mut fields, "sources", jsonOverlays(this.sources));
+    jsonPutOptText(mut fields, "expected_snapshot", this.expectedSnapshot);
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<HintsListParams, String> {
+    jsonCheck(value, "struct HintsListParams", "path range sources expected_snapshot") |> try;
+
+    return Result.Ok {
+      value: HintsListParams {
+        path: jsonReadText(value, "path") |> try;
+        range: jsonReadRange(value, "range") |> try;
+        sources: jsonReadOverlays(value) |> try;
+        expectedSnapshot: jsonReadOptText(value, "expected_snapshot") |> try;
+      };
+    };
+  }
+}
+
+impl HintsListResult = {
+  let toJson(this): Json {
+    let mut items: Vec<Json> = Vec.new();
+
+    for (let hint in this.hints) {
+      Vec.push(mut items, hint.toJson());
+    }
+
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "hints", Json.Array { items: items });
+    jsonPut(mut fields, "meta", this.meta.toJson());
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<HintsListResult, String> {
+    jsonCheck(value, "struct HintsListResult", "hints meta") |> try;
+    let mut items = jsonReadItems(value, "hints", true) |> try;
+    let mut hints: Vec<Hint> = Vec.new();
+
+    for (let item in Vec.drain(mut items)) {
+      Vec.push(mut hints, Hint.fromJson(item) |> try);
+    }
+
+    return Result.Ok { value: HintsListResult { hints: hints; meta: jsonReadMeta(value) |> try } };
+  }
+}
+
+impl Hint = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "range", this.range.toJson());
+    jsonPut(mut fields, "label", jsonText(this.label));
+    jsonPut(mut fields, "kind", this.kind.toJson());
+    jsonPut(mut fields, "tooltip", jsonText(this.tooltip));
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<Hint, String> {
+    jsonCheck(value, "struct Hint", "range label kind tooltip") |> try;
+    let range = requiredRange(value) |> try;
+    let label = jsonReadText(value, "label") |> try;
+    let kind = requiredKind(value) |> try;
+    let tooltip = jsonReadText(value, "tooltip") |> try;
+    return Result.Ok { value: Hint { range: range; label: label; kind: kind; tooltip: tooltip } };
+  }
+}
+
+impl Bindings = {
+  let push(mut this, module: ResolvedModule, types: TypeCheckOutput, node: NodeId, start: u32, end: u32): unit {
+    let key = module.key(node);
+    let .Some(local) = OrderedMap.get(types.localTypes, key) else { return; };
+    let .Some(ty) = typeExprFromType(types, local) else { return; };
+    let shown = this.viewed(types, key, move ty);
+    let short = shortTypeText(shown);
+    let text = ": {short}";
+    let label = cutLabel(text);
+
+    Vec.push(mut this.hints, Hint {
+      range: SourceRange { path: module.sourcePath.clone(); startByte: start; endByte: end };
+      label: label;
+      kind: HintKind.Type;
+      tooltip: text;
+    });
+  }
+
+  let viewed(this, types: TypeCheckOutput, key: NodeKey, move ty: TypeExpr): TypeExpr {
+    if (OrderedMap.get(types.elaborations, key) is .Some(found)) {
+      if (found is .ViewBinding && !(ty is .Reference { mutable: _, target: _ })) {
+        return TypeExpr.Reference { mutable: false; target: Box.new(move ty) };
+      }
+    }
+
+    return ty;
+  }
+
+  let nameAt(this, module: ResolvedModule, name: str, start: u32, end: u32): Option<(u32, u32)> {
+    let text = module.source.text();
+    let begin = usize.fromLossy(start);
+    let finish = Math.min(usize.fromLossy(end), String.len(text));
+    let .Some(within) = text.slice(begin, finish) else { return Option.None; };
+    let length = String.len(name);
+    let mut cursor: usize = 0;
+
+    while (cursor <= String.len(within)) {
+      let .Some(rest) = within.slice(cursor, String.len(within)) else { return Option.None; };
+      let .Some(offset) = rest.find(name) else { return Option.None; };
+      let at = cursor + offset;
+
+      if (wholeWord(within, at, length)) {
+        let first = u32.fromLossy(begin + at);
+        return Option.Some { value: (first, first + u32.fromLossy(length)) };
+      }
+
+      cursor = at + Math.max(length, 1);
+    }
+
+    return Option.None;
+  }
+
+  let binding(mut this, module: ResolvedModule, types: TypeCheckOutput, binding: Binding): unit {
+    if (Option.isSome(binding.annotation) || statesItsType(binding.value)) {
+      return;
+    }
+
+    // The name follows `let` and `mut`: look before the value starts.
+    let beforeValue = Math.max(binding.value.span.start, binding.span.start);
+    let found = this.nameAt(module, binding.name, binding.span.start, beforeValue);
+
+    if (found is .Some(pair)) {
+      if (pair is (start, end)) {
+        this.push(module, types, binding.id, start, end);
+      }
+    }
+  }
+
+  let pattern(mut this, module: ResolvedModule, types: TypeCheckOutput, pattern: Pattern): unit {
+    let kind: View<PatternKind> = pattern.kind;
+
+    if (kind is .Binding { name }) {
+      let found = this.nameAt(module, name, pattern.span.start, pattern.span.end);
+
+      if (found is .Some(pair)) {
+        if (pair is (start, end)) {
+          this.push(module, types, pattern.id, start, end);
+        }
+      }
+    }
+
+    if (kind is .Tuple { elements }) {
+      for (let part in elements) {
+        this.pattern(module, types, part);
+      }
+    }
+  }
+
+  let visitFunction(mut this, module: ResolvedModule, types: TypeCheckOutput, function: Function): unit {
+    if (function.body is .Some(body)) {
+      this.visitBlock(module, types, body);
+    }
+  }
+
+  let visitBlock(mut this, module: ResolvedModule, types: TypeCheckOutput, block: Block): unit {
+    this.walkBlock(module, types, block);
+  }
+
+  let visitStatement(mut this, module: ResolvedModule, types: TypeCheckOutput, statement: Statement): unit {
+    if (statement is .Binding { binding }) {
+      this.binding(module, types, binding);
+    }
+
+    if (statement is .ForC { statement: forC }) {
+      this.binding(module, types, forC.binding);
+    }
+
+    if (statement is .ForEach { bindingId, binding, bindingSpan, mutable: _, iterable: _, body: _, isParallel: _, span: _ }) {
+      let found = this.nameAt(module, binding, bindingSpan.start, bindingSpan.end);
+
+      if (found is .Some(pair)) {
+        if (pair is (start, end)) {
+          this.push(module, types, bindingId, start, end);
+        }
+      }
+    }
+
+    if (statement is .Destructure { pattern, value: _, span: _ }) {
+      this.pattern(module, types, pattern);
+    }
+
+    this.walkStatement(module, types, statement);
+  }
+
+  let visitExpression(mut this, module: ResolvedModule, types: TypeCheckOutput, expression: Expression): unit {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is .Lambda { isMove: _, parameters, body: _, parameterSpans: _ }) {
+      // A parameter the parser made (`.x > 1`) has no text of its own.
+      let text = module.source.text();
+
+      for (let parameter in parameters) {
+        if (Option.isNone(parameter.ty) && writtenAs(text, parameter.span, parameter.name)) {
+          this.push(module, types, parameter.id, parameter.span.start, parameter.span.end);
+        }
+      }
+    }
+
+    this.walkExpression(module, types, expression);
+  }
+
+  let walkBlock(mut this, module: ResolvedModule, types: TypeCheckOutput, block: Block): unit {
+    for (let statement in block.statements) {
+      this.visitStatement(module, types, statement);
+    }
+
+    if (block.tail is .Some(tail)) {
+      this.visitExpression(module, types, tail);
+    }
+  }
+
+  let walkStatement(mut this, module: ResolvedModule, types: TypeCheckOutput, statement: Statement): unit {
+    match (statement) {
+      | Binding { binding } => {
+          this.visitExpression(module, types, binding.value);
+        }
+      | Destructure { pattern: _, value, span: _ } => {
+          this.visitExpression(module, types, value);
+        }
+      | Function { function } => {
+          this.visitFunction(module, types, function);
+        }
+      | Return { value, span: _ } => {
+          if (value is .Some(inner)) {
+            this.visitExpression(module, types, inner);
+          }
+        }
+      | Assignment { target, value, span: _ } => {
+          this.visitExpression(module, types, target);
+          this.visitExpression(module, types, value);
+        }
+      | CompoundAssignment { operator: _, target, value, span: _ } => {
+          this.visitExpression(module, types, target);
+          this.visitExpression(module, types, value);
+        }
+      | Expression { expression, discarded: _, span: _ } => {
+          this.visitExpression(module, types, expression);
+        }
+      | Unsafe { block, span: _ } => {
+          this.visitBlock(module, types, block);
+        }
+      | If { condition, thenBlock, elseBlock, span: _ } => {
+          this.visitExpression(module, types, condition);
+          this.visitBlock(module, types, thenBlock);
+
+          if (elseBlock is .Some(otherwise)) {
+          this.visitBlock(module, types, otherwise);
+        }
+        }
+      | ForEach { bindingId: _, binding: _, bindingSpan: _, mutable: _, iterable, body, isParallel: _, span: _ } => {
+          this.visitExpression(module, types, iterable);
+          this.visitBlock(module, types, body);
+        }
+      | ForC { statement: forC } => {
+          this.visitExpression(module, types, forC.binding.value);
+          this.visitExpression(module, types, forC.condition);
+          this.visitExpression(module, types, forC.updateTarget);
+          this.visitExpression(module, types, forC.updateValue);
+          this.visitBlock(module, types, forC.body);
+        }
+      | While { condition, body, span: _ } => {
+          this.visitExpression(module, types, condition);
+          this.visitBlock(module, types, body);
+        }
+    };
+  }
+
+  let walkExpression(mut this, module: ResolvedModule, types: TypeCheckOutput, expression: Expression): unit {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    match (kind) {
+      | Name { name: _ } => {}
+      | Literal { literal: _ } => {}
+      | Placeholder => {}
+      | Call { callee, arguments } => {
+          this.visitExpression(module, types, callee);
+
+          for (let argument in arguments) {
+          this.visitExpression(module, types, argument);
+        }
+        }
+      | Unary { operator: _, operand } => {
+          this.visitExpression(module, types, operand);
+        }
+      | Field { value, name: _ } => {
+          this.visitExpression(module, types, value);
+        }
+      | Turbofish { value, arguments: _ } => {
+          this.visitExpression(module, types, value);
+        }
+      | Index { value, index } => {
+          this.visitExpression(module, types, value);
+          this.visitExpression(module, types, index);
+        }
+      | Range { start, end } => {
+          this.visitExpression(module, types, start);
+          this.visitExpression(module, types, end);
+        }
+      | Binary { operator: _, left, right } => {
+          this.visitExpression(module, types, left);
+          this.visitExpression(module, types, right);
+        }
+      | Tuple { elements } => {
+          for (let element in elements) {
+            this.visitExpression(module, types, element);
+          }
+        }
+      | ArrayLiteral { elements } => {
+          for (let element in elements) {
+            this.visitExpression(module, types, element);
+          }
+        }
+      | Record { typePath: _, fields } => {
+          this.walkInitializers(module, types, fields);
+        }
+      | If { condition, thenBlock, elseBlock } => {
+          this.visitExpression(module, types, condition);
+          this.visitBlock(module, types, thenBlock);
+          this.visitBlock(module, types, elseBlock);
+        }
+      | Match { scrutinee, arms } => {
+          this.visitExpression(module, types, scrutinee);
+
+          for (let arm in arms) {
+          if (arm.guard is .Some(guard)) {
+            this.visitExpression(module, types, guard);
+          }
+
+          this.visitBlock(module, types, arm.block);
+        }
+        }
+      | Variant { name: _, payload } => {
+          if (payload is .Positional { arguments }) {
+          for (let argument in arguments) {
+            this.visitExpression(module, types, argument);
+          }
+        }
+
+          if (payload is .Record { fields }) {
+          this.walkInitializers(module, types, fields);
+        }
+        }
+      | Is { value, pattern: _ } => {
+          this.visitExpression(module, types, value);
+        }
+      | Lambda { isMove: _, parameters: _, body, parameterSpans: _ } => {
+          this.visitBlock(module, types, body);
+        }
+    };
+  }
+
+  let walkInitializers(mut this, module: ResolvedModule, types: TypeCheckOutput, fields: Vec<RecordInitializer>): unit {
+    for (let field in fields) {
+      match (field) {
+        | Field { name: _, nameSpan: _, value } => { this.visitExpression(module, types, value); }
+        | Update { value }                      => { this.visitExpression(module, types, value); }
+      };
+    }
+  }
+}
+
+export let hintsList(session: SaiSession, move params: HintsListParams): Result<HintsListResult, SaiCallError> {
+  let mut project = session.loadProject() |> try;
+
+  if (params.sources is .Some(overlays)) {
+    applyOverlays(mut project, overlays.clone()) |> try;
+  }
+
+  let (checked, snapshot) = session.checkUnrecorded(move project, params.expectedSnapshot) |> try;
+  let path = Result.unwrapOr(normalizeSourcePath(params.path), params.path.clone());
+  let mut index: Option<usize> = Option.None;
+
+  for (let at in 0..Vec.len(checked.resolved.modules)) {
+    if (Option.isNone(index) && checked.resolved.modules[at].sourcePath == path) {
+      index = Option.Some { value: at };
+    }
+  }
+
+  let .Some(moduleIndex) = index else {
+    return Result.Err {
+      error: SaiCallError.Operation {
+        error: SaiError.notFound("file.not_found", "path", jsonText(params.path));
+      };
+    };
+  };
+
+  let module: View<ResolvedModule> = checked.resolved.modules[moduleIndex];
+  let types: View<TypeCheckOutput> = checked.analysis.types;
+  let mut bindings = Bindings { hints: Vec.new() };
+
+  for (let declaration in module.ast.declarations) {
+    visitDeclaration(mut bindings, module, types, declaration);
+  }
+
+  let mut hints = bindings.hints;
+
+  for (let pipeline in checked.analysis.pipelines) {
+    if (pipeline.range.path == path) {
+      Vec.push(mut hints, chainHint(pipeline));
+    }
+  }
+
+  let mut kept: Vec<Hint> = Vec.new();
+
+  for (let hint in Vec.drain(mut hints)) {
+    if (endsInside(params.range, hint)) {
+      Vec.push(mut kept, move hint);
+    }
+  }
+
+  Vec.sortBy(mut kept, (hint) => (hint.range.endByte, kindRank(hint.kind)));
+
+  return Result.Ok {
+    value: HintsListResult {
+      hints: kept;
+      meta: ResultMeta {
+        truncated: false;
+        continuation: Option.None;
+        snapshot: session.metaSnapshot(snapshot);
+      };
+    };
+  };
+}
+
+// One declaration's bodies.
+let visitDeclaration(mut bindings: Bindings, module: ResolvedModule, types: TypeCheckOutput, declaration: Declaration): unit {
+  let kind: View<DeclarationKind> = declaration.kind;
+
+  if (kind is .Function { function }) {
+    bindings.visitFunction(module, types, function);
+  }
+
+  if (kind is .Binding { binding }) {
+    bindings.visitExpression(module, types, binding.value);
+  }
+
+  if (kind is .Impl { declaration: implementation }) {
+    for (let method in implementation.methods) {
+      bindings.visitFunction(module, types, method);
+    }
+  }
+
+  if (kind is .Trait { declaration: declared }) {
+    for (let method in declared.methods) {
+      bindings.visitFunction(module, types, method);
+    }
+  }
+}
+
+// Whether `hint` ends inside `range`; every hint when it is absent.
+let endsInside(range: Option<SourceRange>, hint: Hint): bool {
+  if (range is .Some(within)) {
+    return within.startByte <= hint.range.endByte && hint.range.endByte <= within.endByte;
+  }
+
+  return true;
+}
+
+// `Type` sorts before `Chain` at the same end.
+let kindRank(kind: HintKind): u8 {
+  return match (kind) {
+    | Type  => { 0u8 }
+    | Chain => { 1u8 }
+  };
+}
+
+// The longest label, in characters, before it is cut with `…`.
+let longestLabel(): usize { return 40; }
+
+// `text`, cut to `longestLabel()` characters with `…` when longer.
+let cutLabel(text: str): String {
+  let mut count: usize = 0;
+  let mut cut: usize = String.len(text);
+
+  for (let at in 0..String.len(text)) {
+    // A character starts at each byte that does not continue one.
+    if ((String.byteAt(text, at) & 192u8) != 128u8) {
+      if (count == longestLabel()) {
+        cut = Math.min(cut, at);
+      }
+
+      count = count + 1;
+    }
+  }
+
+  if (count > longestLabel()) {
+    let kept = Option.unwrapOr(text.slice(0, cut), text);
+    return "{kept}…";
+  }
+
+  return String.from(text);
+}
+
+// Whether the text at `span` is `name`.
+let writtenAs(text: str, span: Span, name: str): bool {
+  if (text.slice(usize.fromLossy(span.start), usize.fromLossy(span.end)) is .Some(found)) {
+    return found == name;
+  }
+
+  return false;
+}
+
+// Whether the `length` bytes at `at` in `within` stand as a whole word.
+let wholeWord(within: str, at: usize, length: usize): bool {
+  if (at > 0 && wordByte(String.byteAt(within, at - 1))) {
+    return false;
+  }
+
+  let after = at + length;
+  return !(after < String.len(within) && wordByte(String.byteAt(within, after)));
+}
+
+// A byte of a name: an ASCII letter, digit or `_`, or a byte past ASCII,
+// taken as part of a letter.
+let wordByte(byte: u8): bool {
+  return
+    (byte >= b'a' && byte <= b'z')
+    || (byte >= b'A' && byte <= b'Z')
+    || (byte >= b'0' && byte <= b'9')
+    || byte == b'_'
+    || byte >= 128u8;
+}
+
+// `fused`, or `allocates` with the reason the chain isn't fused.
+let chainHint(pipeline: Pipeline): Hint {
+  if (pipeline.fused) {
+    let steps = joinSteps(pipeline.steps);
+
+    return Hint {
+      range: pipeline.range.clone();
+      label: String.from("fused");
+      kind: HintKind.Chain;
+      tooltip: "runs as one pass with no intermediate collection: {steps} then {pipeline.consumer}";
+    };
+  }
+
+  let mut tooltip = String.from("an intermediate collection is built");
+
+  if (pipeline.reason is .Some(reason)) {
+    tooltip = reason.clone();
+  }
+
+  return Hint {
+    range: pipeline.range.clone();
+    label: String.from("allocates");
+    kind: HintKind.Chain;
+    tooltip: tooltip;
+  };
+}
+
+// The steps with `, ` between each two.
+let joinSteps(steps: Vec<String>): String {
+  let mut joined = String.new();
+
+  for (let at in 0..Vec.len(steps)) {
+    if (at > 0) {
+      String.push(mut joined, ", ");
+    }
+
+    String.push(mut joined, steps[at]);
+  }
+
+  return joined;
+}
+
+// Whether `value` states its type where it is written: a record or a
+// variant built, a call with written type arguments, or a literal with a
+// suffix.
+let statesItsType(value: Expression): bool {
+  let kind: View<ExpressionKind> = value.kind;
+
+  if (kind is .Record { typePath: _, fields: _ }) {
+    return true;
+  }
+
+  if (kind is .Variant { name: _, payload: _ }) {
+    return true;
+  }
+
+  if (kind is .Turbofish { value: _, arguments: _ }) {
+    return true;
+  }
+
+  if (kind is .Call { callee, arguments: _ }) {
+    let calleeKind: View<ExpressionKind> = callee.kind;
+
+    if (calleeKind is .Turbofish { value: _, arguments: _ }) {
+      return true;
+    }
+
+    // `Option.Some(3)`: a variant, named by its union.
+    return namedVariant(callee);
+  }
+
+  if (kind is .Field { value: _, name: _ }) {
+    return namedVariant(value);
+  }
+
+  if (kind is .Literal { literal }) {
+    if (literal is .Integer { text }) {
+      return hasSuffix(text);
+    }
+
+    if (literal is .Float { text }) {
+      return hasSuffix(text);
+    }
+  }
+
+  return false;
+}
+
+// `Owner.Name`, both capitalized.
+let namedVariant(expression: Expression): bool {
+  let kind: View<ExpressionKind> = expression.kind;
+
+  if (kind is .Field { value, name }) {
+    let ownerKind: View<ExpressionKind> = value.kind;
+
+    if (ownerKind is .Name { name: owner }) {
+      return startsUpper(name) && startsUpper(owner);
+    }
+  }
+
+  return false;
+}
+
+// Whether `name` starts with an uppercase letter; ASCII only.
+let startsUpper(name: str): bool {
+  if (String.len(name) == 0) {
+    return false;
+  }
+
+  let first = String.byteAt(name, 0);
+  return first >= b'A' && first <= b'Z';
+}
+
+// Whether a number literal ends in a width suffix: `5i64`, `0.1f32`.
+let hasSuffix(text: str): bool {
+  let hex = text.startsWith("0x") || text.startsWith("0X");
+
+  let suffixes: Array<str, 12> = [
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "i128",
+    "isize",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "u128",
+    "usize",
+  ];
+
+  for (let suffix in suffixes) {
+    if (text.endsWith(suffix)) {
+      return true;
+    }
+  }
+
+  return !hex && (text.endsWith("f32") || text.endsWith("f64"));
+}
+
+// A type as source would write it: names without their module, and no
+// default allocator argument (`String`, not `core:String<core:Global>`).
+let shortTypeText(ty: TypeExpr): String {
+  let full = typeExprText(ty);
+  let mut short = String.new();
+  let mut wordStart: usize = 0;
+  let length = String.len(full);
+
+  for (let at in 0..length) {
+    let byte = String.byteAt(full, at);
+
+    if (!(wordByte(byte) || byte == b':')) {
+      pushName(mut short, full, wordStart, at);
+      String.push(mut short, Option.unwrapOr(full.slice(at, at + 1), ""));
+      wordStart = at + 1;
+    }
+  }
+
+  pushName(mut short, full, wordStart, length);
+  let unwrapped = short.replace(", Global>", ">");
+  return unwrapped.replace("<Global>", "");
+}
+
+// `core:String` → `String`: what follows the last `:` of the word at
+// `start..end`.
+let pushName(mut short: String, full: str, start: usize, end: usize): unit {
+  let mut nameStart = start;
+
+  for (let at in start..end) {
+    if (String.byteAt(full, at) == b':') {
+      nameStart = at + 1;
+    }
+  }
+
+  String.push(mut short, Option.unwrapOr(full.slice(nameStart, end), ""));
+}
+
+// The required field `range` as a `SourceRange`.
+let requiredRange(value: Json): Result<SourceRange, String> {
+  let found = jsonRequired(value, "range") |> try;
+  return SourceRange.fromJson(found);
+}
+
+let requiredKind(value: Json): Result<HintKind, String> {
+  let found = jsonRequired(value, "kind") |> try;
+  return HintKind.fromJson(found);
+}

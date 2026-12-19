@@ -1,0 +1,678 @@
+import effects:members(foreignItems, membersOf, nestedFunctions, referencedKey, statedEffects);
+import ownership:build(isPreludeModule);
+import project:known(isPlaceholderBody, knownQualified, knownTable);
+
+
+// What a body does, kept as data once its tree is walked: each call, each
+// function value taken and each drop.
+
+impl EffectsFact = {
+  let new(span, move what, name) {
+    return EffectsFact {
+      span: span;
+      what: what;
+      name: String.from(name);
+      function: Option.None;
+      linked: false;
+      closure: Option.None;
+      arguments: Vec.new();
+      effects: EffectSet.empty();
+      parameters: OrderedSet.new();
+      projections: OrderedSet.new();
+      called: OrderedSet.new();
+      passed: Vec.new();
+      destructor: false;
+    };
+  }
+}
+
+impl DropSet = {
+  let new() {
+    return DropSet {
+      destructors: OrderedSet.new();
+      parameters: OrderedSet.new();
+      projections: OrderedSet.new();
+      effects: EffectSet.empty();
+      walked: OrderedSet.new();
+    };
+  }
+}
+
+// The destructor of the type `ty`.
+export let dropMethod(ty: SymbolKey): SymbolKey { return ty.member("drop", SymbolKind.Method); }
+
+// Facts with no function, closure or body.
+let emptyFacts(project: ResolvedProject, types: TypeCheckOutput): EffectsFacts {
+  let mut coerced: OrderedSet<NodeKey> = OrderedSet.new();
+
+  for (let coercion in types.dynamicCoercions) {
+    if (coercion.callable) {
+      OrderedSet.insert(mut coerced, coercion.node);
+    }
+  }
+
+  return EffectsFacts {
+    catalog: knownTable();
+    nested: nestedFunctions(project);
+    functionIds: OrderedMap.new();
+    functions: Vec.new();
+    destructorCount: 0;
+    closureIds: OrderedMap.new();
+    closures: Vec.new();
+    closureOrder: Vec.new();
+    bodies: Vec.new();
+    methodBodies: OrderedMap.new();
+    typeIds: OrderedMap.new();
+    drops: Vec.new();
+    contents: OrderedMap.new();
+    fnBounds: OrderedMap.new();
+    traitBounds: OrderedMap.new();
+    traitMethods: OrderedMap.new();
+    bindings: OrderedMap.new();
+    coerced: coerced;
+    coercions: OrderedMap.new();
+    chains: Vec.new();
+    sites: Vec.new();
+    frames: Vec.new();
+    instantiations: Vec.new();
+    bounded: Vec.new();
+    named: Vec.new();
+    callees: OrderedSet.new();
+    steps: OrderedMap.new();
+    decides: false;
+  };
+}
+
+impl EffectsFacts = {
+  let collect(lookups, project, types, drops) {
+    let mut facts = emptyFacts(project, types);
+
+    // The destructors come first, so their indexes are in the order of their
+    // types.
+    for (let entry in OrderedMap.entries(lookups.destructors)) {
+      let _ = facts.functionId(dropMethod(entry.key));
+    }
+
+    facts.destructorCount = Vec.len(facts.functions);
+    facts.contents = contentsOf(lookups, project, types);
+    let mut members: Vec<EffectsMember> = Vec.new();
+    let mut index: usize = 0;
+
+    for (let module in project.modules) {
+      let found = membersOf(project, index);
+
+      for (let member in found) {
+        facts.declare(project, types, member);
+        Vec.push(mut members, member.clone());
+      }
+
+      let foreign = foreignItems(module);
+
+      for (let item in foreign) {
+        let (key, effects) = item.clone();
+        let function = facts.functionId(key);
+        facts.functions[function].stated = Option.Some { value: effects };
+        let _ = facts.functions[function].operation.insert(Effect.Unsafe);
+      }
+
+      facts.collectBounds(project, module);
+      index = index + 1;
+    }
+
+    // A method an impl inherits has the effects its trait states.
+    let inherited = project.inheritedMethods();
+
+    for (let method in inherited) {
+      let effects = inheritedEffects(project, method);
+      facts.state(method.key, effects);
+    }
+
+    facts.walkBodies(lookups, project, types, members);
+    facts.addDrops(project, types, drops);
+    facts.collectDerived(types);
+    return facts;
+  }
+
+  let walkBodies(mut this, lookups, project, types, members) {
+    let mut at: usize = 0;
+
+    for (let member in members) {
+      let module = member.module(project);
+      let function = member.function(project);
+
+      if (function.body is .Some { value: body }) {
+        this.instantiations = Vec.new();
+        this.bounded = Vec.new();
+        this.named = Vec.new();
+        this.callees = OrderedSet.new();
+        this.steps = OrderedMap.new();
+
+        this.decides =
+          module.kind == ModuleKind.Code
+          && !isPreludeModule(module.modulePath)
+          && !types.broken.file(module.sourcePath)
+          && !lookups.skips(project, types, module.id, function.span.start);
+
+        let found = this.walkBody(lookups, project, types, module, body);
+        let mut instantiations = Mem.replace(mut this.instantiations, Vec.new());
+        let mut named = Mem.replace(mut this.named, Vec.new());
+
+        // A generic named as a value takes its type arguments there.
+        for (let entry in Vec.drain(mut named)) {
+          let (node, instantiation) = entry;
+
+          if (!OrderedSet.contains(this.callees, node)) {
+            Vec.push(mut instantiations, move instantiation);
+          }
+        }
+
+        let bounded = Mem.replace(mut this.bounded, Vec.new());
+        this.bodies[at].facts = found;
+        this.bodies[at].instantiations = instantiations;
+        this.bodies[at].bounded = bounded;
+        this.bodies[at].skipped = lookups.skips(project, types, module.id, function.span.start);
+        at = at + 1;
+      }
+    }
+  }
+
+  let functionId(mut this, key) {
+    if (OrderedMap.get(this.functionIds, key) is .Some { value: found }) {
+      return found;
+    }
+
+    let mut operation = EffectSet.empty();
+
+    if (isPreludeModule(key.module)) {
+      if (knownQualified(this.catalog, key.name) is .Some { value: known }) {
+        if (known.allocates) {
+          let _ = operation.insert(Effect.Alloc);
+        }
+
+        if (known.blocks) {
+          let _ = operation.insert(Effect.Block);
+        }
+
+        if (known.isUnsafe) {
+          let _ = operation.insert(Effect.Unsafe);
+        }
+      }
+    }
+
+    let id = Vec.len(this.functions);
+
+    Vec.push(mut this.functions, EffectsFunction {
+      key: key.clone();
+      stated: Option.None;
+      operation: operation;
+      derived: Option.None;
+      parts: Vec.new();
+      body: Option.None;
+      receiver: Option.None;
+      parameters: Vec.new();
+      takesThis: false;
+      declared: false;
+      typed: false;
+    });
+
+    OrderedMap.insert(mut this.functionIds, key.clone(), id);
+    return id;
+  }
+
+  let closureId(mut this, node) {
+    if (OrderedMap.get(this.closureIds, node) is .Some { value: found }) {
+      return found;
+    }
+
+    let id = Vec.len(this.closures);
+
+    Vec.push(mut this.closures, EffectsClosure {
+      node: node;
+      span: Span { start: 0; end: 0 };
+      found: false;
+      lambda: false;
+      skipped: false;
+      facts: Vec.new();
+    });
+
+    OrderedMap.insert(mut this.closureIds, node, id);
+    return id;
+  }
+
+  let state(mut this, key, effects) {
+    let id = this.functionId(key);
+    let mut all = effects;
+
+    if (this.functions[id].stated is .Some { value: stated }) {
+      all.add(stated);
+    }
+
+    this.functions[id].stated = Option.Some { value: all };
+  }
+
+  let declare(mut this, project, types, member) {
+    let module = member.module(project);
+    let function = member.function(project);
+    let id = this.functionId(member.key);
+    let mut typed = true;
+
+    for (let parameter in function.parameters) {
+      if (Option.isNone(parameter.ty) && parameter.name != "this") {
+        typed = false;
+      }
+    }
+
+    // The first declaration with every parameter typed, else the first one.
+    if (!this.functions[id].declared || (typed && !this.functions[id].typed)) {
+      this.functions[id].parameters = parameterNodes(project, module, function);
+
+      this.functions[id].takesThis =
+        Vec.len(function.parameters) > 0
+        && function.parameters[0].name == "this";
+
+      this.functions[id].declared = true;
+      this.functions[id].typed = typed;
+    }
+
+    let builtIn = isPreludeModule(module.modulePath) && isPlaceholderBody(function);
+
+    if (!member.generic || builtIn) {
+      this.state(member.key, statedEffects(function));
+    }
+
+    if (Option.isNone(function.body)) {
+      return;
+    }
+
+    let at = Vec.len(this.bodies);
+
+    if (Option.isNone(this.functions[id].body)) {
+      this.functions[id].body = Option.Some { value: at };
+
+      if (Vec.len(function.parameters) > 0) {
+        let node = module.key(function.parameters[0].id);
+
+        if (OrderedMap.get(types.localTypes, node) is .Some { value: receiver }) {
+          this.functions[id].receiver = Option.Some { value: receiver.clone() };
+        }
+      }
+
+      if (member.key.kind == SymbolKind.Method) {
+        addTo(mut this.methodBodies, member.key.name, id);
+      }
+    }
+
+    Vec.push(mut this.bodies, EffectsBody {
+      function: id;
+      member: member.clone();
+      module: module.id;
+      builtIn: builtIn;
+      skipped: false;
+      facts: Vec.new();
+      instantiations: Vec.new();
+      bounded: Vec.new();
+    });
+  }
+
+  let collectBounds(mut this, project, module) {
+    for (let declaration in module.ast.declarations) {
+      let kind: View<DeclarationKind> = declaration.kind;
+
+      if (kind is .Function { function }) {
+        this.addParameters(project, module, function.typeParameters);
+        this.addPredicates(project, module, function.whereClause);
+      }
+
+      if (kind is .Impl { declaration: implementation }) {
+        this.addParameters(project, module, implementation.typeParameters);
+
+        for (let method in implementation.methods) {
+          this.addParameters(project, module, method.typeParameters);
+          this.addPredicates(project, module, method.whereClause);
+        }
+      }
+
+      if (kind is .Trait { declaration: traitDeclaration }) {
+        let key = SymbolKey {
+          module: module.modulePath.clone();
+          name: traitDeclaration.name.clone();
+          kind: SymbolKind.Trait;
+        };
+
+        // `Self` in a default body is bound by the trait.
+        addBound(mut this.traitBounds, module.key(traitDeclaration.id), key);
+        let mut methods: OrderedMap<String, EffectSet> = OrderedMap.new();
+
+        if (OrderedMap.remove(mut this.traitMethods, key) is .Some { value: existing }) {
+          methods = existing.clone();
+        }
+
+        for (let method in traitDeclaration.methods) {
+          let mut effects = statedEffects(method);
+
+          if (OrderedMap.get(methods, method.name) is .Some { value: before }) {
+            effects.add(before);
+          }
+
+          OrderedMap.insert(mut methods, method.name.clone(), effects);
+          this.addParameters(project, module, method.typeParameters);
+          this.addPredicates(project, module, method.whereClause);
+        }
+
+        OrderedMap.insert(mut this.traitMethods, move key, move methods);
+        this.addParameters(project, module, traitDeclaration.typeParameters);
+      }
+    }
+  }
+
+  let addParameters(mut this, project, module, parameters) {
+    for (let parameter in parameters) {
+      this.addBounds(project, module, module.key(parameter.id), parameter.bounds);
+    }
+  }
+
+  let addPredicates(mut this, project, module, predicates) {
+    for (let predicate in predicates) {
+      if (Vec.len(predicate.ty.path) == 1 && Vec.len(predicate.ty.references) == 0) {
+        if (OrderedMap.get(project.referenceIndex, module.key(predicate.ty.id)) is .Some { value: target }) {
+          if (target is .Local { name: _, declaration: _, node }) {
+            this.addBounds(project, module, node, predicate.bounds);
+          }
+        }
+      }
+    }
+  }
+
+  let addBounds(mut this, project, module, parameter, bounds) {
+    for (let bound in bounds) {
+      if (bound.callable is .Some { value: callable }) {
+        let mut stated: Option<EffectSet> = Option.None;
+
+        if (callable.effectsStated) {
+          stated = Option.Some { value: callable.effects };
+        }
+
+        OrderedMap.insert(mut this.fnBounds, parameter, stated);
+      }
+      else if (referencedKey(project, module.key(bound.id)) is .Some { value: key }) {
+        if (key.kind == SymbolKind.Trait) {
+          addBound(mut this.traitBounds, parameter, key);
+        }
+      }
+    }
+  }
+
+  let collectDerived(mut this, types) {
+    let mut at: usize = 0;
+
+    while (at < Vec.len(this.functions)) {
+      let key = this.functions[at].key.clone();
+
+      if (derivedOwner(types, key) is .Some { value: found }) {
+        let (owner, method) = found.clone();
+        let mut effects = EffectSet.empty();
+
+        // `show` allocates, as `Show.show` states.
+        if (method == "show") {
+          let _ = effects.insert(Effect.Alloc);
+        }
+
+        let mut seen: OrderedSet<SymbolKey> = OrderedSet.new();
+        let mut leaves: OrderedSet<SymbolKey> = OrderedSet.new();
+        derivedLeaves(types, owner, method, mut seen, mut leaves);
+        let mut parts: Vec<usize> = Vec.new();
+
+        for (let leaf in OrderedSet.items(leaves)) {
+          Vec.push(mut parts, this.functionId(leaf));
+        }
+
+        this.functions[at].derived = Option.Some { value: effects };
+        this.functions[at].parts = parts;
+      }
+
+      at = at + 1;
+    }
+  }
+}
+
+// Adds `id` to the list at `name`.
+let addTo(mut lists: OrderedMap<String, Vec<usize>>, name: String, id: usize): unit {
+  if (OrderedMap.getMut(mut lists, name) is .Some(existing)) {
+    Vec.push(mut existing, id);
+    return;
+  }
+
+  let mut list: Vec<usize> = Vec.new();
+  Vec.push(mut list, id);
+  OrderedMap.insert(mut lists, name.clone(), move list);
+}
+
+// Adds the bound `key` to the list at `parameter`.
+let addBound(mut lists: OrderedMap<NodeKey, Vec<SymbolKey>>, parameter: NodeKey, key: SymbolKey): unit {
+  if (OrderedMap.getMut(mut lists, parameter) is .Some(existing)) {
+    Vec.push(mut existing, key.clone());
+    return;
+  }
+
+  let mut list: Vec<SymbolKey> = Vec.new();
+  Vec.push(mut list, key.clone());
+  OrderedMap.insert(mut lists, parameter, move list);
+}
+
+// The type parameter each parameter of `function` is declared with, when
+// its type is a bare type parameter.
+let parameterNodes(project: ResolvedProject, module: ResolvedModule, function: Function): Vec<Option<NodeKey>> {
+  let mut nodes: Vec<Option<NodeKey>> = Vec.new();
+
+  for (let parameter in function.parameters) {
+    let mut found: Option<NodeKey> = Option.None;
+
+    if (parameter.ty is .Some { value: ty }) {
+      if (Vec.len(ty.path) == 1) {
+        if (OrderedMap.get(project.referenceIndex, module.key(ty.id)) is .Some { value: target }) {
+          if (target is .Local { name: _, declaration: _, node }) {
+            found = Option.Some { value: node };
+          }
+        }
+      }
+    }
+
+    Vec.push(mut nodes, found);
+  }
+
+  return nodes;
+}
+
+// The effects the trait of an inherited method states for it.
+export let inheritedEffects(project: ResolvedProject, inherited: InheritedMethod): EffectSet {
+  let declaration: View<Declaration> = project.modules[inherited.traitModuleIndex].ast.declarations[inherited.traitIndex];
+  let kind: View<DeclarationKind> = declaration.kind;
+
+  if (kind is .Trait { declaration: traitDeclaration }) {
+    return statedEffects(traitDeclaration.methods[inherited.methodIndex]);
+  }
+
+  return EffectSet.empty();
+}
+
+// The type parameters and field types of every record, union and nominal
+// type.
+let contentsOf(lookups: Lookups, project: ResolvedProject, types: TypeCheckOutput): OrderedMap<SymbolKey, EffectsContents> {
+  let mut found: OrderedMap<SymbolKey, EffectsContents> = OrderedMap.new();
+
+  for (let module in project.modules) {
+    for (let declaration in module.ast.declarations) {
+      let kind: View<DeclarationKind> = declaration.kind;
+
+      if (kind is .Type { declaration: written }) {
+        let definition: View<TypeDefinition> = written.definition;
+
+        if (!(definition is .Schema { fields: _ } || definition is .Alias { ty: _ })) {
+          let key = SymbolKey {
+            module: module.modulePath.clone();
+            name: written.name.clone();
+            kind: SymbolKind.Type;
+          };
+
+          OrderedMap.insert(mut found, move key, contentOf(lookups, project, types, module, written));
+        }
+      }
+    }
+  }
+
+  return found;
+}
+
+let contentOf(lookups: Lookups, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, declaration: TypeDeclaration): EffectsContents {
+  let mut parameters: Vec<(NodeKey, Option<Type>)> = Vec.new();
+
+  for (let parameter in declaration.typeParameters) {
+    let mut fallback: Option<Type> = Option.None;
+
+    if (parameter.default is .Some { value: written }) {
+      fallback = lookups.writtenType(project, types, module.id, written);
+    }
+
+    Vec.push(mut parameters, (module.key(parameter.id), fallback));
+  }
+
+  let mut fields: Vec<Type> = Vec.new();
+  let definition: View<TypeDefinition> = declaration.definition;
+
+  if (definition is .Record { fields: written }) {
+    for (let field in written) {
+      addType(mut fields, lookups.writtenType(project, types, module.id, field.ty));
+    }
+  }
+
+  if (definition is .Union { variants }) {
+    for (let variant in variants) {
+      if (variant.fields is .Some { value: written }) {
+        for (let field in written) {
+          addType(mut fields, lookups.writtenType(project, types, module.id, field.ty));
+        }
+      }
+    }
+  }
+
+  if (definition is .Nominal { ty: base }) {
+    addType(mut fields, lookups.writtenType(project, types, module.id, base));
+  }
+
+  return EffectsContents { parameters: parameters; fields: fields };
+}
+
+let addType(mut types: Vec<Type>, ty: Option<Type>): unit {
+  if (ty is .Some { value: found }) {
+    Vec.push(mut types, found.clone());
+  }
+}
+
+// The trait whose derived impl has the method `method`.
+let derivedTrait(method: str): Option<str> {
+  if (method == "clone") {
+    return Option.Some { value: "Clone" };
+  }
+
+  if (method == "eq") {
+    return Option.Some { value: "Eq" };
+  }
+
+  if (method == "hash") {
+    return Option.Some { value: "Hash" };
+  }
+
+  if (method == "cmp") {
+    return Option.Some { value: "Ord" };
+  }
+
+  if (method == "show") {
+    return Option.Some { value: "Show" };
+  }
+
+  return Option.None;
+}
+
+// The type a derived method's key belongs to and the method's name, if
+// `key` is one (01 §05.04.07).
+export let derivedOwner(types: TypeCheckOutput, key: SymbolKey): Option<(SymbolKey, String)> {
+  let .Some { value: split } = key.splitMember() else { return Option.None; };
+  let (ownerName, method) = split;
+  let .Some { value: traitName } = derivedTrait(method) else { return Option.None; };
+  let owner = SymbolKey { module: key.module.clone(); name: ownerName; kind: SymbolKind.Type };
+
+  if (OrderedMap.get(types.derivedTraits, owner) is .Some { value: derived }) {
+    for (let one in derived) {
+      if (one.name == traitName) {
+        return Option.Some { value: (owner, method) };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// The methods named `method` a derived one of `owner` runs that are not
+// derived themselves.
+let derivedLeaves(types: TypeCheckOutput, owner: SymbolKey, method: str, mut seen: OrderedSet<SymbolKey>, mut leaves: OrderedSet<SymbolKey>): unit {
+  if (!OrderedSet.insert(mut seen, owner.clone())) {
+    return;
+  }
+
+  let .Some { value: shape } = OrderedMap.get(types.declaredShapes, owner) else { return; };
+  let body: View<ShapeBody> = shape.body;
+
+  if (body is .Record { fields }) {
+    for (let field in fields) {
+      partLeaves(types, field.ty, method, mut seen, mut leaves);
+    }
+  }
+
+  if (body is .Union { variants }) {
+    for (let variant in variants) {
+      if (variant is (_, .Some { value: fields })) {
+        for (let field in fields) {
+          partLeaves(types, field.ty, method, mut seen, mut leaves);
+        }
+      }
+    }
+  }
+}
+
+// The same for one part of a derived type: its own method, what a derived
+// one runs, or none for a built-in impl.
+let partLeaves(types: TypeCheckOutput, ty: Type, method: str, mut seen: OrderedSet<SymbolKey>, mut leaves: OrderedSet<SymbolKey>): unit {
+  if (ty is .Reference { mutable: _, target }) {
+    partLeaves(types, target, method, mut seen, mut leaves);
+  }
+
+  if (ty is .Tuple { elements }) {
+    for (let element in elements) {
+      partLeaves(types, element, method, mut seen, mut leaves);
+    }
+  }
+
+  if (ty is .Named { key, arguments }) {
+    let owner = SymbolKey {
+      module: key.module.clone();
+      name: key.name.clone();
+      kind: SymbolKind.Type;
+    };
+
+    let member = owner.member(method, SymbolKind.Method);
+
+    if (Option.isSome(derivedOwner(types, member))) {
+      derivedLeaves(types, owner, method, mut seen, mut leaves);
+    }
+    else {
+      OrderedSet.insert(mut leaves, move member);
+    }
+
+    // A prelude box or collection calls the method on what it holds.
+    if (isPreludeModule(key.module)) {
+      for (let argument in arguments) {
+        partLeaves(types, argument, method, mut seen, mut leaves);
+      }
+    }
+  }
+}

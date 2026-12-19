@@ -1,0 +1,61 @@
+import sai:test_helpers(at, call, jsonAt, lenAt, offsetOf, rangeText, saiAt, saiProject, textAt);
+
+
+// 06 §15.08 "Field shorthand": tools see the field a shorthand reads.
+
+let shorthandTypes(): str { return "type Player = \{ health: i32; score: i32; }\n"; }
+
+let shorthandSource(): str {
+  return "let half(n: i32): Option<i32> \{\nif (n % 2 == 0) \{ return Option.Some \{ value: n / 2 }; }\nreturn Option.None;\n}\nlet quarter(n: i32): Option<i32> \{ return half(n) |> try |> half($); }\nlet healthOf(p: Player): i32 \{ return p.health; }\nlet main(): i32 \{\nlet mut players: Vec<Player> = Vec.new();\nplayers |> push(mut $, Player \{ health: 3; score: 10 });\nreturn players |> filter(.health > 0) |> map(.score) |> sum;\n}\n";
+}
+
+// `symbol.at` at the first `needle` of the source.
+let symbolAt(sai: Sai, needle: str): Json {
+  let offset = offsetOf(shorthandSource(), needle, 0);
+  return call(sai, "symbol.at", "\{\"path\": \"src/main.sr\", \"offset\": {offset}}");
+}
+
+// Whether the shorthand at `needle` hovers as the field `field`.
+let hoversAsTheField(sai: Sai, needle: str, field: str): bool {
+  let target = at(symbolAt(sai, needle), "target");
+
+  return
+    textAt(target, "kind") == "field"
+    && textAt(target, "name") == field
+    && rangeText(shorthandTypes(), shorthandSource(), at(target, "range")) == field
+    && textAt(target, "type.name") == "i32"
+    && textAt(target, "declarations.0.path") == "types/main.srd";
+}
+
+test "acceptsHoverOnAShorthandAsTheFieldItReads" {
+  let root = saiProject(shorthandTypes(), shorthandSource());
+  let sai = saiAt(root);
+  assert(hoversAsTheField(sai, "health > 0", "health"));
+  assert(hoversAsTheField(sai, "score) |>", "score"));
+}
+
+test "acceptsReferencesThatFindTheShorthandAndTheAccess" {
+  let root = saiProject(shorthandTypes(), shorthandSource());
+  let sai = saiAt(root);
+  let offset = offsetOf(shorthandSource(), "health > 0", 0);
+  let result = call(sai, "symbol.references", "\{\"path\": \"src/main.sr\", \"offset\": {offset}}");
+  let count = lenAt(result, "references");
+  let mut uses = String.new();
+  let mut index: usize = 0;
+
+  while (index < count) {
+    let reference = at(result, "references.{index}");
+
+    if (jsonAt(reference, "declaration") == "false") {
+      let range = at(reference, "range");
+      let path = textAt(range, "path");
+      let text = rangeText(shorthandTypes(), shorthandSource(), range);
+      uses = "{uses}{path}:{text};";
+    }
+
+    index = index + 1;
+  }
+
+  // `p.health`, the literal's `health` and `.health`.
+  assert(uses == "src/main.sr:health;src/main.sr:health;src/main.sr:health;");
+}

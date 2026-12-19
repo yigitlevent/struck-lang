@@ -1,0 +1,237 @@
+// The interpreter's memory (04 §11.01.07): blocks of bytes. An address is a
+// block's number, plus one, in its high 32 bits and an offset in its low
+// 32; null is 0, and an address below 2^32 (the alignment a value of no
+// size gets) holds no bytes.
+
+// The most bytes one block holds: an offset is 32 bits.
+export let blockLimit(): u64 { return 1 << 32; }
+
+// The most bytes the blocks of a run hold.
+let heldLimit(): u64 { return 1 << 30; }
+
+// An address's block index and offset.
+let split(address: u64): (usize, usize) {
+  let high = usize.fromLossy(address >> 32);
+  return (high.wrappingSub(1), usize.fromLossy(address & 0xffff_ffff));
+}
+
+// The little-endian word that starts at `at` in `bytes`, zeros past their
+// end.
+export let wordFrom(bytes: Slice<u8>, at: usize): u64 {
+  let mut value: u64 = 0;
+  let mut index: usize = 0;
+
+  while (index < 8 && at + index < Slice.len(bytes)) {
+    value = value | (u64.from(bytes[at + index]) << u32.fromLossy(8 * index));
+    index = index + 1;
+  }
+
+  return value;
+}
+
+// The little-endian word that starts `bytes`.
+export let word(bytes: Slice<u8>): u64 {
+  let mut value: u64 = 0;
+  let mut count = Slice.len(bytes);
+
+  if (count > 8) {
+    count = 8;
+  }
+
+  let mut at: usize = 0;
+
+  while (at < count) {
+    value = value | (u64.from(bytes[at]) << u32.fromLossy(8 * at));
+    at = at + 1;
+  }
+
+  return value;
+}
+
+// `value` as Rust's `{:#x}` writes it: `0x`, then lower-case hexadecimal
+// digits without padding.
+let hexAddress(value: u64): String {
+  let digits = "0123456789abcdef";
+  let mut reversed: Vec<u8> = Vec.new();
+  let mut rest = value;
+
+  while (rest > 0 || Vec.len(reversed) == 0) {
+    Vec.push(mut reversed, String.byteAt(digits, usize.fromLossy(rest & 15)));
+    rest = rest >> 4;
+  }
+
+  let mut out: Vec<u8> = Vec.from([b'0', b'x']);
+  let mut at = Vec.len(reversed);
+
+  while (at > 0) {
+    at = at - 1;
+    Vec.push(mut out, reversed[at]);
+  }
+
+  return String.fromUtf8Lossy(out);
+}
+
+impl Memory = {
+  // No blocks: Rust's `Memory::default()`.
+  let new(): Memory { return Memory { blocks: Vec.new(); free: Vec.new(); held: 0 }; }
+
+  // A new block of `size` zero bytes; its address.
+  let allocate(mut this, size: u64): u64 {
+    let block = InterpBlock { bytes: Vec.new(); size: size };
+    let mut index: u32 = 0;
+    let freed = Vec.len(this.free);
+
+    if (freed > 0) {
+      index = Vec.remove(mut this.free, freed - 1);
+      this.blocks[usize.fromLossy(index)] = Option.Some { value: block };
+    }
+    else {
+      Vec.push(mut this.blocks, Option.Some { value: block });
+      index = u32.fromLossy(Vec.len(this.blocks) - 1);
+    }
+
+    return (u64.from(index) + 1) << 32;
+  }
+
+  // Frees the block at `address`, which must be its start.
+  let release(mut this, address: u64): Result<unit, Fault> {
+    let (index, offset) = split(address);
+
+    if (offset == 0 && index < Vec.len(this.blocks) && Option.isSome(this.blocks[index])) {
+      let old = Mem.replace(mut this.blocks[index], Option.None);
+
+      if (old is .Some(block)) {
+        this.held = this.held - u64.fromLossy(Vec.len(block.bytes));
+      }
+
+      Vec.push(mut this.free, u32.fromLossy(index));
+      return Result.Ok { value: () };
+    }
+
+    return Result.Err {
+      error: Fault.Bad { why: "a free of {hexAddress(address)}, which starts no block" };
+    };
+  }
+
+  // Whether `length` more bytes fit in what the interpreter holds.
+  let hasRoom(this, length: u64): bool { return this.held.saturatingAdd(length) <= heldLimit(); }
+
+  // Touches the bytes of a block from `address` for `length`: the block's
+  // number, and the offsets in its `bytes` where they start and end. Rust
+  // gives the bytes as a `&mut [u8]`.
+  let touch(mut this, address: u64, length: u64, what: str): Result<(usize, usize, usize), Fault> {
+    let (index, offset) = split(address);
+
+    let holds =
+      address >= blockLimit()
+      && index < Vec.len(this.blocks)
+      && Option.isSome(this.blocks[index]);
+
+    if (!holds) {
+      return Result.Err {
+        error: Fault.Bad {
+          why: "a {what} of {length} bytes at {hexAddress(address)}, which holds none";
+        };
+      };
+    }
+
+    let mut block = Option.unwrap(Mem.replace(mut this.blocks[index], Option.None));
+    let end = u64.fromLossy(offset) + length;
+
+    if (end > block.size) {
+      this.blocks[index] = Option.Some { value: block };
+
+      return Result.Err {
+        error: Fault.Bad {
+          why: "a {what} of {length} bytes at {hexAddress(address)}, past its block";
+        };
+      };
+    }
+
+    let last = usize.fromLossy(end);
+
+    if (last > Vec.len(block.bytes)) {
+      let more = u64.fromLossy(last - Vec.len(block.bytes));
+
+      if (this.held + more > heldLimit()) {
+        this.blocks[index] = Option.Some { value: block };
+        return Result.Err { error: Fault.Full };
+      }
+
+      this.held = this.held + more;
+      Vec.reserve(mut block.bytes, last - Vec.len(block.bytes));
+
+      while (Vec.len(block.bytes) < last) {
+        Vec.push(mut block.bytes, 0);
+      }
+    }
+
+    this.blocks[index] = Option.Some { value: block };
+    return Result.Ok { value: (index, offset, last) };
+  }
+
+  // A copy of `length` bytes at `address`.
+  let read(mut this, address: u64, length: u64): Result<Vec<u8>, Fault> {
+    let mut bytes: Vec<u8> = Vec.new();
+
+    if (length == 0) {
+      return Result.Ok { value: bytes };
+    }
+
+    let (index, start, end) = this.touch(address, length, "read") |> try;
+
+    if (this.blocks[index] is .Some(block)) {
+      Vec.reserve(mut bytes, end - start);
+      let mut at = start;
+
+      while (at < end) {
+        Vec.push(mut bytes, block.bytes[at]);
+        at = at + 1;
+      }
+    }
+
+    return Result.Ok { value: bytes };
+  }
+
+  let write(mut this, address: u64, bytes: Slice<u8>): Result<unit, Fault> {
+    if (Slice.len(bytes) == 0) {
+      return Result.Ok { value: () };
+    }
+
+    let (index, start, end) = this.touch(address, u64.fromLossy(Slice.len(bytes)), "write") |> try;
+    let mut block = Option.unwrap(Mem.replace(mut this.blocks[index], Option.None));
+    let mut at = start;
+
+    while (at < end) {
+      block.bytes[at] = bytes[at - start];
+      at = at + 1;
+    }
+
+    this.blocks[index] = Option.Some { value: block };
+    return Result.Ok { value: () };
+  }
+
+  // Copies `length` bytes from `source` to `target`; the two may overlap.
+  // `copy` is a keyword.
+  let copyBytes(mut this, target: u64, source: u64, length: u64): Result<unit, Fault> {
+    let bytes = this.read(source, length) |> try;
+    return this.write(target, bytes);
+  }
+
+  let word(mut this, address: u64): Result<u64, Fault> {
+    let bytes = this.read(address, 8) |> try;
+    return Result.Ok { value: word(bytes) };
+  }
+
+  let setWord(mut this, address: u64, value: u64): Result<unit, Fault> {
+    let mut bytes: Vec<u8> = Vec.new();
+    let mut at: u32 = 0;
+
+    while (at < 8) {
+      Vec.push(mut bytes, u8.fromLossy(value >> (8 * at)));
+      at = at + 1;
+    }
+
+    return this.write(address, bytes);
+  }
+}

@@ -1,0 +1,147 @@
+import driver:test_helpers(checkCodes, checkSource, hasCode);
+
+
+let boxType(): str { return "type Bin = \{ v: i32; }"; }
+
+test "rejectsRecordsThatReferToThemselvesThroughAReference" {
+  assert(checkCodes("type L = \{ v: i32; next: View<L>; }", "") == "T0024");
+}
+
+test "acceptsRecordsThatOnlyUseACyclicRecord" {
+  assert(checkCodes("type L = \{ next: L; } type User = \{ list: L; }", "") == "T0030");
+}
+
+// A type argument a type holds by value is stored by value too: `Option`,
+// a tuple and `Array` hold theirs inline, `Box` and `Vec` on the heap
+// (01 §05.03).
+test "rejectsRecordsThatHoldThemselvesThroughATypeArgument" {
+  let fieldLists: Array<str, 5> = [
+    "next: Option<L>;",
+    "pair: (L, i32);",
+    "two: Array<L, 2>;",
+    "nested: Option<Option<L>>;",
+    "either: Result<i32, L>;",
+  ];
+
+  for (let fields in fieldLists) {
+    assert(checkCodes("type L = \{ v: i32; {fields} }", "") == "T0030");
+  }
+}
+
+test "acceptsRecordsThatHoldThemselvesOnTheHeap" {
+  let fieldLists: Array<str, 3> = [
+    "next: Option<Box<L>>;",
+    "children: Vec<L>;",
+    "shared: Option<Rc<L>>;",
+  ];
+
+  for (let fields in fieldLists) {
+    assert(checkCodes("type L = \{ v: i32; {fields} }", "") == "");
+  }
+}
+
+test "acceptsWritingAFieldThroughAMutableReferenceParameter" {
+  assert(checkCodes(boxType(), "let f(mut x: Bin): i32 \{ x.v = 2; return 0; }") == "");
+}
+
+test "acceptsWritingAFieldThroughAMutableReferenceLocal" {
+  // `x`'s borrow ends at its last use, so `b` can be read after it.
+  let source = "let g(): i32 \{ let mut b = Bin \{ v: 1; }; let x: ViewMut<Bin> = b; x.v = 2; return b.v; }";
+  assert(checkCodes(boxType(), source) == "");
+}
+
+test "rejectsWritingAFieldThroughASharedReference" {
+  let diagnostics = checkSource(boxType(), "let f(x: Bin): i32 \{ x.v = 2; return 0; }");
+  assert(Vec.len(diagnostics) == 1);
+  assert(diagnostics[0].code == "T0013");
+  assert(diagnostics[0].message.contains("`x` is a shared reference"));
+}
+
+test "rejectsNamingTheBindingThatIsNotDeclaredMut" {
+  let diagnostics = checkSource(boxType(), "let f(): i32 \{ let b = Bin \{ v: 1; }; b.v = 2; return b.v; }");
+  assert(Vec.len(diagnostics) == 1);
+  assert(diagnostics[0].code == "T0013");
+  assert(diagnostics[0].message.contains("`b` is not declared `mut`"));
+}
+
+// A reference in a record field and a module-level
+// borrow are rules of the language (02 §06.01), not missing features: the
+// message says the rule.
+test "rejectsAReferenceFieldOrModuleLevelBorrowByItsRule" {
+  let cases: Array<(str, str, str), 2> = [
+    ("type Holder = \{ item: View<i32>; }", "", "a record field or a table column cannot hold a view"),
+    ("", "let BASE = 1; let SHARED: View<i32> = BASE;", "a module-level binding cannot hold a view"),
+  ];
+
+  for (let (types, source, message) in cases) {
+    let diagnostics = checkSource(types, source);
+    let mut found = false;
+
+    for (let diagnostic in diagnostics) {
+      if (diagnostic.code == "T0024" && diagnostic.message.startsWith(message)) {
+        found = true;
+      }
+    }
+
+    assert(found);
+  }
+}
+
+test "rejectsABorrowOfAMutableGlobal" {
+  let source = "let mut count = 1; let read(n: i32): i32 \{ return n; } let main(): i32 \{ let r: View<i32> = count; return read(r); }";
+  assert(hasCode(checkSource("", source), "T0073"));
+}
+
+test "rejectsAMutableBorrowOfAGlobal" {
+  let source = "let COUNT = 1; let bump(mut n: i32): unit \{ n = n + 1; } let main(): unit \{ let r: ViewMut<i32> = COUNT; bump(mut r); }";
+  assert(hasCode(checkSource("", source), "T0073"));
+}
+
+// A global may be borrowed inside a function, but a module-level binding
+// still can't hold the borrow (02 §06.01.01).
+test "rejectsAModuleLevelBindingThatBorrowsAGlobal" {
+  let source = "let X = 5; let R: View<i32> = X; let main(): i32 \{ return R; }";
+  assert(hasCode(checkSource("", source), "T0024"));
+}
+
+// A closure holds the views it captures, and only those (02 §06.01.01
+// rule 5): one that copies or moves its captures may be a
+// user type's type argument.
+test "acceptsAClosureWithoutViewsAsAUserTypeArgument" {
+  let bodies: Array<str, 3> = [
+    "let h = Holder \{ f: move (x: usize) => \{ return x * 10; } }; return (h.f)(2);",
+    "let v: Vec<i32> = Vec.new(); let h = Holder \{ f: () => \{ return Vec.len(v); } }; return (h.f)();",
+    "let n: usize = 3; let c = () => \{ return n; }; let h = Holder \{ f: c }; return (h.f)();",
+  ];
+
+  for (let body in bodies) {
+    assert(checkCodes("type Holder<F> = \{ f: F; }", "let main(): usize \{ {body} }") == "");
+  }
+}
+
+test "rejectsAClosureThatHoldsAViewAsAUserTypeArgument" {
+  let sources: Array<str, 2> = [
+    "let count(v: Vec<i32>): usize \{ let h = Holder \{ f: () => \{ return Vec.len(v); } }; return (h.f)(); }",
+    "let main(): usize \{ let v: Vec<i32> = Vec.new(); let c = () => \{ return Vec.len(v); }; let h = Holder \{ f: c }; return (h.f)(); }",
+  ];
+
+  for (let source in sources) {
+    assert(hasCode(checkSource("type Holder<F> = \{ f: F; }", source), "T0024"));
+  }
+}
+
+// 02 §06.01.07 rule 2: a choice between a view of a `Copy` value and a
+// value has the value's type, and the view branch is read.
+test "acceptsBranchesThatMixAViewWithItsValue" {
+  let source = "let main(): i32 \{ let mut scores: Vec<i32> = Vec.new(); Vec.push(mut scores, 12); let found = match (Vec.get(scores, 5)) \{ Option.Some \{ value } => \{ value } Option.None => \{ -1 } }; let other = match (Vec.get(scores, 0)) \{ Option.None => \{ -1 } Option.Some \{ value } => \{ value } }; let mut t = found + other; for (let s in scores) \{ let b = if (t > 0) \{ s } else \{ 3 }; let c = if (t > 0) \{ s } else \{ 4 }; t = t + b + c; } return t; }";
+  assert(checkCodes("", source) == "");
+}
+
+// A view of a value that isn't `Copy` can't be read as the value.
+test "rejectsBranchesThatMixAViewOfAStringWithAString" {
+  let source = "let main(): usize \{ let mut names: Vec<String> = Vec.new(); Vec.push(mut names, String.from(\"a\")); let mut n = 0usize; for (let s in names) \{ let pick = if (n > 0) \{ s } else \{ String.from(\"b\") }; n = n + String.len(pick); } return n; }";
+  let diagnostics = checkSource("", source);
+  assert(Vec.len(diagnostics) == 1);
+  assert(diagnostics[0].code == "T0002");
+  assert(diagnostics[0].message.contains("clone"));
+}

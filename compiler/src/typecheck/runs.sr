@@ -1,0 +1,503 @@
+// Function bodies checked on threads (04 §11.01.03 "Parallel checking"): each
+// worker checks bodies with a copy of the declarations, and what a body
+// found joins the checker in the bodies' order, so the check gives what a
+// check on one thread gives.
+import workers(inParallel);
+
+
+// The type variables each body of a worker gets: body `i` takes the ones
+// from `first + i * variablesPerBody()`. A body that needs more is checked
+// again in order.
+let variablesPerBody(): u32 { return 32768; }
+
+// The variables below it stay for the bodies checked in order: those a
+// declaration with no written type makes use them.
+let reservedVariables(): u32 { return 16777216; }
+
+// The most bodies whose variables fit in the 32 bits.
+let mostWorkerBodies(): usize { return 100000; }
+
+impl TypeChecker = {
+  // The checker of a worker: the declarations' copy, and the substitutions
+  // the declarations' passes made.
+  let forWorker(move declarations: Declarations, move substitutions: UnorderedMap<u32, Type>, below: u32): TypeChecker {
+    let mut state = InferenceState.new();
+    state.substitutions = substitutions;
+    state.sharedBelow = below;
+
+    return TypeChecker {
+      references: References { qualifiers: OrderedMap.new() };
+      declarations: declarations;
+      state: state;
+      deferred: Deferred.new();
+      output: StateOutput.new();
+      inheritedDefaults: Option.None;
+      capabilityMemo: RefCell.new(CapabilityMemo {
+        decided: OrderedMap.new();
+        provisional: OrderedSet.new();
+      });
+      derivedMemo: RefCell.new(DerivedMemo {
+        decided: OrderedMap.new();
+        provisional: OrderedSet.new();
+      });
+      derivedAssumed: RefCell.new(Vec.new());
+      threads: 1;
+      progress: Arc.new(CheckProgress.new());
+    };
+  }
+
+  // Every body in order, `threads` at a time. A body that shares what the
+  // declarations left open with another is checked again here in order, so
+  // the result is that of a check on one thread.
+  let checkFunctionsInParallel(mut this, project: ResolvedProject, threads: usize): unit {
+    let count = Vec.len(this.declarations.functions);
+    let first = this.state.nextVariable + reservedVariables();
+    let stride = variablesPerBody();
+
+    if (count > mostWorkerBodies() || first > 4200000000 - u32.fromLossy(count) * stride) {
+      for (let index in 0..count) {
+        let entry = this.declarations.functions[index].clone();
+        this.checkFunctionEntry(project, entry);
+        this.progress.step();
+      }
+
+      return;
+    }
+
+    let claimed = AtomicUsize.new(0);
+    let workers = threads;
+    let below = this.state.nextVariable;
+
+    // The declarations and the state they left, read by every worker.
+    let declarations: View<Declarations> = this.declarations;
+    let baseline: View<InferenceState> = this.state;
+
+    let progress = this.progress.clone();
+
+    let mut grouped = inParallel(workers, workers, (worker: usize) => {
+      return runWorker(project, declarations, baseline, claimed, first, stride, below, progress.clone());
+    });
+
+    let mut runs: Vec<Option<FunctionRun>> = Vec.new();
+
+    for (let index in 0..count) {
+      Vec.push(mut runs, Option.None);
+    }
+
+    for (let group in Vec.drain(mut grouped)) {
+      let mut items = group;
+
+      for (let done in Vec.drain(mut items)) {
+        let (index, run) = done;
+        runs[index] = run;
+      }
+    }
+
+    let mut reported: OrderedSet<(String, String, u32)> = OrderedSet.new();
+
+    for (let index in 0..count) {
+      let run = Mem.replace(mut runs[index], Option.None);
+
+      if (Option.isSome(run) && !this.bindsOwnVariable(run)) {
+        this.joinRun(Option.unwrap(move run), mut reported);
+      }
+      else {
+        let entry = this.declarations.functions[index].clone();
+        let before = Vec.len(this.output.diagnostics);
+        this.checkFunctionEntry(project, entry);
+
+        // What a body checked here reports of a dyn type, the bodies after
+        // it don't.
+        for (let at in before..Vec.len(this.output.diagnostics)) {
+          let diagnostic: View<Diagnostic> = this.output.diagnostics[at];
+
+          if (diagnostic.code == "T0034" || diagnostic.code == "T0049") {
+            let _ = OrderedSet.insert(mut reported, (diagnostic.code.clone(), diagnostic.primary.path.clone(), diagnostic.primary.startByte));
+          }
+        }
+      }
+    }
+
+    let after = first + u32.fromLossy(count) * stride;
+
+    if (this.state.nextVariable < after) {
+      this.state.nextVariable = after;
+    }
+  }
+
+  // Checks one body on the worker's checker: its own state, output and
+  // deferred lists. `None` when the body can't be told from a check in order.
+  let runFunction(mut this, project: ResolvedProject, entry: FunctionEntry, baseline: InferenceState, declarations: Declarations, below: u32, low: u32, stride: u32): Option<FunctionRun> {
+    let own = this.signatureVariables(project, entry, below);
+    let mut state = InferenceState.new();
+    state.substitutions = Mem.replace(mut this.state.substitutions, UnorderedMap.new());
+    state.sharedBelow = below;
+    state.ownVariables = own.clone();
+    state.nextVariable = low;
+    state.unsizedCallables = baseline.unsizedCallables.clone();
+    state.ambiguousVariables = baseline.ambiguousVariables.clone();
+    this.state = state;
+    this.deferred = Deferred.new();
+    this.output = StateOutput.new();
+    this.references = References { qualifiers: OrderedMap.new() };
+
+    let functionsBefore = OrderedMap.len(this.declarations.genericFunctions);
+    let nodesBefore = OrderedMap.len(this.declarations.genericNodes);
+
+    this.checkFunctionEntry(project, entry);
+
+    let mut finished = Mem.replace(mut this.state, InferenceState.new());
+    let mut bound: Vec<(u32, Type)> = Vec.new();
+    let mut touched = finished.touched || finished.nextVariable - low > stride;
+
+    for (let variable in finished.boundLog) {
+      if (UnorderedMap.get(finished.substitutions, variable) is .Some(held)) {
+        Vec.push(mut bound, (variable, held.clone()));
+      }
+    }
+
+    if (!touched) {
+      touched = leavesVariablesOpen(finished, this.output, bound, below);
+    }
+
+    // What the worker keeps for the next body is the baseline's.
+    this.state.sharedBelow = below;
+
+    if (touched) {
+      this.state.substitutions = baseline.substitutions.clone();
+    }
+    else {
+      for (let variable in finished.boundLog) {
+        let _ = UnorderedMap.remove(mut finished.substitutions, variable);
+      }
+
+      this.state.substitutions = Mem.replace(mut finished.substitutions, UnorderedMap.new());
+    }
+
+    let mut generics: Vec<(Generic, (usize, Vec<TypeParameter>))> = Vec.new();
+    let mut nodes: Vec<(Generic, NodeKey)> = Vec.new();
+
+    if (!touched) {
+      if (OrderedMap.len(this.declarations.genericFunctions) != functionsBefore) {
+        for (let found in OrderedMap.entries(this.declarations.genericFunctions)) {
+          if (!OrderedMap.contains(declarations.genericFunctions, found.key.clone())) {
+            Vec.push(mut generics, (found.key.clone(), found.value.clone()));
+          }
+        }
+      }
+
+      if (OrderedMap.len(this.declarations.genericNodes) != nodesBefore) {
+        for (let found in OrderedMap.entries(this.declarations.genericNodes)) {
+          if (!OrderedMap.contains(declarations.genericNodes, found.key.clone())) {
+            Vec.push(mut nodes, (found.key.clone(), found.value.clone()));
+          }
+        }
+      }
+    }
+
+    // The next body of this worker starts from the declarations as they were.
+    if (OrderedMap.len(this.declarations.genericFunctions) != functionsBefore) {
+      this.declarations.genericFunctions = declarations.genericFunctions.clone();
+    }
+
+    if (OrderedMap.len(this.declarations.genericNodes) != nodesBefore) {
+      this.declarations.genericNodes = declarations.genericNodes.clone();
+    }
+
+    if (touched) {
+      return Option.None;
+    }
+
+    return Option.Some(FunctionRun {
+      bound: bound;
+      own: own;
+      state: finished;
+      deferred: Mem.replace(mut this.deferred, Deferred.new());
+      output: Mem.replace(mut this.output, StateOutput.new());
+      qualifiers: Mem.replace(mut this.references.qualifiers, OrderedMap.new());
+      genericFunctions: generics;
+      genericNodes: nodes;
+    });
+  }
+
+  // Whether a body checked again before this one bound a variable of this
+  // body's signature: the run was made without that.
+  let bindsOwnVariable(this, run: Option<FunctionRun>): bool {
+    if (run is .Some { value: found }) {
+      for (let variable in found.own) {
+        if (UnorderedMap.contains(this.state.substitutions, variable)) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  // The open variables of the body's own signature: no other body binds
+  // them before it in a check in order unless it is checked again.
+  let signatureVariables(this, project: ResolvedProject, entry: FunctionEntry, below: u32): Vec<u32> {
+    let module = project.modules[entry.moduleIndex];
+    let functionKey = module.key(entry.function.id);
+    let mut found: Vec<u32> = Vec.new();
+
+    if (UnorderedMap.get(this.declarations.methodNodeTypes, functionKey.clone()) is .Some { value: signature }) {
+      openVariables(this.state.substitutions, signature.clone(), below, 0, mut found);
+    }
+    else if (OrderedMap.get(this.declarations.globalTypes, entry.key.clone()) is .Some { value: signature }) {
+      openVariables(this.state.substitutions, signature.clone(), below, 0, mut found);
+    }
+
+    return found;
+  }
+
+  // Adds what a body found to the checker, where a check in order would
+  // have: after the bodies before it.
+  let joinRun(mut this, move mut run: FunctionRun, mut reported: OrderedSet<(String, String, u32)>): unit {
+    for (let pair in run.bound) {
+      if (pair is (variable, held)) {
+        let _ = UnorderedMap.insert(mut this.state.substitutions, variable, held.clone());
+      }
+    }
+
+    for (let entry in run.genericFunctions) {
+      if (entry is (generic, found)) {
+        let _ = OrderedMap.insert(mut this.declarations.genericFunctions, generic.clone(), found.clone());
+      }
+    }
+
+    for (let entry in run.genericNodes) {
+      if (entry is (generic, node)) {
+        let _ = OrderedMap.insert(mut this.declarations.genericNodes, generic.clone(), node.clone());
+      }
+    }
+
+    joinOrdered(mut this.references.qualifiers, run.qualifiers);
+    this.joinState(run.state);
+    this.joinDeferred(mut run.deferred);
+    this.joinOutput(mut run.output, mut reported);
+  }
+
+  let joinState(mut this, state: InferenceState): unit {
+    joinUnordered(mut this.state.pretyped, state.pretyped);
+    joinUnordered(mut this.state.inferredAhead, state.inferredAhead);
+    joinOrdered(mut this.state.localTypes, state.localTypes);
+    joinOrdered(mut this.state.localMutability, state.localMutability);
+    joinUnordered(mut this.state.closureSites, state.closureSites);
+    joinSet(mut this.state.unsizedCallables, state.unsizedCallables);
+    joinSet(mut this.state.ambiguousVariables, state.ambiguousVariables);
+    joinSet(mut this.state.isChainMembers, state.isChainMembers);
+    joinOrdered(mut this.state.viewLets, state.viewLets);
+    joinSet(mut this.state.modeViews, state.modeViews);
+  }
+
+  let joinDeferred(mut this, mut found: Deferred): unit {
+    Vec.extend(mut this.deferred.inferenceSites, Mem.replace(mut found.inferenceSites, Vec.new()));
+    Vec.extend(mut this.deferred.numericConstraints, Mem.replace(mut found.numericConstraints, Vec.new()));
+    Vec.extend(mut this.deferred.fieldConstraints, Mem.replace(mut found.fieldConstraints, Vec.new()));
+    joinOrdered(mut this.deferred.literalVariables, found.literalVariables);
+    Vec.extend(mut this.deferred.pendingLiteralChecks, Mem.replace(mut found.pendingLiteralChecks, Vec.new()));
+    Vec.extend(mut this.deferred.pendingInstantiations, Mem.replace(mut found.pendingInstantiations, Vec.new()));
+    Vec.extend(mut this.deferred.closureTypeArguments, Mem.replace(mut found.closureTypeArguments, Vec.new()));
+    Vec.extend(mut this.deferred.projectionEquations, Mem.replace(mut found.projectionEquations, Vec.new()));
+    Vec.extend(mut this.deferred.implBoundChecks, Mem.replace(mut found.implBoundChecks, Vec.new()));
+    Vec.extend(mut this.deferred.copyImpls, Mem.replace(mut found.copyImpls, Vec.new()));
+    Vec.extend(mut this.deferred.rowChecks, Mem.replace(mut found.rowChecks, Vec.new()));
+    Vec.extend(mut this.deferred.tableCalls, Mem.replace(mut found.tableCalls, Vec.new()));
+    Vec.extend(mut this.deferred.pendingCapabilityChecks, Mem.replace(mut found.pendingCapabilityChecks, Vec.new()));
+  }
+
+  let joinOutput(mut this, mut found: StateOutput, mut reported: OrderedSet<(String, String, u32)>): unit {
+    Vec.extend(mut this.output.expressions, Mem.replace(mut found.expressions, Vec.new()));
+    joinOrdered(mut this.output.aliasExpansions, found.aliasExpansions);
+    joinSet(mut this.output.ranges, found.ranges);
+    joinOrdered(mut this.output.captures, found.captures);
+    joinUnordered(mut this.output.expressionTypes, found.expressionTypes);
+
+    // A dyn type written by value is reported once for each type
+    // expression (`unsizedCallables`), whichever body meets it first.
+    for (let diagnostic in Vec.drain(mut found.diagnostics)) {
+      let key = (diagnostic.code.clone(), diagnostic.primary.path.clone(), diagnostic.primary.startByte);
+      let once = diagnostic.code == "T0034" || diagnostic.code == "T0049";
+
+      if (!once || OrderedSet.insert(mut reported, move key)) {
+        Vec.push(mut this.output.diagnostics, move diagnostic);
+      }
+    }
+
+    joinSet(mut this.output.argumentLambdas, found.argumentLambdas);
+    joinSet(mut this.output.instantiations, found.instantiations);
+    joinOrdered(mut this.output.typeArguments, found.typeArguments);
+    joinOrdered(mut this.output.boundReceivers, found.boundReceivers);
+    joinOrdered(mut this.output.methodCalls, found.methodCalls);
+    joinSet(mut this.output.textReceivers, found.textReceivers);
+    joinOrdered(mut this.output.operatorImpls, found.operatorImpls);
+    joinOrdered(mut this.output.pipelineNames, found.pipelineNames);
+    joinOrdered(mut this.output.allocations, found.allocations);
+    joinOrdered(mut this.output.assetReads, found.assetReads);
+    joinSet(mut this.output.fnBoundArguments, found.fnBoundArguments);
+    joinSet(mut this.output.threadArguments, found.threadArguments);
+    joinSet(mut this.output.threadParameters, found.threadParameters);
+    joinSet(mut this.output.textCalls, found.textCalls);
+    joinSet(mut this.output.diverging, found.diverging);
+    Vec.extend(mut this.output.dynamicCoercions, Mem.replace(mut found.dynamicCoercions, Vec.new()));
+    joinSet(mut this.output.viewCoercions, found.viewCoercions);
+    joinOrdered(mut this.output.lentTypes, found.lentTypes);
+    Vec.extend(mut this.output.givenPlaces, Mem.replace(mut found.givenPlaces, Vec.new()));
+    Vec.extend(mut this.output.byValueParameters, Mem.replace(mut found.byValueParameters, Vec.new()));
+    joinOrdered(mut this.output.elaborations, found.elaborations);
+    joinOrdered(mut this.output.writtenVariants, found.writtenVariants);
+    joinOrdered(mut this.output.positionalPatterns, found.positionalPatterns);
+    joinOrdered(mut this.output.patternReferences, found.patternReferences);
+    joinOrdered(mut this.output.parameterModes, found.parameterModes);
+    joinOrdered(mut this.output.ownedLets, found.ownedLets);
+    joinOrdered(mut this.output.letChoices, found.letChoices);
+    joinOrdered(mut this.output.statedMoves, found.statedMoves);
+    joinOrdered(mut this.output.nominalCalls, found.nominalCalls);
+    joinSet(mut this.output.flattenedColumns, found.flattenedColumns);
+  }
+}
+
+// One worker: it takes the next body until none is left and gives each
+// one's run, with the body's position.
+let runWorker(project: ResolvedProject, declarations: Declarations, baseline: InferenceState, claimed: AtomicUsize, first: u32, stride: u32, below: u32, progress: Arc<CheckProgress>): Vec<(usize, Option<FunctionRun>)> {
+  let count = Vec.len(declarations.functions);
+  let mut checker = TypeChecker.forWorker(declarations.forWorker(), baseline.substitutions.clone(), below);
+  let mut done: Vec<(usize, Option<FunctionRun>)> = Vec.new();
+  let mut index = claimed.fetchAdd(1);
+
+  while (index < count) {
+    let low = first + u32.fromLossy(index) * stride;
+    let run = checker.runFunction(project, declarations.functions[index], baseline, declarations, below, low, stride);
+    Vec.push(mut done, (index, run));
+    progress.step();
+    index = claimed.fetchAdd(1);
+  }
+
+  return done;
+}
+
+// Whether the body's types hold a variable of the declarations that is
+// still open and isn't one of its own: its result depends on the bodies
+// checked before it.
+let leavesVariablesOpen(finished: InferenceState, output: StateOutput, bound: Vec<(u32, Type)>, below: u32): bool {
+  let mut open: Vec<u32> = Vec.new();
+
+  for (let expression in output.expressions) {
+    openVariables(finished.substitutions, expression.ty, below, 0, mut open);
+  }
+
+  for (let entry in OrderedMap.entries(finished.localTypes)) {
+    openVariables(finished.substitutions, entry.value, below, 0, mut open);
+  }
+
+  for (let pair in bound) {
+    if (pair is (variable, held)) {
+      openVariables(finished.substitutions, held, below, 0, mut open);
+    }
+  }
+
+  for (let variable in open) {
+    if (!Slice.contains(finished.ownVariables, variable)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The variables below `below` that `ty`, followed through `substitutions`,
+// holds and nothing binds. A type too deep to follow counts as holding a
+// variable no body owns.
+let openVariables(substitutions: UnorderedMap<u32, Type>, ty: Type, below: u32, depth: u32, mut found: Vec<u32>): unit {
+  if (depth > 64) {
+    Vec.push(mut found, 4294967295);
+    return;
+  }
+
+  if (ty is .Variable { id: id }) {
+    if (UnorderedMap.get(substitutions, id) is .Some(held)) {
+      openVariables(substitutions, held, below, depth + 1, mut found);
+    }
+    else if (id < below) {
+      Vec.push(mut found, id);
+    }
+
+    return;
+  }
+
+  if (ty is .Function { parameters: parameters, result: result }) {
+    openVariablesIn(substitutions, parameters, below, depth, mut found);
+    openVariables(substitutions, result, below, depth, mut found);
+    return;
+  }
+
+  if (ty is .Closure { lambda: _, parameters: parameters, result: result, generics: generics }) {
+    openVariablesIn(substitutions, parameters, below, depth, mut found);
+    openVariables(substitutions, result, below, depth, mut found);
+    openVariablesIn(substitutions, generics, below, depth, mut found);
+    return;
+  }
+
+  if (ty is .DynamicFunction { parameters: parameters, result: result, effects: _, capabilities: _ }) {
+    openVariablesIn(substitutions, parameters, below, depth, mut found);
+    openVariables(substitutions, result, below, depth, mut found);
+    return;
+  }
+
+  if (ty is .Reference { mutable: _, target: target }) {
+    openVariables(substitutions, target, below, depth, mut found);
+    return;
+  }
+
+  if (ty is .Projection { base: base, traitKey: _, arguments: arguments, associated: _ }) {
+    openVariables(substitutions, base, below, depth, mut found);
+    openVariablesIn(substitutions, arguments, below, depth, mut found);
+    return;
+  }
+
+  if (ty is .Named { key: _, arguments: arguments }) {
+    openVariablesIn(substitutions, arguments, below, depth, mut found);
+    return;
+  }
+
+  if (ty is .Tuple { elements: elements }) {
+    openVariablesIn(substitutions, elements, below, depth, mut found);
+    return;
+  }
+
+  if (ty is .DynamicTrait { traitKey: _, arguments: arguments, associated: associated, effects: _, capabilities: _ }) {
+    openVariablesIn(substitutions, arguments, below, depth, mut found);
+
+    for (let pair in associated) {
+      if (pair is (pairName, pairType)) {
+        openVariables(substitutions, pairType, below, depth, mut found);
+      }
+    }
+  }
+}
+
+let openVariablesIn(substitutions: UnorderedMap<u32, Type>, types: Vec<Type>, below: u32, depth: u32, mut found: Vec<u32>): unit {
+  for (let ty in types) {
+    openVariables(substitutions, ty, below, depth, mut found);
+  }
+}
+
+// Adds each entry of `source` to `into`.
+let joinOrdered<K: Ord + Clone, V: Clone>(mut into: OrderedMap<K, V>, source: OrderedMap<K, V>): unit {
+  for (let entry in OrderedMap.entries(source)) {
+    let _ = OrderedMap.insert(mut into, entry.key.clone(), entry.value.clone());
+  }
+}
+
+let joinUnordered<K: Hash + Eq + Clone, V: Clone>(mut into: UnorderedMap<K, V>, source: UnorderedMap<K, V>): unit {
+  for (let entry in UnorderedMap.entries(source)) {
+    let _ = UnorderedMap.insert(mut into, entry.key.clone(), entry.value.clone());
+  }
+}
+
+let joinSet<T: Ord + Clone>(mut into: OrderedSet<T>, source: OrderedSet<T>): unit {
+  for (let item in OrderedSet.items(source)) {
+    let _ = OrderedSet.insert(mut into, item.clone());
+  }
+}

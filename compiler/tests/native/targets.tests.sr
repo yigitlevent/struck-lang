@@ -1,0 +1,57 @@
+import driver(checkProject);
+import driver:test_helpers(mainRoot);
+import interp:inputs(RunInputs);
+import native(foreign);
+import native:test_helpers(arm64Linux, compareCheckedOn);
+import project:scan(loadProject);
+import target(defaultTarget);
+
+
+// Programs built for a target other than this machine's (04 §12.01): each
+// runs under the target's emulator and must do what the interpreter does.
+// Without the target's C library, `ld.lld` or emulator, the runs are
+// skipped.
+
+// Whether `did` is a return of `want`.
+let returnedIs(did: Did, want: str): bool {
+  if (did is .Returned(value)) {
+    return value == want;
+  }
+
+  return false;
+}
+
+test "acceptsAProgramBuiltForArm64LinuxUnderItsEmulator" {
+  let chosen = arm64Linux();
+
+  if (Option.isNone(chosen)) {
+    return;
+  }
+
+  let root = mainRoot("", "let main(): i64 \{\n  let mut v: Vec<i64> = Vec.new();\n  let mut sum = 0i64;\n  for (let mut i = 0i64; i < 10; i = i + 1) \{ Vec.push(mut v, i * i); sum = sum + i * i; }\n  print(\"sum \{sum}\");\n  return i64.fromLossy(Vec.len(v));\n}\n");
+  let project = Result.expect(loadProject(root), "the project loads");
+  let checked = checkProject(move project);
+  let ran = compareCheckedOn(checked, Option.None, RunInputs.empty(), chosen);
+  let found = Option.expect(move ran, "clang is on PATH");
+  let (did, destroyed, printed) = found;
+  assert(returnedIs(did, "10"));
+  assert(Vec.len(printed) == 1 && printed[0] == "sum 285");
+}
+
+test "rejectsAForeignBuildWithoutItsCLibraryNamingIt" {
+  let mut missing = defaultTarget();
+  missing.triple = String.from("riscv64-unknown-linux-gnu");
+
+  let found = foreign(missing);
+
+  if (found is .Err(error)) {
+    if (error is .Tool(message)) {
+      assert(message.contains("riscv64-unknown-linux-gnu")
+        && message.contains("/usr/riscv64-linux-gnu"));
+
+      return;
+    }
+  }
+
+  assert(false);
+}

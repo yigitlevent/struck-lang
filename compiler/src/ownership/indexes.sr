@@ -1,0 +1,983 @@
+import typecheck(isPreludeType, unwrapReferenceType);
+import typecheck:codes(literalCode);
+
+
+// Index disjointness (07 §16.03): before the borrow checker reports two
+// index projections of one collection in conflict, it asks whether a
+// listed pattern proves the indexes distinct. A proven pair doesn't
+// overlap; an unknown one is O0004 like any overlapping places
+// (02 §06.01.04 rule 3). Each comparison is kept as a fact for
+// `symbol.inspect`.
+//
+// A proof compares the indexes as one variable plus a constant, so each
+// variable it uses must be steady for the pair (07 §16.03 "Steady
+// variables"): either it has one value for the whole call (an immutable
+// `let` or a read parameter outside every loop, lambda and nested
+// function), or nothing changes it between the two borrows and neither
+// borrow is live at the next iteration of a loop around them. This module
+// checks the first and the text between the borrows; the dataflow pass
+// checks the loops (`Comparison.perIteration`).
+
+// The comparison of the live borrow at `first` with the later borrow or
+// access at `second`, or `None` when either isn't an index projection (no
+// fact then).
+export let proverCompare(context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, function: Function, first: SourceRange, second: SourceRange): Option<Comparison> {
+  if (first.path != module.sourcePath || second.path != module.sourcePath) {
+    return Option.None;
+  }
+
+  let firstBytes = (first.startByte, first.endByte);
+  let secondBytes = (second.startByte, second.endByte);
+
+  let mut scan = Scan {
+    wanted: (firstBytes, secondBytes);
+    found: OrderedMap.new();
+    stable: OrderedMap.new();
+    changes: OrderedMap.new();
+    repeats: 0;
+    lambdas: 0;
+    guards: Vec.new();
+  };
+
+  scan.scanFunction(context.lookups, project, module, function);
+
+  let mut firstFound: Option<Found> = Option.None;
+  let mut secondFound: Option<Found> = Option.None;
+
+  if (OrderedMap.get(scan.found, firstBytes) is Some { value: found }) {
+    firstFound = Option.Some(found.clone());
+  }
+
+  if (OrderedMap.get(scan.found, secondBytes) is Some { value: found }) {
+    secondFound = Option.Some(found.clone());
+  }
+
+  if (firstFound is Some { value: one }) {
+    if (secondFound is Some { value: two }) {
+      return prove(project.referenceIndex, scan.stable, scan.changes, one, two);
+    }
+  }
+
+  return Option.None;
+}
+
+// Whether `range` is a borrow of an index projection: `v[i]`, `v[a..b]` or a
+// place inside one.
+export let proverIsIndexPlace(context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, function: Function, range: SourceRange): bool {
+  if (range.path != module.sourcePath) {
+    return false;
+  }
+
+  let bytes = (range.startByte, range.endByte);
+
+  let mut scan = Scan {
+    wanted: (bytes, bytes);
+    found: OrderedMap.new();
+    stable: OrderedMap.new();
+    changes: OrderedMap.new();
+    repeats: 0;
+    lambdas: 0;
+    guards: Vec.new();
+  };
+
+  scan.scanFunction(context.lookups, project, module, function);
+
+  if (OrderedMap.get(scan.found, bytes) is Some { value: found }) {
+    return Option.isSome(found.place);
+  }
+
+  return false;
+}
+
+// The text of an expression, for the evidence.
+let textOf(module: ResolvedModule, expression: Expression): String {
+  if (module.source.slice(expression.span) is Some { value: slice }) {
+    return String.from(slice);
+  }
+
+  return String.from("…");
+}
+
+// The form of an index expression the prover reads.
+let termOf(project: ResolvedProject, module: ResolvedModule, expression: Expression): IndexTerm {
+  let kind: View<ExpressionKind> = expression.kind;
+  let mut termKind: IndexTermKind = IndexTermKind.Other;
+
+  if (kind is Literal { literal: literal }) {
+    if (literal is Integer { text: digits }) {
+      termKind = IndexTermKind.Integer { text: digits.clone() };
+    }
+  }
+  else if (kind is Name { name: name }) {
+    let mut declaration: Option<NodeKey> = Option.None;
+
+    if (OrderedMap.get(project.referenceIndex, module.key(expression.id)) is Some { value: target }) {
+      if (target is Local { name: _, declaration: _, node: node }) {
+        declaration = Option.Some(node.clone());
+      }
+    }
+
+    termKind = IndexTermKind.Local { declaration: declaration; name: name.clone() };
+  }
+  else if (kind is Binary { operator: operator, left: left, right: right }) {
+    termKind = IndexTermKind.Binary {
+      operator: operator.clone();
+      left: Box.new(termOf(project, module, left));
+      right: Box.new(termOf(project, module, right));
+    };
+  }
+  else if (kind is Range { start: start, end: end }) {
+    termKind = IndexTermKind.Range {
+      start: Box.new(termOf(project, module, start));
+      end: Box.new(termOf(project, module, end));
+    };
+  }
+
+  return IndexTerm {
+    text: textOf(module, expression);
+    start: expression.span.start;
+    end: expression.span.end;
+    kind: termKind;
+  };
+}
+
+// The pairs a condition says differ where it holds (`holds`) or fails: each
+// `a != b` of a conjunction in its `then` branch, each `a == b` of a
+// disjunction in its `else` branch. Right operands first, as Rust's stack
+// yields them.
+let collectPairs(project: ResolvedProject, module: ResolvedModule, condition: Expression, holds: bool, mut pairs: Vec<(IndexTerm, IndexTerm)>): unit {
+  let mut join: BinaryOperator = BinaryOperator.Or;
+  let mut compare: BinaryOperator = BinaryOperator.Equal;
+
+  if (holds) {
+    join = BinaryOperator.And;
+    compare = BinaryOperator.NotEqual;
+  }
+
+  let kind: View<ExpressionKind> = condition.kind;
+
+  if (kind is Binary { operator: operator, left: left, right: right }) {
+    if (operator == join) {
+      collectPairs(project, module, right, holds, mut pairs);
+      collectPairs(project, module, left, holds, mut pairs);
+    }
+    else if (operator == compare) {
+      Vec.push(mut pairs, (termOf(project, module, left), termOf(project, module, right)));
+    }
+  }
+}
+
+// The guard an `if` on `condition` puts its branch under.
+let guardOf(project: ResolvedProject, module: ResolvedModule, condition: Expression, holds: bool, end: u32): Guard {
+  let mut pairs: Vec<(IndexTerm, IndexTerm)> = Vec.new();
+  collectPairs(project, module, condition, holds, mut pairs);
+
+  return Guard {
+    condition: module.key(condition.id);
+    holds: holds;
+    end: end;
+    start: condition.span.start;
+    text: textOf(module, condition);
+    pairs: pairs;
+  };
+}
+
+// The expression a borrow takes: `v[i]` in `bump(mut v[i])`.
+let borrowed(expression: Expression): View<Expression> {
+  let kind: View<ExpressionKind> = expression.kind;
+
+  if (kind is Unary { operator: operator, operand: operand }) {
+    if (operator == UnaryOperator.BorrowShared || operator == UnaryOperator.BorrowMutable) {
+      return operand;
+    }
+  }
+
+  return expression;
+}
+
+// Whether `collection` is a `Vec`, `Array` or `Slice` (a table column is a
+// `Slice`), through any references.
+let isBuiltinCollection(lookups: Lookups, module: ResolvedModule, collection: Expression): bool {
+  if (OrderedMap.get(lookups.expressionTypes, module.key(collection.id)) is Some { value: ty }) {
+    let through = unwrapReferenceType(ty.clone());
+
+    if (through is Named { key: key, arguments: _ }) {
+      return
+        isPreludeType(key.clone(), "Vec")
+        || isPreludeType(key.clone(), "Array")
+        || isPreludeType(key.clone(), "Slice");
+    }
+  }
+
+  return false;
+}
+
+// The root local and the steps of a place expression from the root out, or
+// `None` when it has no index.
+let placeOf(lookups: Lookups, project: ResolvedProject, module: ResolvedModule, expression: Expression): Option<IndexesPlace> {
+  let mut steps: Vec<IndexesStep> = Vec.new();
+  let mut current: View<Expression> = expression;
+  let mut more = true;
+  let mut root: Option<NodeKey> = Option.None;
+
+  while (more) {
+    let kind: View<ExpressionKind> = current.kind;
+    more = false;
+
+    if (kind is Field { value: value, name: name }) {
+      Vec.push(mut steps, IndexesStep.Field { name: name.clone() });
+      current = value;
+      more = true;
+    }
+    else if (kind is Index { value: value, index: index }) {
+      Vec.push(mut steps, IndexesStep.Index {
+        builtin: isBuiltinCollection(lookups, module, value);
+        index: termOf(project, module, index);
+      });
+
+      current = value;
+      more = true;
+    }
+    else if (kind is Unary { operator: operator, operand: operand }) {
+      if (operator == UnaryOperator.Dereference) {
+        Vec.push(mut steps, IndexesStep.Deref);
+        current = operand;
+        more = true;
+      }
+    }
+    else if (kind is Name { name: _ }) {
+      if (OrderedMap.get(project.referenceIndex, module.key(current.id)) is Some { value: target }) {
+        if (target is Local { name: _, declaration: _, node: node }) {
+          root = Option.Some(node.clone());
+        }
+      }
+    }
+  }
+
+  let mut hasIndex = false;
+
+  for (let step in steps) {
+    if (step is Index { builtin: _, index: _ }) {
+      hasIndex = true;
+    }
+  }
+
+  if (root is Some { value: node }) {
+    if (hasIndex) {
+      Vec.reverse(mut steps);
+      return Option.Some(IndexesPlace { root: node.clone(); steps: steps });
+    }
+  }
+
+  return Option.None;
+}
+
+impl Scan = {
+  let scanFunction(mut this, lookups: Lookups, project: ResolvedProject, module: ResolvedModule, function: Function): unit {
+    for (let parameter in function.parameters) {
+      if (!(parameter.mode is .Mut) && !parameter.mutable) {
+        OrderedMap.insert(mut this.stable, module.key(parameter.id), parameter.name.clone());
+      }
+    }
+
+    if (function.body is Some { value: body }) {
+      this.visitBlock(lookups, project, module, body);
+    }
+  }
+
+  let changed(mut this, module: ResolvedModule, target: Expression): unit {
+    let mut root: View<Expression> = target;
+    let mut more = true;
+
+    while (more) {
+      let kind: View<ExpressionKind> = root.kind;
+      more = false;
+
+      if (kind is Field { value: value, name: _ }) {
+        root = value;
+        more = true;
+      }
+      else if (kind is Index { value: value, index: _ }) {
+        root = value;
+        more = true;
+      }
+      else if (kind is Unary { operator: operator, operand: operand }) {
+        if (operator == UnaryOperator.Dereference) {
+          root = operand;
+          more = true;
+        }
+      }
+    }
+
+    let rootKind: View<ExpressionKind> = root.kind;
+
+    if (rootKind is Name { name: _ }) {
+      // The declaration is resolved when the prover asks; keyed by the
+      // name's node here.
+      let mut at = (target.span.start, target.span.end);
+
+      if (this.lambdas > 0) {
+        at = (0, 4294967295);
+      }
+
+      let key = module.key(root.id);
+
+      if (OrderedMap.getMut(mut this.changes, key.clone()) is Some { value: existing }) {
+        Vec.push(mut existing, at);
+      }
+      else {
+        let mut list: Vec<(u32, u32)> = Vec.new();
+        Vec.push(mut list, at);
+        OrderedMap.insert(mut this.changes, key, move list);
+      }
+    }
+  }
+
+  let branch(mut this, lookups: Lookups, project: ResolvedProject, module: ResolvedModule, condition: Expression, block: Block, holds: bool): unit {
+    Vec.push(mut this.guards, guardOf(project, module, condition, holds, block.span.end));
+    this.visitBlock(lookups, project, module, block);
+    Vec.remove(mut this.guards, Vec.len(this.guards) - 1);
+  }
+
+  let visitBlock(mut this, lookups: Lookups, project: ResolvedProject, module: ResolvedModule, block: Block): unit {
+    for (let statement in block.statements) {
+      this.visitStatement(lookups, project, module, statement);
+    }
+
+    if (block.tail is Some { value: tail }) {
+      this.visitExpression(lookups, project, module, tail);
+    }
+  }
+
+  let visitStatement(mut this, lookups: Lookups, project: ResolvedProject, module: ResolvedModule, statement: Statement): unit {
+    match (statement) {
+      | Binding { binding } => {
+          if (!binding.mutable && this.repeats == 0) {
+          OrderedMap.insert(mut this.stable, module.key(binding.id), binding.name.clone());
+        }
+
+          this.walkStatement(lookups, project, module, statement);
+        }
+      | Assignment { target, value: _, span: _ } => {
+          this.changed(module, target);
+          this.walkStatement(lookups, project, module, statement);
+        }
+      | CompoundAssignment { operator: _, target, value: _, span: _ } => {
+          this.changed(module, target);
+          this.walkStatement(lookups, project, module, statement);
+        }
+      | If { condition, thenBlock, elseBlock, span: _ } => {
+          this.visitExpression(lookups, project, module, condition);
+          this.branch(lookups, project, module, condition, thenBlock, true);
+
+          if (elseBlock is Some { value: otherwise }) {
+          this.branch(lookups, project, module, condition, otherwise, false);
+        }
+        }
+      | ForC { statement: forC } => {
+          this.changed(module, forC.updateTarget);
+          this.repeats = this.repeats + 1;
+          this.walkStatement(lookups, project, module, statement);
+          this.repeats = this.repeats - 1;
+        }
+      | While { condition: _, body: _, span: _ } => {
+          this.repeats = this.repeats + 1;
+          this.walkStatement(lookups, project, module, statement);
+          this.repeats = this.repeats - 1;
+        }
+      | ForEach { bindingId: _, binding: _, bindingSpan: _, mutable: _, iterable: _, body: _, isParallel: _, span: _ } => {
+          this.repeats = this.repeats + 1;
+          this.walkStatement(lookups, project, module, statement);
+          this.repeats = this.repeats - 1;
+        }
+      | Function { function: _ } => {
+          this.repeats = this.repeats + 1;
+          this.walkStatement(lookups, project, module, statement);
+          this.repeats = this.repeats - 1;
+        }
+      | Destructure { pattern: _, value: _, span: _ } => {
+          this.walkStatement(lookups, project, module, statement);
+        }
+      | Return { value: _, span: _ } => {
+          this.walkStatement(lookups, project, module, statement);
+        }
+      | Expression { expression: _, discarded: _, span: _ } => {
+          this.walkStatement(lookups, project, module, statement);
+        }
+      | Unsafe { block: _, span: _ } => {
+          this.walkStatement(lookups, project, module, statement);
+        }
+    };
+  }
+
+  let walkStatement(mut this, lookups: Lookups, project: ResolvedProject, module: ResolvedModule, statement: Statement): unit {
+    match (statement) {
+      | Binding { binding } => {
+          this.visitExpression(lookups, project, module, binding.value);
+        }
+      | Destructure { pattern: _, value, span: _ } => {
+          this.visitExpression(lookups, project, module, value);
+        }
+      | Function { function } => {
+          if (function.body is Some { value: body }) {
+            this.visitBlock(lookups, project, module, body);
+          }
+        }
+      | Return { value, span: _ } => {
+          if (value is Some { value: inner }) {
+            this.visitExpression(lookups, project, module, inner);
+          }
+        }
+      | Assignment { target, value, span: _ } => {
+          this.visitExpression(lookups, project, module, target);
+          this.visitExpression(lookups, project, module, value);
+        }
+      | CompoundAssignment { operator: _, target, value, span: _ } => {
+          this.visitExpression(lookups, project, module, target);
+          this.visitExpression(lookups, project, module, value);
+        }
+      | Expression { expression, discarded: _, span: _ } => {
+          this.visitExpression(lookups, project, module, expression);
+        }
+      | Unsafe { block, span: _ } => {
+          this.visitBlock(lookups, project, module, block);
+        }
+      | If { condition, thenBlock, elseBlock, span: _ } => {
+          this.visitExpression(lookups, project, module, condition);
+          this.visitBlock(lookups, project, module, thenBlock);
+
+          if (elseBlock is Some { value: otherwise }) {
+          this.visitBlock(lookups, project, module, otherwise);
+        }
+        }
+      | ForEach { bindingId: _, binding: _, bindingSpan: _, mutable: _, iterable, body, isParallel: _, span: _ } => {
+          this.visitExpression(lookups, project, module, iterable);
+          this.visitBlock(lookups, project, module, body);
+        }
+      | ForC { statement: forC } => {
+          this.visitExpression(lookups, project, module, forC.binding.value);
+          this.visitExpression(lookups, project, module, forC.condition);
+          this.visitExpression(lookups, project, module, forC.updateTarget);
+          this.visitExpression(lookups, project, module, forC.updateValue);
+          this.visitBlock(lookups, project, module, forC.body);
+        }
+      | While { condition, body, span: _ } => {
+          this.visitExpression(lookups, project, module, condition);
+          this.visitBlock(lookups, project, module, body);
+        }
+    };
+  }
+
+  let visitInitializers(mut this, lookups: Lookups, project: ResolvedProject, module: ResolvedModule, fields: Vec<RecordInitializer>): unit {
+    for (let field in fields) {
+      match (field) {
+        | Field { name: _, nameSpan: _, value } => {
+            this.visitExpression(lookups, project, module, value);
+          }
+        | Update { value } => {
+            this.visitExpression(lookups, project, module, value);
+          }
+      };
+    }
+  }
+
+  let visitExpression(mut this, lookups: Lookups, project: ResolvedProject, module: ResolvedModule, expression: Expression): unit {
+    let at = (expression.span.start, expression.span.end);
+    let (wantedFirst, wantedSecond) = this.wanted;
+
+    if (at == wantedFirst || at == wantedSecond) {
+      if (!OrderedMap.contains(this.found, at)) {
+        let place = placeOf(lookups, project, module, borrowed(expression));
+
+        OrderedMap.insert(mut this.found, at, Found {
+          start: expression.span.start;
+          end: expression.span.end;
+          place: place;
+          guards: this.guards.clone();
+        });
+      }
+    }
+
+    let kind: View<ExpressionKind> = expression.kind;
+
+    match (kind) {
+      | If { condition, thenBlock, elseBlock } => {
+          this.visitExpression(lookups, project, module, condition);
+          this.branch(lookups, project, module, condition, thenBlock, true);
+          this.branch(lookups, project, module, condition, elseBlock, false);
+        }
+      | Unary { operator, operand } => {
+          if (operator == UnaryOperator.BorrowMutable) {
+          this.changed(module, operand);
+        }
+
+          this.walkExpression(lookups, project, module, expression);
+        }
+      | Call { callee, arguments: _ } => {
+          // A method may take its receiver `mut`, with no `mut` written.
+          let calleeKind: View<ExpressionKind> = callee.kind;
+
+          if (calleeKind is Field { value: value, name: _ }) {
+          this.changed(module, value);
+        }
+
+          this.walkExpression(lookups, project, module, expression);
+        }
+      | Lambda { isMove: _, parameters: _, body: _, parameterSpans: _ } => {
+          this.lambdas = this.lambdas + 1;
+          this.repeats = this.repeats + 1;
+          this.walkExpression(lookups, project, module, expression);
+          this.repeats = this.repeats - 1;
+          this.lambdas = this.lambdas - 1;
+        }
+      | Name { name: _ } => {}
+      | Literal { literal: _ } => {}
+      | Placeholder => {}
+      | Field { value: _, name: _ } => {
+          this.walkExpression(lookups, project, module, expression);
+        }
+      | Turbofish { value: _, arguments: _ } => {
+          this.walkExpression(lookups, project, module, expression);
+        }
+      | Index { value: _, index: _ } => {
+          this.walkExpression(lookups, project, module, expression);
+        }
+      | Range { start: _, end: _ } => {
+          this.walkExpression(lookups, project, module, expression);
+        }
+      | Binary { operator: _, left: _, right: _ } => {
+          this.walkExpression(lookups, project, module, expression);
+        }
+      | Tuple { elements: _ } => {
+          this.walkExpression(lookups, project, module, expression);
+        }
+      | ArrayLiteral { elements: _ } => {
+          this.walkExpression(lookups, project, module, expression);
+        }
+      | Record { typePath: _, fields: _ } => {
+          this.walkExpression(lookups, project, module, expression);
+        }
+      | Match { scrutinee: _, arms: _ } => {
+          this.walkExpression(lookups, project, module, expression);
+        }
+      | Variant { name: _, payload: _ } => {
+          this.walkExpression(lookups, project, module, expression);
+        }
+      | Is { value: _, pattern: _ } => {
+          this.walkExpression(lookups, project, module, expression);
+        }
+    };
+  }
+
+  let walkExpression(mut this, lookups: Lookups, project: ResolvedProject, module: ResolvedModule, expression: Expression): unit {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    match (kind) {
+      | Name { name: _ } => {}
+      | Literal { literal: _ } => {}
+      | Placeholder => {}
+      | Call { callee, arguments } => {
+          this.visitExpression(lookups, project, module, callee);
+
+          for (let argument in arguments) {
+          this.visitExpression(lookups, project, module, argument);
+        }
+        }
+      | Unary { operator: _, operand } => {
+          this.visitExpression(lookups, project, module, operand);
+        }
+      | Field { value, name: _ } => {
+          this.visitExpression(lookups, project, module, value);
+        }
+      | Turbofish { value, arguments: _ } => {
+          this.visitExpression(lookups, project, module, value);
+        }
+      | Index { value, index } => {
+          this.visitExpression(lookups, project, module, value);
+          this.visitExpression(lookups, project, module, index);
+        }
+      | Range { start, end } => {
+          this.visitExpression(lookups, project, module, start);
+          this.visitExpression(lookups, project, module, end);
+        }
+      | Binary { operator: _, left, right } => {
+          this.visitExpression(lookups, project, module, left);
+          this.visitExpression(lookups, project, module, right);
+        }
+      | Tuple { elements } => {
+          for (let element in elements) {
+            this.visitExpression(lookups, project, module, element);
+          }
+        }
+      | ArrayLiteral { elements } => {
+          for (let element in elements) {
+            this.visitExpression(lookups, project, module, element);
+          }
+        }
+      | Record { typePath: _, fields } => {
+          this.visitInitializers(lookups, project, module, fields);
+        }
+      | If { condition, thenBlock, elseBlock } => {
+          this.visitExpression(lookups, project, module, condition);
+          this.visitBlock(lookups, project, module, thenBlock);
+          this.visitBlock(lookups, project, module, elseBlock);
+        }
+      | Match { scrutinee, arms } => {
+          this.visitExpression(lookups, project, module, scrutinee);
+
+          for (let arm in arms) {
+          if (arm.guard is Some { value: guard }) {
+            this.visitExpression(lookups, project, module, guard);
+          }
+
+          this.visitBlock(lookups, project, module, arm.block);
+        }
+        }
+      | Variant { name: _, payload } => {
+          if (payload is Positional { arguments: arguments }) {
+          for (let argument in arguments) {
+            this.visitExpression(lookups, project, module, argument);
+          }
+        }
+
+          if (payload is Record { fields: fields }) {
+          this.visitInitializers(lookups, project, module, fields);
+        }
+        }
+      | Is { value, pattern: _ } => {
+          this.visitExpression(lookups, project, module, value);
+        }
+      | Lambda { isMove: _, parameters: _, body, parameterSpans: _ } => {
+          this.visitBlock(lookups, project, module, body);
+        }
+    };
+  }
+}
+
+// `a <= b` for every value of their variable: same variable (or none).
+let atMost(a: Linear, b: Linear): bool { return a.variable == b.variable && a.offset <= b.offset; }
+
+let unknownComparison(why: String): Option<Comparison> {
+  return Option.Some(Comparison {
+    proof: Proof.Unknown;
+    pattern: Option.None;
+    evidence: why.clone();
+    perIteration: false;
+  });
+}
+
+let notLinear(term: IndexTerm): String {
+  let text = term.text.clone();
+  return "`{text}` is not a variable plus a constant";
+}
+
+// `term` as `var + offset`, adding each variable without one value per call
+// to `unsteady`. `Err` says the expression has no such form.
+let linear(stable: OrderedMap<NodeKey, String>, term: IndexTerm, mut unsteady: Unsteady): Result<Linear, String> {
+  let kind: View<IndexTermKind> = term.kind;
+
+  if (kind is Integer { text: digits }) {
+    if (literalCode(digits) is Some { value: offset }) {
+      return Result.Ok { value: Linear { variable: Option.None; offset: offset } };
+    }
+
+    return Result.Err { error: notLinear(term) };
+  }
+
+  if (kind is Local { declaration: declaration, name: name }) {
+    if (declaration is Some { value: node }) {
+      if (!OrderedMap.contains(stable, node.clone())) {
+        OrderedMap.insert(mut unsteady, node.clone(), name.clone());
+      }
+
+      return Result.Ok { value: Linear { variable: Option.Some(node.clone()); offset: 0 } };
+    }
+
+    return Result.Err { error: notLinear(term) };
+  }
+
+  if (kind is Binary { operator: operator, left: left, right: right }) {
+    let leftForm = linear(stable, left, mut unsteady) |> try;
+    let rightForm = linear(stable, right, mut unsteady) |> try;
+    let rightConstant = Option.isNone(rightForm.variable);
+
+    if (operator == BinaryOperator.Add && rightConstant) {
+      return Result.Ok {
+        value: Linear { variable: leftForm.variable; offset: leftForm.offset + rightForm.offset };
+      };
+    }
+
+    if (operator == BinaryOperator.Add && Option.isNone(leftForm.variable)) {
+      return Result.Ok {
+        value: Linear { variable: rightForm.variable; offset: leftForm.offset + rightForm.offset };
+      };
+    }
+
+    if (operator == BinaryOperator.Subtract && rightConstant) {
+      return Result.Ok {
+        value: Linear { variable: leftForm.variable; offset: leftForm.offset - rightForm.offset };
+      };
+    }
+  }
+
+  return Result.Err { error: notLinear(term) };
+}
+
+// The elements `[low, high)` an index covers, and whether it is a range.
+let interval(stable: OrderedMap<NodeKey, String>, index: IndexTerm, mut unsteady: Unsteady): Result<(Linear, Linear, bool), String> {
+  let kind: View<IndexTermKind> = index.kind;
+
+  if (kind is Range { start: start, end: end }) {
+    let low = linear(stable, start, mut unsteady) |> try;
+    let high = linear(stable, end, mut unsteady) |> try;
+    return Result.Ok { value: (low, high, true) };
+  }
+
+  let at = linear(stable, index, mut unsteady) |> try;
+  let after = Linear { variable: at.variable; offset: at.offset + 1 };
+  return Result.Ok { value: (at, after, false) };
+}
+
+// Whether `guard` has a twin in `others`: the same condition, holding the
+// same way.
+let hasTwin(others: Vec<Guard>, guard: Guard): bool {
+  for (let other in others) {
+    if (other.condition == guard.condition && other.holds == guard.holds) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// What the pair `(left, right)` of a guard proves of the indexes with
+// forms `lowA` and `lowB`, when it names them.
+let pairLevel(stable: OrderedMap<NodeKey, String>, guard: Guard, pair: (IndexTerm, IndexTerm), a: IndexTerm, b: IndexTerm, lowA: Linear, lowB: Linear, mut unsteady: Unsteady): Option<IndexLevel> {
+  let (leftTerm, rightTerm) = pair.clone();
+  let mut guardUnsteady: Unsteady = OrderedMap.new();
+  let leftResult = linear(stable, leftTerm, mut guardUnsteady);
+  let rightResult = linear(stable, rightTerm, mut guardUnsteady);
+  let mut both: Option<(Linear, Linear)> = Option.None;
+
+  if (leftResult is Ok { value: left }) {
+    if (rightResult is Ok { value: right }) {
+      both = Option.Some((left.clone(), right.clone()));
+    }
+  }
+
+  if (both is Some { value: forms }) {
+    let (left, right) = forms.clone();
+
+    if ((left == lowA && right == lowB) || (left == lowB && right == lowA)) {
+      for (let entry in OrderedMap.entries(guardUnsteady)) {
+        OrderedMap.insert(mut unsteady, entry.key.clone(), entry.value.clone());
+      }
+
+      let aText = a.text.clone();
+      let bText = b.text.clone();
+      let conditionText = guard.text.clone();
+      let evidence = "`{aText}` and `{bText}` are under `{conditionText}`";
+
+      return Option.Some(IndexLevel {
+        pattern: IndexesPattern.GuardedInequality;
+        evidence: evidence;
+        start: guard.start;
+        end: guard.end;
+      });
+    }
+  }
+
+  return Option.None;
+}
+
+// A guard both borrows are under that says the two indexes differ. Its
+// variables must stay steady from the guard to the end of the guarded
+// branch, which covers any loop inside it.
+let guardLevel(stable: OrderedMap<NodeKey, String>, a: IndexTerm, b: IndexTerm, lowA: Linear, lowB: Linear, firstGuards: Vec<Guard>, secondGuards: Vec<Guard>, mut unsteady: Unsteady): Option<IndexLevel> {
+  for (let guard in firstGuards) {
+    if (hasTwin(secondGuards, guard)) {
+      for (let pair in guard.pairs) {
+        if (pairLevel(stable, guard, pair.clone(), a, b, lowA, lowB, mut unsteady) is Some { value: found }) {
+          return Option.Some(found.clone());
+        }
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// The proof at one index level, with the text it needs steady variables
+// over (`[start, end)` around the borrows): `Ok(None)` when no pattern
+// applies, `Err` when an index has no linear form.
+let level(stable: OrderedMap<NodeKey, String>, a: IndexTerm, b: IndexTerm, firstGuards: Vec<Guard>, secondGuards: Vec<Guard>, mut unsteady: Unsteady): Result<Option<IndexLevel>, String> {
+  let (lowA, highA, rangeA) = interval(stable, a, mut unsteady) |> try;
+  let (lowB, highB, rangeB) = interval(stable, b, mut unsteady) |> try;
+
+  if (atMost(highA, lowB) || atMost(highB, lowA)) {
+    let mut pattern: IndexesPattern = IndexesPattern.ConstantOffset;
+
+    if (rangeA || rangeB) {
+      pattern = IndexesPattern.SplitRanges;
+    }
+    else if (Option.isNone(lowA.variable) && Option.isNone(lowB.variable)) {
+      pattern = IndexesPattern.DistinctConstants;
+    }
+
+    let aText = a.text.clone();
+    let bText = b.text.clone();
+    let evidence = "`{aText}` and `{bText}` cover no common element";
+
+    let found = IndexLevel {
+      pattern: pattern;
+      evidence: evidence;
+      start: Math.min(a.start, b.start);
+      end: Math.max(a.end, b.end);
+    };
+
+    return Result.Ok { value: Option.Some(found) };
+  }
+
+  if (rangeA || rangeB) {
+    return Result.Ok { value: Option.None };
+  }
+
+  return Result.Ok {
+    value: guardLevel(stable, a, b, lowA, lowB, firstGuards, secondGuards, mut unsteady);
+  };
+}
+
+// The unsteady variable the local `declaration` is, when one of `ats` falls
+// in `[start, end)`.
+let changedIn(unsteady: Unsteady, declaration: NodeKey, ats: Vec<(u32, u32)>, start: u32, end: u32): Option<String> {
+  if (OrderedMap.get(unsteady, declaration) is Some { value: name }) {
+    for (let at in ats) {
+      let (changeStart, changeEnd) = at.clone();
+
+      if (changeStart < end && start < changeEnd) {
+        return Option.Some(name.clone());
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// The first unsteady variable changed in `[start, end)`.
+let changedWithin(references: OrderedMap<NodeKey, ReferenceTarget>, changes: OrderedMap<NodeKey, Vec<(u32, u32)>>, unsteady: Unsteady, start: u32, end: u32): Option<String> {
+  for (let entry in OrderedMap.entries(changes)) {
+    if (OrderedMap.get(references, entry.key.clone()) is Some { value: target }) {
+      if (target is Local { name: _, declaration: _, node: declaration }) {
+        if (changedIn(unsteady.clone(), declaration.clone(), entry.value.clone(), start, end) is Some { value: name }) {
+          return Option.Some(name.clone());
+        }
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// What one index step of two places adds to the proof.
+let proveStep(references: OrderedMap<NodeKey, ReferenceTarget>, stable: OrderedMap<NodeKey, String>, changes: OrderedMap<NodeKey, Vec<(u32, u32)>>, first: Found, second: Found, left: IndexesStep, right: IndexesStep): StepOutcome {
+  if (left is Index { builtin: builtin, index: a }) {
+    if (right is Index { builtin: _, index: b }) {
+      if (!builtin) {
+        return StepOutcome.Why {
+          why: String.from("only an index of a `Vec`, `Array` or `Slice` has a proof: a user `Index` impl may give one element for two indexes");
+        };
+      }
+
+      let mut unsteady: Unsteady = OrderedMap.new();
+
+      match (level(stable, a, b, first.guards.clone(), second.guards.clone(), mut unsteady)) {
+        | Ok { value } => {
+            if (value is Some { value: proof }) {
+              let spanStart = Math.min(proof.start, Math.min(first.start, second.start));
+              let spanEnd = Math.max(proof.end, Math.max(first.end, second.end));
+
+              if (changedWithin(references, changes, unsteady, spanStart, spanEnd) is Some { value: name }) {
+              let why = "`{name}` may change between the borrows: it is assigned or lent `mut` between them";
+              return StepOutcome.Why { why: why };
+            }
+
+              let comparison = Comparison {
+              proof: Proof.Proven;
+              pattern: Option.Some(proof.pattern);
+              evidence: proof.evidence.clone();
+              perIteration: OrderedMap.len(unsteady) > 0;
+            };
+
+              return StepOutcome.Proved { comparison: comparison };
+            }
+          }
+        | Err { error } => {
+            return StepOutcome.Why { why: error.clone() };
+          }
+      };
+    }
+  }
+
+  return StepOutcome.Unchanged;
+}
+
+// How two steps of two places match.
+let matchSteps(left: IndexesStep, right: IndexesStep): StepMatch {
+  if (left is Field { name: a }) {
+    if (right is Field { name: b }) {
+      if (a == b) {
+        return StepMatch.Same;
+      }
+    }
+  }
+  else if (left is Deref) {
+    if (right is Deref) {
+      return StepMatch.Same;
+    }
+  }
+  else if (left is Index { builtin: _, index: _ }) {
+    if (right is Index { builtin: _, index: _ }) {
+      return StepMatch.Indexes;
+    }
+  }
+
+  return StepMatch.Different;
+}
+
+// The proof for the borrows `first` and `second`.
+let prove(references: OrderedMap<NodeKey, ReferenceTarget>, stable: OrderedMap<NodeKey, String>, changes: OrderedMap<NodeKey, Vec<(u32, u32)>>, first: Found, second: Found): Option<Comparison> {
+  if (first.place is Some { value: firstPlace }) {
+    if (second.place is Some { value: secondPlace }) {
+      if (firstPlace.root != secondPlace.root || Vec.len(firstPlace.steps) != Vec.len(secondPlace.steps)) {
+        return unknownComparison(String.from("the borrows are of different places"));
+      }
+
+      let mut why = String.from("no listed pattern proves the indexes distinct");
+      let mut at: usize = 0;
+
+      while (at < Vec.len(firstPlace.steps)) {
+        let left: View<IndexesStep> = firstPlace.steps[at];
+        let right: View<IndexesStep> = secondPlace.steps[at];
+        let matched = matchSteps(left, right);
+
+        if (matched == StepMatch.Different) {
+          return unknownComparison(String.from("the borrows are of different places"));
+        }
+
+        if (matched == StepMatch.Indexes) {
+          match (proveStep(references, stable, changes, first, second, left.clone(), right.clone())) {
+            | Proved { comparison } => { return Option.Some(comparison.clone()); }
+            | Why { why: reason }   => { why = reason.clone(); }
+            | Unchanged             => {}
+          };
+        }
+
+        at = at + 1;
+      }
+
+      return unknownComparison(why);
+    }
+  }
+
+  return Option.None;
+}

@@ -1,8 +1,4 @@
 // Stage 10 (04 §11.01.01): LLVM text for clang.
-type LlvmText = {
-  pub text: String;
-}
-
 // A generated routine.
 type Glue =
   | Show
@@ -12,68 +8,143 @@ impl Glue = {
   when Copy;
 }
 
+// Names a location for an abort report and the debug information:
+// `path:line:column`, or the file alone when `map` has no text for it.
+type Locator = {
+  pub files: Vec<String>;
+  pub map: Option<SourceMap>;
+}
+
+impl Locator = {
+  let place(this, loc: Loc): String;
+}
+
 // The text of one LLVM function body being written.
 type LlvmBody = {
-  out: String;
-  next: u32;
+  pub out: String;
+  pub next: u32;
   // Stack slots the body asked for, put in the entry block.
-  allocas: Vec<String>;
+  pub allocas: Vec<String>;
   // The source location each instruction gets (`, !dbg !12`), in a
   // function with debug information.
-  dbg: Option<String>;
+  pub dbg: Option<String>;
+}
+
+// What the emitter writes: the module's text, or for a large one without
+// debug information the text of each part, side by side (04 §11.02.01
+// "Compiling in parts"), and no `text`.
+type Emitted = {
+  pub text: String;
+  pub parts: Vec<String>;
 }
 
 // The debug information of a module: its metadata nodes, each written once
 // and numbered in order, for the source files, tables, function names and
 // types. A file's directory is `.`, the project root, so the bytes don't
 // depend on where the project is.
+// The maps keyed by an IR type use its text (`"{ty}"`) as the key.
 type Debug = {
-  nodes: Vec<String>;
-  numbers: UnorderedMap<String, usize>;
+  pub nodes: Vec<String>;
+  pub numbers: UnorderedMap<String, usize>;
   // The compile unit's node.
-  unit: usize;
+  pub unit: usize;
   // Each IR type's node, or `None` for `unit` (no value).
-  types: UnorderedMap<IrType, Option<usize>>;
+  pub types: UnorderedMap<String, Option<usize>>;
 }
 
-// The writer of a module's LLVM text. Rust borrows the module and the
-// location callback (`module: &'m Module`, `locate: &'m dyn Fn(Loc) ->
-// String`) and keys three maps by borrowed names; here the methods take
-// `module: IrModule` and `locate` as parameters, and the names are owned
+// The writer of a module's LLVM text. Rust borrows the module; here the
+// methods take `module: IrModule` as a parameter, and the names are owned
 // copies. `pending` is a `VecDeque` in Rust; here a `Vec` read from the
 // front.
 type Emitter = {
   // Whether the target's C ABI extends narrow integers (04 §12.05).
-  extendsNarrow: bool;
-  signatures: UnorderedMap<String, IrSignature>;
+  pub extendsNarrow: bool;
+  pub locator: Locator;
+  pub signatures: UnorderedMap<String, IrSignature>;
   // The functions called with the C ABI: the externs and the C-ABI
   // functions the module defines (04 §12.05).
-  cAbi: UnorderedSet<String>;
+  pub cAbi: UnorderedSet<String>;
   // The functions written in the prelude. An allocation in one that fails
   // names the call in the program that ran it (04 §11.02).
-  library: UnorderedSet<String>;
-  intrinsics: OrderedSet<String>;
+  pub library: UnorderedSet<String>;
+  pub intrinsics: OrderedSet<String>;
   // Private constants: string bytes and abort locations.
-  constants: Vec<String>;
+  pub constants: Vec<String>;
   // Each table row type's column sizes and alignments, a constant the
   // runtime reads: its name and column count.
-  tables: UnorderedMap<u32, (String, usize)>;
-  layouts: UnorderedMap<IrType, Layout>;
+  pub rowLayouts: UnorderedMap<u32, (String, usize)>;
+  pub layouts: UnorderedMap<String, Layout>;
   // Each generated routine's symbol.
-  glue: UnorderedMap<(Glue, IrType), String>;
-  pending: Vec<(Glue, IrType, String)>;
-  debug: Debug;
+  pub glue: UnorderedMap<String, String>;
+  pub pending: Vec<(Glue, IrType, String)>;
+  // How many of `pending` are written.
+  pub written: usize;
+  // The indices into `constants` the code written so far refers to, in
+  // order, with repeats.
+  pub touched: Vec<usize>;
+  // The index in `constants` of each table row type's layout constant.
+  pub rowConstants: UnorderedMap<u32, usize>;
+  // Each unit's offset in the body text: a function, a generated routine,
+  // or the entry points. With, for each, how long `touched` was when it
+  // began and the `declare` line other parts use for it (empty for none).
+  pub unitStarts: Vec<usize>;
+  pub unitTouched: Vec<usize>;
+  pub unitDecls: Vec<String>;
+  // The body offsets of each `internal` word a part rewrites to `hidden`.
+  pub spots: Vec<usize>;
+  // The declaration of each global, for the parts that don't define it.
+  pub globalDecls: Vec<String>;
+  // Whether the module carries debug information (04 §11.02.04).
+  pub withDebug: bool;
+  pub debug: Debug;
 }
 
 // The writer of one function. Rust borrows the emitter mutably and the
 // function (`&'e mut Emitter<'m>`, `&'m Function`); here the methods take
 // `mut emitter: Emitter` and `function: IrFunction` as parameters.
 type FnEmitter = {
-  body: LlvmBody;
+  pub body: LlvmBody;
   // In a prelude function, the value holding the place of the call in the
   // program that ran it, read from `struck_alloc_site` on entry.
-  site: Option<String>;
+  pub site: Option<String>;
   // The call in this function that the block being emitted was inlined
   // from, if it was (04 §11.04).
-  inlinedAt: Option<Loc>;
+  pub inlinedAt: Option<Loc>;
+}
+
+impl LlvmBody = {
+  let new(): LlvmBody;
+  let line(mut this, text: str): unit;
+  let label(mut this, name: str): unit;
+  // A fresh label or value name.
+  let fresh(mut this, prefix: str): String;
+  // Writes `%v = instruction` and gives the value's name.
+  let value(mut this, instruction: str): String;
+  // The address `offset` bytes after `address`.
+  let offset(mut this, address: str, offset: u64): String;
+  // A stack slot of `layout`, in the entry block.
+  let alloca(mut this, layout: Layout): String;
+}
+
+impl Debug = {
+  let new(): Debug;
+  // The number of the node `text`, written the first time.
+  let node(mut this, move text: String): usize;
+  let file(mut this, path: str): usize;
+  let setUnit(mut this, path: str): unit;
+  let write(this, mut out: String): unit;
+}
+
+impl Emitter = {
+  // Records a unit the body text begins at `start`, where the parts may
+  // split; `touched` is how long `touched` was before it was written, and
+  // `declaration` what a part that doesn't define it declares.
+  let unit(mut this, start: usize, touched: usize, declaration: String, internal: bool): unit;
+  let function(mut this, module: IrModule, function: IrFunction, mut out: String): Result<unit, String>;
+  // The C function `name` that runs the entry function and writes its
+  // result.
+  let entry(mut this, module: IrModule, entry: str, name: str, mut out: String): Result<unit, String>;
+  // One entry per test, and the `struck_entry` that runs the one the
+  // runtime asks for (05 §13.08).
+  let tests(mut this, module: IrModule, tests: Vec<String>, mut out: String): Result<unit, String>;
 }

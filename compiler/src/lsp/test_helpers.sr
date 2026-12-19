@@ -1,0 +1,328 @@
+import driver:test_helpers(freshRoot, writeFile);
+import lsp(serve);
+import lsp:position(positionOf);
+import lsp:protocol(copyJson, lspNumber, lspObject, lspPut, lspText);
+import lsp:uri(fileUri);
+import project:prelude(codeLayers, preludeLayers, schemaLayers);
+import sai:test_helpers(textAt);
+
+
+// The language server's tests: projects on disk, a `Server` driven by
+// hand, and reads of what it answers.
+
+// A project of `types/main.srd` (left out when `types` is empty) and
+// `src/main.sr`, in a fresh folder named for `label` and the files: its root.
+export let lspProject(label: str, types: str, source: str): String {
+  let root = freshRoot("{label}\u{0}{types}\u{0}{source}");
+
+  if (String.len(types) > 0) {
+    writeFile(root, "types/main.srd", types);
+  }
+
+  writeFile(root, "src/main.sr", source);
+  return root;
+}
+
+// A fresh, empty folder named for `label`.
+export let emptyFolder(label: str): String { return freshRoot(label); }
+
+// The `file:` URI of `path` below `root`.
+export let uriIn(root: str, path: str): String {
+  let full = Path.of(root).join(path);
+  return fileUri(full.text);
+}
+
+// The URI of the project's `src/main.sr`.
+export let mainUri(root: str): String { return uriIn(root, "src/main.sr"); }
+
+// `{ "uri": uri }`.
+export let documentJson(uri: str): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+  lspPut(mut fields, "uri", lspText(uri));
+  return lspObject(move fields);
+}
+
+// Sends the notification `method` with `params`.
+export let notify(mut server: Server, method: str, move params: Json): unit {
+  server.notification(LspNotification.new(String.from(method), move params));
+}
+
+// `textDocument/didOpen` of `uri` with `text`, version 1.
+export let openText(mut server: Server, uri: str, text: str): unit {
+  let mut document: Vec<JsonField> = Vec.new();
+  lspPut(mut document, "uri", lspText(uri));
+  lspPut(mut document, "languageId", lspText("struck"));
+  lspPut(mut document, "version", lspNumber(1));
+  lspPut(mut document, "text", lspText(text));
+  let mut fields: Vec<JsonField> = Vec.new();
+  lspPut(mut fields, "textDocument", lspObject(move document));
+  notify(mut server, "textDocument/didOpen", lspObject(move fields));
+}
+
+// `textDocument/didChange` of `uri` to the whole `text`.
+export let changeText(mut server: Server, uri: str, version: u32, text: str): unit {
+  let mut document: Vec<JsonField> = Vec.new();
+  lspPut(mut document, "uri", lspText(uri));
+  lspPut(mut document, "version", lspNumber(version));
+  let mut change: Vec<JsonField> = Vec.new();
+  lspPut(mut change, "text", lspText(text));
+  let mut fields: Vec<JsonField> = Vec.new();
+  lspPut(mut fields, "textDocument", lspObject(move document));
+  lspPut(mut fields, "contentChanges", Json.Array { items: Vec.from([lspObject(move change)]) });
+  notify(mut server, "textDocument/didChange", lspObject(move fields));
+}
+
+// `textDocument/didClose` of `uri`.
+export let closeText(mut server: Server, uri: str): unit {
+  let mut fields: Vec<JsonField> = Vec.new();
+  lspPut(mut fields, "textDocument", documentJson(uri));
+  notify(mut server, "textDocument/didClose", lspObject(move fields));
+}
+
+// The answer to the request `method` with `params`.
+export let ask(mut server: Server, id: i32, method: str, move params: Json): LspResponse {
+  let request = LspRequest.new(LspRequestId.Number { value: id }, String.from(method), move params);
+  return server.request(move request);
+}
+
+// `{ "textDocument": { "uri": uri }, "position": position }`.
+export let positionParams(uri: str, position: LspPosition): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+  lspPut(mut fields, "textDocument", documentJson(uri));
+  lspPut(mut fields, "position", position.toJson());
+  return lspObject(move fields);
+}
+
+// `{ "textDocument": { "uri": uri } }`.
+export let documentParams(uri: str): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+  lspPut(mut fields, "textDocument", documentJson(uri));
+  return lspObject(move fields);
+}
+
+// The fields of `base`, then those of `extra`.
+export let merged(base: Json, extra: Json): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+
+  if (base is .Object { fields: first }) {
+    for (let entry in first) {
+      lspPut(mut fields, entry.key, copyJson(entry.value));
+    }
+  }
+
+  if (extra is .Object { fields: second }) {
+    for (let entry in second) {
+      lspPut(mut fields, entry.key, copyJson(entry.value));
+    }
+  }
+
+  return lspObject(move fields);
+}
+
+// The byte offset of the first `needle` in `text`; a missing one fails the
+// test.
+export let offsetIn(text: str, needle: str): usize {
+  let .Some(found) = text.find(needle) else { panic("no `{needle}` in the text"); };
+
+  return found;
+}
+
+// The UTF-16 position of the first `needle` in `text`, `skip` bytes in.
+export let positionIn(text: str, needle: str, skip: usize): LspPosition {
+  return positionOf(text, offsetIn(text, needle) + skip, Encoding.Utf16);
+}
+
+// The result of `response`; `null` for an error.
+export let resultOf(response: LspResponse): Json {
+  if (response.outcome is .Ok(value)) {
+    return copyJson(value);
+  }
+
+  return Json.Null;
+}
+
+// Whether `response` has a result, not an error.
+export let succeeded(response: LspResponse): bool { return response.outcome is .Ok(_); }
+
+// The error text of `response`, or empty.
+export let failureOf(response: LspResponse): String {
+  if (response.outcome is .Err(error)) {
+    return error.message.clone();
+  }
+
+  return String.new();
+}
+
+// The value of `key` in `value`, with no `.` splitting (a URI holds dots);
+// `null` when there is none.
+export let field(value: Json, key: str): Json {
+  if (value.get(key) is .Some(found)) {
+    return copyJson(found);
+  }
+
+  return Json.Null;
+}
+
+// Copies of the items of the array `value`; none when it is no array.
+export let itemsOf(value: Json): Vec<Json> {
+  let mut copied: Vec<Json> = Vec.new();
+
+  if (value is .Array { items }) {
+    for (let item in items) {
+      Vec.push(mut copied, copyJson(item));
+    }
+  }
+
+  return copied;
+}
+
+// Whether `value` is the JSON written as `expected`, whatever the key order.
+export let sameJson(value: Json, expected: str): bool {
+  let wanted = Result.expect(Json.parse(expected), "the expected value is JSON");
+  return canonical(value) == canonical(wanted);
+}
+
+// `value` written with its keys sorted.
+export let canonical(value: Json): String {
+  return Result.expect(value.writeCanonical(), "the value writes");
+}
+
+// The diagnostics the last `publishDiagnostics` for `uri` in `sent` holds.
+export let published(sent: Vec<LspNotification>, uri: str): Option<Vec<Json>> {
+  let mut index = Vec.len(sent);
+
+  while (index > 0) {
+    index = index - 1;
+    let notification: View<LspNotification> = sent[index];
+
+    if (notification.method == "textDocument/publishDiagnostics" && textAt(notification.params, "uri") == uri) {
+      return Option.Some { value: itemsOf(field(notification.params, "diagnostics")) };
+    }
+  }
+
+  return Option.None;
+}
+
+// Fails the test with `why` unless `holds`.
+export let ensure(holds: bool, why: str): unit {
+  if (!holds) {
+    panic(why);
+  }
+}
+
+// A copy of the compiler's crate, as far as the server looks: a
+// `Cargo.toml`, the project `compiler/` and the prelude's layer files in
+// its `assets/stl/`, with `schemaFile` and `code` added to the `alloc` layer's
+// two, which are in the middle of the prelude's text. Gives the folder and
+// those two files' text.
+export let compilerCrate(label: str, schemaFile: str, code: str): (String, String, String) {
+  let root = freshRoot("{label}\u{0}{schemaFile}\u{0}{code}");
+  writeFile(root, "Cargo.toml", "[package]\nname = \"compiler\"\n");
+  writeFile(root, "compiler/struck.json", "\{}");
+  let layers = preludeLayers();
+  let schemas = schemaLayers();
+  let codes = codeLayers();
+  let mut allocSchema = String.new();
+  let mut allocCode = String.new();
+  let mut index: usize = 0;
+
+  while (index < Vec.len(layers)) {
+    let layer = layers[index].clone();
+    let mut schemaText = schemas[index].clone();
+    let mut codeText = codes[index].clone();
+
+    if (layer == "alloc") {
+      String.push(mut schemaText, schemaFile);
+      String.push(mut codeText, code);
+      allocSchema = schemaText.clone();
+      allocCode = codeText.clone();
+    }
+
+    writeFile(root, "compiler/assets/stl/types/core/{layer}.srd", schemaText);
+    writeFile(root, "compiler/assets/stl/src/core/{layer}.sr", codeText);
+    index = index + 1;
+  }
+
+  return (root, allocSchema, allocCode);
+}
+
+// The URI of the layer file `file` of the crate at `root`.
+export let layerUri(root: str, file: str): String {
+  let full = Path.of(root).join("compiler/assets/stl").join(file);
+  return fileUri(full.text);
+}
+
+// The request `method` with `params`, as a client sends it.
+export let requestMessage(id: i32, method: str, move params: Json): LspMessage {
+  return LspMessage.Request {
+    request: LspRequest.new(LspRequestId.Number { value: id }, String.from(method), move params);
+  };
+}
+
+// The notification `method` with `params`, as a client sends it.
+export let noteMessage(method: str, move params: Json): LspMessage {
+  return LspMessage.Notification {
+    notification: LspNotification.new(String.from(method), move params);
+  };
+}
+
+// A client's start: `initialize` (id 1) with `params`, then `initialized`.
+export let startMessages(move params: Json): Vec<LspMessage> {
+  let mut messages: Vec<LspMessage> = Vec.new();
+  Vec.push(mut messages, requestMessage(1, "initialize", move params));
+  Vec.push(mut messages, noteMessage("initialized", lspObject(Vec.new())));
+  return messages;
+}
+
+// `{ "capabilities": capabilities }`, with `capabilities` as JSON text.
+export let capabilitiesParams(capabilities: str): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+  lspPut(mut fields, "capabilities", Result.expect(Json.parse(capabilities), "the capabilities are JSON"));
+  return lspObject(move fields);
+}
+
+// Runs `serve` over a memory connection that reads `messages`, then
+// `shutdown` (id 99) and `exit`: what it sent. Fails the test unless the
+// shutdown succeeds and `serve` returns cleanly.
+export let serveMessages(move messages: Vec<LspMessage>): Vec<Json> {
+  let mut all = messages;
+  Vec.push(mut all, requestMessage(99, "shutdown", Json.Null));
+  Vec.push(mut all, noteMessage("exit", Json.Null));
+  let mut connection = LspConnection.memory(move all);
+  let result = serve(mut connection);
+
+  if (result is .Err(error)) {
+    panic("serve returns cleanly {error}");
+  }
+
+  let sent = Mem.replace(mut connection.sent, Vec.new());
+  let reply = replyTo(sent, 99);
+
+  ensure(!(reply is .Null)
+    && Option.isNone(reply.get("error")), "shutdown succeeds {canonical(reply)}");
+
+  return sent;
+}
+
+// The response to the request `id` in `sent`, as written; `null` when
+// there is none.
+export let replyTo(sent: Vec<Json>, id: i32): Json {
+  for (let message in sent) {
+    if (Option.isNone(message.get("method"))) {
+      if (message.get("id") is .Some(written)) {
+        if (canonical(written) == "{id}") {
+          return copyJson(message);
+        }
+      }
+    }
+  }
+
+  return Json.Null;
+}
+
+// The answer to `initialize` with `{ "capabilities": capabilities }` from
+// a server started and shut down.
+export let initializeReply(capabilities: str): Json {
+  let sent = serveMessages(startMessages(capabilitiesParams(capabilities)));
+  return replyTo(sent, 1);
+}

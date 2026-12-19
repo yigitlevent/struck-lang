@@ -1,0 +1,842 @@
+// Statements, `let` and `for` bindings, and the bindings of patterns.
+import ownership(borrowDiagnostic, fact, spanRange);
+import ownership:borrow_ops(borrowOperand);
+import ownership:build(borrowSide, bothSides, callParts, collectBindings, ownershipSide);
+import typecheck:chains(stage);
+import typecheck:closures(isCopyType);
+
+
+// Appends a field projection for each of `names` to `place`.
+let addFieldProjections(mut place: Place, names: Vec<String>): unit {
+  for (let name in names) {
+    Vec.push(mut place.projections, Projection.Field { name: name.clone() });
+  }
+}
+
+// Whether `expression` is a step of a chain (03 §09.04).
+let isChainStep(catalog: Vec<ProjectKnown>, expression: Expression): bool {
+  if (stage(catalog, expression) is .Some(found)) {
+    return found.isStep(catalog);
+  }
+
+  return false;
+}
+
+// Whether `ty` is a reference.
+let isReferenceType(ty: Type): bool { return ty is Reference { mutable: _, target: _ }; }
+
+// The type of the local `owner`, unless it is a reference: a reference
+// drops nothing.
+let heldType(types: TypeCheckOutput, owner: NodeKey): Option<Type> {
+  if (OrderedMap.get(types.localTypes, owner) is .Some(found)) {
+    if (!isReferenceType(found)) {
+      return Option.Some(found.clone());
+    }
+  }
+
+  return Option.None;
+}
+
+// The place a reference local borrows, as a new value.
+let referenceTarget(references: OrderedMap<NodeKey, Place>, owner: NodeKey): Option<Place> {
+  if (OrderedMap.get(references, owner) is .Some(found)) {
+    return Option.Some(found.clone());
+  }
+
+  return Option.None;
+}
+
+// Whether the place goes through an index.
+let hasIndexProjection(place: Place): bool {
+  for (let projection in place.projections) {
+    if (projection is .Index) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Whether `value` is a name or a `try`: what a `let` of a reference may
+// copy from without a borrow.
+let isNameOrTry(value: Expression): bool {
+  let kind: View<ExpressionKind> = value.kind;
+
+  if (kind is Name { name: _ }) {
+    return true;
+  }
+
+  if (kind is Unary { operator: operator, operand: _ }) {
+    return operator == UnaryOperator.Try;
+  }
+
+  return false;
+}
+
+// The name a compound assignment's place has: the target's name, else its
+// start.
+let targetName(target: Expression): String {
+  let kind: View<ExpressionKind> = target.kind;
+
+  if (kind is Name { name: name }) {
+    return name.clone();
+  }
+
+  return "{target.span.start}";
+}
+
+impl CfgBuilder = {
+  let statement(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, statement: Statement): unit {
+    if (statement is Binding { binding: binding }) {
+      this.binding(context, project, types, module, binding);
+      return;
+    }
+
+    if (statement is Destructure { pattern: pattern, value: value, span: _ }) {
+      this.destructure(context, project, types, module, pattern, value);
+      return;
+    }
+
+    if (statement is Function { function: function }) {
+      Vec.push(mut this.nested, function.id);
+      return;
+    }
+
+    if (statement is Return { value: value, span: _ }) {
+      this.returnStatement(context, project, types, module, value);
+      return;
+    }
+
+    if (statement is Assignment { target: target, value: value, span: _ }) {
+      if (this.isReference(context, target)) {
+        this.reassignReference(context, project, types, module, target, value);
+        return;
+      }
+
+      this.escapingBox(context, project, types, module, value, "assigned");
+      this.expression(context, project, types, module, value, true, bothSides());
+      this.oldValue(context, project, types, target);
+      this.write(context, project, types, target);
+      this.assignedContainer(context, project, types, module, target, value);
+      return;
+    }
+
+    if (statement is CompoundAssignment { operator: _, target: target, value: value, span: _ }) {
+      // `target op= value` reads the target, then writes it.
+      this.expression(context, project, types, module, target, false, ownershipSide());
+      this.placeIndexes(context, project, types, target, borrowSide());
+
+      if (this.borrowPlace(context, project, types, target) is .Some(found)) {
+        if (found is (place, through)) {
+          let range = this.range(project, target);
+
+          this.push(Op.Access {
+            place: place.clone();
+            range: range.clone();
+            access: BorrowAccess.Read;
+            through: through.clone();
+          });
+
+          this.push(Op.Access {
+            place: place.clone();
+            range: range;
+            access: BorrowAccess.Write;
+            through: through.clone();
+          });
+        }
+      }
+
+      this.expression(context, project, types, module, value, true, bothSides());
+      this.privateFieldWrite(context, project, types, target);
+      this.reinitialize(context, project, types, target);
+
+      let place = Place {
+        declaration: this.key(target.id);
+        declaredAt: (module.sourcePath.clone(), target.span.start);
+        name: targetName(target);
+        projections: Vec.new();
+      };
+
+      let range = this.range(project, target);
+      this.fact(range, Option.Some(place), SafetyOperation.Initialize, Option.None, Vec.new());
+      return;
+    }
+
+    if (statement is Expression { expression: expression, discarded: _, span: _ }) {
+      this.expression(context, project, types, module, expression, true, bothSides());
+      this.temporary(context, project, types, expression);
+
+      // A record temporary that is not a place (and therefore not moved
+      // into a binding or call) is destroyed at the end of its statement.
+      if (Option.isNone(this.place(context, project, types, expression))) {
+        if (this.typeKey(context, expression) is .Some(key)) {
+          if (OrderedMap.contains(context.recordFields, key.clone())) {
+            let mut dropRange: Vec<SourceRange> = Vec.new();
+
+            if (OrderedMap.get(context.lookups.destructors, key.clone()) is .Some(destructor)) {
+              Vec.push(mut dropRange, destructor.clone());
+            }
+
+            let range = this.range(project, expression);
+            this.fact(range, Option.None, SafetyOperation.Destroy, Option.None, dropRange);
+          }
+        }
+      }
+
+      return;
+    }
+
+    if (statement is Unsafe { block: block, span: _ }) {
+      this.blockScope(context, project, types, module, block);
+      return;
+    }
+
+    if (statement is If { condition: condition, thenBlock: thenBlock, elseBlock: elseBlock, span: span }) {
+      let scoped = condition.testsPattern();
+
+      if (scoped) {
+        Vec.push(mut this.scopes, BuildScope {
+          range: spanRange(module.sourcePath, span);
+          locals: Vec.new();
+          loans: Vec.new();
+        });
+      }
+
+      this.expression(context, project, types, module, condition, false, bothSides());
+      // Lowers each branch from the current block and joins them after.
+      let join = this.newBlock();
+      let start = this.block;
+      let thenTarget = this.newBlock();
+      this.block = thenTarget;
+      this.blockScope(context, project, types, module, thenBlock);
+      this.terminate(Terminator.Goto { target: join });
+      let elseTarget = this.newBlock();
+      this.block = elseTarget;
+
+      if (elseBlock is .Some(otherwise)) {
+        this.blockScope(context, project, types, module, otherwise);
+      }
+
+      this.terminate(Terminator.Goto { target: join });
+      this.block = start;
+      this.terminate(Terminator.Branch { targets: Vec.from([thenTarget, elseTarget]) });
+      this.block = join;
+
+      if (scoped) {
+        let scope = Vec.remove(mut this.scopes, Vec.len(this.scopes) - 1);
+        this.exitScope(scope);
+      }
+
+      return;
+    }
+
+    if (statement is ForEach { bindingId: _, binding: _, bindingSpan: _, mutable: _, iterable: _, body: _, isParallel: _, span: _ }) {
+      this.forEach(context, project, types, module, statement);
+      return;
+    }
+
+    if (statement is While { condition: condition, body: body, span: _ }) {
+      let start = this.enterLoop();
+      this.expression(context, project, types, module, condition, false, bothSides());
+      let exit = this.testLoop();
+      this.blockScope(context, project, types, module, body);
+      this.closeLoop(start, exit);
+      return;
+    }
+
+    if (statement is ForC { statement: forLoop }) {
+      this.expression(context, project, types, module, forLoop.binding.value, true, bothSides());
+      this.declare(context, project, types, module, forLoop.binding);
+      let start = this.enterLoop();
+      this.expression(context, project, types, module, forLoop.condition, false, bothSides());
+      let exit = this.testLoop();
+      this.blockScope(context, project, types, module, forLoop.body);
+      let compound = Option.isSome(forLoop.updateOperator);
+
+      if (compound) {
+        // A compound step reads its target first.
+        this.expression(context, project, types, module, forLoop.updateTarget, false, ownershipSide());
+      }
+
+      this.expression(context, project, types, module, forLoop.updateValue, true, bothSides());
+
+      if (compound) {
+        if (this.borrowPlace(context, project, types, forLoop.updateTarget) is .Some(found)) {
+          if (found is (place, through)) {
+            let range = this.range(project, forLoop.updateTarget);
+
+            this.push(Op.Access {
+              place: place.clone();
+              range: range;
+              access: BorrowAccess.Read;
+              through: through.clone();
+            });
+          }
+        }
+      }
+
+      this.write(context, project, types, forLoop.updateTarget);
+      this.closeLoop(start, exit);
+    }
+  }
+
+  // Starts a loop: a block the loop's head runs in, entered from here.
+  let enterLoop(mut this): BlockId {
+    let start = this.newBlock();
+    this.terminate(Terminator.Goto { target: start });
+    this.block = start;
+    return start;
+  }
+
+  // Ends the loop's head: its test goes to the body's block or to the exit,
+  // and lowering goes on in the body's block. Returns the exit.
+  let testLoop(mut this): BlockId {
+    let tested = this.block;
+    let iteration = this.newBlock();
+    let exit = this.newBlock();
+    this.block = tested;
+    this.terminate(Terminator.Branch { targets: Vec.from([iteration, exit]) });
+    this.block = iteration;
+    return exit;
+  }
+
+  // Ends the loop's body: it goes back to the head, and lowering goes on in
+  // the exit.
+  let closeLoop(mut this, start: BlockId, exit: BlockId): unit {
+    this.terminate(Terminator.Goto { target: start });
+    this.block = exit;
+  }
+
+  // Declares a binding's local: it is initialized here, and an owned value is
+  // destroyed when its scope ends.
+  let declare(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, binding: Binding): unit {
+    let owner = this.key(binding.id);
+    let (place, range) = this.declareLocal(module, owner, binding.name, binding.span);
+
+    if (binding.mode is .Value) {
+      // A reference local drops nothing; a closure or a type parameter's
+      // value keeps its type for the effect analysis.
+      let mut ty: Option<Type> = Option.None;
+
+      if (this.ty(context, binding.value) is .Some(found)) {
+        if (!isReferenceType(found)) {
+          ty = Option.Some(found.clone());
+        }
+      }
+
+      this.addLocal(move place, move range, move ty);
+    }
+  }
+
+  // Initializes the local `owner` here, in the innermost scope.
+  let declareLocal(mut this, module: ResolvedModule, owner: NodeKey, name: String, span: Span): (Place, SourceRange) {
+    let path = module.sourcePath;
+
+    let place = Place {
+      declaration: owner;
+      declaredAt: (path.clone(), span.start);
+      name: name.clone();
+      projections: Vec.new();
+    };
+
+    this.push(Op.Bind { local: owner });
+    let mut depth: usize = 0;
+
+    if (Vec.len(this.scopes) > 0) {
+      depth = Vec.len(this.scopes) - 1;
+    }
+
+    OrderedMap.insert(mut this.declaredIn, owner, (this.body, depth));
+    let range = spanRange(path, span);
+    this.fact(range.clone(), Option.Some(place), SafetyOperation.Initialize, Option.None, Vec.new());
+    return (place, range);
+  }
+
+  let addLocal(mut this, move place: Place, move range: SourceRange, move ty: Option<Type>): unit {
+    if (Vec.len(this.scopes) > 0) {
+      let last = Vec.len(this.scopes) - 1;
+      Vec.push(mut this.scopes[last].locals, (place, range, ty));
+    }
+  }
+
+  // `for (let x in e)` (02 §07.04): `x` holds a borrow of what `e` names
+  // for the whole loop, shared for a place read and exclusive for one
+  // written; a range `a..b` borrows nothing.
+  let forEach(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, statement: Statement): unit {
+    let .ForEach { bindingId: bindingId, binding: binding, bindingSpan: bindingSpan, mutable: _, iterable: iterable, body: body, isParallel: _, span: span } = statement else {
+      return;
+    };
+
+    let owner = this.key(bindingId);
+
+    Vec.push(mut this.scopes, BuildScope {
+      range: spanRange(module.sourcePath, span);
+      locals: Vec.new();
+      loans: Vec.new();
+    });
+
+    let range = this.range(project, iterable);
+    // A step's result is the chain's elements, bound by value one per pass
+    // (03 §09.04): the loop owns the result, and each pass binds and then
+    // destroys an element.
+    let mut element: Option<(Place, SourceRange, Option<Type>)> = Option.None;
+    let kind: View<ExpressionKind> = iterable.kind;
+    let referenceSource = this.referenceLocal(context, project, types, iterable);
+
+    if (kind is Range { start: _, end: _ }) {
+      this.expression(context, project, types, module, iterable, false, bothSides());
+      let _ = this.declareLocal(module, owner, binding, bindingSpan);
+    }
+    else if (isChainStep(context.catalog, iterable)) {
+      this.expression(context, project, types, module, iterable, true, bothSides());
+      let (place, declared) = this.declareLocal(module, owner, binding, bindingSpan);
+
+      if (this.localKeepsLoans(types, owner)) {
+        this.holdCallable(context, project, types, module, owner, iterable);
+      }
+
+      element = Option.Some((place, declared, heldType(types, owner)));
+    }
+    else if (this.isSequence(context, project, types, module, iterable)) {
+      // A sequence is consumed: the loop takes it, and the element local
+      // holds what it borrows, kept live to the end of every pass, so the
+      // source can't change in the body.
+      this.expression(context, project, types, module, iterable, true, bothSides());
+      let _ = this.declareLocal(module, owner, binding, bindingSpan);
+
+      if (this.viewLocal(context, project, types, iterable) is .Some(source)) {
+        this.alias(owner, source.clone());
+      }
+      else if (Option.isSome(callParts(iterable))) {
+        this.borrowFromCallResult(context, project, types, iterable, owner);
+      }
+    }
+    else if (referenceSource is .Some(source)) {
+      // A reference names the container: the loop reborrows its target, as
+      // `&mut *r` does, so `r` can't change it meanwhile.
+      this.expression(context, project, types, module, iterable, false, bothSides());
+      let _ = this.declareLocal(module, owner, binding, bindingSpan);
+      let target = referenceTarget(this.references, source.clone());
+
+      if (target is .Some(place)) {
+        let mut mutable = false;
+
+        if (this.ty(context, iterable) is .Some(found)) {
+          if (found is Reference { mutable: isMutable, target: _ }) {
+            mutable = isMutable.clone();
+          }
+        }
+
+        this.reborrowFact(context, range.clone(), place.clone(), mutable, Option.Some(source.clone()));
+        this.bindLoan(owner, place.clone(), mutable, range.clone(), Option.Some(source.clone()));
+      }
+      else {
+        this.alias(owner, source.clone());
+      }
+    }
+    else if (Option.isSome(callParts(iterable)) && this.isReference(context, iterable)) {
+      // `for (let x in view(&v))`: `x` borrows what the result is `from`,
+      // as a `let` of the call does.
+      this.expression(context, project, types, module, iterable, false, bothSides());
+      let _ = this.declareLocal(module, owner, binding, bindingSpan);
+      this.borrowFromCallResult(context, project, types, iterable, owner);
+    }
+    else {
+      let mut borrowed: Option<(Place, bool, Option<NodeKey>)> = Option.None;
+
+      if (borrowOperand(iterable) is .Some(found)) {
+        if (found is (operand, mutable)) {
+          borrowed = this.borrowedAs(context, project, types, module, operand, mutable.clone());
+        }
+      }
+      else {
+        borrowed = this.borrowedAs(context, project, types, module, iterable, false);
+      }
+
+      this.expression(context, project, types, module, iterable, false, ownershipSide());
+      let _ = this.declareLocal(module, owner, binding, bindingSpan);
+
+      if (borrowed is .Some(entry)) {
+        let (place, mutable, via) = entry.clone();
+
+        if (Option.isSome(via)) {
+          this.reborrowFact(context, range.clone(), place.clone(), mutable, via);
+        }
+
+        this.bindLoan(owner, move place, mutable, range.clone(), via);
+      }
+    }
+
+    let start = this.enterLoop();
+    let exit = this.testLoop();
+    this.enterBlockScope(module, body);
+    this.push(Op.Bind { local: owner });
+
+    // Each pass binds a new element, so moving one out (`let (g, k) = p;`)
+    // leaves the next pass's whole.
+    if (element is .Some(entry)) {
+      let (place, declared, ty) = entry.clone();
+      this.addLocal(place.clone(), declared.clone(), ty.clone());
+    }
+
+    this.finishBlockScope(context, project, types, module, body);
+    // The loop's borrow lasts to the end of every pass.
+    this.push(Op.Touch { local: owner; range: range.clone() });
+    this.closeLoop(start, exit);
+    let scope = Vec.remove(mut this.scopes, Vec.len(this.scopes) - 1);
+    this.exitScope(scope);
+  }
+
+  // Whether `binding` takes a shared borrow of a module-level `let`:
+  // `let r = &greeting;`.
+  let borrowsAGlobal(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, binding: Binding, value: Expression): bool {
+    if (binding.mode is .SharedBorrow) {
+      return this.isGlobalValue(context, project, types, value);
+    }
+
+    if (binding.mode is .MutableBorrow) {
+      return false;
+    }
+
+    if (borrowOperand(value) is .Some(found)) {
+      if (found is (operand, mutable)) {
+        if (!mutable.clone()) {
+          return this.isGlobalValue(context, project, types, operand);
+        }
+      }
+    }
+
+    return false;
+  }
+
+  // The place `expression` borrows, as `borrowPlace` finds it, with the
+  // borrow's mutability and the reference it goes through.
+  let borrowedAs(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, expression: Expression, mutable: bool): Option<(Place, bool, Option<NodeKey>)> {
+    if (this.borrowPlace(context, project, types, expression) is .Some(found)) {
+      if (found is (place, via)) {
+        return Option.Some((place.clone(), mutable, via.clone()));
+      }
+    }
+
+    return Option.None;
+  }
+
+  let binding(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, binding: Binding): unit {
+    let owner = this.key(binding.id);
+    let value: View<Expression> = binding.value;
+    let byValue = binding.mode is .Value;
+
+    if (byValue && !binding.mutable && this.isStaticText(types, value)) {
+      OrderedSet.insert(mut this.staticText, owner);
+    }
+
+    if (byValue && Option.isSome(callParts(value)) && this.isReference(context, value)) {
+      this.expression(context, project, types, module, value, true, bothSides());
+      this.declare(context, project, types, module, binding);
+      this.viewedTemporary = Option.None;
+      this.borrowFromCallResult(context, project, types, value, owner);
+      this.reportViewedTemporary(context, project, types, module, value);
+      return;
+    }
+
+    if (byValue && this.isReference(context, value) && Option.isNone(borrowOperand(value)) && !isNameOrTry(value) && !this.isStaticText(types, value)) {
+      let range = this.range(project, value);
+      this.report("O0004", "only direct borrows and reference names may initialize a local reference", move range);
+    }
+
+    let mut borrowed: Option<(Place, bool, Option<NodeKey>)> = Option.None;
+
+    if (binding.mode is .SharedBorrow) {
+      borrowed = this.borrowedAs(context, project, types, module, value, false);
+    }
+    else if (binding.mode is .MutableBorrow) {
+      borrowed = this.borrowedAs(context, project, types, module, value, true);
+    }
+    else if (borrowOperand(value) is .Some(found)) {
+      if (found is (operand, mutable)) {
+        borrowed = this.borrowedAs(context, project, types, module, operand, mutable.clone());
+      }
+    }
+
+    if (borrowed is .Some(entry)) {
+      let (place, mutable, via) = entry.clone();
+      this.expression(context, project, types, module, value, byValue, ownershipSide());
+      this.declare(context, project, types, module, binding);
+      let range = this.range(project, value);
+
+      if (Option.isSome(via)) {
+        this.reborrowFact(context, range.clone(), place.clone(), mutable, via);
+      }
+
+      this.bindLoan(owner, move place, mutable, move range, via);
+      return;
+    }
+
+    // A module-level `let` lives for the whole run and is never written: its
+    // borrow holds no loan (01 §04.01).
+    if (this.borrowsAGlobal(context, project, types, module, binding, value)) {
+      this.expression(context, project, types, module, value, byValue, ownershipSide());
+      this.declare(context, project, types, module, binding);
+      return;
+    }
+
+    if (!byValue || Option.isSome(borrowOperand(value))) {
+      this.expression(context, project, types, module, value, byValue, ownershipSide());
+      this.declare(context, project, types, module, binding);
+      let range = this.range(project, value);
+      this.report("O0004", "borrow target is not a supported local place", move range);
+      return;
+    }
+
+    this.expression(context, project, types, module, value, true, bothSides());
+    this.declare(context, project, types, module, binding);
+    // `let y = r;` copies or moves a reference, and `let h = g;` a closure:
+    // `y` holds the loans.
+    this.holdCallable(context, project, types, module, owner, value);
+  }
+
+  // `let (a, (b, _)) = value;`: the value moves into the pattern, and each
+  // name owns its element until its scope ends.
+  let destructure(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, pattern: Pattern, value: Expression): unit {
+    this.expression(context, project, types, module, value, true, bothSides());
+    let mut bindings: Vec<PatternBinding> = Vec.new();
+    collectBindings(pattern, Option.None, false, mut bindings);
+    // The first name holding a borrow takes what the value lends; the others
+    // share those loans, so `let (a, b) = Slice.splitAtMut(v, 1);` borrows
+    // `v` once, not once per half.
+    let mut holder: Option<NodeKey> = Option.None;
+
+    for (let found in bindings) {
+      let owner = this.key(found.node);
+      let (place, range) = this.declareLocal(module, owner, found.name, found.span);
+      this.addLocal(move place, move range, heldType(types, owner));
+
+      // `let (r, _) = t;`: a name holding a borrow holds what the value
+      // lends.
+      if (this.localKeepsLoans(types, owner)) {
+        if (holder is .Some(first)) {
+          this.alias(owner, first.clone());
+        }
+        else {
+          this.holdCallable(context, project, types, module, owner, value);
+          holder = Option.Some(owner);
+        }
+
+        let mut group = OrderedMap.len(this.graph.parts);
+
+        if (holder is .Some(first)) {
+          if (OrderedMap.get(this.graph.parts, first.clone()) is .Some(existing)) {
+            group = existing.clone();
+          }
+        }
+
+        OrderedMap.insert(mut this.graph.parts, owner, group);
+      }
+    }
+  }
+
+  // `value is pattern`: reads which case the value holds and binds views of
+  // its parts.
+  let isTest(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, value: Expression, pattern: Pattern, sides: Sides): unit {
+    this.inspectScrutinee(context, project, types, module, value, sides);
+    let _ = this.patternBindings(context, project, types, module, value, pattern, sides);
+  }
+
+  // Evaluates a match's or an `is` test's scrutinee. It doesn't move: a
+  // temporary one is dropped like a local one, and a place is read for which
+  // case it holds, so a place whose payload an earlier arm moved out can be
+  // matched again.
+  let inspectScrutinee(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, scrutinee: Expression, sides: Sides): unit {
+    if (sides.ownership) {
+      this.temporary(context, project, types, scrutinee);
+    }
+
+    if (this.place(context, project, types, scrutinee) is .Some(found)) {
+      if (sides.ownership && !hasIndexProjection(found)) {
+        let range = this.range(project, scrutinee);
+        this.push(Op.Inspect { place: found.clone(); range: range });
+        let borrowOnly = Sides { ownership: false; borrow: sides.borrow };
+        this.expression(context, project, types, module, scrutinee, false, borrowOnly);
+        return;
+      }
+    }
+
+    this.expression(context, project, types, module, scrutinee, false, sides);
+  }
+
+  let patternBindings(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, scrutinee: Expression, pattern: Pattern, sides: Sides): Vec<NodeKey> {
+    let path = module.sourcePath;
+    let mut bindings: Vec<PatternBinding> = Vec.new();
+    collectBindings(pattern, Option.Some(Vec.new()), false, mut bindings);
+    let mut values: Vec<NodeKey> = Vec.new();
+
+    for (let found in bindings) {
+      if (found.mode is .Value) {
+        Vec.push(mut values, this.key(found.node));
+      }
+    }
+
+    let mut movedWhole = false;
+
+    for (let found in bindings) {
+      let owner = this.key(found.node);
+      let range = spanRange(path.clone(), found.span);
+      let mut ty: Option<Type> = Option.None;
+
+      if (OrderedMap.get(types.localTypes, owner) is .Some(local)) {
+        ty = Option.Some(local.clone());
+      }
+
+      // An unknown type moves: a lost move would be unsound.
+      let mut moving = true;
+
+      if (ty is .Some(known)) {
+        moving = !isCopyType(known, types.copyTypes);
+      }
+
+      if (found.mode is .Copied) {
+        if (moving && Option.isSome(ty) && sides.ownership) {
+          this.error("O0007", "`copy {found.name}` needs a `Copy` value; bind it without `copy` to move it", range.clone());
+        }
+      }
+
+      if (found.mode is .Value) {
+        // Bindings in a tuple each reach the whole scrutinee: move it once.
+        if (moving && !(Option.isNone(found.path) && movedWhole)) {
+          movedWhole = movedWhole || Option.isNone(found.path);
+          this.moveOutOf(context, project, types, module, scrutinee, found, range.clone(), sides);
+        }
+
+        let place = Place {
+          declaration: owner;
+          declaredAt: (path.clone(), found.span.start);
+          name: found.name.clone();
+          projections: Vec.new();
+        };
+
+        this.push(Op.Bind { local: owner });
+        this.fact(range.clone(), Option.Some(place), SafetyOperation.Initialize, Option.None, Vec.new());
+
+        // A reference drops nothing.
+        let mut dropped: Option<Type> = Option.None;
+
+        if (ty is .Some(known)) {
+          if (!isReferenceType(known)) {
+            dropped = Option.Some(known.clone());
+          }
+        }
+
+        this.addLocal(move place, move range, move dropped);
+
+        // `Some { value: r }` of an `Option<View<P>>`: `r` holds what the
+        // scrutinee lends.
+        if (sides.borrow && this.localKeepsLoans(types, owner)) {
+          this.holdCallable(context, project, types, module, owner, scrutinee);
+        }
+      }
+    }
+
+    for (let found in bindings) {
+      if (found.mode is .Ref { mutable: isMutable }) {
+        let mutable = isMutable.clone();
+        let owner = this.key(found.node);
+        this.push(Op.Bind { local: owner });
+        let range = spanRange(path.clone(), found.span);
+
+        if (this.borrowPlace(context, project, types, scrutinee) is .Some(target)) {
+          if (target is (base, through)) {
+            let mut place = base.clone();
+
+            if (found.path is .Some(names)) {
+              addFieldProjections(mut place, names);
+            }
+
+            if (Option.isSome(through)) {
+              this.reborrowFact(context, range.clone(), place.clone(), mutable, through.clone());
+            }
+
+            this.bindLoan(owner, move place, mutable, move range, through.clone());
+          }
+        }
+      }
+    }
+
+    return values;
+  }
+
+  // Moves the field `binding` binds out of `scrutinee`, as a use of
+  // `scrutinee.field` would. A temporary scrutinee has no place to move out
+  // of; one in module-level storage or behind a reference can't be moved out
+  // of (O0003, O0010).
+  let moveOutOf(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, scrutinee: Expression, binding: PatternBinding, move range: SourceRange, sides: Sides): unit {
+    let global = this.isGlobalValue(context, project, types, scrutinee);
+
+    if (global || this.isBehindReference(context, project, types, scrutinee)) {
+      if (sides.ownership) {
+        if (global) {
+          this.error("O0003", String.from("cannot move a non-Copy value out of module-level storage"), move range);
+        }
+        else {
+          this.error("O0010", String.from("cannot move a non-Copy value out of a view: give a copy with `.clone()`"), move range);
+        }
+      }
+
+      return;
+    }
+
+    let .Some { value: found } = this.place(context, project, types, scrutinee) else { return; };
+    let mut place = found;
+
+    if (binding.path is .Some(names)) {
+      for (let name in names) {
+        Vec.push(mut place.projections, Projection.Field { name: name.clone() });
+      }
+    }
+
+    if (!this.mayMoveCapture(place.clone(), range.clone(), sides.ownership)) {
+      return;
+    }
+
+    if (sides.ownership) {
+      this.push(Op.Use { place: place.clone(); range: range.clone(); moving: true });
+    }
+
+    if (sides.borrow) {
+      this.borrowUse(move place, move range, true);
+    }
+  }
+
+  // The borrow side of a use of `place`: a move out of a borrowed method
+  // receiver is an error; anything else is checked against the loans.
+  let borrowUse(mut this, move place: Place, move range: SourceRange, moving: bool): unit {
+    if (moving) {
+      if (this.receiver is .Some(entry)) {
+        let (receiver, receiverRange, movable) = entry.clone();
+
+        if (!movable && receiver.declaration == place.declaration) {
+          this.push(Op.Fact {
+            fact: fact(range.clone(), Option.Some(place), SafetyOperation.Move, OwnershipState.Conflicted, Option.None, Vec.from([
+              receiverRange.clone(),
+            ]));
+          });
+
+          let related = RelatedLocation {
+            message: String.from("the receiver borrow begins here");
+            range: receiverRange;
+          };
+
+          Vec.push(mut this.diagnostics, borrowDiagnostic("O0004", String.from("cannot move out of the shared or mutable method receiver"), move range, Option.Some(related)));
+          return;
+        }
+      }
+    }
+
+    let mut access: BorrowAccess = BorrowAccess.Read;
+
+    if (moving) {
+      access = BorrowAccess.Move;
+    }
+
+    this.push(Op.Access { place: place; range: range; access: access; through: Option.None });
+  }
+}

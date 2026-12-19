@@ -1,0 +1,700 @@
+// The semantic model as JSON (07 §16.01): each type's fields in the order
+// its schema states them, a field that says nothing left out.
+
+let text(value: str): Json { return Json.Text { value: String.from(value) }; }
+
+let flag(value: bool): Json { return Json.Bool { value: value }; }
+
+let number(value: u64): Json { return Json.UInt { value: value }; }
+
+let put(mut fields: Vec<JsonField>, key: str, move value: Json): unit {
+  Vec.push(mut fields, JsonField { key: String.from(key); value: value });
+}
+
+let object(move fields: Vec<JsonField>): Json { return Json.Object { fields: fields }; }
+
+let textOrNull(value: Option<String>): Json {
+  if (value is .Some(stated)) {
+    return text(stated);
+  }
+
+  return Json.Null;
+}
+
+let numberOrNull(value: Option<u64>): Json {
+  if (value is .Some(stated)) {
+    return number(stated);
+  }
+
+  return Json.Null;
+}
+
+let typeOrNull(value: Option<TypeExpr>): Json {
+  if (value is .Some(expr)) {
+    return typeExprJson(expr);
+  }
+
+  return Json.Null;
+}
+
+let rangeOrNull(value: Option<SourceRange>): Json {
+  if (value is .Some(range)) {
+    return rangeJson(range);
+  }
+
+  return Json.Null;
+}
+
+let texts(values: Vec<String>): Json {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let value in values) {
+    Vec.push(mut items, text(value));
+  }
+
+  return Json.Array { items: items };
+}
+
+// `key` with `values`, left out when there are none.
+let putTexts(mut fields: Vec<JsonField>, key: str, values: Vec<String>): unit {
+  if (Vec.len(values) > 0) {
+    put(mut fields, key, texts(values));
+  }
+}
+
+// `key` with `value`, left out when there is none.
+let putText(mut fields: Vec<JsonField>, key: str, value: Option<String>): unit {
+  if (value is .Some(stated)) {
+    put(mut fields, key, text(stated));
+  }
+}
+
+// `key` with `true`, left out when `value` is false.
+let putFlag(mut fields: Vec<JsonField>, key: str, value: bool): unit {
+  if (value) {
+    put(mut fields, key, flag(true));
+  }
+}
+
+export let rangeJson(range: SourceRange): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+  put(mut fields, "path", text(range.path));
+  put(mut fields, "start_byte", number(u64.from(range.startByte)));
+  put(mut fields, "end_byte", number(u64.from(range.endByte)));
+
+  return object(move fields);
+}
+
+export let moduleInfoJson(info: ModuleInfo): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+  put(mut fields, "module", text(info.module));
+  put(mut fields, "source_path", text(info.sourcePath));
+
+  return object(move fields);
+}
+
+let symbolKindName(kind: SemanticSymbolKind): str {
+  match (kind) {
+    | Type     => { return "type"; }
+    | Function => { return "function"; }
+    | Value    => { return "value"; }
+    | Method   => { return "method"; }
+    | Variant  => { return "variant"; }
+    | Trait    => { return "trait"; }
+  };
+}
+
+export let symbolRefJson(symbol: SymbolRef): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+  put(mut fields, "module", text(symbol.module));
+  put(mut fields, "name", text(symbol.name));
+  put(mut fields, "kind", text(symbolKindName(symbol.kind)));
+
+  return object(move fields);
+}
+
+export let externItemJson(item: ExternItemInfo): Json {
+  let direction = if (item.direction == ExternDirectionKind.Import) {
+    "import"
+  }
+  else {
+    "export"
+  };
+
+  let mut fields: Vec<JsonField> = Vec.new();
+  put(mut fields, "module", text(item.module));
+  put(mut fields, "abi", text(item.abi));
+  put(mut fields, "kind", text(symbolKindName(item.kind)));
+  put(mut fields, "direction", text(direction));
+  put(mut fields, "name", text(item.name));
+  put(mut fields, "symbol", text(item.symbol));
+  put(mut fields, "mutable", flag(item.mutable));
+  put(mut fields, "declaration", rangeOrNull(item.declaration));
+
+  return object(move fields);
+}
+
+let typeExprsJson(exprs: Vec<TypeExpr>): Json {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let expr in exprs) {
+    Vec.push(mut items, typeExprJson(expr));
+  }
+
+  return Json.Array { items: items };
+}
+
+let argumentsJson(arguments: Vec<TypeArgument>): Json {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let argument in arguments) {
+    if (argument is .Type { typeExpr }) {
+      Vec.push(mut items, typeExprJson(typeExpr));
+    }
+    else if (argument is .IntegerConstant { integerConstant }) {
+      let mut fields: Vec<JsonField> = Vec.new();
+      put(mut fields, "integer_constant", text(integerConstant));
+      Vec.push(mut items, object(move fields));
+    }
+  }
+
+  return Json.Array { items: items };
+}
+
+let putArguments(mut fields: Vec<JsonField>, arguments: Vec<TypeArgument>): unit {
+  if (Vec.len(arguments) > 0) {
+    put(mut fields, "arguments", argumentsJson(arguments));
+  }
+}
+
+// A type expression: its `kind`, then the fields of that kind.
+export let typeExprJson(expr: TypeExpr): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+
+  match (expr) {
+    | .Primitive { name } => {
+        put(mut fields, "kind", text("primitive"));
+        put(mut fields, "name", text(name));
+      }
+    | .Named { module, name, arguments } => {
+        put(mut fields, "kind", text("named"));
+        put(mut fields, "module", text(module));
+        put(mut fields, "name", text(name));
+        put(mut fields, "arguments", argumentsJson(arguments));
+      }
+    | .Reference { mutable, target } => {
+        put(mut fields, "kind", text("reference"));
+        put(mut fields, "mutable", flag(mutable));
+        put(mut fields, "target", typeExprJson(target));
+      }
+    | .Function { parameters, result } => {
+        put(mut fields, "kind", text("function"));
+        put(mut fields, "parameters", typeExprsJson(parameters));
+        put(mut fields, "result", typeExprJson(result));
+      }
+    | .Closure { lambda, parameters, result } => {
+        put(mut fields, "kind", text("closure"));
+        put(mut fields, "lambda", rangeJson(lambda));
+        put(mut fields, "parameters", typeExprsJson(parameters));
+        put(mut fields, "result", typeExprJson(result));
+      }
+    | .DynamicFunction { parameters, result, effects, capabilities } => {
+        put(mut fields, "kind", text("dynamic_function"));
+        put(mut fields, "parameters", typeExprsJson(parameters));
+        put(mut fields, "result", typeExprJson(result));
+        putTexts(mut fields, "effects", effects);
+        putTexts(mut fields, "capabilities", capabilities);
+      }
+    | .DynamicTrait { module, name, arguments, associated, effects, capabilities } => {
+        put(mut fields, "kind", text("dynamic_trait"));
+        put(mut fields, "module", text(module));
+        put(mut fields, "name", text(name));
+        putArguments(mut fields, arguments);
+        putAssociated(mut fields, associated);
+        putTexts(mut fields, "effects", effects);
+        putTexts(mut fields, "capabilities", capabilities);
+      }
+    | .Parameter { name } => {
+        put(mut fields, "kind", text("parameter"));
+        put(mut fields, "name", text(name));
+      }
+    | .Tuple { elements } => {
+        put(mut fields, "kind", text("tuple"));
+        put(mut fields, "elements", typeExprsJson(elements));
+      }
+    | .Projection { base, module, name, arguments, associated } => {
+        put(mut fields, "kind", text("projection"));
+        put(mut fields, "base", typeExprJson(base));
+        put(mut fields, "module", text(module));
+        put(mut fields, "name", text(name));
+        putArguments(mut fields, arguments);
+        put(mut fields, "associated", text(associated));
+      }
+  };
+
+  return object(move fields);
+}
+
+let putAssociated(mut fields: Vec<JsonField>, associated: OrderedMap<String, TypeExpr>): unit {
+  if (OrderedMap.len(associated) > 0) {
+    let mut named: Vec<JsonField> = Vec.new();
+
+    for (let entry in OrderedMap.entries(associated)) {
+      put(mut named, entry.key, typeExprJson(entry.value));
+    }
+
+    put(mut fields, "associated", object(move named));
+  }
+}
+
+let passingName(passing: PassingMode): str {
+  match (passing) {
+    | Value         => { return "value"; }
+    | SharedBorrow  => { return "shared_borrow"; }
+    | MutableBorrow => { return "mutable_borrow"; }
+  };
+}
+
+let modeName(mode: ParameterModeName): str {
+  match (mode) {
+    | Read => { return "read"; }
+    | Mut  => { return "mut"; }
+    | Move => { return "move"; }
+  };
+}
+
+export let signatureJson(signature: SemanticSignature): Json {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let parameter in signature.parameters) {
+    let mut written: Vec<JsonField> = Vec.new();
+    put(mut written, "name", text(parameter.name));
+    put(mut written, "type", typeExprJson(parameter.typeName));
+    put(mut written, "passing", text(passingName(parameter.passing)));
+
+    if (parameter.mode is .Some(mode)) {
+      put(mut written, "mode", text(modeName(mode)));
+    }
+
+    Vec.push(mut items, object(move written));
+  }
+
+  let mut fields: Vec<JsonField> = Vec.new();
+  put(mut fields, "parameters", Json.Array { items: items });
+  put(mut fields, "result", typeExprJson(signature.result));
+  putTexts(mut fields, "views", signature.views);
+
+  return object(move fields);
+}
+
+let resultModeName(mode: ResultMode): str {
+  match (mode) {
+    | Owned    => { return "owned"; }
+    | Borrowed => { return "borrowed"; }
+    | Unit     => { return "unit"; }
+    | Unknown  => { return "unknown"; }
+  };
+}
+
+export let ownershipJson(info: OwnershipInfo): Json {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let parameter in info.parameters) {
+    let mut written: Vec<JsonField> = Vec.new();
+    put(mut written, "name", text(parameter.name));
+    put(mut written, "mode", text(passingName(parameter.mode)));
+    putFlag(mut written, "on_a_thread", parameter.onAThread);
+    Vec.push(mut items, object(move written));
+  }
+
+  let mut fields: Vec<JsonField> = Vec.new();
+  put(mut fields, "parameters", Json.Array { items: items });
+  put(mut fields, "result_mode", text(resultModeName(info.resultMode)));
+
+  if (info.receiverFields is .Some(lent)) {
+    let mut written: Vec<JsonField> = Vec.new();
+    put(mut written, "reads", texts(lent.reads));
+    put(mut written, "writes", texts(lent.writes));
+    putText(mut written, "whole", lent.whole);
+    put(mut fields, "receiver_fields", object(move written));
+  }
+
+  return object(move fields);
+}
+
+export let effectsJson(info: EffectInfo): Json {
+  let status = if (info.status == EffectStatus.Known) {
+    "known"
+  }
+  else {
+    "unknown"
+  };
+
+  let mut fields: Vec<JsonField> = Vec.new();
+  put(mut fields, "status", text(status));
+  put(mut fields, "names", texts(info.names));
+
+  if (Vec.len(info.causes) > 0) {
+    let mut items: Vec<Json> = Vec.new();
+
+    for (let cause in info.causes) {
+      let mut written: Vec<JsonField> = Vec.new();
+      put(mut written, "effect", text(cause.effect));
+      put(mut written, "what", text(cause.what));
+      put(mut written, "range", rangeJson(cause.range));
+      Vec.push(mut items, object(move written));
+    }
+
+    put(mut fields, "causes", Json.Array { items: items });
+  }
+
+  return object(move fields);
+}
+
+export let symbolInfoJson(info: SymbolInfo): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+  put(mut fields, "symbol", symbolRefJson(info.symbol));
+  put(mut fields, "exported", flag(info.exported));
+  put(mut fields, "type_expr", typeOrNull(info.typeExpr));
+
+  if (info.signature is .Some(signature)) {
+    put(mut fields, "signature", signatureJson(signature));
+  }
+  else {
+    put(mut fields, "signature", Json.Null);
+  }
+
+  put(mut fields, "ownership", ownershipJson(info.ownership));
+  put(mut fields, "effects", effectsJson(info.effects));
+  putFlag(mut fields, "effects_computed", info.effectsComputed);
+  put(mut fields, "constraints", texts(info.constraints));
+  put(mut fields, "declaration", rangeOrNull(info.declaration));
+
+  if (info.inheritedFrom is .Some(declaring)) {
+    put(mut fields, "inherited_from", symbolRefJson(declaring));
+  }
+
+  if (info.signatureFrom is .Some(declaring)) {
+    put(mut fields, "signature_from", symbolRefJson(declaring));
+  }
+
+  return object(move fields);
+}
+
+let typeKindName(kind: TypeDefinitionKind): str {
+  match (kind) {
+    | Primitive => { return "primitive"; }
+    | Record    => { return "record"; }
+    | Union     => { return "union"; }
+    | Schema    => { return "schema"; }
+    | Trait     => { return "trait"; }
+    | Nominal   => { return "nominal"; }
+    | Alias     => { return "alias"; }
+  };
+}
+
+export let fieldInfoJson(info: FieldInfo): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+  put(mut fields, "name", text(info.name));
+  put(mut fields, "type", typeOrNull(info.typeName));
+  putFlag(mut fields, "flatten", info.flatten);
+
+  return object(move fields);
+}
+
+let fieldsJson(infos: Vec<FieldInfo>): Json {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let info in infos) {
+    Vec.push(mut items, fieldInfoJson(info));
+  }
+
+  return Json.Array { items: items };
+}
+
+let payloadKindName(kind: PayloadKind): str {
+  match (kind) {
+    | Unit    => { return "unit"; }
+    | Record  => { return "record"; }
+    | Struct  => { return "struct"; }
+    | Literal => { return "literal"; }
+  };
+}
+
+let literalJson(literal: LiteralValue): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+
+  match (literal) {
+    | .Integer { value, suffix } => {
+        put(mut fields, "kind", text("integer"));
+        put(mut fields, "value", text(value));
+        put(mut fields, "suffix", textOrNull(suffix));
+      }
+    | .Float { value, suffix } => {
+        put(mut fields, "kind", text("float"));
+        put(mut fields, "value", text(value));
+        put(mut fields, "suffix", textOrNull(suffix));
+      }
+    | .String { value } => {
+        put(mut fields, "kind", text("string"));
+        put(mut fields, "value", text(value));
+      }
+    | .Character { value } => {
+        put(mut fields, "kind", text("character"));
+        put(mut fields, "value", text(value));
+      }
+    | .Boolean { value } => {
+        put(mut fields, "kind", text("boolean"));
+        put(mut fields, "value", flag(value));
+      }
+  };
+
+  return object(move fields);
+}
+
+export let variantJson(info: VariantInfo): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+  put(mut fields, "name", text(info.name));
+  put(mut fields, "payload_kind", text(payloadKindName(info.payloadKind)));
+  put(mut fields, "fields", fieldsJson(info.fields));
+
+  if (info.literalValue is .Some(literal)) {
+    put(mut fields, "literal_value", literalJson(literal));
+  }
+  else {
+    put(mut fields, "literal_value", Json.Null);
+  }
+
+  putText(mut fields, "code", info.code);
+
+  return object(move fields);
+}
+
+export let threadSafetyJson(info: ThreadSafetyInfo): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+  put(mut fields, "send", flag(info.send));
+  put(mut fields, "sync", flag(info.sync));
+  putTexts(mut fields, "reasons", info.reasons);
+
+  return object(move fields);
+}
+
+export let typeInfoJson(info: TypeInfo): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+  let mut named: Vec<JsonField> = Vec.new();
+  put(mut named, "module", text(info.typeName.module));
+  put(mut named, "name", text(info.typeName.name));
+  put(mut fields, "type", object(move named));
+  putTexts(mut fields, "type_parameters", info.typeParameters);
+  put(mut fields, "kind", text(typeKindName(info.kind)));
+  put(mut fields, "fields", fieldsJson(info.fields));
+  let mut variants: Vec<Json> = Vec.new();
+
+  for (let variant in info.variants) {
+    Vec.push(mut variants, variantJson(variant));
+  }
+
+  put(mut fields, "variants", Json.Array { items: variants });
+  putTexts(mut fields, "associated_types", info.associatedTypes);
+
+  if (Vec.len(info.traits) > 0) {
+    put(mut fields, "traits", typeExprsJson(info.traits));
+  }
+
+  if (info.tableArgument is .Some(stored)) {
+    let mut written: Vec<JsonField> = Vec.new();
+    put(mut written, "handles", flag(stored.handles));
+    putText(mut written, "storage", stored.storage);
+    putTexts(mut written, "sorted", stored.sorted);
+    put(mut fields, "table", object(move written));
+  }
+
+  if (info.threadSafety is .Some(safety)) {
+    put(mut fields, "thread_safety", threadSafetyJson(safety));
+  }
+
+  if (Vec.len(info.derivedTraits) > 0) {
+    let mut items: Vec<Json> = Vec.new();
+
+    for (let derived in info.derivedTraits) {
+      let mut written: Vec<JsonField> = Vec.new();
+      put(mut written, "trait", text(derived.traitName));
+      put(mut written, "derived", flag(derived.derived));
+      putText(mut written, "blocked_by", derived.blockedBy);
+      Vec.push(mut items, object(move written));
+    }
+
+    put(mut fields, "derived_traits", Json.Array { items: items });
+  }
+
+  if (info.base is .Some(base)) {
+    put(mut fields, "base", typeExprJson(base));
+  }
+
+  return object(move fields);
+}
+
+export let expressionInfoJson(info: ExpressionInfo): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+  put(mut fields, "range", rangeJson(info.range));
+  put(mut fields, "type", typeOrNull(info.typeName));
+
+  return object(move fields);
+}
+
+export let methodCallInfoJson(info: MethodCallInfo): Json {
+  let via = match (info.via) {
+    | Inherent => { "inherent" }
+    | Impl     => { "impl" }
+    | Bound    => { "bound" }
+    | Dyn      => { "dyn" }
+  };
+
+  let mut fields: Vec<JsonField> = Vec.new();
+  put(mut fields, "range", rangeJson(info.range));
+  put(mut fields, "name", text(info.name));
+  put(mut fields, "via", text(via));
+  put(mut fields, "trait", textOrNull(info.traitName));
+
+  return object(move fields);
+}
+
+export let allocationInfoJson(info: AllocationInfo): Json {
+  let allocator = match (info.allocator) {
+    | Global  => { "global" }
+    | Arena   => { "arena" }
+    | Unknown => { "unknown" }
+  };
+
+  let mut fields: Vec<JsonField> = Vec.new();
+  put(mut fields, "range", rangeJson(info.range));
+  put(mut fields, "allocator", text(allocator));
+  put(mut fields, "fallible", flag(info.fallible));
+
+  return object(move fields);
+}
+
+export let assetInfoJson(info: AssetInfo): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+  put(mut fields, "range", rangeJson(info.range));
+  put(mut fields, "name", text(info.name));
+  put(mut fields, "path", text(info.path));
+  put(mut fields, "size", number(info.size));
+
+  return object(move fields);
+}
+
+export let parallelLoopInfoJson(info: ParallelLoopInfo): Json {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let reached in info.places) {
+    let mut written: Vec<JsonField> = Vec.new();
+    put(mut written, "place", text(reached.place));
+    put(mut written, "rule", text(reached.rule));
+    Vec.push(mut items, object(move written));
+  }
+
+  let mut fields: Vec<JsonField> = Vec.new();
+  put(mut fields, "range", rangeJson(info.range));
+  put(mut fields, "places", Json.Array { items: items });
+
+  return object(move fields);
+}
+
+export let threadSiteInfoJson(info: ThreadSiteInfo): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+  put(mut fields, "range", rangeJson(info.range));
+  put(mut fields, "operation", text(info.operation));
+
+  return object(move fields);
+}
+
+export let pipelineInfoJson(info: PipelineInfo): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+  put(mut fields, "range", rangeJson(info.range));
+  put(mut fields, "steps", texts(info.steps));
+  put(mut fields, "consumer", text(info.consumer));
+  put(mut fields, "fused", flag(info.fused));
+  put(mut fields, "reason", textOrNull(info.reason));
+
+  return object(move fields);
+}
+
+let captureJson(info: CaptureInfo): Json {
+  let kind = match (info.kind) {
+    | Copy          => { "copy" }
+    | Move          => { "move" }
+    | Borrow        => { "borrow" }
+    | BorrowMutable => { "borrow_mutable" }
+  };
+
+  let mut fields: Vec<JsonField> = Vec.new();
+  put(mut fields, "name", text(info.name));
+  put(mut fields, "kind", text(kind));
+  put(mut fields, "range", rangeJson(info.range));
+  put(mut fields, "type", typeOrNull(info.typeName));
+  put(mut fields, "estimated_size", numberOrNull(info.estimatedSize));
+
+  return object(move fields);
+}
+
+let environmentJson(layout: EnvironmentLayout): Json {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let slot in layout.fields) {
+    let mut written: Vec<JsonField> = Vec.new();
+    put(mut written, "name", text(slot.name));
+    put(mut written, "offset", number(slot.offset));
+    put(mut written, "size", number(slot.size));
+    put(mut written, "padding", number(slot.padding));
+    put(mut written, "alignment", number(slot.alignment));
+
+    if (slot.typeName is .Expr { typeExpr }) {
+      put(mut written, "type", typeExprJson(typeExpr));
+    }
+    else if (slot.typeName is .Name { name }) {
+      put(mut written, "type", text(name));
+    }
+
+    Vec.push(mut items, object(move written));
+  }
+
+  let mut fields: Vec<JsonField> = Vec.new();
+  put(mut fields, "size", number(layout.size));
+  put(mut fields, "alignment", number(layout.alignment));
+  put(mut fields, "padding", number(layout.padding));
+  put(mut fields, "fields", Json.Array { items: items });
+
+  return object(move fields);
+}
+
+export let closureInfoJson(info: ClosureInfo): Json {
+  let mut captures: Vec<Json> = Vec.new();
+  let mut copySites: Vec<Json> = Vec.new();
+
+  for (let capture in info.captures) {
+    Vec.push(mut captures, captureJson(capture));
+  }
+
+  for (let site in info.copySites) {
+    Vec.push(mut copySites, rangeJson(site));
+  }
+
+  let mut fields: Vec<JsonField> = Vec.new();
+  put(mut fields, "range", rangeJson(info.range));
+  put(mut fields, "captures", Json.Array { items: captures });
+  put(mut fields, "copy_sites", Json.Array { items: copySites });
+  put(mut fields, "estimated_size", numberOrNull(info.estimatedSize));
+
+  if (info.environment is .Some(layout)) {
+    put(mut fields, "environment", environmentJson(layout));
+  }
+
+  put(mut fields, "effects", effectsJson(info.effects));
+
+  if (info.threadSafety is .Some(safety)) {
+    put(mut fields, "thread_safety", threadSafetyJson(safety));
+  }
+
+  return object(move fields);
+}

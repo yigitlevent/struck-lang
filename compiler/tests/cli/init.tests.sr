@@ -1,0 +1,100 @@
+import command_line:test_helpers(below, ensureRun, exitedWith, hostTriple, runProgram, struckIn, struckWith, textOf, toolRuns);
+import driver:test_helpers(freshRoot, writeFile);
+import sai:test_helpers(canonicalAt, parsed);
+
+
+// `struck init` and the commands together, as a new user runs them
+// (05 §14.01.01).
+
+test "acceptsInitThenCheckWithZeroDiagnostics" {
+  let parent = freshRoot("cli-init");
+  let run = struckIn(parent, "init demo");
+  ensureRun(exitedWith(run, 0), "init succeeds", run);
+  let demo = below(parent, "demo");
+
+  let files: Array<str, 5> = [
+    "struck.json",
+    "struck-lock.json",
+    "AGENTS.md",
+    "src/main.sr",
+    "types/main.srd",
+  ];
+
+  for (let file in files) {
+    assert(File.exists(below(demo, file)));
+  }
+
+  assert(textOf(below(demo, "struck-lock.json")) == "\{}\n");
+  assert(textOf(below(demo, ".gitignore")) == "/.out/\n");
+  let checked = struckIn(demo, "check --json");
+  let result = parsed(checked.stdout);
+  ensureRun(canonicalAt(result, "diagnostics") == "[]", "zero diagnostics", checked);
+  ensureRun(exitedWith(checked, 0), "check passes", checked);
+  let _ = Directory.remove(parent);
+}
+
+test "rejectsAReleaseWorkflowForABinary" {
+  let parent = freshRoot("cli-init-workflow");
+  let run = struckIn(parent, "init demo -g");
+  ensureRun(exitedWith(run, 2), "a usage error", run);
+  ensureRun(run.stderr.contains("--kind library"), "the message names the fix", run);
+  assert(!Directory.exists(below(parent, "demo")));
+  let library = struckIn(parent, "init shapes -k library -g");
+  ensureRun(exitedWith(library, 0), "a library takes it", library);
+  assert(File.exists(below(parent, "shapes/.github/workflows/release.yml")));
+  let _ = Directory.remove(parent);
+}
+
+test "rejectsInitOnAnExistingDirectoryWithoutTouchingIt" {
+  let parent = freshRoot("cli-init-existing");
+  writeFile(parent, "demo/notes.txt", "keep me");
+  let run = struckIn(parent, "init demo");
+  ensureRun(exitedWith(run, 2), "an existing directory", run);
+  ensureRun(run.stderr.contains("already exists"), "the message says why", run);
+  let entries = Result.expect(Directory.list(below(parent, "demo")), "the directory");
+  assert(Vec.len(entries) == 1);
+  let _ = Directory.remove(parent);
+}
+
+test "rejectsInitWithAnInvalidProjectName" {
+  let parent = freshRoot("cli-init-name");
+  let run = struckIn(parent, "init 9lives");
+  ensureRun(exitedWith(run, 2), "a bad name", run);
+  ensureRun(run.stderr.contains("starts with a letter"), "the name rule", run);
+  assert(!Directory.exists(below(parent, "9lives")));
+  let _ = Directory.remove(parent);
+}
+
+test "acceptsInitCheckBuildAndRunEndToEnd" {
+  let parent = freshRoot("cli-end-to-end");
+  let init = struckIn(parent, "init hello");
+  ensureRun(exitedWith(init, 0), "init succeeds", init);
+  let project = below(parent, "hello");
+  writeFile(project, "src/main.sr", "let main(): i32 \{ print(\"hello\"); return 0; }\n");
+  let manifest = textOf(below(project, "struck.json"));
+  let edited = manifest.replace("\"check\": \"struck check\"", "\"check\": \"struck check\",\n    \"greet\": \"echo\"");
+  writeFile(project, "struck.json", edited);
+
+  let checked = struckIn(project, "check");
+  ensureRun(checked.stdout == "no errors\n", "no errors", checked);
+
+  // `struck run` passes its arguments on, each one word.
+  let mut arguments: Vec<String> = Vec.new();
+  Vec.push(mut arguments, String.from("run"));
+  Vec.push(mut arguments, String.from("greet"));
+  Vec.push(mut arguments, String.from("a b"));
+  let greeted = struckWith(project, arguments);
+  ensureRun(exitedWith(greeted, 0), "the script runs", greeted);
+  ensureRun(greeted.stdout == "a b\n", "the argument is one word", greeted);
+
+  if (toolRuns("clang")) {
+    let built = struckIn(project, "build");
+    ensureRun(exitedWith(built, 0), "the build succeeds", built);
+    let ran = runProgram(below(project, ".out/{hostTriple()}/debug/hello"), "", Vec.new());
+    ensureRun(ran.stdout == "hello\n", "the program prints", ran);
+    ensureRun(exitedWith(ran, 0), "the program exits 0", ran);
+    assert(textOf(below(project, ".gitignore")) == "/.out/\n");
+  }
+
+  let _ = Directory.remove(parent);
+}

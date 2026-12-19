@@ -1,0 +1,394 @@
+import effects:calls(calledKey);
+import effects:facts(derivedOwner);
+import effects:members(referencedKey);
+import effects:values(referent, referentOf);
+import ownership:build(withoutTurbofish);
+
+
+// Generic code: what a call passes for the type parameters of the function
+// it calls.
+
+// Narrows the entry of `key` to `allowed`, adding it when absent; whether it
+// changed.
+let narrowParameter(mut entries: OrderedMap<NodeKey, EffectSet>, key: NodeKey, allowed: EffectSet): bool {
+  let mut narrowed = allowed;
+
+  if (OrderedMap.get(entries, key) is .Some { value: before }) {
+    narrowed = before.intersection(allowed);
+
+    if (narrowed == before) {
+      return false;
+    }
+  }
+
+  OrderedMap.insert(mut entries, key, narrowed);
+  return true;
+}
+
+// The same for an associated type.
+let narrowProjection(mut entries: OrderedMap<Type, EffectSet>, key: Type, allowed: EffectSet): bool {
+  let mut narrowed = allowed;
+
+  if (OrderedMap.get(entries, key) is .Some { value: before }) {
+    narrowed = before.intersection(allowed);
+
+    if (narrowed == before) {
+      return false;
+    }
+  }
+
+  OrderedMap.insert(mut entries, key.clone(), narrowed);
+  return true;
+}
+
+impl DynLimits = {
+  let limitAll(mut this, drops, allowed) {
+    let mut changed = false;
+
+    for (let parameter in OrderedSet.items(drops.parameters)) {
+      if (narrowParameter(mut this.parameters, parameter, allowed)) {
+        changed = true;
+      }
+    }
+
+    for (let projection in OrderedSet.items(drops.projections)) {
+      if (narrowProjection(mut this.projections, projection, allowed)) {
+        changed = true;
+      }
+    }
+
+    return changed;
+  }
+}
+
+// The name a type's methods are keyed under (`Calm` in `Calm.check`, `i32`
+// in `i32.double`), if it has methods of its own.
+let methodOwnerName(ty: Type): Option<String> {
+  if (ty is .Named { key, arguments: _ }) {
+    return Option.Some { value: key.name.clone() };
+  }
+
+  if (ty is .Bool) {
+    return Option.Some { value: String.from("bool") };
+  }
+
+  if (ty is .Char) {
+    return Option.Some { value: String.from("char") };
+  }
+
+  if (ty is .Str) {
+    return Option.Some { value: String.from("str") };
+  }
+
+  if (ty is .Isize) {
+    return Option.Some { value: String.from("isize") };
+  }
+
+  if (ty is .Usize) {
+    return Option.Some { value: String.from("usize") };
+  }
+
+  if (ty is .Float { bits }) {
+    return Option.Some { value: "f{bits}" };
+  }
+
+  if (ty is .Integer { signed, bits }) {
+    if (signed) {
+      return Option.Some { value: "i{bits}" };
+    }
+
+    return Option.Some { value: "u{bits}" };
+  }
+
+  return Option.None;
+}
+
+impl EffectsFacts = {
+  let writtenArguments(mut this, project, types, module, name) {
+    if (OrderedMap.get(types.typeArguments, module.key(name)) is .Some { value: written }) {
+      return this.argumentsOf(project, types, written);
+    }
+
+    return Vec.new();
+  }
+
+  let argumentsOf(mut this, project, types, written) {
+    let mut found: Vec<EffectsArgument> = Vec.new();
+
+    for (let entry in written) {
+      if (entry is (node, ty)) {
+        let parameter: NodeKey = node;
+
+        Vec.push(mut found, EffectsArgument {
+          parameter: parameter;
+          ty: ty.clone();
+          drops: this.dropsOf(project, types, ty);
+          callable: Option.isSome(OrderedMap.get(this.fnBounds, parameter));
+          passed: this.passedOf(types, parameter, ty);
+        });
+      }
+    }
+
+    return found;
+  }
+
+  let passedOf(mut this, types, parameter, ty) {
+    let mut passed = EffectsPassed {
+      effects: EffectSet.empty();
+      closure: Option.None;
+      called: Option.None;
+      methods: Vec.new();
+    };
+
+    let target = referent(ty);
+
+    if (target is .Parameter { node, name: _, bounds: _ }) {
+      passed.called = Option.Some { value: node };
+      return passed;
+    }
+
+    if (target is .Closure { lambda, parameters: _, result: _, generics: _ }) {
+      passed.closure = Option.Some { value: this.closureId(lambda) };
+      return passed;
+    }
+
+    if (target is .DynamicFunction { parameters: _, result: _, effects, capabilities: _ }) {
+      passed.effects = effects;
+      let _ = passed.effects.insert(Effect.Panic);
+      return passed;
+    }
+
+    // An associated type hides its impl, as a `dyn` does.
+    if (target is .DynamicTrait { traitKey: _, arguments: _, associated: _, effects: _, capabilities: _ } || target is .Projection { base: _, traitKey: _, arguments: _, associated: _ }) {
+      let _ = passed.effects.insert(Effect.Panic);
+      return passed;
+    }
+
+    // A named function's effects count where it is taken: it has no methods.
+    let .Some { value: owner } = methodOwnerName(target) else { return passed; };
+    let mut names: Vec<String> = Vec.new();
+
+    if (OrderedMap.get(this.traitBounds, parameter) is .Some { value: bounds }) {
+      for (let traitKey in bounds) {
+        if (OrderedMap.get(this.traitMethods, traitKey) is .Some { value: methods }) {
+          for (let name in OrderedMap.keys(methods)) {
+            Vec.push(mut names, name.clone());
+          }
+        }
+      }
+    }
+
+    for (let name in names) {
+      this.passedMethod(types, target, owner, name, mut passed);
+    }
+
+    return passed;
+  }
+
+  let passedMethod(mut this, types, ty, owner, name, mut passed) {
+    if (OrderedMap.get(this.methodBodies, SymbolKey.memberName(owner, name)) is .Some { value: bodies }) {
+      for (let function in bodies) {
+        Vec.push(mut passed.methods, function);
+      }
+
+      return;
+    }
+
+    if (ty is .Named { key, arguments: _ }) {
+      let named = SymbolKey {
+        module: key.module.clone();
+        name: key.name.clone();
+        kind: SymbolKind.Type;
+      };
+
+      let member = named.member(name, SymbolKind.Method);
+
+      // A derived method panics where a part's method does (01 §05.04.07).
+      if (Option.isSome(derivedOwner(types, member))) {
+        Vec.push(mut passed.methods, this.functionId(member));
+        return;
+      }
+
+      // A named type's method with no body of its own comes from an impl it
+      // can't name, such as a blanket impl: it may panic. A scalar's is
+      // builtin and never does.
+      let _ = passed.effects.insert(Effect.Panic);
+    }
+  }
+
+  let passedClosures(this, arguments) {
+    let mut found: Vec<usize> = Vec.new();
+
+    for (let argument in arguments) {
+      if (argument.callable) {
+        if (argument.passed.closure is .Some { value: closure }) {
+          Vec.push(mut found, closure);
+        }
+      }
+    }
+
+    return found;
+  }
+
+  let boundArguments(mut this, lookups, project, types, module, callee, arguments) {
+    let mut passes = false;
+
+    for (let argument in arguments) {
+      if (OrderedSet.contains(types.fnBoundArguments, module.key(argument.id))) {
+        passes = true;
+      }
+    }
+
+    if (!passes) {
+      return;
+    }
+
+    let mut bounded: Vec<(NodeKey, Type)> = Vec.new();
+    let mut written = OrderedMap.get(types.typeArguments, module.key(callee.id));
+
+    if (Option.isNone(written)) {
+      written = OrderedMap.get(types.typeArguments, module.key(withoutTurbofish(callee).id));
+    }
+
+    let .Some { value: typeArguments } = written else { return; };
+
+    for (let entry in typeArguments) {
+      if (entry is (parameter, ty)) {
+        if (Option.isSome(OrderedMap.get(this.fnBounds, parameter))) {
+          Vec.push(mut bounded, (parameter, referent(ty)));
+        }
+      }
+    }
+
+    let declared = this.declaredParameters(lookups, project, module, callee);
+    let mut index: usize = 0;
+
+    for (let argument in arguments) {
+      if (OrderedSet.contains(types.fnBoundArguments, module.key(argument.id))) {
+        let mut parameter: Option<NodeKey> = Option.None;
+
+        if (index < Vec.len(declared)) {
+          parameter = declared[index];
+        }
+
+        if (this.boundedParameter(parameter, bounded, referentOf(lookups, module.id, argument)) is .Some { value: node }) {
+          this.addBounded(lookups, project, types, module, argument, node);
+        }
+      }
+
+      index = index + 1;
+    }
+  }
+
+  let boundedParameter(this, declared, bounded, ty) {
+    if (declared is .Some { value: node }) {
+      if (Option.isSome(OrderedMap.get(this.fnBounds, node))) {
+        return Option.Some { value: node };
+      }
+    }
+
+    if (ty is .Some { value: wanted }) {
+      for (let entry in bounded) {
+        if (entry is (node, passed)) {
+          if (passed == wanted) {
+            return Option.Some { value: node };
+          }
+        }
+      }
+    }
+
+    if (Vec.len(bounded) == 1) {
+      if (bounded[0] is (node, _)) {
+        return Option.Some { value: node };
+      }
+    }
+
+    return Option.None;
+  }
+
+  let addBounded(mut this, lookups, project, types, module, argument, parameter) {
+    let mut allowed: Option<EffectSet> = Option.None;
+
+    if (OrderedMap.get(this.fnBounds, parameter) is .Some { value: bound }) {
+      allowed = bound;
+    }
+
+    // A bound that states no effects takes any function.
+    let .Some { value: stated } = allowed else { return; };
+    let mut name = String.new();
+
+    if (OrderedMap.get(project.typeParameters, parameter) is .Some { value: info }) {
+      name = info.name.clone();
+    }
+
+    let value = this.valueOf(lookups, project, types, module, argument);
+
+    Vec.push(mut this.bounded, EffectsBounded {
+      span: argument.span;
+      parameter: name;
+      allowed: stated;
+      value: value;
+    });
+  }
+
+  let declaredParameters(this, lookups, project, module, callee) {
+    let mut found: Vec<Option<NodeKey>> = Vec.new();
+    let .Some { value: key } = calledKey(lookups, project, module, callee) else { return found; };
+    let .Some { value: id } = OrderedMap.get(this.functionIds, key) else { return found; };
+    let function: View<EffectsFunction> = this.functions[id];
+    let plain = withoutTurbofish(callee);
+    let kind: View<ExpressionKind> = plain.kind;
+    let mut index: usize = 0;
+
+    // `x.f(a)` passes `x` as `this`; `Type.f(a)` passes no receiver.
+    if (kind is .Field { value, name: _ }) {
+      let mut receiver = true;
+
+      if (referencedKey(project, module.key(value.id)) is .Some { value: target }) {
+        receiver = target.kind != SymbolKind.Type;
+      }
+
+      if (receiver && function.takesThis) {
+        index = 1;
+      }
+    }
+
+    while (index < Vec.len(function.parameters)) {
+      Vec.push(mut found, function.parameters[index]);
+      index = index + 1;
+    }
+
+    return found;
+  }
+}
+
+// Adds the type parameters a projection's base names to `found`.
+export let projectionParameters(ty: Type, mut found: OrderedSet<NodeKey>): unit {
+  if (ty is .Parameter { node, name: _, bounds: _ }) {
+    OrderedSet.insert(mut found, node);
+  }
+
+  if (ty is .Projection { base, traitKey: _, arguments, associated: _ }) {
+    projectionParameters(base, mut found);
+
+    for (let argument in arguments) {
+      projectionParameters(argument, mut found);
+    }
+  }
+
+  if (ty is .Named { key: _, arguments }) {
+    for (let argument in arguments) {
+      projectionParameters(argument, mut found);
+    }
+  }
+
+  if (ty is .Tuple { elements }) {
+    for (let element in elements) {
+      projectionParameters(element, mut found);
+    }
+  }
+
+  if (ty is .Reference { mutable: _, target }) {
+    projectionParameters(target, mut found);
+  }
+}

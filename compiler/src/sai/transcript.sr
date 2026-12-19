@@ -1,0 +1,188 @@
+import native:runtime_object(processId);
+import sai:json(copyJson);
+
+
+export let replay(path: str): String {
+  let text = match (File.readText(path)) {
+    | Ok { value }  => { value }
+    | Err { error } => { return "error {String.of(error)}\n"; }
+  };
+
+  let folder = Directory.temporary().join("struck-sai-replay-{processId()}-{fnv(path)}");
+  let root = folder.text.clone();
+  let sai = Sai.new(root.clone());
+  let mut out = String.new();
+  let lines = text.lines();
+
+  for (let line in lines) {
+    match (Json.parse(line)) {
+      | Err { error: _ } => {
+          String.push(mut out, "error a line that isn't JSON\n");
+        }
+      | Ok { value: entry } => {
+          if (!writeFiles(folder, entry)) {
+            String.push(mut out, respond(sai, root, entry));
+          }
+        }
+    };
+  }
+
+  let _ = Directory.remove(folder.text);
+  return out;
+}
+
+// Writes the files of a `{"files": {…}}` line into `folder`, emptied first;
+// false for any other line.
+let writeFiles(folder: Path, entry: Json): bool {
+  if (entry.get("files") is .Some(found)) {
+    if (found is .Object { fields }) {
+      let _ = Directory.remove(folder.text);
+
+      for (let file in fields) {
+        let target = folder.join(file.key);
+
+        if (target.parent() is .Some(parent)) {
+          let _ = Directory.create(parent.text);
+        }
+
+        let contents = Option.unwrapOr(file.value.asText(), "");
+        let _ = File.writeText(target.text, contents);
+      }
+
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The `== method` block of the request `entry`, its `{root}` set to `root`.
+let respond(sai: Sai, root: str, entry: Json): String {
+  let mut method = String.new();
+
+  if (entry.get("method") is .Some(found)) {
+    if (found.asText() is .Some(name)) {
+      method = String.from(name);
+    }
+  }
+
+  let mut written = String.from("null");
+
+  if (entry.get("params") is .Some(found)) {
+    written = Result.unwrapOr(found.write(), String.new());
+  }
+
+  let replaced = written.replace("\{root}", root.replace("\\", "\\\\"));
+  let params = Result.unwrapOr(Json.parse(replaced), Json.Null);
+  let mut fields: Vec<JsonField> = Vec.new();
+
+  match (sai.dispatch(method, move params)) {
+    | Ok { value } => {
+        Vec.push(mut fields, JsonField { key: String.from("result"); value: value });
+      }
+    | Err { error } => {
+        Vec.push(mut fields, JsonField { key: String.from("error"); value: errorJson(move error) });
+      }
+  };
+
+  let responseText = Result.unwrapOr(withoutKeys(Json.Object {
+    fields: fields;
+  }).write(), String.new());
+
+  let response = withoutFingerprints(responseText).replace(root, "\{root}");
+
+  return "== {method}\n{response}\n";
+}
+
+// `text` with each continuation's fingerprint written `{fingerprint}`: a
+// continuation is JSON in hexadecimal, so the 32 digits that follow
+// `"fingerprint":"` are 64 there.
+let withoutFingerprints(text: str): String {
+  let key = "2266696e6765727072696e74223a22";
+  let mut out = String.new();
+  let mut first = true;
+
+  for (let part in String.split(text, key)) {
+    if (first) {
+      String.push(mut out, part);
+      first = false;
+    }
+    else {
+      String.push(mut out, key);
+      String.push(mut out, "\{fingerprint}");
+      String.push(mut out, Option.unwrapOr(part.slice(64, String.len(part)), ""));
+    }
+  }
+
+  return out;
+}
+
+// A failed call as the transcript writes it.
+let errorJson(move error: SaiCallError): Json {
+  return match (error) {
+    | MethodNotFound => {
+        Json.Text { value: String.from("method not found") }
+      }
+    | InvalidParams { message } => {
+        Json.Object {
+          fields: Vec.from([
+            JsonField { key: String.from("invalid_params"); value: Json.Text { value: message } },
+          ]);
+        }
+      }
+    | Operation { error: failure } => {
+        Json.Object {
+          fields: Vec.from([
+            JsonField { key: String.from("sai_code"); value: Json.Text { value: failure.saiCode } },
+            JsonField { key: String.from("details"); value: failure.details },
+          ]);
+        }
+      }
+    | Internal { message } => {
+        Json.Object {
+          fields: Vec.from([
+            JsonField { key: String.from("internal"); value: Json.Text { value: message } },
+          ]);
+        }
+      }
+  };
+}
+
+let fnv(text: str): u64 {
+  let mut hash: u64 = 14695981039346656037;
+
+  for (let byte in String.bytes(text)) {
+    hash = (hash ^ u64.from(byte)).wrappingMul(1099511628211);
+  }
+
+  return hash;
+}
+
+let withoutKeys(move value: Json): Json {
+  if (value is .Object { fields }) {
+    let mut kept: Vec<JsonField> = Vec.new();
+
+    for (let field in fields) {
+      if (field.key != "snapshot" && field.key != "compiler_version") {
+        Vec.push(mut kept, JsonField {
+          key: field.key.clone();
+          value: withoutKeys(copyJson(field.value));
+        });
+      }
+    }
+
+    return Json.Object { fields: kept };
+  }
+
+  if (value is .Array { items }) {
+    let mut kept: Vec<Json> = Vec.new();
+
+    for (let item in items) {
+      Vec.push(mut kept, withoutKeys(copyJson(item)));
+    }
+
+    return Json.Array { items: kept };
+  }
+
+  return value;
+}

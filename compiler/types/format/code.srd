@@ -22,11 +22,94 @@ type CodeItem =
   | LetElse { span: Span }
   | Tail { span: Span }
 
-// One stage of a pipeline the formatter lays out. Rust borrows the
-// expressions; here a variant holds their spans, found in the expression
-// the functions take.
-type Stage =
-  | Call { span: Span }
-  // The `match`, its subject (the stages before it); its arms are the
-  // `match` expression's.
-  | Match { span: Span; subject: Span }
+impl Builder = {
+  // A function's body: on the signature's line when it is a single
+  // `return` and fits, otherwise one statement per line.
+  let functionBody(mut this, body: Block, mut out: Vec<Doc>): unit;
+  // `{ content }`, which the enclosing group or `match` prints on one
+  // line or breaks.
+  let shortBlock(mut this, block: Block): Vec<Doc>;
+  // A block, always one statement per line; `{}` when empty.
+  let block(mut this, block: Block, mut out: Vec<Doc>): unit;
+  // One item of `block`'s lines: its comments, the item found by its span,
+  // and every token before `end`, printed at this depth.
+  let blockPiece(mut this, block: Block, item: CodeItem, end: usize): BuildPiece;
+  // Builds the item of `block` that `item` names; whether it was found.
+  let buildItem(mut this, block: Block, item: CodeItem, mut out: Vec<Doc>): bool;
+  // The same, in the block a let-else's first arm holds.
+  let buildLetElseRest(mut this, expression: Expression, item: CodeItem, mut out: Vec<Doc>): bool;
+  // `let <pattern> = <value> else { … };` as written: a one-statement
+  // `else` block stays on the line when it fits (06 §15.10 "Let-else").
+  let letElse(mut this, expression: Expression, mut out: Vec<Doc>): unit;
+  let statement(mut this, statement: Statement, mut out: Vec<Doc>): unit;
+  // The condition and the `then` block of an `if`.
+  let ifThen(mut this, condition: Expression, thenBlock: Block, mut out: Vec<Doc>): unit;
+  // `else` on its own line after the `}`, and its block or `if`.
+  let elseBranch(mut this, elseBlock: Block, mut out: Vec<Doc>): unit;
+  // An `else` block that holds only an `if` statement, printed as
+  // `else if` without its braces when it has no comment of its own (06
+  // §15.15.03).
+  let elseIfStatement(mut this, elseBlock: Block, mut out: Vec<Doc>): unit;
+  // The condition of an `if` or a `while`, or a part of a `for`'s
+  // header: its operator chains stay on their line (06 §15.15.01
+  // "Width").
+  let conditionPart(mut this, condition: Expression, mut out: Vec<Doc>): unit;
+  // Whether `span` lies inside a string literal's token: the expression of
+  // a part, printed with its literal as written (06 §15.15 "String
+  // literals").
+  let insideString(this, span: Span): bool;
+  // The tokens before `expression`, then the expression.
+  let child(mut this, expression: Expression, mut out: Vec<Doc>): unit;
+  let expression(mut this, expression: Expression, mut out: Vec<Doc>): unit;
+  // A record literal: on one line without the last field's `;` when it
+  // fits, otherwise one field per line, each ending in `;`.
+  let record(mut this, expression: Expression, fields: Vec<RecordInitializer>, mut out: Vec<Doc>): unit;
+  // An array literal (06 §15.15.03): on one line without a `,` after the
+  // last element when it fits, otherwise one element per line, each ending
+  // in `,`.
+  let array(mut this, expression: Expression, elements: Vec<Expression>, mut out: Vec<Doc>): unit;
+  // One field or element of a record or array literal and the token after
+  // it; `trailing` prints the separator after the last when the group
+  // breaks.
+  let listEntry(mut this, value: Expression, separatorSymbol: Symbol, trailing: bool, last: bool, close: usize, mut docs: Vec<Doc>): unit;
+  // Whether `expression` is a `match` stage, `x |> match ($) { … }`,
+  // whose range starts at the piped value (06 §15.08 "Pipelines").
+  let isMatchStage(this, expression: Expression): bool;
+  // A `match` from the tokens after its subject: `match (…) {`, the arms,
+  // `}`.
+  let matchBody(mut this, expression: Expression, arms: Vec<MatchArm>, mut out: Vec<Doc>): unit;
+  // One arm of a `match`, ending at token `end`; its pattern's widest line
+  // goes to `widths`.
+  let matchArm(mut this, arm: MatchArm, end: usize, mut widths: Vec<usize>): Arm;
+  // Whether `expression` is the whole value after `=` or `return`: broken,
+  // its first operand starts a line too (06 §15.15 "Pipelines"). An
+  // operand that starts where the value does is not.
+  let leads(this, expression: Expression): bool;
+  // `a |> f |> g`: when it doesn't fit, each `|>` starts a line, and after
+  // `=` or `return` the head too (06 §15.15 "Pipelines").
+  let pipeline(mut this, expression: Expression, mut out: Vec<Doc>): unit;
+  // The stages of the pipeline `current` ends, in order: the stages before
+  // it first.
+  let pipeStage(mut this, current: Expression, lead: bool, mut group: Vec<Doc>, mut inner: Vec<Doc>): unit;
+  // The expression before a stage: a stage itself, or the head.
+  let pipeNext(mut this, next: Expression, lead: bool, mut group: Vec<Doc>, mut inner: Vec<Doc>): unit;
+  // Whether `expression` is a stage that the pipeline before it continues
+  // with: a stage not written in parentheses.
+  let continuesPipeline(this, expression: Expression): bool;
+  // The tokens before a `match` stage, then the stage from its `|>`, as
+  // its subject is the stages before it.
+  let matchStage(mut this, expression: Expression, subject: Expression, arms: Vec<MatchArm>, mut out: Vec<Doc>): unit;
+  // `a + b - c`: when it doesn't fit, each operator of the loosest level
+  // starts a line, and after `=` or `return` the first operand too (06
+  // §15.15.03 "Pipelines"). In a condition it stays on its line.
+  let binaryChain(mut this, expression: Expression, mut out: Vec<Doc>): unit;
+  // The operands of the chain `current` ends, left to right: `flat` prints
+  // them all to `group`, otherwise the first to `group` (or `inner` after
+  // `=` or `return`) and the rest to `inner`.
+  let chainOperands(mut this, current: Expression, isTop: bool, level: u8, flat: bool, lead: bool, mut group: Vec<Doc>, mut inner: Vec<Doc>): unit;
+  // Whether `expression` lies inside the condition being printed.
+  let insideCondition(this, expression: Expression): bool;
+  // Whether `expression` is written in parentheses: its first token is a
+  // `(` that closes at its last.
+  let parenthesized(this, expression: Expression): bool;
+}

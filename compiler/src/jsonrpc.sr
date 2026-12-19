@@ -1,0 +1,42 @@
+import jsonrpc:requests(handleMessage);
+import jsonrpc:responses(parseError);
+
+
+export let serve<R: Reader, W: Writer>(mut input: BufferedReader<R>, mut output: W, sai: Sai): Result<unit, IoError> {
+  let mut line = String.new();
+  let mut more = input.readLine(mut line) |> try;
+
+  while (more) {
+    let parsed = Json.parse(line);
+
+    if (parsed is .Err(failure)) {
+      writeResponse(mut output, parseError()) |> try;
+    }
+    else {
+      let answer = handleMessage(Result.unwrap(move parsed), sai);
+
+      if (answer is .Some(response)) {
+        writeResponse(mut output, response) |> try;
+      }
+    }
+
+    more = input.readLine(mut line) |> try;
+  }
+
+  return output.flush();
+}
+
+// A response that can't be written as JSON is `InvalidData`.
+let writeResponse<W: Writer>(mut output: W, response: Json): Result<unit, IoError> {
+  let .Ok(encoded) = response.write() else { return Result.Err { error: IoError.InvalidData }; };
+
+  let text = "{encoded}\n";
+  let mut bytes: Vec<u8> = Vec.new();
+
+  for (let byte in String.bytes(text)) {
+    Vec.push(mut bytes, byte);
+  }
+
+  output.writeAll(bytes) |> try;
+  return output.flush();
+}

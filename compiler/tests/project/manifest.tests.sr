@@ -1,0 +1,498 @@
+import diagnostic:catalog(explainDiagnosticCode);
+import target(defaultTarget, supportedTriples);
+
+
+// A manifest written with `'` for `"`, so the JSON reads without escapes.
+let j(text: str): String { return text.replace("'", "\""); }
+
+let full(): String {
+  let mut text = String.new();
+  String.push(mut text, "\{ 'name': 'demo', 'version': '1.2.3-beta.1+build.5', 'kind': 'library', ");
+  String.push(mut text, "'target': 'x86_64-unknown-linux-gnu', ");
+  String.push(mut text, "'author': \{ 'name': 'A. Person', 'email': 'a@example.com' }, ");
+  String.push(mut text, "'git_repo': 'https://example.com/demo.git', 'stl': ['alloc', 'collections'], 'struck': '0.5', ");
+  String.push(mut text, "'dependencies': \{ 'geometry': \{ 'url': 'https://github.com/someone/geometry', 'version': '1.0.0' }, ");
+  String.push(mut text, "'shapes': \{ 'url': 'https://github.com/someone/kit', 'folder': '/shapes/', 'commit': '0123456789abcdef0123456789abcdef01234567' }, ");
+  String.push(mut text, "'local': \{ 'path': '../local' } }, 'dev_dependencies': \{}, ");
+  String.push(mut text, "'scripts': \{ 'test': 'struck check', 'greet': 'echo \\'hi\\\\n\\' é' } }");
+  return j(text);
+}
+
+// The codes and ranges (as text, `'` for `\"`) of a manifest's diagnostics,
+// as `CODE|text` entries joined with `;`.
+let errors(text: str): String {
+  let source = j(text);
+  let result = parseManifest(source);
+
+  if (result is .Ok(_)) {
+    panic("the manifest is rejected: {text}");
+  }
+
+  let .Err { error: diagnostics } = result else { panic("the manifest is rejected"); };
+
+  let mut joined = String.new();
+
+  for (let diagnostic in diagnostics) {
+    assert(diagnostic.primary.path == manifestFile());
+    assert(String.len(diagnostic.rule) > 0);
+
+    let shown = match (source.slice(usize.fromLossy(diagnostic.primary.startByte), usize.fromLossy(diagnostic.primary.endByte))) {
+      | Some { value } => { String.from(value) }
+      | None           => { String.from("<outside>") }
+    };
+
+    if (String.len(joined) > 0) {
+      String.push(mut joined, ";");
+    }
+
+    String.push(mut joined, diagnostic.code);
+    String.push(mut joined, "|");
+    String.push(mut joined, shown.replace("\"", "'"));
+  }
+
+  return joined;
+}
+
+let accepted(text: str): Manifest {
+  let result = parseManifest(j(text));
+
+  if (result is .Err(found)) {
+    panic("the manifest is accepted: {text}");
+  }
+
+  return Result.unwrap(move result);
+}
+
+let isAccepted(text: str): bool {
+  let result = parseManifest(j(text));
+  return result is .Ok(_);
+}
+
+let kindName(kind: ProjectKind): str {
+  return match (kind) {
+    | Binary  => { "binary" }
+    | Library => { "library" }
+  };
+}
+
+let layerNames(layers: Vec<StlLayer>): String {
+  let mut joined = String.new();
+
+  for (let layer in layers) {
+    if (String.len(joined) > 0) {
+      String.push(mut joined, ",");
+    }
+
+    String.push(mut joined, layer.name());
+  }
+
+  return joined;
+}
+
+let describeSource(source: Source): String {
+  return match (source) {
+    | Git { url, folder, pin } => {
+        let mut text = "git {url}";
+
+        if (folder is .Some(name)) {
+        text = "{text} folder {name}";
+      }
+
+        let pinText = match (pin) {
+        | Version { version } => { "version {version}" }
+        | Commit { commit }   => { "commit {commit}" }
+      };
+
+        "{text} {pinText}"
+      }
+    | Path { path } => {
+        "path {path}"
+      }
+  };
+}
+
+let dependencyList(dependencies: Vec<Dependency>): String {
+  let mut joined = String.new();
+
+  for (let dependency in dependencies) {
+    String.push(mut joined, "{dependency.name}: {describeSource(dependency.source)}\n");
+  }
+
+  return joined;
+}
+
+test "acceptsAFullManifest" {
+  let manifest = accepted(full());
+  assert(manifest.name == "demo");
+  assert(manifest.version == "1.2.3-beta.1+build.5");
+  assert(kindName(manifest.kind) == "library");
+  assert(manifest.target == "x86_64-unknown-linux-gnu");
+
+  let .Some { value: author } = manifest.author else { panic("an author"); };
+
+  assert(Option.unwrap(author.name.clone()) == "A. Person");
+  assert(Option.unwrap(author.email.clone()) == "a@example.com");
+  assert(layerNames(manifest.stl) == "alloc,collections");
+
+  let expected = "geometry: git https://github.com/someone/geometry version 1.0.0\nshapes: git https://github.com/someone/kit folder shapes commit 0123456789abcdef0123456789abcdef01234567\nlocal: path ../local\n";
+  assert(dependencyList(manifest.dependencies) == expected);
+
+  let .Some { value: line } = manifest.struckLine else { panic("a struck line"); };
+
+  let (lineText, _) = line;
+  assert(lineText == "0.5");
+  assert(Vec.len(manifest.scripts) == 2);
+  let (firstName, firstCommand) = manifest.scripts[0].clone();
+  assert(firstName == "test");
+  assert(firstCommand == "struck check");
+  let (secondName, secondCommand) = manifest.scripts[1].clone();
+  assert(secondName == "greet");
+  assert(secondCommand == "echo \"hi\\n\" é");
+}
+
+test "acceptsAMinimalManifestWithDefaults" {
+  let manifest = accepted("\{ 'name': 'demo', 'version': '0.1.0' }");
+  assert(kindName(manifest.kind) == "binary");
+  assert(manifest.target == defaultTarget().triple);
+  assert(layerNames(manifest.stl) == layerNames(StlLayer.all()));
+  assert(Option.isNone(manifest.author));
+  assert(Option.isNone(manifest.gitRepo));
+  assert(Vec.len(manifest.scripts) == 0);
+
+  let standard = accepted("\{ 'name': 'd', 'version': '0.1.0', 'stl': 'default' }");
+  assert(layerNames(standard.stl) == layerNames(StlLayer.all()));
+}
+
+test "rejectsInvalidJson" {
+  let texts: Array<str, 6> = [
+    "",
+    "\{",
+    "\{ 'name': 'demo', }",
+    "\{ 'name': 01 }",
+    "\{} extra",
+    "\{ 'a': '\\q' }",
+  ];
+
+  for (let text in texts) {
+    let found = errors(text);
+    assert(found.startsWith("M0001|"));
+    assert(!found.contains(";"));
+  }
+}
+
+test "rejectsAKeyGivenTwice" {
+  assert(errors("\{ 'name': 'a', 'version': '0.1.0', 'name': 'b' }") == "M0001|'name'");
+}
+
+test "rejectsAnUnknownField" {
+  assert(errors("\{ 'name': 'a', 'version': '0.1.0', 'edition': '2024' }") == "M0002|'edition'");
+
+  assert(errors("\{ 'name': 'a', 'version': '0.1.0', 'author': \{ 'phone': '1' } }")
+    == "M0002|'phone'");
+}
+
+test "rejectsMissingRequiredFields" {
+  assert(errors("\{}") == "M0003|\{;M0003|\{");
+}
+
+// 05 §14.01.08: a release names its line, `0.6` for `0.6.0` and `1` for
+// `1.2.3`.
+test "acceptsAReleaseAsTheStruckLine" {
+  let releases: Array<str, 3> = ["0.6.0", "1.2.3", "0.6"];
+  let lines: Array<str, 3> = ["0.6", "1", "0.6"];
+  let mut index: usize = 0;
+
+  while (index < 3) {
+    let manifest = accepted("\{ 'name': 'a', 'version': '0.1.0', 'struck': '{releases[index]}' }");
+    let .Some { value: line } = manifest.struckLine else { panic("a struck line"); };
+
+    let (lineText, _) = line;
+    assert(lineText == lines[index]);
+    index = index + 1;
+  }
+}
+
+test "rejectsBadValues" {
+  assert(errors("\{ 'name': 'a', 'version': '0.1.0', 'kind': 'plugin' }") == "M0004|'plugin'");
+  assert(errors("\{ 'name': '', 'version': '0.1.0' }") == "M0004|''");
+  assert(errors("\{ 'name': '9lives', 'version': '0.1.0' }") == "M0004|'9lives'");
+  assert(errors("\{ 'name': 'a', 'version': '1.0' }") == "M0004|'1.0'");
+  assert(errors("\{ 'name': 'a', 'version': '01.0.0' }") == "M0004|'01.0.0'");
+  assert(errors("\{ 'name': 3, 'version': '0.1.0' }") == "M0004|3");
+  assert(errors("\{ 'name': 'a', 'version': '0.1.0', 'scripts': \{ 't': 1 } }") == "M0004|1");
+
+  assert(errors("\{ 'name': 'a', 'version': '0.1.0', 'struck': '0.5.1-beta.1' }")
+    == "M0004|'0.5.1-beta.1'");
+
+  assert(errors("[]") == "M0004|[]");
+}
+
+let badRequirement(requirement: str, at: str): unit {
+  let text = "\{ 'name': 'a', 'version': '0.1.0', 'dependencies': \{ 'g': {requirement} } }";
+  let found = errors(text);
+  assert(found == "M0010|{at}");
+}
+
+// 05 §14.01.08: a requirement is an object with `url` and a version or a
+// commit, or `path` alone.
+test "rejectsEachMalformedRequirement" {
+  let url = "'url': 'https://github.com/a/b'";
+  let commit = "0123456789abcdef0123456789abcdef01234567";
+
+  badRequirement("'1.0'", "'1.0'");
+  badRequirement("\{}", "\{}");
+  badRequirement("\{ {url} }", "\{ {url} }");
+  badRequirement("\{ 'version': '1.0.0' }", "\{ 'version': '1.0.0' }");
+  badRequirement("\{ {url}, 'version': '1.0.0', 'commit': '{commit}' }", "\{ {url}, 'version': '1.0.0', 'commit': '{commit}' }");
+  badRequirement("\{ {url}, 'version': '1.0' }", "'1.0'");
+  badRequirement("\{ {url}, 'commit': 'abc123' }", "'abc123'");
+  badRequirement("\{ 'url': 'ftp://x/y', 'version': '1.0.0' }", "'ftp://x/y'");
+  badRequirement("\{ {url}, 'version': '1.0.0', 'folder': '../x' }", "'../x'");
+  badRequirement("\{ {url}, 'version': '1.0.0', 'branch': 'main' }", "'branch'");
+  badRequirement("\{ 'path': '../x', 'version': '1.0.0' }", "\{ 'path': '../x', 'version': '1.0.0' }");
+  badRequirement("\{ 'path': '' }", "''");
+  badRequirement("\{ 'path': 3 }", "3");
+}
+
+test "acceptsEachRepositoryUrlForm" {
+  let urls: Array<str, 4> = [
+    "https://github.com/a/b",
+    "ssh://git@example.com/a/b.git",
+    "git@github.com:a/b.git",
+    "file:///tmp/repo",
+  ];
+
+  for (let url in urls) {
+    let text = "\{ 'name': 'a', 'version': '0.1.0', 'dependencies': \{ 'g': \{ 'url': '{url}', 'version': '0.1.0' } } }";
+    assert(isAccepted(text));
+  }
+}
+
+test "rejectsWasmAndUnknownStlLayers" {
+  assert(errors("\{ 'name': 'a', 'version': '0.1.0', 'stl': ['io', 'wasm', 'gpu'] }")
+    == "M0005|'wasm';M0005|'gpu'");
+
+  let manifest = accepted("\{ 'name': 'a', 'version': '0.1.0', 'stl': ['core'] }");
+  assert(Vec.len(manifest.stl) == 0);
+}
+
+test "rejectsATargetNotInTheTargetTable" {
+  let text = "\{ 'name': 'a', 'version': '0.1.0', 'target': 'riscv64-unknown-none' }";
+  assert(errors(text) == "A0002|'riscv64-unknown-none'");
+
+  let .Err { error: diagnostics } = parseManifest(j(text)) else { panic("rejected"); };
+
+  assert(diagnostics[0].message.endsWith("the supported targets are x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, aarch64-apple-darwin, x86_64-pc-windows-msvc"));
+}
+
+test "rejectsDeepNestingWithoutOverflowing" {
+  let mut text = j("\{ 'name': 'a', 'version': '0.1.0', 'x': ");
+  String.push(mut text, "[".repeat(100000));
+  String.push(mut text, "]".repeat(100000));
+  String.push(mut text, " }");
+
+  let .Err { error: diagnostics } = parseManifest(text) else { panic("rejected"); };
+
+  assert(Vec.len(diagnostics) == 1);
+  assert(diagnostics[0].code == "M0001");
+}
+
+test "acceptsEveryManifestCodeInTheCatalog" {
+  let codes: Array<str, 18> = [
+    "M0001",
+    "M0002",
+    "M0003",
+    "M0004",
+    "M0005",
+    "M0009",
+    "M0010",
+    "M0011",
+    "M0012",
+    "M0013",
+    "M0014",
+    "M0015",
+    "M0016",
+    "M0017",
+    "M0018",
+    "M0019",
+    "M0020",
+    "M0021",
+  ];
+
+  for (let code in codes) {
+    assert(Option.isSome(explainDiagnosticCode(code)));
+  }
+}
+
+// Whether `a` and `b` hold the same texts, whatever their order.
+let sameSet(a: Vec<String>, b: Vec<String>): bool {
+  if (Vec.len(a) != Vec.len(b)) {
+    return false;
+  }
+
+  for (let item in a) {
+    if (!listed(b, item)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+let keysOf(json: Json): Vec<String> {
+  let mut keys: Vec<String> = Vec.new();
+
+  if (json is Object { fields: fields }) {
+    for (let field in fields) {
+      Vec.push(mut keys, field.key.clone());
+    }
+  }
+
+  return keys;
+}
+
+let stringsOf(json: Json): Vec<String> {
+  let mut strings: Vec<String> = Vec.new();
+
+  if (json is Array { items: items }) {
+    for (let item in items) {
+      if (item.asText() is .Some(text)) {
+        Vec.push(mut strings, String.from(text));
+      }
+    }
+  }
+
+  return strings;
+}
+
+let names(items: Array<str, 2>): Vec<String> {
+  let mut out: Vec<String> = Vec.new();
+
+  for (let item in items) {
+    Vec.push(mut out, String.from(item));
+  }
+
+  return out;
+}
+
+// Whether the `stl` schema has the `"default"` form and a list form whose
+// items are the layers and `core`.
+let stlFormsMatch(forms: Json): bool {
+  let mut layers: Vec<String> = Vec.new();
+
+  let all = StlLayer.all();
+
+  for (let layer in all) {
+    Vec.push(mut layers, String.from(layer.name()));
+  }
+
+  Vec.push(mut layers, String.from("core"));
+
+  let mut hasDefault = false;
+  let mut hasList = false;
+
+  if (forms is Array { items: items }) {
+    for (let form in items) {
+      if (form.get("const") is .Some(constant)) {
+        if (constant.asText() is .Some(text)) {
+          hasDefault = hasDefault || text == "default";
+        }
+      }
+
+      if (form.get("items") is .Some(listItems)) {
+        if (listItems.get("enum") is .Some(allowed)) {
+          hasList = hasList || sameSet(stringsOf(allowed), layers);
+        }
+      }
+    }
+  }
+
+  return hasDefault && hasList;
+}
+
+// Whether the `author` entry of the schema lists the author fields and
+// allows no other.
+let authorMatches(properties: Json): bool {
+  if (properties.get("author") is .Some(author)) {
+    if (author.get("properties") is .Some(fields)) {
+      if (author.get("additionalProperties") is .Some(extra)) {
+        return
+          sameSet(keysOf(fields), authorFields())
+          && extra.asBool() == Option.Some { value: false };
+      }
+    }
+  }
+
+  return false;
+}
+
+// Whether the `enum` of the schema's property `name` is `expected`.
+let enumMatches(properties: Json, name: str, expected: Vec<String>): bool {
+  if (properties.get(name) is .Some(property)) {
+    if (property.get("enum") is .Some(allowed)) {
+      return sameSet(stringsOf(allowed), expected);
+    }
+  }
+
+  return false;
+}
+
+let stlMatches(properties: Json): bool {
+  if (properties.get("stl") is .Some(stl)) {
+    if (stl.get("oneOf") is .Some(forms)) {
+      return stlFormsMatch(forms);
+    }
+  }
+
+  return false;
+}
+
+test "acceptsTheManifestSchemaFieldsMatchingTheParser" {
+  let text = Result.unwrap(File.readText("../editors/vscode/schemas/struck.schema.json"));
+  let doc = Result.expect(Json.parse(text), "the schema is JSON");
+
+  let .Some { value: properties } = doc.get("properties") else { panic("properties"); };
+
+  assert(sameSet(keysOf(properties), manifestFields()));
+
+  let .Some { value: extra } = doc.get("additionalProperties") else {
+    panic("additionalProperties");
+  };
+
+  assert(extra.asBool() == Option.Some { value: false });
+
+  let .Some { value: required } = doc.get("required") else { panic("required"); };
+
+  assert(sameSet(stringsOf(required), names(["name", "version"])));
+  assert(authorMatches(properties));
+  assert(enumMatches(properties, "kind", names(["binary", "library"])));
+  assert(enumMatches(properties, "target", supportedTriples()));
+  assert(stlMatches(properties));
+}
+
+// 05 §14.01.08: `assets` maps a name to a path under `assets/`.
+test "acceptsAManifestWithAssets" {
+  let manifest = accepted("\{ 'name': 'd', 'version': '0.1.0', 'assets': \{ 'font': 'fonts/inter.ttf', 'page': 'index.html' } }");
+  assert(Vec.len(manifest.assets) == 2);
+  assert(manifest.assets[0].name == "font");
+  assert(manifest.assets[0].path == "fonts/inter.ttf");
+  assert(manifest.assets[1].name == "page");
+  assert(manifest.assets[1].path == "index.html");
+
+  let none = accepted("\{ 'name': 'd', 'version': '0.1.0' }");
+  assert(Vec.len(none.assets) == 0);
+}
+
+test "rejectsAnAssetPathOutsideTheAssetsFolder" {
+  let paths: Array<str, 4> = [
+    "../secret.txt",
+    "fonts/../../secret.txt",
+    "/etc/passwd",
+    "..\\\\secret.txt",
+  ];
+
+  for (let path in paths) {
+    let text = "\{ 'name': 'd', 'version': '0.1.0', 'assets': \{ 'a': '{path}' } }";
+    assert(errors(text) == "M0008|'{path}'");
+  }
+}

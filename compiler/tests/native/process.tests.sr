@@ -1,0 +1,253 @@
+import driver(checkProject);
+import driver:test_helpers(freshRoot, mainRoot, writeFile);
+import native(buildFor, clangAvailable);
+import native:test_helpers(compareGiven, returns);
+import project:scan(loadProject);
+
+
+// The process's arguments, environment and end (02 §07.06.10), natively as
+// the interpreter runs them.
+
+// The text of the file `path` of the conformance fixture `dir`, or empty when
+// there is none.
+let fixtureText(dir: str, path: str): String {
+  let full = "../tests/fixtures/conformance/{dir}/{path}";
+  return Result.unwrapOr(File.readText(full), String.new());
+}
+
+// The run's inputs of the conformance fixture `dir`.
+let fixtureInputs(dir: str): RunInputs {
+  let text = fixtureText(dir, "inputs.json");
+  let json = Result.expect(Json.parse(text), "the inputs are JSON");
+  return Result.expect(RunInputs.fromJson(json), "the inputs read");
+}
+
+// Whether `did` is a return of `value`.
+let returned(did: Did, value: str): bool {
+  if (did is .Returned(got)) {
+    return got == value;
+  }
+
+  return false;
+}
+
+// What `did` is, as text.
+let didText(did: Did): String {
+  return match (did) {
+    | Returned { value } => { "returned {value}" }
+    | Aborted { report } => { "aborted {report}" }
+    | Exited { code }    => { "exited {code}" }
+  };
+}
+
+test "acceptsTheArgumentsAndEnvironmentNatively" {
+  let dir = "process/valid/arguments-and-environment";
+  let root = mainRoot("", fixtureText(dir, "src/main.sr"));
+  let found = compareGiven(root, Option.None, fixtureInputs(dir));
+
+  if (found is .Some((did, _, printed))) {
+    assert(returned(did, "1100"));
+    assert(printed == Vec.from([String.from("--fast")]));
+  }
+}
+
+test "acceptsTheProgramNameAsTheFirstArgumentNatively" {
+  let root = freshRoot("native-program-name");
+  writeFile(root, "struck.json", "\{ \"name\": \"orbits\", \"version\": \"0.1.0\" }");
+  writeFile(root, "src/main.sr", "let main(): usize \{ let arguments = Process.args(); return String.len(arguments[0]); }");
+  let found = compareGiven(root, Option.None, RunInputs.empty());
+
+  if (found is .Some((did, _, _))) {
+    assert(returned(did, "6"));
+  }
+}
+
+// The harness passes the clock and the seed as `STRUCK_` variables; a
+// harness build hides them, so `Env.get` sees what the interpreter sees.
+test "acceptsTheHarnessVariablesHiddenNatively" {
+  returns("let main(): i32 \{return match (Env.get(\"STRUCK_CLOCK\")) \{ Option.Some some => \{ 1 } Option.None => \{ 0 } };}", "0");
+}
+
+test "acceptsAnExitThatWritesWhatWasPrintedNatively" {
+  let dir = "process/valid/exit-runs-no-destructors";
+  let root = mainRoot(fixtureText(dir, "types/main.srd"), fixtureText(dir, "src/main.sr"));
+  let found = compareGiven(root, Option.None, RunInputs.empty());
+
+  if (found is .Some((did, destroyed, printed))) {
+    assert(did is .Exited(code) && code == 4);
+    assert(printed == Vec.from([String.from("stopping")]));
+    assert(Vec.len(destroyed) == 0);
+  }
+}
+
+// `Random.fromEntropy` in a harness build reads the run's `entropy` input,
+// as the interpreter does (04 §11.01.06 "Run inputs").
+test "acceptsEntropyFromTheRunInputNatively" {
+  let dir = "random/valid/entropy-from-the-run-input";
+  let root = mainRoot("", fixtureText(dir, "src/main.sr"));
+  let inputs = fixtureInputs(dir);
+  assert(inputs.entropy == 7);
+  let given = compareGiven(root, Option.None, inputs);
+  let seeded = compareGiven(root, Option.None, RunInputs.empty());
+
+  if (given is .Some((first, _, _)) && seeded is .Some((second, _, _))) {
+    assert(didText(first) != didText(second));
+  }
+}
+
+// Builds the project at `root` as a standalone program (`struck build`) at
+// `exe`; the build must succeed.
+let buildStandalone(root: str, exe: str): unit {
+  let project = Result.expect(loadProject(root), "the project loads");
+  let checked = checkProject(move project);
+  let mut options = BuildOptions.standard();
+  options.standalone = true;
+  let built = buildFor(checked, Option.Some { value: String.from("main") }, options, exe);
+
+  if (built is .Err(error)) {
+    panic("{error.text()}");
+  }
+}
+
+// A standalone program's exit code and what it printed.
+let runStandaloneAt(exe: str): (i32, String) {
+  let output = Result.expect(Command.new(exe).output(), "the program runs");
+  let stdout = String.fromUtf8Lossy(output.stdout);
+
+  if (output.status is .Exited(code)) {
+    return (code, stdout);
+  }
+
+  return (-1, stdout);
+}
+
+// Builds `source` as a standalone program (`struck build`), which starts real
+// processes (02 §07.06.24), runs it and gives its exit code and what it
+// printed. `None` without `clang`.
+let runStandalone(source: str): Option<(i32, String)> {
+  if (!clangAvailable()) {
+    return Option.None;
+  }
+
+  let root = mainRoot("", source);
+  let exe = Path.of(root).join("program").text;
+  buildStandalone(root, exe);
+  return Option.Some { value: runStandaloneAt(exe) };
+}
+
+// A standalone program reads the system's entropy: two runs give different
+// numbers (02 §07.06.13).
+test "acceptsDifferentEntropyInTwoRunsOfAStandaloneProgram" {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  let root = mainRoot("", "let main(): i32 \{ let mut random = Random.fromEntropy(); let bits = random.next(); let line: String = \"\{bits}\"; print(line); return 0; }");
+  let exe = Path.of(root).join("program").text;
+  buildStandalone(root, exe);
+  let first = Result.expect(Command.new(exe).output(), "the program runs").stdout;
+  let second = Result.expect(Command.new(exe).output(), "the program runs").stdout;
+  assert(Vec.len(first) > 0);
+  assert(first != second);
+}
+
+// A program `struck build` makes exits with `main`'s value, or with the code
+// `Process.exit` gives, writing what it printed first.
+test "acceptsMainAndExitAsTheExitStatusOfAStandaloneProgram" {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  let sources: Array<str, 2> = [
+    "let main(): i32 \{ return 3; }",
+    "let main(): i32 \{ print(\"before\"); Process.exit(4); }",
+  ];
+
+  let statuses: Array<i32, 2> = [3, 4];
+  let outputs: Array<str, 2> = ["", "before\n"];
+  let mut index: usize = 0;
+
+  while (index < 2) {
+    let found = runStandalone(sources[index]);
+
+    if (found is .Some((code, stdout))) {
+      assert(code == statuses[index]);
+      assert(stdout == outputs[index]);
+    }
+
+    index = index + 1;
+  }
+}
+
+test "acceptsARealProgramRunAndItsOutputReadByAStandaloneProgram" {
+  let found = runStandalone("let text(move bytes: Vec<u8>): String \{ return String.fromUtf8Lossy(bytes); }\n\nlet main(): i32 \{\n  return match (Command.new(\"echo\").arg(\"hi\").output()) \{\n    | Result.Ok done => \{\n        if (done.value.status.success() && text(move done.value.stdout) == \"hi\\n\") \{ 0 } else \{ 1 }\n      }\n    | Result.Err err => \{ 2 }\n  };\n}");
+
+  if (found is .Some((code, _))) {
+    assert(code == 0);
+  }
+}
+
+test "acceptsTheExitCodeOfARealProgramInAStandaloneProgram" {
+  let found = runStandalone("let main(): i32 \{\n  return match (Command.new(\"sh\").arg(\"-c\").arg(\"exit 3\").status()) \{\n    | Result.Ok done => \{ if (done.value == ExitStatus.Exited \{ code: 3 }) \{ 0 } else \{ 1 } }\n    | Result.Err err => \{ 2 }\n  };\n}");
+
+  if (found is .Some((code, _))) {
+    assert(code == 0);
+  }
+}
+
+test "acceptsAProgramThatIsNotFoundAsNotFoundInAStandaloneProgram" {
+  let found = runStandalone("let main(): i32 \{\n  let first = match (Command.new(\"struck-no-such-program\").status()) \{\n    | Result.Ok done => \{ false }\n    | Result.Err err => \{ err.error == IoError.NotFound }\n  };\n  let second = match (Command.new(\"./struck-no-such-program\").output()) \{\n    | Result.Ok done => \{ false }\n    | Result.Err err => \{ err.error == IoError.NotFound }\n  };\n  if (first && second) \{ return 0; }\n  return 1;\n}");
+
+  if (found is .Some((code, _))) {
+    assert(code == 0);
+  }
+}
+
+test "acceptsVariablesAndAFolderGivenToARealProgram" {
+  let found = runStandalone("let text(move bytes: Vec<u8>): String \{ return String.fromUtf8Lossy(bytes); }\n\nlet main(): i32 \{\n  let command = Command.new(\"sh\").arg(\"-c\").arg(\"echo $STRUCK_CHILD_VALUE; pwd\")\n    .env(\"STRUCK_CHILD_VALUE\", \"set\").folder(\"/\");\n  return match (command.output()) \{\n    | Result.Ok done => \{ if (text(move done.value.stdout) == \"set\\n/\\n\") \{ 0 } else \{ 1 } }\n    | Result.Err err => \{ 2 }\n  };\n}");
+
+  if (found is .Some((code, _))) {
+    assert(code == 0);
+  }
+}
+
+// A program is started with all three streams piped: what is written to its
+// input comes back through its output once the input is closed.
+test "acceptsAPipeWrittenToARealProgramAndReadBack" {
+  let found = runStandalone("let text(move bytes: Vec<u8>): String \{ return String.fromUtf8Lossy(bytes); }\n\nlet main(): i32 \{\n  let mut child = match (Command.new(\"cat\").spawn()) \{\n    | Result.Ok started => \{ started.value }\n    | Result.Err err => \{ return 2; }\n  };\n  match (child.takeInput()) \{\n    | Option.Some taken => \{\n        let mut input = taken.value;\n        let mut data: Vec<u8> = Vec.new();\n        Vec.push(mut data, 97u8);\n        Vec.push(mut data, 98u8);\n        Vec.push(mut data, 99u8);\n        let _ = input.writeAll(data);\n      }\n    | Option.None => \{ return 3; }\n  };\n  let mut bytes: Vec<u8> = Vec.new();\n  match (child.takeOutput()) \{\n    | Option.Some taken => \{\n        let mut output = taken.value;\n        let _ = output.readAll(mut bytes);\n      }\n    | Option.None => \{ return 4; }\n  };\n  let ended = child.wait();\n  return match (ended) \{\n    | Result.Ok status => \{ if (status.value.success() && text(move bytes) == \"abc\") \{ 0 } else \{ 1 } }\n    | Result.Err err => \{ 5 }\n  };\n}");
+
+  if (found is .Some((code, _))) {
+    assert(code == 0);
+  }
+}
+
+// A program starts itself through `Process.executable()` with an argument and
+// reads what the child printed.
+test "acceptsAProgramThatStartsItselfThroughItsOwnPath" {
+  let found = runStandalone("let text(move bytes: Vec<u8>): String \{ return String.fromUtf8Lossy(bytes); }\n\nlet main(): i32 \{\n  if (Vec.len(Process.args()) > 1) \{\n    print(\"from the child\");\n    return 0;\n  }\n  let path = match (Process.executable()) \{\n    | Result.Ok found => \{ found.value }\n    | Result.Err err => \{ return 2; }\n  };\n  return match (Command.new(path.text).arg(\"worker\").output()) \{\n    | Result.Ok done => \{\n        if (text(move done.value.stdout) == \"from the child\\n\") \{ 0 } else \{ 1 }\n      }\n    | Result.Err err => \{ 3 }\n  };\n}");
+
+  if (found is .Some((code, _))) {
+    assert(code == 0);
+  }
+}
+
+// A child that panics ends the way a Struck program ends after a panic: the
+// parent reads that as its status, exit code 101.
+test "acceptsTheStatusOfAChildThatPanics" {
+  let found = runStandalone("let main(): i32 \{\n  if (Vec.len(Process.args()) > 1) \{ panic(\"boom\"); }\n  let path = match (Process.executable()) \{\n    | Result.Ok found => \{ found.value }\n    | Result.Err err => \{ return 2; }\n  };\n  return match (Command.new(path.text).arg(\"worker\").output()) \{\n    | Result.Ok done => \{\n        match (done.value.status) \{\n          | ExitStatus.Exited exited => \{ exited.code }\n          | ExitStatus.Signaled signaled => \{ 128 + signaled.signal }\n        }\n      }\n    | Result.Err err => \{ 3 }\n  };\n}");
+
+  if (found is .Some((code, _))) {
+    assert(code == 101);
+  }
+}
+
+// `kill` ends a child with `SIGKILL`, and `wait` says so.
+test "acceptsAChildKilledAndWaitedForAsSignalNine" {
+  let started = Instant.now();
+  let found = runStandalone("let main(): i32 \{\n  let mut child = match (Command.new(\"sleep\").arg(\"10\").spawn()) \{\n    | Result.Ok started => \{ started.value }\n    | Result.Err err => \{ return 2; }\n  };\n  let _ = child.kill();\n  return match (child.wait()) \{\n    | Result.Ok status => \{ if (status.value == ExitStatus.Signaled \{ signal: 9 }) \{ 0 } else \{ 1 } }\n    | Result.Err err => \{ 3 }\n  };\n}");
+
+  if (found is .Some((code, _))) {
+    assert(code == 0);
+    assert(started.elapsed().asMillis() < 9000);
+  }
+}

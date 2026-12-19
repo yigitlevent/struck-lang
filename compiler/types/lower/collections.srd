@@ -1,0 +1,96 @@
+// Where a collection's elements are, and how many there are.
+type Extent = {
+  // The place an element index (`[_i]`) follows.
+  items: IrPlace;
+  length: Operand;
+  element: IrType;
+  // Its elements are UTF-8 bytes (`String`, `str`).
+  text: bool;
+}
+
+impl FnLowerer = {
+  // The collection a named type is (`Vec`, `String`), if any.
+  let collectionKind(this, cx: Lowerer, ty: IrType): Option<Collection>;
+  // The elements of the collection at `place` (references and boxes
+  // already followed), read now.
+  let extent(mut this, checked: CheckedProject, mut cx: Lowerer, move place: IrPlace, ty: IrType, span: Span): Lowered<Extent>;
+  // `value` into a fresh `usize` local.
+  let usizeLocal(mut this, checked: CheckedProject, mut cx: Lowerer, move value: Operand, span: Span): u32;
+  // Aborts as out of bounds when `index >= length` (`strict`) or
+  // `index > length`.
+  let checkBounds(mut this, checked: CheckedProject, mut cx: Lowerer, index: u32, move length: Operand, strict: bool, span: Span): unit;
+  // `value[index]` as a place, after its bounds check; `temporary`
+  // lets `value` be a temporary rather than a place. The index runs
+  // before the length is read (02 §07.04).
+  let indexPlace(mut this, checked: CheckedProject, mut cx: Lowerer, site: Expression, value: Expression, index: Expression, temporary: bool): Lowered<Option<(IrPlace, IrType)>>;
+  // `g[i]` on a user type: `*g.index(i)`, or `*g.indexMut(i)` for a
+  // place written (01 §05.04), as the interpreter calls it.
+  let userIndex(mut this, checked: CheckedProject, mut cx: Lowerer, site: Expression, value: Expression, move base: IrPlace, move ty: IrType, move at: Operand, write: bool): Lowered<Option<(IrPlace, IrType)>>;
+  // `value[index]` read by value.
+  let indexValue(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, value: Expression, index: Expression): Lowered<LowerValue>;
+  // Aborts when byte `offset` (at most the length) of the text at
+  // `items` is inside a character: a UTF-8 continuation byte.
+  let checkBoundary(mut this, checked: CheckedProject, mut cx: Lowerer, items: IrPlace, offset: u32, length: Operand, span: Span): unit;
+  // The `String` that `expression` gives, as a `&str` of its text,
+  // borrowed where it is (02 §07.06.05); `None` when lowering stopped.
+  let stringAsStr(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression): Lowered<Option<Operand>>;
+  // A view of `length` elements of `items` from `start`.
+  let view(mut this, checked: CheckedProject, mut cx: Lowerer, extent: Extent, start: u32, move length: Operand, mutable: bool, span: Span): Operand;
+  // `&value[low..high]` or `&mut value[low..high]`: the bounds checks
+  // the interpreter makes, in its order (`high` against the length,
+  // then `low` against `high`, then text's character boundaries), then
+  // the view. `None` when `operand` isn't a range index.
+  let rangeView(mut this, checked: CheckedProject, mut cx: Lowerer, operand: Expression, mutable: bool, keep: bool): Lowered<Option<LowerValue>>;
+  // `value`, a `&Vec`, `&Array` or `&String` the checker passed as a
+  // `&Slice` or `&str` at `expression`, as that view; `None` when it
+  // made no such coercion there.
+  let viewCoercion(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, value: Operand): Lowered<Option<Operand>>;
+  // `for (let x in e)` over a `Vec`, `Array` or slice `e` names (or a
+  // reference to one): `x` borrows each element in index order. The
+  // borrow checker keeps the length fixed, so it is read once.
+  let forEach(mut this, checked: CheckedProject, mut cx: Lowerer, bindingId: NodeId, name: str, iterable: Expression, body: Block, span: Span): Lowered<bool>;
+  // A standard collection operation lowered here rather than called:
+  // `Slice.len` and `String.len` read a view's length, and
+  // `Slice.splitAt`/`splitAtMut` make the two halves after the
+  // interpreter's check (`mid > len` aborts at the call). `None` for
+  // any other.
+  let knownCollectionCall(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, ty: SymbolKey, name: str, arguments: Vec<Expression>): Lowered<Option<LowerValue>>;
+  // `Slice.swap(s, i, j)` (02 §07.06.04 "Swapping"): both bounds checks,
+  // then the element at `i` moves to a temporary, the one at `j` into
+  // its place, and the temporary into `j`.
+  let sliceSwap(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, values: Vec<Operand>, move pointerType: IrType): Lowered<LowerValue>;
+  // `Vec.from(a)` (02 §07.06.03): a `Vec` with room for the `N`
+  // elements of the array `a`, each moved in by a push, in index order.
+  let vecFromArray(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, move values: Vec<(Operand, IrType)>, move result: IrType): Lowered<LowerValue>;
+  // `Slice.len(s)` and `String.len(s)`: the length of the view
+  // `pointer` reaches, the core of a call and of the operation named
+  // as a value (04 §11.02.11).
+  let viewLength(mut this, cx: Lowerer, move pointer: Operand, move pointerType: IrType, loc: Loc): Operand;
+  // `String.byteAt(s, at)`: the byte at `at` of the text's bytes, checked
+  // as an index is (02 §07.06.05).
+  let textByte(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, values: Vec<Operand>, move text: Operand, move textType: IrType): Lowered<LowerValue>;
+  // `Array.filled(x)`, `N` copies of `x`, and `Array.len(a)`, `N`.
+  let arrayCall(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, name: str, move values: Vec<(Operand, IrType)>, move result: IrType): Lowered<LowerValue>;
+  // Opens a loop over each index from 0 up to `count`, in order: the `usize`
+  // local that holds the index, the loop's head block and the block after
+  // it. What is lowered up to `eachIndexEnd` is the body.
+  let eachIndexStart(mut this, cx: Lowerer, count: u64, loc: Loc): (u32, u32, u32);
+  // Closes the loop `eachIndexStart` opened.
+  let eachIndexEnd(mut this, cx: Lowerer, opened: (u32, u32, u32), loc: Loc): unit;
+  // An operation the known table gives an index check (`insert`,
+  // `remove`) checks its index at the call, after evaluating every
+  // argument, so an abort names the caller's line as the interpreter's
+  // does; then the Struck body runs. `None` for any other call.
+  let checkedVectorCall(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, ty: SymbolKey, name: str, symbol: str, arguments: Vec<Expression>): Lowered<Option<LowerValue>>;
+  // The index check of `name`, `strict` for an index below the length,
+  // then the call of its body `symbol` on `typed`: the core of a call
+  // and of the operation named as a value (04 §11.02.11).
+  let checkedVector(mut this, checked: CheckedProject, mut cx: Lowerer, span: Span, name: str, symbol: str, strict: bool, move typed: Vec<(Operand, IrType)>, move result: IrType, loc: Loc): Lowered<LowerValue>;
+  let namedExtent(this, checked: CheckedProject, cx: Lowerer, place: IrPlace, ty: IrType, span: Span): Lowered<Extent>;
+  let rangeViewOf(mut this, checked: CheckedProject, mut cx: Lowerer, operand: Expression, value: Expression, index: Expression, start: Expression, end: Expression, mutable: bool, keep: bool): Lowered<Option<LowerValue>>;
+  let markKept(mut this, local: u32): unit;
+  let rowViewOf(mut this, checked: CheckedProject, mut cx: Lowerer, bindingId: NodeId, ty: IrType, span: Span): Lowered<Option<u32>>;
+  let bindElement(mut this, checked: CheckedProject, bindingId: NodeId, name: str, extent: Extent, mutable: bool, index: u32, loc: Loc): unit;
+  let splitAt(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, name: str, values: Vec<Operand>, move pointer: Operand, move pointerType: IrType, loc: Loc): Lowered<Option<LowerValue>>;
+  let pushElement(mut this, cx: Lowerer, push: String, result: IrType, out: IrPlace, source: IrPlace, at: u32, loc: Loc): unit;
+}

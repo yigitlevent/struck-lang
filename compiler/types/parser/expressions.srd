@@ -2,3 +2,137 @@
 type Placeholders = {
   spans: Vec<Span>;
 }
+
+// The parser's expressions.
+impl Parser = {
+  let parseExpression(mut this): Option<Expression>;
+  // Struck has no `?:` (06 §15.11): a written one is P0034 at the `?`,
+  // and its branches are read and dropped.
+  let noTernary(mut this): unit;
+  // `|>` is the loosest operator, below `||` (06 §15.11).
+  let parsePipeline(mut this): Option<Expression>;
+  // The stage `right` after `piped |>`. `x |> match ($) { … }` is
+  // `match (x) { … }` (06 §15.08 "Pipelines").
+  let pipelineStage(mut this, move piped: Expression, move right: Expression): Expression;
+  // A call stage, whose `$` may be marked (03 §09.04.01).
+  let pipelineCall(mut this, move mut piped: Expression, move right: Expression): Expression;
+  // `x |> f(a, $)` fills the one `$` with `x` (03 §09.04); each further
+  // `$` is P0011.
+  let joinStage(mut this, move piped: Expression, move stage: Expression): Expression;
+  let parseLogicalOr(mut this): Option<Expression>;
+  let parseLogicalAnd(mut this): Option<Expression>;
+  let parseEquality(mut this): Option<Expression>;
+  let parseRelational(mut this): Option<Expression>;
+  let parseBitOr(mut this): Option<Expression>;
+  let parseBitXor(mut this): Option<Expression>;
+  let parseBitAnd(mut this): Option<Expression>;
+  // `a << n` and `a >> n`: each operator is two `<` or `>` tokens with
+  // nothing between them, so `Vec<Vec<T>>` lexes as it always has
+  // (06 §15.11).
+  let parseShift(mut this): Option<Expression>;
+  // The shift whose two tokens start here: `<` `<` or `>` `>`, adjacent.
+  let atShift(this): Option<BinaryOperator>;
+  // The shift of a compound assignment whose two tokens start here:
+  // `<` `<=` or `>` `>=`, adjacent.
+  let atShiftAssignment(this): Option<BinaryOperator>;
+  let adjacentPair(this, a: Symbol, b: Symbol): bool;
+  let parseAdditive(mut this): Option<Expression>;
+  let parseMultiplicative(mut this): Option<Expression>;
+  let parseLeftAssociative(mut this, next: dyn Fn(mut Parser) -> Option<Expression> @effects(alloc), classify: dyn Fn(Symbol) -> Option<BinaryOperator>): Option<Expression>;
+  let parseUnary(mut this): Option<Expression>;
+  // `try expr`, the removed prefix form of `expr |> try` (03 §09.05
+  // "Propagation with `try`"): P0031, whose proven repair writes the
+  // stage. The tree is the stage's, so the rest of the file checks.
+  let parsePrefixTry(mut this): Option<Expression>;
+  // One call argument: `[mut | move] ($ | expression)` (06 §15.16
+  // `argument`). `move` followed by a lambda is a `move` lambda.
+  let parseArgument(mut this): Option<Expression>;
+  // Whether the cursor is at `.field`: a field is named in lower case,
+  // and `.Variant` is a variant (06 §15.08 "Field shorthand").
+  // `.Name`: a variant of the expected union (01 §05.03 "Cheap
+  // variants"). Names are enforced, so a capital tells it from a field.
+  let startsDotVariant(this): bool;
+  // `.None`, `.Some(n)` or `.Overflow { at: at }`.
+  let parseDotVariant(mut this): Option<Expression>;
+  let startsFieldShorthand(this): bool;
+  // An expression that starts with `.field`: the lambda of one
+  // parameter whose body is the whole expression, with its span (06
+  // §15.08 "Field shorthand"). Only a call's argument may be one
+  // (P0029), and it reads the parameter once (P0030); the repair of
+  // each writes the lambda.
+  let parseFieldShorthand(mut this, argument: bool): Option<Expression>;
+  // The lambda a field shorthand at `span` is: `(p) => p.health`, with
+  // a parameter name the text doesn't use.
+  let shorthandLambda(this, span: Span, dots: Vec<u32>): String;
+  // Whether the `move` at the cursor starts a `move` lambda.
+  let moveStartsLambda(this): bool;
+  let parsePostfix(mut this): Option<Expression>;
+  let parsePostfixChain(mut this, move start: Expression, mut levels: usize): Option<Expression>;
+  // An index, a `for` loop's iterable or a parenthesized expression: an
+  // expression, or a range `a..b` of two additive expressions (06 §15.10).
+  let parseRangeOrExpression(mut this): Option<Expression>;
+  // Whether a `..` comes before the `)` that closes the group just
+  // opened, outside any bracket nested in it.
+  let rangeBeforeClose(this): bool;
+  // `value::<A, B>` after a name or a field (06 §15.08 "Function calls").
+  let parseTurbofish(mut this, move value: Expression): Option<Expression>;
+  // `[a, b, c]` (06 §15.16 `array_literal`), with a `,` after the last
+  // element allowed.
+  let parseArrayLiteral(mut this): Option<Expression>;
+  let parsePrimary(mut this): Option<Expression>;
+  let parseIfExpression(mut this): Option<Expression>;
+  // A `match`'s subject. `$` alone is the piped value of the stage the
+  // `match` is (06 §15.08 "Pipelines"); `parsePipeline` takes it. A
+  // marked `$` or a `$` beside other code in the subject is `P0032`.
+  let parseMatchSubject(mut this): Option<Expression>;
+  // `spans` less the subjects of `match ($)` forms, which are reported
+  // on their own.
+  let unclaimed(this, spans: Vec<Span>): Vec<Span>;
+  // The index in `matchStages` of the `match ($)` form `kind` is, if it is
+  // one.
+  let matchStageIndex(this, kind: ExpressionKind): Option<usize>;
+  // The `$` left in the arms of a piped `match`: each is P0032.
+  let strayStages(mut this, arms: Vec<MatchArm>): unit;
+  let matchStageError(mut this, span: Span, message: str): unit;
+  let parseMatchExpression(mut this): Option<Expression>;
+  // A string literal with parts as the chain of `String.new`,
+  // `String.with` and `String.withText` calls, in written order (06
+  // §15.09). A call and a text piece have the literal's
+  // range, a part's borrow the part with its braces, and its names and
+  // fields the text inside them. A part's `String.with` callee has the
+  // part's range, so an error about its type argument (T0037) points at
+  // the part. Empty text pieces add no call.
+  let interpolatedString(mut this, pieces: Vec<StringPiece>, literal: Span): Expression;
+  // The call that adds the part whose inner text is at `part`, and its
+  // argument: `with` and the part's value, or, for a part with a format
+  // (06 §15.09.05), `withText` and the value's text written with the
+  // format's calls (02 §07.06.14). Each call has the part's range with
+  // its braces, so an error about the value's type is at the part; a
+  // format that isn't one is P0035 at its text.
+  let formattedPart(mut this, part: Span): (str, Expression);
+  // An integer literal of a part's format, with the format's range.
+  let integerLiteral(mut this, move digits: String, span: Span): Expression;
+  // The value of the part whose expression's text is at `part` (06
+  // "String literals"): the expression parsed from the part's own
+  // tokens, so each node has the range of its text. `with`'s read
+  // parameter reads a place through a borrow and takes a temporary as it
+  // is (02 §06.01.06). An empty part is P0001.
+  let interpolatedPart(mut this, part: Span, braces: Span): Expression;
+  // The one expression the part at `part` holds; `None` after its error.
+  let partExpression(mut this, part: Span, braces: Span): Option<Expression>;
+  // `String.<method>(arguments)`: the call and `String` have the range
+  // `span`, the callee `calleeSpan`.
+  let stringCall(mut this, method: str, move arguments: Vec<Expression>, calleeSpan: Span, span: Span): Expression;
+}
+
+impl Placeholders = {
+  let visitExpression(mut this, expression: Expression): unit;
+  // A later stage's `$` is that stage's.
+  let visitKind(mut this, expression: Expression, kind: ExpressionKind): unit;
+  let visitBlock(mut this, block: Block): unit;
+  let visitFunction(mut this, function: Function): unit;
+  let walkBlock(mut this, block: Block): unit;
+  let walkStatement(mut this, statement: Statement): unit;
+  let walkInitializers(mut this, fields: Vec<RecordInitializer>): unit;
+  let walkExpression(mut this, expression: Expression): unit;
+}

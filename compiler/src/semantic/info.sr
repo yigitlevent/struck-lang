@@ -1,0 +1,1204 @@
+// What the semantic model says of each symbol and type (07 §16.01).
+
+import ast(joinTexts);
+import ownership:method_fields(fieldNames);
+import typecheck(floatSuffix, globalReference, integerSuffix);
+
+
+// The function at `site`: a declared one or an impl's or a trait's method.
+export let functionAt(resolved: ResolvedProject, site: DeclarationSite): Option<View<Function>> {
+  let kind: View<DeclarationKind> = resolved.modules[site.moduleIndex].ast.declarations[site.declarationIndex].kind;
+  let item: usize = Option.unwrapOr(site.itemIndex, 0);
+
+  if (kind is .Function { function }) {
+    return Option.Some { value: function };
+  }
+
+  if (kind is .Impl { declaration: implementation }) {
+    return Option.Some { value: implementation.methods[item] };
+  }
+
+  if (kind is .Trait { declaration: declared }) {
+    return Option.Some { value: declared.methods[item] };
+  }
+
+  return Option.None;
+}
+
+let ownKey(module: ResolvedModule, name: str, kind: SymbolKind): SymbolKey {
+  return SymbolKey { module: module.modulePath.clone(); name: String.from(name); kind: kind };
+}
+
+// The type an impl's target names.
+let targetOf(resolved: ResolvedProject, module: ResolvedModule, implementation: ImplDeclaration): Option<SymbolKey> {
+  if (OrderedMap.get(resolved.referenceIndex, module.key(implementation.target.id)) is .Some(reference)) {
+    return globalReference(reference);
+  }
+
+  return Option.None;
+}
+
+// The trait a `when` section names.
+let sectionTrait(resolved: ResolvedProject, module: ResolvedModule, implementation: ImplDeclaration): Option<SymbolKey> {
+  if (!implementation.section) {
+    return Option.None;
+  }
+
+  let written: View<Option<TypeExpression>> = implementation.traitRef;
+
+  if (written is .Some(traitRef)) {
+    if (OrderedMap.get(resolved.referenceIndex, module.key(traitRef.id)) is .Some(reference)) {
+      return globalReference(reference);
+    }
+  }
+
+  return Option.None;
+}
+
+// Whether a method's `.srd` signature is its section's trait's.
+let isDerived(method: Function): bool {
+  let signature: View<Option<SignatureSite>> = method.signature;
+
+  if (signature is .Some(site)) {
+    return site.derived;
+  }
+
+  return false;
+}
+
+impl FunctionIndex = {
+  let new(resolved: ResolvedProject): FunctionIndex {
+    let mut index = FunctionIndex {
+      written: OrderedMap.new();
+      inherited: OrderedMap.new();
+      signatureFrom: OrderedMap.new();
+      generics: OrderedMap.new();
+    };
+
+    for (let moduleIndex in 0..Vec.len(resolved.modules)) {
+      let module = resolved.modules[moduleIndex];
+
+      for (let declarationIndex in 0..Vec.len(module.ast.declarations)) {
+        let kind: View<DeclarationKind> = module.ast.declarations[declarationIndex].kind;
+
+        let site = DeclarationSite {
+          moduleIndex: moduleIndex;
+          declarationIndex: declarationIndex;
+          itemIndex: Option.None;
+        };
+
+        if (kind is .Function { function }) {
+          index.addFunction(module, site, function.name);
+        }
+        else if (kind is .Type { declaration: declared }) {
+          index.addGenerics(ownKey(module, declared.name, SymbolKind.Type), site);
+        }
+        else if (kind is .Trait { declaration: declaredTrait }) {
+          index.addGenerics(ownKey(module, declaredTrait.name, SymbolKind.Trait), site);
+        }
+        else if (kind is .Impl { declaration: implementation }) {
+          index.addImpl(resolved, module, site, implementation);
+        }
+      }
+    }
+
+    let methods = resolved.inheritedMethods();
+
+    for (let method in methods) {
+      if (!OrderedMap.contains(index.inherited, method.key.clone())) {
+        OrderedMap.insert(mut index.inherited, method.key.clone(), method.clone());
+      }
+    }
+
+    return index;
+  }
+
+  let addFunction(mut this, module: ResolvedModule, site: DeclarationSite, name: str): unit {
+    let key = ownKey(module, name, SymbolKind.Function);
+
+    if (!OrderedMap.contains(this.written, key.clone())) {
+      OrderedMap.insert(mut this.written, key.clone(), site);
+    }
+
+    this.addGenerics(move key, site);
+  }
+
+  let addGenerics(mut this, move key: SymbolKey, site: DeclarationSite): unit {
+    if (!OrderedMap.contains(this.generics, key.clone())) {
+      OrderedMap.insert(mut this.generics, move key, site);
+    }
+  }
+
+  let addImpl(mut this, resolved: ResolvedProject, module: ResolvedModule, site: DeclarationSite, implementation: ImplDeclaration): unit {
+    let found = targetOf(resolved, module, implementation);
+    let mut owner = ownKey(module, implementation.target.written(), SymbolKind.Type);
+
+    if (found is .Some(target)) {
+      owner = target.clone();
+    }
+    else if (OrderedMap.contains(resolved.referenceIndex, module.key(implementation.target.id))) {
+      return;
+    }
+
+    let declaring = sectionTrait(resolved, module, implementation);
+
+    for (let itemIndex in 0..Vec.len(implementation.methods)) {
+      let method = implementation.methods[itemIndex];
+      let key = owner.member(method.name, SymbolKind.Method);
+
+      let methodSite = DeclarationSite {
+        moduleIndex: site.moduleIndex;
+        declarationIndex: site.declarationIndex;
+        itemIndex: Option.Some { value: itemIndex };
+      };
+
+      // A builtin type, which resolves to nothing, shows its bounds by its
+      // written name and has no function here.
+      if (Option.isSome(found)) {
+        if (declaring is .Some(traitKey)) {
+          if (isDerived(method) && !OrderedMap.contains(this.signatureFrom, key.clone())) {
+            OrderedMap.insert(mut this.signatureFrom, key.clone(), traitKey.clone());
+          }
+        }
+
+        if (!OrderedMap.contains(this.written, key.clone())) {
+          OrderedMap.insert(mut this.written, key.clone(), methodSite);
+        }
+      }
+
+      this.addGenerics(move key, methodSite);
+    }
+  }
+
+  let functionSite(this, key: SymbolKey): Option<DeclarationSite> {
+    if (OrderedMap.get(this.written, key.clone()) is .Some(site)) {
+      return Option.Some { value: site };
+    }
+
+    if (OrderedMap.get(this.inherited, key.clone()) is .Some(method)) {
+      return Option.Some {
+        value: DeclarationSite {
+          moduleIndex: method.traitModuleIndex;
+          declarationIndex: method.traitIndex;
+          itemIndex: Option.Some { value: method.methodIndex };
+        };
+      };
+    }
+
+    return Option.None;
+  }
+}
+
+let symbolRef(key: SymbolKey): SymbolRef {
+  return SymbolRef {
+    module: joinTexts(key.module, ":");
+    name: key.name.clone();
+    kind: symbolKind(key.kind);
+  };
+}
+
+let resultMode(signature: Option<SemanticSignature>): ResultMode {
+  let .Some(stated) = signature else { return ResultMode.Unknown; };
+
+  if (Vec.len(stated.views) > 0) {
+    return ResultMode.Borrowed;
+  }
+
+  let result: View<TypeExpr> = stated.result;
+
+  if (result is .Primitive { name }) {
+    if (name == "unit") {
+      return ResultMode.Unit;
+    }
+  }
+
+  if (result is .Reference { mutable: _, target: _ }) {
+    return ResultMode.Borrowed;
+  }
+
+  return ResultMode.Owned;
+}
+
+let ownershipParameters(signature: Option<SemanticSignature>, types: TypeCheckOutput, key: SymbolKey): Vec<OwnershipParameter> {
+  let mut parameters: Vec<OwnershipParameter> = Vec.new();
+
+  if (signature is .Some(stated)) {
+    for (let parameter in stated.parameters) {
+      Vec.push(mut parameters, OwnershipParameter {
+        name: parameter.name.clone();
+        mode: parameter.passing;
+        onAThread: OrderedSet.contains(types.threadParameters, (key.clone(), parameter.name.clone()));
+      });
+    }
+  }
+
+  return parameters;
+}
+
+let receiverFields(analysis: DriverAnalysis, key: SymbolKey): Option<ReceiverFields> {
+  if (OrderedMap.get(analysis.methodFields, key.clone()) is .Some(uses)) {
+    let (readNames, writtenNames) = fieldNames(uses);
+    let mut reads: Vec<String> = Vec.new();
+    let mut writes: Vec<String> = Vec.new();
+
+    for (let name in OrderedSet.items(readNames)) {
+      Vec.push(mut reads, name.clone());
+    }
+
+    for (let name in OrderedSet.items(writtenNames)) {
+      Vec.push(mut writes, name.clone());
+    }
+
+    return Option.Some {
+      value: ReceiverFields { reads: reads; writes: writes; whole: uses.whole.clone() };
+    };
+  }
+
+  return Option.None;
+}
+
+// The effects nobody found, so an unknown set is never reported as "pure".
+export let unknownEffects(): EffectInfo {
+  return EffectInfo { status: EffectStatus.Unknown; names: Vec.new(); causes: Vec.new() };
+}
+
+let effectInfo(analysis: DriverAnalysis, key: SymbolKey): EffectInfo {
+  let .Some(effects) = OrderedMap.get(analysis.effects, key.clone()) else {
+    return unknownEffects();
+  };
+
+  let mut causes: Vec<EffectCauseInfo> = Vec.new();
+
+  if (OrderedMap.get(analysis.effectCauses, key.clone()) is .Some(found)) {
+    for (let cause in found) {
+      Vec.push(mut causes, EffectCauseInfo {
+        effect: String.from(cause.effect.name());
+        what: cause.what.clone();
+        range: cause.range.clone();
+      });
+    }
+  }
+
+  return EffectInfo { status: EffectStatus.Known; names: effects.names(); causes: causes };
+}
+
+// The names of the parameters a returned view views.
+let viewedNames(function: Function, sources: Vec<usize>): Vec<String> {
+  let mut names: Vec<String> = Vec.new();
+
+  for (let index in sources) {
+    if (index < Vec.len(function.parameters)) {
+      Vec.push(mut names, function.parameters[index].name.clone());
+    }
+  }
+
+  return names;
+}
+
+let signatureOf(resolved: ResolvedProject, functions: FunctionIndex, analysis: DriverAnalysis, key: SymbolKey): Option<SemanticSignature> {
+  let site = functions.functionSite(key) |> try;
+  let function = functionAt(resolved, site) |> try;
+
+  let .Some(ty) = OrderedMap.get(analysis.types.symbolTypes, key.clone()) else {
+    return Option.None;
+  };
+
+  let mut signature = signatureForFunction(analysis.types, function, ty) |> try;
+
+  if (OrderedMap.get(analysis.resultSources, key.clone()) is .Some(sources)) {
+    signature.views = viewedNames(function, sources);
+  }
+
+  return Option.Some { value: signature };
+}
+
+export let symbolInfo(resolved: ResolvedProject, functions: FunctionIndex, analysis: DriverAnalysis, symbol: ResolverSymbol): SymbolInfo {
+  let key: View<SymbolKey> = symbol.key;
+  let types: View<TypeCheckOutput> = analysis.types;
+  let signature = signatureOf(resolved, functions, analysis, key);
+  let mut typeExpr: Option<TypeExpr> = Option.None;
+  let mut inheritedFrom: Option<SymbolRef> = Option.None;
+  let mut declaring: Option<SymbolRef> = Option.None;
+
+  if (OrderedMap.get(types.symbolTypes, key.clone()) is .Some(ty)) {
+    typeExpr = typeExprFromType(types, ty);
+  }
+
+  // A method an impl inherits has the trait's default as its function.
+  if (!OrderedMap.contains(functions.written, key.clone())) {
+    if (OrderedMap.get(functions.inherited, key.clone()) is .Some(method)) {
+      inheritedFrom = Option.Some { value: symbolRef(method.traitKey) };
+    }
+  }
+
+  if (OrderedMap.get(functions.signatureFrom, key.clone()) is .Some(traitKey)) {
+    declaring = Option.Some { value: symbolRef(traitKey) };
+  }
+
+  let ownership = OwnershipInfo {
+    parameters: ownershipParameters(signature, types, key);
+    resultMode: resultMode(signature);
+    receiverFields: receiverFields(analysis, key);
+  };
+
+  return SymbolInfo {
+    symbol: symbolRef(key);
+    exported: symbol.exported;
+    typeExpr: typeExpr;
+    signature: signature;
+    ownership: ownership;
+    effects: effectInfo(analysis, key);
+    effectsComputed: OrderedSet.contains(analysis.computedEffects, key.clone());
+    constraints: constraintsFor(resolved, functions, key);
+    declaration: symbol.declaration.clone();
+    inheritedFrom: inheritedFrom;
+    signatureFrom: declaring;
+  };
+}
+
+// A generic declaration's bounds, one per parameter and bound in written
+// order: `S: Sequence<Item = E>`, `E: Copy`. A function's, a type's and a
+// trait's, and a method's: its impl's, then its own.
+let constraintsFor(resolved: ResolvedProject, functions: FunctionIndex, key: SymbolKey): Vec<String> {
+  let mut constraints: Vec<String> = Vec.new();
+  let none: Vec<WherePredicate> = Vec.new();
+  let .Some(site) = OrderedMap.get(functions.generics, key.clone()) else { return constraints; };
+  let module = resolved.modules[site.moduleIndex];
+  let kind: View<DeclarationKind> = module.ast.declarations[site.declarationIndex].kind;
+
+  if (kind is .Function { function }) {
+    addBounds(resolved, module, function.typeParameters, function.whereClause, mut constraints);
+  }
+  else if (kind is .Type { declaration: declared }) {
+    addBounds(resolved, module, declared.typeParameters, none, mut constraints);
+  }
+  else if (kind is .Trait { declaration: declaredTrait }) {
+    addBounds(resolved, module, declaredTrait.typeParameters, none, mut constraints);
+  }
+  else if (kind is .Impl { declaration: implementation }) {
+    let method = implementation.methods[Option.unwrapOr(site.itemIndex, 0)];
+    addBounds(resolved, module, implementation.typeParameters, none, mut constraints);
+    addBounds(resolved, module, method.typeParameters, method.whereClause, mut constraints);
+  }
+
+  return constraints;
+}
+
+let holdsText(texts: Vec<String>, wanted: str): bool {
+  for (let text in texts) {
+    if (text == wanted) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Whether a predicate is on the plain name `name`.
+let isOnName(predicate: WherePredicate, name: str): bool {
+  return Vec.len(predicate.ty.path) == 1 && predicate.ty.path[0] == name;
+}
+
+// The bounds of `parameters` and the `where` predicates, as written.
+let addBounds(resolved: ResolvedProject, module: ResolvedModule, parameters: Vec<TypeParameter>, whereClause: Vec<WherePredicate>, mut constraints: Vec<String>): unit {
+  for (let parameter in parameters) {
+    if (OrderedMap.get(resolved.typeParameters, module.key(parameter.id)) is .Some(info)) {
+      // Written order: the parameter's list, then `where`.
+      let mut seen: Vec<String> = Vec.new();
+      addWritten(parameter.bounds, info, mut seen);
+
+      for (let predicate in whereClause) {
+        if (isOnName(predicate, parameter.name)) {
+          addWritten(predicate.bounds, info, mut seen);
+        }
+      }
+
+      for (let bound in seen) {
+        Vec.push(mut constraints, "{info.name}: {bound}");
+      }
+    }
+  }
+
+  // Predicates on other types (`Pair<T>: Show`), in written order.
+  for (let predicate in whereClause) {
+    let mut bare = Vec.len(predicate.bounds) == 0;
+
+    for (let parameter in parameters) {
+      bare = bare || isOnName(predicate, parameter.name);
+    }
+
+    if (!bare) {
+      let mut bounds: Vec<String> = Vec.new();
+
+      for (let bound in predicate.bounds) {
+        Vec.push(mut bounds, bound.written());
+      }
+
+      let listed = joinTexts(bounds, " + ");
+      Vec.push(mut constraints, "{predicate.ty.written()}: {listed}");
+    }
+  }
+}
+
+// Adds the written bounds the resolver knows, each once.
+let addWritten(bounds: Vec<TypeExpression>, info: TypeParameterInfo, mut seen: Vec<String>): unit {
+  for (let bound in bounds) {
+    let text = bound.written();
+
+    if (holdsText(info.bounds, text) && !holdsText(seen, text)) {
+      Vec.push(mut seen, move text);
+    }
+  }
+}
+
+let passingMode(mode: ParameterMode): PassingMode {
+  if (mode == ParameterMode.Read) {
+    return PassingMode.SharedBorrow;
+  }
+
+  if (mode == ParameterMode.Mut) {
+    return PassingMode.MutableBorrow;
+  }
+
+  return PassingMode.Value;
+}
+
+let modeName(mode: ParameterMode): ParameterModeName {
+  if (mode == ParameterMode.Read) {
+    return ParameterModeName.Read;
+  }
+
+  if (mode == ParameterMode.Mut) {
+    return ParameterModeName.Mut;
+  }
+
+  return ParameterModeName.Move;
+}
+
+let signatureForFunction(types: TypeCheckOutput, function: Function, ty: Type): Option<SemanticSignature> {
+  if (ty is .Function { parameters: parameterTypes, result: resultType }) {
+    let mut skipped: usize = 0;
+
+    if (Option.isSome(function.declaredReceiver())) {
+      skipped = 1;
+    }
+
+    if (Vec.len(parameterTypes) + skipped != Vec.len(function.parameters)) {
+      return Option.None;
+    }
+
+    let mut parameters: Vec<SemanticSignatureParameter> = Vec.new();
+
+    for (let index in 0..Vec.len(parameterTypes)) {
+      let parameter = function.parameters[index + skipped];
+      let typeName = typeExprFromType(types, parameterTypes[index]) |> try;
+
+      Vec.push(mut parameters, SemanticSignatureParameter {
+        name: parameter.name.clone();
+        typeName: typeName;
+        passing: passingMode(parameter.mode);
+        mode: Option.Some { value: modeName(parameter.mode) };
+      });
+    }
+
+    let result = typeExprFromType(types, resultType) |> try;
+
+    return Option.Some {
+      value: SemanticSignature { parameters: parameters; result: result; views: Vec.new() };
+    };
+  }
+
+  return Option.None;
+}
+
+// Where the function `key` names is written.
+export let functionForSymbol(resolved: ResolvedProject, key: SymbolKey): Option<DeclarationSite> {
+  let index = FunctionIndex.new(resolved);
+
+  if (OrderedMap.get(index.written, key.clone()) is .Some(site)) {
+    return Option.Some { value: site };
+  }
+
+  return Option.None;
+}
+
+// The trait a method's signature comes from, when a `when` section's `.srd`
+// doesn't write it (01 §05.04.06).
+export let signatureFrom(resolved: ResolvedProject, key: SymbolKey): Option<SymbolKey> {
+  let index = FunctionIndex.new(resolved);
+
+  if (OrderedMap.get(index.signatureFrom, key.clone()) is .Some(traitKey)) {
+    return Option.Some { value: traitKey.clone() };
+  }
+
+  return Option.None;
+}
+
+export let symbolKind(kind: SymbolKind): SemanticSymbolKind {
+  if (kind == SymbolKind.Type) {
+    return SemanticSymbolKind.Type;
+  }
+
+  if (kind == SymbolKind.Function) {
+    return SemanticSymbolKind.Function;
+  }
+
+  if (kind == SymbolKind.Value) {
+    return SemanticSymbolKind.Value;
+  }
+
+  if (kind == SymbolKind.Method) {
+    return SemanticSymbolKind.Method;
+  }
+
+  if (kind == SymbolKind.Variant) {
+    return SemanticSymbolKind.Variant;
+  }
+
+  return SemanticSymbolKind.Trait;
+}
+
+let primitiveExpr(name: str): Option<TypeExpr> {
+  return Option.Some { value: TypeExpr.Primitive { name: String.from(name) } };
+}
+
+let exprsFromTypes(types: TypeCheckOutput, listed: Vec<Type>): Option<Vec<TypeExpr>> {
+  let mut exprs: Vec<TypeExpr> = Vec.new();
+
+  for (let ty in listed) {
+    let expr = typeExprFromType(types, ty) |> try;
+    Vec.push(mut exprs, move expr);
+  }
+
+  return Option.Some { value: exprs };
+}
+
+let argumentsFromTypes(types: TypeCheckOutput, listed: Vec<Type>): Option<Vec<TypeArgument>> {
+  let mut exprs: Vec<TypeArgument> = Vec.new();
+
+  for (let ty in listed) {
+    if (ty is .Length { value }) {
+      Vec.push(mut exprs, TypeArgument.IntegerConstant { integerConstant: "{value}" });
+    }
+    else {
+      let expr = typeExprFromType(types, ty) |> try;
+      Vec.push(mut exprs, TypeArgument.Type { typeExpr: expr });
+    }
+  }
+
+  return Option.Some { value: exprs };
+}
+
+let dynamicTraitExpr(types: TypeCheckOutput, ty: Type): Option<TypeExpr> {
+  if (ty is .DynamicTrait { traitKey, arguments, associated, effects, capabilities }) {
+    let mut named: OrderedMap<String, TypeExpr> = OrderedMap.new();
+
+    for (let entry in associated) {
+      if (entry is (name, bound)) {
+        let expr = typeExprFromType(types, bound) |> try;
+        OrderedMap.insert(mut named, name.clone(), move expr);
+      }
+    }
+
+    let exprs = argumentsFromTypes(types, arguments) |> try;
+
+    return Option.Some {
+      value: TypeExpr.DynamicTrait {
+        module: joinTexts(traitKey.module, ":");
+        name: traitKey.name.clone();
+        arguments: exprs;
+        associated: named;
+        effects: effects.names();
+        capabilities: capabilities.names();
+      };
+    };
+  }
+
+  return Option.None;
+}
+
+// `ty` as the semantic model writes it; `None` for an unknown or an error.
+// `types` gives each closure's lambda its range.
+export let typeExprFromType(types: TypeCheckOutput, ty: Type): Option<TypeExpr> {
+  match (ty) {
+    | .Unit => {
+        return primitiveExpr("unit");
+      }
+    | .Never => {
+        return primitiveExpr("never");
+      }
+    | .Bool => {
+        return primitiveExpr("bool");
+      }
+    | .Char => {
+        return primitiveExpr("char");
+      }
+    | .Str => {
+        return primitiveExpr("str");
+      }
+    | .Isize => {
+        return primitiveExpr("isize");
+      }
+    | .Usize => {
+        return primitiveExpr("usize");
+      }
+    // A length stands only as `Array`'s argument, written there.
+    | .Length { value: _ } => {
+        return Option.None;
+      }
+    | .Variable { id: _ } => {
+        return Option.None;
+      }
+    | .Error => {
+        return Option.None;
+      }
+    | .Integer { signed, bits } => {
+        if (signed) {
+        return primitiveExpr("i{bits}");
+      }
+
+        return primitiveExpr("u{bits}");
+      }
+    | .Float { bits } => {
+        return primitiveExpr("f{bits}");
+      }
+    | .Named { key, arguments } => {
+        if (isBuiltin(key)) {
+        return Option.Some { value: typeExprFromKey(key) };
+      }
+
+        let exprs = argumentsFromTypes(types, arguments) |> try;
+
+        return Option.Some {
+        value: TypeExpr.Named {
+          module: joinTexts(key.module, ":");
+          name: key.name.clone();
+          arguments: exprs;
+        };
+      };
+      }
+    | .Parameter { node: _, name, bounds: _ } => {
+        return Option.Some { value: TypeExpr.Parameter { name: name.clone() } };
+      }
+    | .Projection { base, traitKey, arguments, associated } => {
+        let owner = typeExprFromType(types, base) |> try;
+        let exprs = argumentsFromTypes(types, arguments) |> try;
+
+        return Option.Some {
+        value: TypeExpr.Projection {
+          base: Box.new(move owner);
+          module: joinTexts(traitKey.module, ":");
+          name: traitKey.name.clone();
+          arguments: exprs;
+          associated: associated.clone();
+        };
+      };
+      }
+    | .Reference { mutable, target } => {
+        let pointee = typeExprFromType(types, target) |> try;
+
+        return Option.Some {
+        value: TypeExpr.Reference { mutable: mutable; target: Box.new(move pointee) };
+      };
+      }
+    | .Closure { lambda, parameters, result, generics: _ } => {
+        let written = types.expressionOf(lambda) |> try;
+        let exprs = exprsFromTypes(types, parameters) |> try;
+        let given = typeExprFromType(types, result) |> try;
+
+        return Option.Some {
+        value: TypeExpr.Closure {
+          lambda: written.range;
+          parameters: exprs;
+          result: Box.new(move given);
+        };
+      };
+      }
+    | .Tuple { elements } => {
+        let exprs = exprsFromTypes(types, elements) |> try;
+
+        return Option.Some { value: TypeExpr.Tuple { elements: exprs } };
+      }
+    | .Function { parameters, result } => {
+        let exprs = exprsFromTypes(types, parameters) |> try;
+        let given = typeExprFromType(types, result) |> try;
+
+        return Option.Some {
+        value: TypeExpr.Function { parameters: exprs; result: Box.new(move given) };
+      };
+      }
+    | .DynamicFunction { parameters, result, effects, capabilities } => {
+        let exprs = exprsFromTypes(types, parameters) |> try;
+        let given = typeExprFromType(types, result) |> try;
+
+        return Option.Some {
+        value: TypeExpr.DynamicFunction {
+          parameters: exprs;
+          result: Box.new(move given);
+          effects: effects.names();
+          capabilities: capabilities.names();
+        };
+      };
+      }
+    | .DynamicTrait { traitKey: _, arguments: _, associated: _, effects: _, capabilities: _ } => {
+        return dynamicTraitExpr(types, ty);
+      }
+  };
+}
+
+let isBuiltin(key: SymbolKey): bool {
+  return Vec.len(key.module) == 1 && key.module[0] == "builtin";
+}
+
+let typeExprFromKey(key: SymbolKey): TypeExpr {
+  if (isBuiltin(key)) {
+    return TypeExpr.Primitive { name: key.name.clone() };
+  }
+
+  return TypeExpr.Named {
+    module: joinTexts(key.module, ":");
+    name: key.name.clone();
+    arguments: Vec.new();
+  };
+}
+
+// A type's entry with nothing but its name and kind.
+export let bareTypeInfo(module: str, name: str, kind: TypeDefinitionKind): TypeInfo {
+  return TypeInfo {
+    typeName: TypeRef { module: String.from(module); name: String.from(name) };
+    typeParameters: Vec.new();
+    kind: kind;
+    fields: Vec.new();
+    variants: Vec.new();
+    associatedTypes: Vec.new();
+    traits: Vec.new();
+    tableArgument: Option.None;
+    threadSafety: Option.None;
+    derivedTraits: Vec.new();
+    base: Option.None;
+  };
+}
+
+let parameterNames(parameters: Vec<TypeParameter>): Vec<String> {
+  let mut names: Vec<String> = Vec.new();
+
+  for (let parameter in parameters) {
+    Vec.push(mut names, parameter.name.clone());
+  }
+
+  return names;
+}
+
+export let typeInfosForModule(resolved: ResolvedProject, module: ResolvedModule): Vec<TypeInfo> {
+  let mut infos: Vec<TypeInfo> = Vec.new();
+
+  for (let diagnostic in resolved.diagnostics) {
+    if (diagnostic.severity == Severity.Error && diagnostic.primary.path == module.sourcePath) {
+      return infos;
+    }
+  }
+
+  let path = joinTexts(module.modulePath, ":");
+
+  for (let declaration in module.ast.declarations) {
+    let kind: View<DeclarationKind> = declaration.kind;
+
+    if (kind is .Trait { declaration: declaredTrait }) {
+      let mut info = bareTypeInfo(path, declaredTrait.name, TypeDefinitionKind.Trait);
+      info.typeParameters = parameterNames(declaredTrait.typeParameters);
+
+      for (let associated in declaredTrait.associatedTypes) {
+        Vec.push(mut info.associatedTypes, associated.name.clone());
+      }
+
+      Vec.push(mut infos, move info);
+    }
+    else if (kind is .Type { declaration: declared }) {
+      Vec.push(mut infos, typeInfo(resolved, module, path, declared));
+    }
+  }
+
+  return infos;
+}
+
+let typeInfo(resolved: ResolvedProject, module: ResolvedModule, path: str, declared: TypeDeclaration): TypeInfo {
+  let mut info = bareTypeInfo(path, declared.name, TypeDefinitionKind.Record);
+  info.typeParameters = parameterNames(declared.typeParameters);
+  let definition: View<TypeDefinition> = declared.definition;
+
+  if (definition is .Record { fields }) {
+    info.fields = fieldInfos(resolved, module, fields);
+  }
+  else if (definition is .Schema { fields }) {
+    info.kind = TypeDefinitionKind.Schema;
+    info.fields = fieldInfos(resolved, module, fields);
+  }
+  else if (definition is .Nominal { ty }) {
+    info.kind = TypeDefinitionKind.Nominal;
+    info.base = typeExprForExpression(resolved, module, ty);
+  }
+  else if (definition is .Alias { ty }) {
+    info.kind = TypeDefinitionKind.Alias;
+    info.base = typeExprForExpression(resolved, module, ty);
+  }
+  else if (definition is .Union { variants }) {
+    info.kind = TypeDefinitionKind.Union;
+
+    for (let variant in variants) {
+      Vec.push(mut info.variants, variantInfo(resolved, module, variant));
+    }
+
+    Vec.sortBy(mut info.variants, (variant) => variant.name.clone());
+  }
+
+  let options: View<Option<TableOptions>> = declared.tableOptions;
+
+  if (options is .Some(stated)) {
+    let mut sorted: Vec<String> = Vec.new();
+    let mut storage: Option<String> = Option.None;
+
+    for (let column in stated.sorted) {
+      Vec.push(mut sorted, column.name.clone());
+    }
+
+    if (info.kind == TypeDefinitionKind.Union) {
+      storage = Option.Some { value: String.from("soa-per-variant") };
+    }
+
+    info.tableArgument = Option.Some {
+      value: TableInfo { handles: stated.handles; storage: storage; sorted: sorted };
+    };
+  }
+
+  return info;
+}
+
+let variantInfo(resolved: ResolvedProject, module: ResolvedModule, variant: VariantDeclaration): VariantInfo {
+  let mut info = VariantInfo {
+    name: variant.name.clone();
+    payloadKind: PayloadKind.Unit;
+    fields: Vec.new();
+    literalValue: Option.None;
+    code: Option.None;
+  };
+
+  let constant: View<Option<Literal>> = variant.constant;
+
+  if (constant is .Some(literal)) {
+    info.literalValue = literalValueFromAst(literal);
+  }
+
+  let written: View<Option<Vec<FieldDeclaration>>> = variant.fields;
+
+  if (Option.isSome(info.literalValue)) {
+    info.payloadKind = PayloadKind.Literal;
+  }
+  else if (written is .Some(fields)) {
+    info.payloadKind = PayloadKind.Struct;
+    info.fields = fieldInfos(resolved, module, fields);
+  }
+  else {
+    let named = recordFieldsForVariant(module, variant.name);
+
+    if (named is .Some(fields)) {
+      info.payloadKind = PayloadKind.Record;
+      info.fields = fieldInfos(resolved, module, fields);
+    }
+  }
+
+  return info;
+}
+
+// The fields' types, sorted by name.
+let fieldInfos(resolved: ResolvedProject, module: ResolvedModule, fields: Vec<FieldDeclaration>): Vec<FieldInfo> {
+  let mut infos: Vec<FieldInfo> = Vec.new();
+
+  for (let field in fields) {
+    Vec.push(mut infos, FieldInfo {
+      name: field.name.clone();
+      typeName: typeExprForExpression(resolved, module, field.ty);
+      flatten: field.flatten;
+    });
+  }
+
+  Vec.sortBy(mut infos, (info) => info.name.clone());
+
+  return infos;
+}
+
+let exprsForExpressions(resolved: ResolvedProject, module: ResolvedModule, written: Vec<TypeExpression>): Option<Vec<TypeExpr>> {
+  let mut exprs: Vec<TypeExpr> = Vec.new();
+
+  for (let expression in written) {
+    let expr = typeExprForExpression(resolved, module, expression) |> try;
+    Vec.push(mut exprs, move expr);
+  }
+
+  return Option.Some { value: exprs };
+}
+
+let argumentsForExpressions(resolved: ResolvedProject, module: ResolvedModule, written: Vec<TypeExpression>): Option<Vec<TypeArgument>> {
+  let mut exprs: Vec<TypeArgument> = Vec.new();
+
+  for (let expression in written) {
+    if (expression.constant is .Some(length)) {
+      Vec.push(mut exprs, TypeArgument.IntegerConstant { integerConstant: "{length}" });
+    }
+    else {
+      let expr = typeExprForExpression(resolved, module, expression) |> try;
+      Vec.push(mut exprs, TypeArgument.Type { typeExpr: expr });
+    }
+  }
+
+  return Option.Some { value: exprs };
+}
+
+let typeExprForExpression(resolved: ResolvedProject, module: ResolvedModule, expression: TypeExpression): Option<TypeExpr> {
+  let mut expr = baseExpr(resolved, module, expression) |> try;
+  let mut left = Vec.len(expression.references);
+
+  // `&mut &T`: the first marker is the outermost reference.
+  while (left > 0) {
+    left = left - 1;
+
+    expr = TypeExpr.Reference {
+      mutable: expression.references[left] == ReferenceKind.Mutable;
+      target: Box.new(move expr);
+    };
+  }
+
+  return Option.Some { value: expr };
+}
+
+// A type expression's type without its reference markers.
+let baseExpr(resolved: ResolvedProject, module: ResolvedModule, expression: TypeExpression): Option<TypeExpr> {
+  let written: View<Option<Box<CallableType>>> = expression.callable;
+
+  if (written is .Some(callable)) {
+    let parameters = exprsForExpressions(resolved, module, callable.parameters) |> try;
+    let result = typeExprForExpression(resolved, module, callable.result) |> try;
+
+    return Option.Some {
+      value: TypeExpr.DynamicFunction {
+        parameters: parameters;
+        result: Box.new(move result);
+        effects: callable.effects.names();
+        capabilities: expression.capabilities.names();
+      };
+    };
+  }
+
+  if (expression.tuple) {
+    let elements = exprsForExpressions(resolved, module, expression.arguments) |> try;
+
+    return Option.Some { value: TypeExpr.Tuple { elements: elements } };
+  }
+
+  let node = module.key(expression.id);
+  let .Some(reference) = OrderedMap.get(resolved.referenceIndex, node) else { return Option.None; };
+
+  if (reference is .Global { key }) {
+    if (expression.dynamic) {
+      return writtenDynamicTrait(resolved, module, expression, key);
+    }
+
+    if (isBuiltin(key)) {
+      return Option.Some { value: typeExprFromKey(key) };
+    }
+
+    let exprs = argumentsForExpressions(resolved, module, expression.arguments) |> try;
+
+    return Option.Some {
+      value: TypeExpr.Named {
+        module: joinTexts(key.module, ":");
+        name: key.name.clone();
+        arguments: exprs;
+      };
+    };
+  }
+
+  if (reference is .Local { name: _, declaration: _, node: declaring }) {
+    let .Some(info) = OrderedMap.get(resolved.typeParameters, declaring) else {
+      return Option.None;
+    };
+
+    let base = TypeExpr.Parameter { name: info.name.clone() };
+
+    if (OrderedMap.get(resolved.projections, node) is .Some(projection)) {
+      let (parameter, associated) = projection.clone();
+
+      return projectionExpr(resolved, base, parameter, associated);
+    }
+
+    return Option.Some { value: base };
+  }
+
+  return Option.None;
+}
+
+let writtenDynamicTrait(resolved: ResolvedProject, module: ResolvedModule, expression: TypeExpression, key: SymbolKey): Option<TypeExpr> {
+  let mut associated: OrderedMap<String, TypeExpr> = OrderedMap.new();
+  let exprs = argumentsWithoutLengths(resolved, module, expression.arguments) |> try;
+
+  for (let argument in expression.associated) {
+    let expr = typeExprForExpression(resolved, module, argument.ty) |> try;
+    OrderedMap.insert(mut associated, argument.name.clone(), move expr);
+  }
+
+  return Option.Some {
+    value: TypeExpr.DynamicTrait {
+      module: joinTexts(key.module, ":");
+      name: key.name.clone();
+      arguments: exprs;
+      associated: associated;
+      effects: expression.effects.names();
+      capabilities: expression.capabilities.names();
+    };
+  };
+}
+
+// A trait's arguments: types only.
+let argumentsWithoutLengths(resolved: ResolvedProject, module: ResolvedModule, written: Vec<TypeExpression>): Option<Vec<TypeArgument>> {
+  let mut arguments: Vec<TypeArgument> = Vec.new();
+
+  for (let expression in written) {
+    let expr = typeExprForExpression(resolved, module, expression) |> try;
+    Vec.push(mut arguments, TypeArgument.Type { typeExpr: expr });
+  }
+
+  return Option.Some { value: arguments };
+}
+
+// Whether the trait `key` declares the associated type `associated`.
+let declaresAssociated(resolved: ResolvedProject, key: SymbolKey, associated: str): bool {
+  for (let module in resolved.modules) {
+    if (module.modulePath == key.module) {
+      for (let declaration in module.ast.declarations) {
+        let kind: View<DeclarationKind> = declaration.kind;
+
+        if (kind is .Trait { declaration: declared }) {
+          if (declared.name == key.name && hasAssociated(declared, associated)) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+let hasAssociated(declared: TraitDeclaration, associated: str): bool {
+  for (let item in declared.associatedTypes) {
+    if (item.name == associated) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// `S.Item` as written: the first bound of `S` whose trait declares `Item`,
+// with the bound's arguments (01 §05.06). `None` when no bound declares it
+// (T0074).
+let projectionExpr(resolved: ResolvedProject, base: TypeExpr, parameter: NodeKey, associated: str): Option<TypeExpr> {
+  let mut owner: usize = Vec.len(resolved.modules);
+
+  for (let index in 0..Vec.len(resolved.modules)) {
+    if (resolved.modules[index].id == parameter.module) {
+      owner = index;
+    }
+  }
+
+  if (owner == Vec.len(resolved.modules)) {
+    return Option.None;
+  }
+
+  let module = resolved.modules[owner];
+  let .Some(bounds) = OrderedMap.get(resolved.traitBounds, parameter) else { return Option.None; };
+
+  for (let bound in bounds) {
+    let mut named: Option<SymbolKey> = Option.None;
+
+    if (OrderedMap.get(resolved.referenceIndex, module.key(bound.id)) is .Some(reference)) {
+      named = globalReference(reference);
+    }
+
+    if (named is .Some(key)) {
+      if (declaresAssociated(resolved, key, associated)) {
+        let exprs = argumentsWithoutLengths(resolved, module, bound.arguments);
+
+        // A bound with an argument that has no type is passed over.
+        if (exprs is .Some(arguments)) {
+          return Option.Some {
+            value: TypeExpr.Projection {
+              base: Box.new(base.clone());
+              module: joinTexts(key.module, ":");
+              name: key.name.clone();
+              arguments: arguments.clone();
+              associated: String.from(associated);
+            };
+          };
+        }
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+let recordFieldsForVariant(module: ResolvedModule, variantName: str): Option<View<Vec<FieldDeclaration>>> {
+  for (let declaration in module.ast.declarations) {
+    let kind: View<DeclarationKind> = declaration.kind;
+
+    if (kind is .Type { declaration: declared }) {
+      if (declared.name == variantName) {
+        let definition: View<TypeDefinition> = declared.definition;
+
+        if (definition is .Record { fields }) {
+          return Option.Some { value: fields };
+        }
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// A variant constant's value; `None` for `()`, which no constant is.
+let literalValueFromAst(literal: Literal): Option<LiteralValue> {
+  match (literal) {
+    | .Integer { text } => {
+        let (value, suffix) = splitNumericSuffix(text, integerSuffix(text));
+
+        return Option.Some { value: LiteralValue.Integer { value: value; suffix: suffix } };
+      }
+    | .Float { text } => {
+        let (value, suffix) = splitNumericSuffix(text, floatSuffix(text));
+
+        return Option.Some { value: LiteralValue.Float { value: value; suffix: suffix } };
+      }
+    | .String { text } => {
+        return Option.Some { value: LiteralValue.String { value: text.clone() } };
+      }
+    | .Character { text } => {
+        return Option.Some { value: LiteralValue.Character { value: text.clone() } };
+      }
+    | .Boolean { value } => {
+        return Option.Some { value: LiteralValue.Boolean { value: value } };
+      }
+    | .Unit => {
+        return Option.None;
+      }
+  };
+}
+
+let splitNumericSuffix(raw: str, suffix: Option<String>): (String, Option<String>) {
+  if (suffix is .Some(written)) {
+    if (raw.slice(0, String.len(raw) - String.len(written)) is .Some(digits)) {
+      return (String.from(digits), Option.Some { value: written.clone() });
+    }
+  }
+
+  return (String.from(raw), Option.None);
+}

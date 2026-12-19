@@ -233,59 +233,59 @@ type LetChoice = {
 }
 
 type FunctionEntry = {
-  moduleIndex: usize;
-  function: Function;
-  key: SymbolKey;
-  receiver: Option<Type>;
+  pub moduleIndex: usize;
+  pub function: Function;
+  pub key: SymbolKey;
+  pub receiver: Option<Type>;
   // Whether the `this` receiver local is mutable (`&mut Self` and `Self`
   // receivers allow field assignment; omitted and `&Self` receivers
   // don't).
-  receiverMutable: bool;
-  exported: bool;
+  pub receiverMutable: bool;
+  pub exported: bool;
   // The type parameters of the impl a method is declared in.
-  implParameters: Vec<TypeParameter>;
+  pub implParameters: Vec<TypeParameter>;
 }
 
 type ReturnState = {
-  ty: Type;
-  valueCount: usize;
+  pub ty: Type;
+  pub valueCount: usize;
 }
 
 type InferenceSite = {
-  ty: Type;
-  range: SourceRange;
-  name: String;
+  pub ty: Type;
+  pub range: SourceRange;
+  pub name: String;
 }
 
 type NumericConstraint = {
-  ty: Type;
-  range: SourceRange;
-  context: String;
+  pub ty: Type;
+  pub range: SourceRange;
+  pub context: String;
   // The operator needs an integer: a bit operator (01 §05.04.08).
-  integer: bool;
+  pub integer: bool;
 }
 
 type FieldConstraint = {
-  moduleIndex: usize;
-  receiver: Type;
-  result: Type;
-  name: String;
-  span: Span;
-  typeQualifier: bool;
+  pub moduleIndex: usize;
+  pub receiver: Type;
+  pub result: Type;
+  pub name: String;
+  pub span: Span;
+  pub typeQualifier: bool;
   // Set when the access is a method call's callee: what a bound's method
   // needs once the receiver turns out to be a type parameter.
-  call: Option<DeferredCall>;
+  pub call: Option<DeferredCall>;
   // Set for a short pipeline stage whose piped value's type was still
   // unknown: the stage, checked once the type is known (06 §15.08
   // "Pipeline-directed names").
-  stage: Option<Box<DeferredStage>>;
+  pub stage: Option<Box<DeferredStage>>;
 }
 
 // A method call on a receiver whose type was still unknown: the callee's
 // key and what `ReceiverFacts` says about the receiver.
 type DeferredCall = {
-  site: NodeKey;
-  receiver: ReceiverFacts;
+  pub site: NodeKey;
+  pub receiver: ReceiverFacts;
 }
 
 // How a table-shaped value crosses to C (04 §12.06).
@@ -455,7 +455,7 @@ type TypeCheckOutput = {
 // resolver's written references; here `get` takes them as a parameter
 // (`written: OrderedMap<NodeKey, ReferenceTarget>`).
 type References = {
-  qualifiers: OrderedMap<NodeKey, ReferenceTarget>;
+  pub qualifiers: OrderedMap<NodeKey, ReferenceTarget>;
 }
 
 // The checker of a project. Rust borrows the resolved project; here the
@@ -464,20 +464,28 @@ type References = {
 // its `RefCell` memos are plain fields: the methods that fill them take
 // `mut this`.
 type TypeChecker = {
-  references: References;
-  declarations: Declarations;
-  state: InferenceState;
-  deferred: Deferred;
-  output: StateOutput;
+  pub references: References;
+  pub declarations: Declarations;
+  pub state: InferenceState;
+  pub deferred: Deferred;
+  pub output: StateOutput;
   // The trait defaults each schema impl inherits, keyed by the impl's
   // declaration node (Rust keys by the impl's address in the tree and
   // borrows the functions; here they are owned copies), computed once per
   // check (01 §05.04).
-  inheritedDefaults: Option<UnorderedMap<NodeKey, Vec<Function>>>;
+  pub inheritedDefaults: Option<UnorderedMap<NodeKey, Vec<Function>>>;
   // Each named type's thread capabilities, once decided (03 §10.01).
-  capabilityMemo: CapabilityMemo;
+  pub capabilityMemo: RefCell<CapabilityMemo>;
   // Each type's derived traits, once decided (01 §05.04.07).
-  derivedMemo: DerivedMemo;
+  pub derivedMemo: RefCell<DerivedMemo>;
+  // The types and traits being answered, each assumed to hold while its
+  // parts are checked, so a recursive type qualifies. A cell in Rust.
+  pub derivedAssumed: RefCell<Vec<(Type, String)>>;
+  // The threads the function bodies are checked on (04 §11.01.03 "Parallel
+  // checking"): `checkThreads()`, or one in a worker.
+  pub threads: usize;
+  // Where the check has come, advanced a body at a time.
+  pub progress: Arc<CheckProgress>;
 }
 
 // How a type is written as text. The one place a type becomes text; a new
@@ -487,10 +495,50 @@ type TypeChecker = {
 // (`closureAt: fn(NodeKey): Option<String>`).
 type TypeText = {
   // Write a named type with its module path (`geometry:Point`).
-  modules: bool;
+  pub modules: bool;
   // Write functions, closures, `dyn` types and unknowns out. Without it
   // each is `?`: layout has no name for them.
-  callables: bool;
+  pub callables: bool;
   // Write a reference as a view type (`View<T>`, `ViewMut<T>`, `str`).
-  views: bool;
+  pub views: bool;
+}
+
+impl Type = {
+  // A `dyn Trait`'s arguments, then its associated types; empty for every
+  // other type.
+  let dynamicTraitTypes(this): Vec<Type>;
+  // `this` with `f` applied to a `dyn Trait`'s arguments and associated
+  // types.
+  let mapDynamicTrait(this, f: dyn Fn(Type) -> Type @effects(alloc)): Type;
+}
+
+impl LetChoice = {
+  // The related location an error that follows from the choice adds.
+  let note(this): RelatedLocation;
+}
+
+impl References = {
+  // The target of `key`: the resolver's written reference (`written`), else
+  // the type a short pipeline stage was found in.
+  let get(this, written: OrderedMap<NodeKey, ReferenceTarget>, key: NodeKey): Option<ReferenceTarget>;
+}
+
+impl TypeCheckOutput = {
+  // The first record of `node` in `expressions`.
+  let expressionOf(this, node: NodeKey): Option<TypedExpression>;
+  // The expressions as the source writes them: those `elaborate` did not
+  // add, once for each node.
+  let writtenExpressions(this): Vec<TypedExpression>;
+}
+
+impl TypeChecker = {
+  // The checker of `project`, with nothing declared.
+  let new(project: ResolvedProject): TypeChecker;
+  // Reports the error `code` at `range`.
+  let error(mut this, code: str, move message: String, move range: SourceRange): unit;
+  // The nodes whose type, once resolved, is a value that isn't `Copy`:
+  // giving one moves it (02 §06.01.06 "Modes").
+  let takingOwnership(mut this, project: ResolvedProject, nodes: Vec<(NodeKey, Type)>): OrderedSet<NodeKey>;
+  // Runs every phase in order (04 §11.01 "Type checker phases").
+  let check(move this, project: ResolvedProject): TypeCheckOutput;
 }

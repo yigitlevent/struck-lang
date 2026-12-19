@@ -1,0 +1,756 @@
+import project:known(heldByReference, threadFacts);
+import project:prelude(preludeModule);
+import typecheck(displayType, globalReference);
+import typecheck:generics(satisfiesBound, substitute);
+
+
+// `Send` and `Sync` (03 §10.01): a type has a capability when every part
+// of it has it. The parts of a named type are its fields, with its type
+// arguments in place, and its type arguments; a closure's are its
+// captures. `project:known` holds the prelude types whose capabilities
+// their fields don't give.
+
+impl Capability = {
+  let ofBound(bound: str): Option<Capability> {
+    if (bound == "Send") {
+      return Option.Some { value: Capability.Send };
+    }
+
+    if (bound == "Sync") {
+      return Option.Some { value: Capability.Sync };
+    }
+
+    return Option.None;
+  }
+
+  let name(this): str {
+    if (this == Capability.Send) {
+      return "Send";
+    }
+
+    return "Sync";
+  }
+}
+
+// Whether a `dyn` type's written set states `capability`.
+export let states(capabilities: Capabilities, capability: Capability): bool {
+  if (capability == Capability.Send) {
+    return capabilities.send;
+  }
+
+  return capabilities.sync;
+}
+
+// `reasons` behind the step `step`.
+let within(move step: String, move mut reasons: Vec<String>): Vec<String> {
+  Vec.insert(mut reasons, 0, move step);
+  return reasons;
+}
+
+// The one reason `text`.
+let single(move text: String): Vec<String> {
+  let mut reasons: Vec<String> = Vec.new();
+  Vec.push(mut reasons, move text);
+  return reasons;
+}
+
+// `parts` with `separator` between each two.
+let joined(parts: Vec<String>, separator: str): String {
+  let mut text = String.new();
+  let mut index: usize = 0;
+
+  while (index < Vec.len(parts)) {
+    if (index > 0) {
+      String.push(mut text, separator);
+    }
+
+    String.push(mut text, parts[index]);
+    index = index + 1;
+  }
+
+  return text;
+}
+
+// Whether `ty` is the module path of the prelude.
+let inPrelude(key: SymbolKey): bool {
+  return Vec.len(key.module) == 1 && key.module[0] == preludeModule();
+}
+
+// Whether `ty` has both capabilities with no part to ask.
+let hasAnyCapability(ty: Type): bool {
+  return
+    ty is .Unit
+    || ty is .Never
+    || ty is .Bool
+    || ty is .Char
+    || ty is .Str
+    || ty is .Integer { signed: _, bits: _ }
+    || ty is .Isize
+    || ty is .Usize
+    || ty is .Float { bits: _ }
+    || ty is .Function { parameters: _, result: _ }
+    || ty is .Length { value: _ }
+    || ty is .Variable { id: _ }
+    || ty is .Error;
+}
+
+// Whether `ty` holds a closure type, whose captures are final only after
+// `finishCaptures` (04 §11.01).
+export let holdsClosure(ty: Type): bool {
+  if (ty is .Closure { lambda: _, parameters: _, result: _, generics: _ }) {
+    return true;
+  }
+
+  if (ty is .Named { key: _, arguments: arguments }) {
+    return anyHoldsClosure(arguments);
+  }
+
+  if (ty is .Tuple { elements: elements }) {
+    return anyHoldsClosure(elements);
+  }
+
+  if (ty is .Reference { mutable: _, target: target }) {
+    return holdsClosure(target);
+  }
+
+  return false;
+}
+
+let anyHoldsClosure(types: Vec<Type>): bool {
+  for (let ty in types) {
+    if (holdsClosure(ty)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The parameters of a function or closure type.
+export let callableParameters(ty: Type): Vec<Type> {
+  if (ty is .Function { parameters: parameters, result: _ }) {
+    return parameters.clone();
+  }
+
+  if (ty is .Closure { lambda: _, parameters: parameters, result: _, generics: _ }) {
+    return parameters.clone();
+  }
+
+  return Vec.new();
+}
+
+// Whether `ty` stays as it is: no inference variable, which a later step
+// may bind, and no closure, whose captures may still grow.
+let settled(ty: Type): bool {
+  if (ty is .Variable { id: _ } || ty is .Closure { lambda: _, parameters: _, result: _, generics: _ }) {
+    return false;
+  }
+
+  if (ty is .Function { parameters: parameters, result: result }) {
+    return allSettled(parameters) && settled(result);
+  }
+
+  if (ty is .DynamicFunction { parameters: parameters, result: result, effects: _, capabilities: _ }) {
+    return allSettled(parameters) && settled(result);
+  }
+
+  if (ty is .Reference { mutable: _, target: target }) {
+    return settled(target);
+  }
+
+  if (ty is .DynamicTrait { traitKey: _, arguments: arguments, associated: associated, effects: _, capabilities: _ }) {
+    if (!allSettled(arguments)) {
+      return false;
+    }
+
+    for (let pair in associated) {
+      let (pairName, pairType) = pair.clone();
+
+      if (!settled(pairType)) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  if (ty is .Named { key: _, arguments: arguments }) {
+    return allSettled(arguments);
+  }
+
+  if (ty is .Tuple { elements: elements }) {
+    return allSettled(elements);
+  }
+
+  return true;
+}
+
+let allSettled(types: Vec<Type>): bool {
+  for (let ty in types) {
+    if (!settled(ty)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+impl TypeChecker = {
+  let capability(this, project: ResolvedProject, ty: Type, capability: Capability): Result<unit, Vec<String>> {
+    let mut deciding: Deciding = Vec.new();
+    return this.capabilityIn(project, ty, capability, mut deciding);
+  }
+
+  let capabilityIn(this, project: ResolvedProject, ty: Type, capability: Capability, mut deciding: Deciding): Result<unit, Vec<String>> {
+    let resolved = this.resolveType(project, ty);
+    let name = String.from(capability.name());
+
+    if (hasAnyCapability(resolved)) {
+      return Result.Ok { value: () };
+    }
+
+    if (resolved is .Parameter { node: _, name: parameter, bounds: bounds }) {
+      if (Slice.contains(bounds, name.clone())) {
+        return Result.Ok { value: () };
+      }
+
+      return Result.Err { error: single("`{parameter}` has no `{name}` bound") };
+    }
+
+    if (resolved is .Projection { base: _, traitKey: _, arguments: _, associated: _ }) {
+      let shown = displayType(resolved);
+      return Result.Err { error: single("`{shown}` is not known to be `{name}`") };
+    }
+
+    if (resolved is .DynamicFunction { parameters: _, result: _, effects: _, capabilities: capabilities }) {
+      if (states(capabilities, capability)) {
+        return Result.Ok { value: () };
+      }
+
+      let shown = displayType(resolved);
+      return Result.Err { error: single("`{shown}` does not state `+ {name}`") };
+    }
+
+    if (resolved is .DynamicTrait { traitKey: _, arguments: _, associated: _, effects: _, capabilities: capabilities }) {
+      if (states(capabilities, capability)) {
+        return Result.Ok { value: () };
+      }
+
+      let shown = displayType(resolved);
+      return Result.Err { error: single("`{shown}` does not state `+ {name}`") };
+    }
+
+    // `View<T>` is `Send` and `Sync` when `T` is `Sync`; `ViewMut<T>` has
+    // what `T` has.
+    if (resolved is .Reference { mutable: mutable, target: target }) {
+      let needed = if (mutable) {
+        capability
+      }
+      else {
+        Capability.Sync
+      };
+
+      return this.capabilityIn(project, target, needed, mut deciding);
+    }
+
+    if (resolved is .Tuple { elements: elements }) {
+      let mut index: usize = 0;
+
+      while (index < Vec.len(elements)) {
+        let result = this.capabilityIn(project, elements[index], capability, mut deciding);
+
+        if (result is .Err { error: reasons }) {
+          let shown = displayType(elements[index]);
+          return Result.Err { error: within("its element {index} is `{shown}`", reasons.clone()) };
+        }
+
+        index = index + 1;
+      }
+
+      return Result.Ok { value: () };
+    }
+
+    if (resolved is .Closure { lambda: lambda, parameters: _, result: _, generics: _ }) {
+      let mut captures: Vec<Capture> = Vec.new();
+
+      if (OrderedMap.get(this.output.captures, lambda) is .Some { value: found }) {
+        captures = found.clone();
+      }
+
+      for (let capture in captures) {
+        if (OrderedMap.get(this.state.localTypes, capture.declaration) is .Some { value: captured }) {
+          let mut part = captured.clone();
+
+          if (capture.kind == CaptureKind.Borrow) {
+            part = Type.Reference { mutable: false; target: Box.new(captured.clone()) };
+          }
+          else if (capture.kind == CaptureKind.BorrowMutable) {
+            part = Type.Reference { mutable: true; target: Box.new(captured.clone()) };
+          }
+
+          let result = this.capabilityIn(project, part.clone(), capability, mut deciding);
+
+          if (result is .Err { error: reasons }) {
+            let shown = displayType(this.resolveType(project, part));
+
+            return Result.Err {
+              error: within("it captures `{capture.name}` as `{shown}`", reasons.clone());
+            };
+          }
+        }
+      }
+
+      return Result.Ok { value: () };
+    }
+
+    if (resolved is .Named { key: key, arguments: arguments }) {
+      return this.namedCapability(project, resolved.clone(), key.clone(), arguments.clone(), capability, mut deciding);
+    }
+
+    return Result.Ok { value: () };
+  }
+
+  let namedCapability(this, project: ResolvedProject, ty: Type, key: SymbolKey, arguments: Vec<Type>, capability: Capability, mut deciding: Deciding): Result<unit, Vec<String>> {
+    let name = String.from(capability.name());
+
+    if (inPrelude(key)) {
+      let facts = threadFacts();
+
+      for (let fact in facts) {
+        if (fact.ty == key.name) {
+          let grant = if (capability == Capability.Send) {
+            fact.send
+          }
+          else {
+            fact.sync
+          };
+
+          if (grant is .Yes) {
+            return Result.Ok { value: () };
+          }
+
+          if (grant is .No) {
+            return Result.Err { error: single("`{key.name}` is not `{name}`: {fact.why}") };
+          }
+
+          if (grant is .IfArgs { send: send, sync: sync }) {
+            return this.argumentCapability(project, ty.clone(), arguments.clone(), name.clone(), send, sync, mut deciding);
+          }
+        }
+      }
+    }
+
+    if (OrderedMap.get(this.declarations.manualCapabilities, key.clone()) is .Some { value: manual }) {
+      if (OrderedSet.contains(manual, capability)) {
+        return Result.Ok { value: () };
+      }
+    }
+
+    let entry = (ty.clone(), capability);
+    let isSettled = settled(ty);
+
+    if (isSettled) {
+      if (capabilityMemoLookup(this.capabilityMemo, entry.clone()) is .Some(known)) {
+        return known.clone();
+      }
+    }
+
+    if (Slice.contains(deciding, entry.clone())) {
+      return Result.Ok { value: () };
+    }
+
+    Vec.push(mut deciding, entry.clone());
+    let result = this.partsCapability(project, ty.clone(), key, arguments, capability, mut deciding);
+    Vec.remove(mut deciding, Vec.len(deciding) - 1);
+    let outermost = Vec.len(deciding) == 0;
+
+    capabilityMemoSettle(this.capabilityMemo, move entry, result.clone(), outermost, isSettled);
+
+    return result;
+  }
+
+  let argumentCapability(this, project: ResolvedProject, ty: Type, arguments: Vec<Type>, name: str, send: bool, sync: bool, mut deciding: Deciding): Result<unit, Vec<String>> {
+    let shownType = displayType(ty);
+
+    for (let argument in arguments) {
+      let needs: Array<(bool, Capability), 2> = [(send, Capability.Send), (sync, Capability.Sync)];
+
+      for (let need in needs) {
+        let (needed, which) = need;
+
+        if (needed) {
+          let result = this.capabilityIn(project, argument, which, mut deciding);
+
+          if (result is .Err { error: why }) {
+            let shownArgument = displayType(argument);
+            let needName = String.from(which.name());
+
+            return Result.Err {
+              error: within("`{shownType}` is `{name}` only when `{shownArgument}` is `{needName}`", why.clone());
+            };
+          }
+        }
+      }
+    }
+
+    return Result.Ok { value: () };
+  }
+
+  // The parts of a union's variants: each field's type, substituted by `map`.
+  let unionVariantParts(this, project: ResolvedProject, variants: Vec<VariantDeclaration>, map: UnorderedMap<NodeKey, Type>, mut parts: Vec<(String, Type)>): unit {
+    for (let variant in variants) {
+      if (this.variantFields(variant) is .Some { value: located }) {
+        let (locatedIndex, locatedFields) = located.clone();
+
+        for (let field in locatedFields) {
+          if (this.convertedField(project, locatedIndex, field) is .Some { value: fieldType }) {
+            let substituted = substitute(fieldType, map);
+            let shown = displayType(this.resolveType(project, substituted));
+            Vec.push(mut parts, ("its variant `{variant.name}` has the field `{field.name}` of type `{shown}`", substituted));
+          }
+        }
+      }
+    }
+  }
+
+  // The parts of a record's fields, converted in module `index` and substituted
+  // by `map`.
+  let declaredFieldParts(this, project: ResolvedProject, index: usize, fields: Vec<FieldDeclaration>, map: UnorderedMap<NodeKey, Type>, mut parts: Vec<(String, Type)>): unit {
+    for (let field in fields) {
+      if (this.convertedField(project, index, field) is .Some { value: fieldType }) {
+        let substituted = substitute(fieldType, map);
+        let shown = displayType(this.resolveType(project, substituted));
+        Vec.push(mut parts, ("its field `{field.name}` is `{shown}`", substituted));
+      }
+    }
+  }
+
+  let partsCapability(this, project: ResolvedProject, ty: Type, key: SymbolKey, arguments: Vec<Type>, capability: Capability, mut deciding: Deciding): Result<unit, Vec<String>> {
+    let mut parts: Vec<(String, Type)> = Vec.new();
+    let mut isUnion = false;
+
+    if (key.kind == SymbolKind.Type) {
+      if (OrderedMap.get(this.declarations.typeDefinitions, key.clone()) is .Some { value: found }) {
+        let (foundKey, foundDeclaration) = found.clone();
+        let definition: View<TypeDefinition> = foundDeclaration.definition;
+
+        if (definition is .Union { variants: variants }) {
+          isUnion = true;
+          let map = this.typeSubstitution(project, key, arguments);
+
+          this.unionVariantParts(project, variants, map, mut parts);
+        }
+      }
+    }
+
+    if (!isUnion) {
+      if (this.fieldsForType(project, ty) is .Some { value: fields }) {
+        let mut declaredIn: Option<usize> = Option.None;
+
+        if (this.typeGenerics(project, key) is .Some { value: generics }) {
+          let (genericsModule, genericsParameters) = generics.clone();
+          declaredIn = Option.Some { value: genericsModule };
+        }
+
+        let map = this.typeSubstitution(project, key, arguments);
+
+        if (declaredIn is .Some { value: index }) {
+          this.declaredFieldParts(project, index, fields, map, mut parts);
+        }
+      }
+    }
+
+    if (this.typeGenerics(project, key) is .Some { value: generics }) {
+      let (genericsModule, genericsParameters) = generics.clone();
+      let mut index: usize = 0;
+
+      while (index < Vec.len(genericsParameters) && index < Vec.len(arguments)) {
+        let parameter = genericsParameters[index].clone();
+        let mut held = false;
+
+        for (let bound in parameter.bounds) {
+          if (Vec.len(bound.path) > 0) {
+            if (bound.path[Vec.len(bound.path) - 1] == heldByReference()) {
+              held = true;
+            }
+          }
+        }
+
+        let part = if (held) {
+          Type.Reference { mutable: false; target: Box.new(arguments[index].clone()) }
+        }
+        else {
+          arguments[index].clone()
+        };
+
+        let shown = displayType(this.resolveType(project, part));
+        Vec.push(mut parts, ("it holds `{shown}`", part));
+        index = index + 1;
+      }
+    }
+
+    for (let pair in parts) {
+      let (pairText, pairType) = pair.clone();
+      let result = this.capabilityIn(project, pairType, capability, mut deciding);
+
+      if (result is .Err { error: reasons }) {
+        return Result.Err { error: within(move pairText, reasons.clone()) };
+      }
+    }
+
+    return Result.Ok { value: () };
+  }
+
+  let convertedField(this, project: ResolvedProject, moduleIndex: usize, field: FieldDeclaration): Option<Type> {
+    let key = project.modules[moduleIndex].key(field.ty.id);
+
+    if (UnorderedMap.get(this.declarations.declaredTypes, key) is .Some { value: found }) {
+      return Option.Some { value: found.clone() };
+    }
+
+    return Option.None;
+  }
+
+  let satisfiesBuiltinBound(this, project: ResolvedProject, ty: Type, bound: str): bool {
+    if (Capability.ofBound(bound) is .Some { value: capability }) {
+      return Result.isOk(this.capability(project, ty, capability));
+    }
+
+    return satisfiesBound(ty, bound, this.declarations.copyTypes);
+  }
+
+  let threadSafetyMessage(this, project: ResolvedProject, ty: Type, capability: Capability, neededBy: str, reasons: Vec<String>): String {
+    let shown = displayType(this.resolveType(project, ty));
+    let name = String.from(capability.name());
+    let mut message = "`{shown}` is not `{name}`, which {neededBy} needs";
+
+    if (Vec.len(reasons) > 0) {
+      let listed = joined(reasons, "; ");
+      message = "{message}: {listed}";
+    }
+
+    return message;
+  }
+
+  let checkDynCapabilities(mut this, source: Type, capabilities: Capabilities, range: SourceRange): unit {
+    let all: Array<Capability, 2> = [Capability.Send, Capability.Sync];
+
+    for (let capability in all) {
+      if (states(capabilities, capability)) {
+        let name = String.from(capability.name());
+
+        Vec.push(mut this.deferred.pendingCapabilityChecks, PendingCapabilityCheck {
+          ty: source.clone();
+          capability: capability;
+          neededBy: "a `dyn` type that states `+ {name}`";
+          range: range.clone();
+        });
+      }
+    }
+  }
+
+  let checkCapabilityImpl(mut this, project: ResolvedProject, moduleIndex: usize, implementation: ImplDeclaration, traitRef: TypeExpression, traitKey: SymbolKey): unit {
+    let mut capability: Option<Capability> = Option.None;
+
+    if (inPrelude(traitKey)) {
+      capability = Capability.ofBound(traitKey.name);
+    }
+
+    if (capability is .Some { value: found }) {
+      let name = String.from(found.name());
+
+      if (!implementation.isUnsafe) {
+        let target = implementation.target.written();
+        this.error("T0080", "`{name}` is inferred from a type's fields, so an impl of it can't be checked; write `unsafe when {name}` in `{target}`'s block if every use across threads is sound", project.modules[moduleIndex].source.range(traitRef.span));
+      }
+      else {
+        let module = project.modules[moduleIndex];
+
+        if (this.references.get(project.referenceIndex, module.key(implementation.target.id)) is .Some { value: reference }) {
+          if (globalReference(reference) is .Some { value: target }) {
+            let mut capabilities: OrderedSet<Capability> = OrderedSet.new();
+
+            if (OrderedMap.get(this.declarations.manualCapabilities, target.clone()) is .Some { value: existing }) {
+              capabilities = existing.clone();
+            }
+
+            OrderedSet.insert(mut capabilities, found);
+            OrderedMap.insert(mut this.declarations.manualCapabilities, target.clone(), move capabilities);
+          }
+        }
+      }
+    }
+    else if (implementation.isUnsafe) {
+      let written = traitRef.written();
+      this.error("T0080", "`unsafe when` is only for `Send` and `Sync`; `{written}` is checked, so write `when {written}` without `unsafe`", project.modules[moduleIndex].source.range(implementation.span));
+    }
+  }
+
+  let threadSafety(this, project: ResolvedProject, ty: Type): ThreadSafety {
+    let mut safety = ThreadSafety { send: true; sync: true; reasons: Vec.new() };
+    let all: Array<Capability, 2> = [Capability.Send, Capability.Sync];
+
+    for (let capability in all) {
+      let mut has = true;
+      let result = this.capability(project, ty.clone(), capability);
+
+      if (result is .Err { error: reasons }) {
+        let name = String.from(capability.name());
+        let listed = joined(reasons, "; ");
+        Vec.push(mut safety.reasons, "not `{name}`: {listed}");
+        has = false;
+      }
+
+      if (capability == Capability.Send) {
+        safety.send = has;
+      }
+      else {
+        safety.sync = has;
+      }
+    }
+
+    return safety;
+  }
+
+  let threadSafetyOfTypes(this, project: ResolvedProject): OrderedMap<SymbolKey, ThreadSafety> {
+    let mut keys: Vec<SymbolKey> = Vec.new();
+    let all = OrderedMap.keys(this.declarations.typeDefinitions);
+
+    for (let key in all) {
+      if (key.kind == SymbolKind.Type) {
+        Vec.push(mut keys, key.clone());
+      }
+    }
+
+    let mut result: OrderedMap<SymbolKey, ThreadSafety> = OrderedMap.new();
+
+    for (let key in keys) {
+      let mut arguments: Vec<Type> = Vec.new();
+
+      if (this.typeGenerics(project, key) is .Some { value: generics }) {
+        let (genericsModule, genericsParameters) = generics.clone();
+
+        for (let parameter in genericsParameters) {
+          let node = project.modules[genericsModule].key(parameter.id);
+          let mut bounds: Vec<String> = Vec.new();
+
+          if (OrderedMap.get(project.typeParameters, node) is .Some { value: info }) {
+            bounds = info.bounds.clone();
+          }
+
+          Vec.sort(mut bounds);
+
+          Vec.push(mut arguments, Type.Parameter {
+            node: node;
+            name: parameter.name.clone();
+            bounds: bounds;
+          });
+        }
+      }
+
+      let safety = this.threadSafety(project, Type.Named {
+        key: key.clone();
+        arguments: arguments;
+      });
+
+      OrderedMap.insert(mut result, key.clone(), move safety);
+    }
+
+    return result;
+  }
+
+  let threadSafetyOfClosures(this, project: ResolvedProject): OrderedMap<NodeKey, ThreadSafety> {
+    let mut lambdas: Vec<NodeKey> = Vec.new();
+    let all = OrderedMap.keys(this.output.captures);
+
+    for (let lambda in all) {
+      Vec.push(mut lambdas, lambda.clone());
+    }
+
+    let mut result: OrderedMap<NodeKey, ThreadSafety> = OrderedMap.new();
+
+    for (let lambda in lambdas) {
+      let closure = Type.Closure {
+        lambda: lambda;
+        parameters: Vec.new();
+        result: Box.new(Type.Unit);
+        generics: Vec.new();
+      };
+
+      OrderedMap.insert(mut result, lambda, this.threadSafety(project, closure));
+    }
+
+    return result;
+  }
+
+  let checkCapabilities(mut this, project: ResolvedProject): unit {
+    let mut pending: Vec<PendingCapabilityCheck> = Vec.new();
+
+    for (let item in Vec.drain(mut this.deferred.pendingCapabilityChecks)) {
+      Vec.push(mut pending, move item);
+    }
+
+    for (let check in pending) {
+      let ty = this.resolveType(project, check.ty);
+      let result = this.capability(project, ty.clone(), check.capability);
+
+      if (result is .Err { error: reasons }) {
+        let message = this.threadSafetyMessage(project, check.ty.clone(), check.capability, check.neededBy, reasons.clone());
+        this.error("T0079", move message, check.range.clone());
+      }
+    }
+  }
+}
+
+// What the memo says of `entry`: decided, or met while provisional.
+let capabilityMemoLookup(cell: RefCell<CapabilityMemo>, entry: (Type, Capability)): Option<Result<unit, Vec<String>>> {
+  let memo = RefCell.borrow(cell);
+
+  if (OrderedMap.get(memo.decided, entry.clone()) is .Some(known)) {
+    return Option.Some(known.clone());
+  }
+
+  if (OrderedSet.contains(memo.provisional, entry)) {
+    return Option.Some(Result.Ok { value: () });
+  }
+
+  return Option.None;
+}
+
+// Keeps what was decided of `entry`. A met capability inside a cycle stays
+// provisional until the outermost decision, which settles them all.
+let capabilityMemoSettle(cell: RefCell<CapabilityMemo>, move entry: (Type, Capability), move result: Result<unit, Vec<String>>, outermost: bool, isSettled: bool) {
+  let mut memo = RefCell.borrowMut(cell);
+
+  if (result is .Ok { value: _ }) {
+    if (outermost) {
+      let mut found: Vec<(Type, Capability)> = Vec.new();
+
+      for (let item in OrderedSet.items(memo.provisional)) {
+        Vec.push(mut found, item.clone());
+      }
+
+      OrderedSet.clear(mut memo.provisional);
+
+      for (let item in found) {
+        OrderedMap.insert(mut memo.decided, item.clone(), Result.Ok { value: () });
+      }
+
+      if (isSettled) {
+        OrderedMap.insert(mut memo.decided, move entry, Result.Ok { value: () });
+      }
+    }
+    else if (isSettled) {
+      OrderedSet.insert(mut memo.provisional, move entry);
+    }
+  }
+  else {
+    if (outermost) {
+      OrderedSet.clear(mut memo.provisional);
+    }
+
+    if (isSettled) {
+      OrderedMap.insert(mut memo.decided, move entry, move result);
+    }
+  }
+}

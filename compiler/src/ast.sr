@@ -1,0 +1,440 @@
+impl Module = {
+  let freshId(mut this): NodeId {
+    let id = NodeId.from(this.nodeCount);
+    this.nodeCount += 1;
+    return id;
+  }
+}
+
+impl VariantDeclaration = {
+  let isNamed(this): bool { return this.form == VariantForm.Named; }
+}
+
+impl Literal = {
+  let sourceText(this): String {
+    return match (this) {
+      | Integer { text } => {
+          text.clone()
+        }
+      | Float { text } => {
+          text.clone()
+        }
+      | String { text } => {
+          debugQuoted(text)
+        }
+      | Character { text } => {
+          "'{text}'"
+        }
+      | Boolean { value } => {
+          if (value) {
+            String.from("true")
+          }
+          else {
+            String.from("false")
+          }
+        }
+      | Unit => {
+          String.from("()")
+        }
+    };
+  }
+}
+
+// A string as Rust's `{:?}` writes it: quoted, with `\"`, `\\`, `\n`, `\r`,
+// `\t` and `\u{..}` for the other control characters.
+let debugQuoted(text: str): String {
+  let mut out = String.from("\"");
+
+  for (let c in String.chars(text)) {
+    let code = u32.from(c);
+
+    if (c == '"') {
+      String.push(mut out, "\\\"");
+    }
+    else if (c == '\\') {
+      String.push(mut out, "\\\\");
+    }
+    else if (code == 10) {
+      String.push(mut out, "\\n");
+    }
+    else if (code == 13) {
+      String.push(mut out, "\\r");
+    }
+    else if (code == 9) {
+      String.push(mut out, "\\t");
+    }
+    else if (code == 0) {
+      String.push(mut out, "\\0");
+    }
+    else if (code < 32 || code == 127) {
+      String.push(mut out, "\\u\{");
+      String.push(mut out, hex(code));
+      String.push(mut out, "}");
+    }
+    else {
+      String.push(mut out, String.of(c));
+    }
+  }
+
+  String.push(mut out, "\"");
+  return out;
+}
+
+export let hex(value: u32): String {
+  if (value < 16) {
+    if (value < 10) {
+      return String.of(value);
+    }
+
+    let letters = "abcdef";
+    let mut at: u32 = 10;
+    let mut found = String.new();
+
+    for (let letter in String.chars(letters)) {
+      if (at == value) {
+        String.push(mut found, String.of(letter));
+      }
+
+      at += 1;
+    }
+
+    return found;
+  }
+
+  let mut out = hex(value / 16);
+  String.push(mut out, hex(value % 16));
+  return out;
+}
+
+// The name of an anonymous record variant: its field names, `{ a, b }`.
+export let anonymousVariantName(fields: Vec<FieldDeclaration>): String {
+  let mut text = String.from("\{ ");
+  let mut first = true;
+
+  for (let field in fields) {
+    if (!first) {
+      String.push(mut text, ", ");
+    }
+
+    String.push(mut text, field.name);
+    first = false;
+  }
+
+  String.push(mut text, " }");
+  return text;
+}
+
+impl Capabilities = {
+  let written(this): String {
+    let mut text = String.new();
+
+    if (this.send) {
+      String.push(mut text, " + Send");
+    }
+
+    if (this.sync) {
+      String.push(mut text, " + Sync");
+    }
+
+    return text;
+  }
+
+  let names(this): Vec<String> {
+    let mut names: Vec<String> = Vec.new();
+
+    if (this.send) {
+      Vec.push(mut names, String.from("Send"));
+    }
+
+    if (this.sync) {
+      Vec.push(mut names, String.from("Sync"));
+    }
+
+    return names;
+  }
+
+  let covers(this, other: Capabilities): bool {
+    return (this.send || !other.send) && (this.sync || !other.sync);
+  }
+}
+
+impl BinaryOperator = {
+  let precedence(this): u8 {
+    return match (this) {
+      | Pipeline     => { 0 }
+      | Or           => { 1 }
+      | And          => { 2 }
+      | Equal        => { 3 }
+      | NotEqual     => { 3 }
+      | Less         => { 4 }
+      | LessEqual    => { 4 }
+      | Greater      => { 4 }
+      | GreaterEqual => { 4 }
+      | BitOr        => { 5 }
+      | BitXor       => { 6 }
+      | BitAnd       => { 7 }
+      | ShiftLeft    => { 8 }
+      | ShiftRight   => { 8 }
+      | Add          => { 9 }
+      | Subtract     => { 9 }
+      | Multiply     => { 10 }
+      | Divide       => { 10 }
+      | Remainder    => { 10 }
+    };
+  }
+
+  let traitMethod(this, assigning: bool): Option<str> {
+    let name = match (this) {
+      | Add          => { "add" }
+      | Subtract     => { "sub" }
+      | Multiply     => { "mul" }
+      | Divide       => { "div" }
+      | Remainder    => { "rem" }
+      | BitAnd       => { "bitAnd" }
+      | BitOr        => { "bitOr" }
+      | BitXor       => { "bitXor" }
+      | ShiftLeft    => { "shl" }
+      | ShiftRight   => { "shr" }
+      | Pipeline     => { "" }
+      | Or           => { "" }
+      | And          => { "" }
+      | Equal        => { "" }
+      | NotEqual     => { "" }
+      | Less         => { "" }
+      | LessEqual    => { "" }
+      | Greater      => { "" }
+      | GreaterEqual => { "" }
+    };
+
+    if (name == "") {
+      return Option.None;
+    }
+
+    if (assigning) {
+      return Option.Some { value: assignName(name) };
+    }
+
+    return Option.Some { value: name };
+  }
+}
+
+let assignName(name: str): str {
+  if (name == "add") {
+    return "addAssign";
+  }
+
+  if (name == "sub") {
+    return "subAssign";
+  }
+
+  if (name == "mul") {
+    return "mulAssign";
+  }
+
+  if (name == "div") {
+    return "divAssign";
+  }
+
+  if (name == "rem") {
+    return "remAssign";
+  }
+
+  if (name == "bitAnd") {
+    return "bitAndAssign";
+  }
+
+  if (name == "bitOr") {
+    return "bitOrAssign";
+  }
+
+  if (name == "bitXor") {
+    return "bitXorAssign";
+  }
+
+  if (name == "shl") {
+    return "shlAssign";
+  }
+
+  return "shrAssign";
+}
+
+impl TypeExpression = {
+  let written(this): String {
+    let mut references = String.new();
+
+    for (let reference in this.references) {
+      match (reference) {
+        | Shared  => { String.push(mut references, "&"); }
+        | Mutable => { String.push(mut references, "&mut "); }
+      };
+    }
+
+    if (this.callable is Some { value: callable }) {
+      let mut parameters: Vec<String> = Vec.new();
+
+      for (let parameter in callable.parameters) {
+        Vec.push(mut parameters, parameter.written());
+      }
+
+      let dynamic = if (this.dynamic) {
+        "dyn "
+      }
+      else {
+        ""
+      };
+
+      let listed = joinTexts(parameters, ", ");
+      let result = callable.result.written();
+      let mut text = "{references}{dynamic}Fn({listed}) -> {result}";
+      String.push(mut text, this.capabilities.written());
+      return text;
+    }
+
+    if (this.tuple) {
+      let mut elements: Vec<String> = Vec.new();
+
+      for (let element in this.arguments) {
+        Vec.push(mut elements, element.written());
+      }
+
+      let listed = joinTexts(elements, ", ");
+      return "{references}({listed})";
+    }
+
+    let mut written = joinTexts(this.path.clone(), ".");
+
+    if (this.package is Some { value: package }) {
+      written = "{package}:{written}";
+    }
+
+    if (this.dynamic) {
+      written = "dyn {written}";
+    }
+
+    if (Vec.len(this.arguments) > 0 || Vec.len(this.associated) > 0) {
+      let mut arguments: Vec<String> = Vec.new();
+
+      for (let argument in this.arguments) {
+        Vec.push(mut arguments, argument.written());
+      }
+
+      for (let argument in this.associated) {
+        let pinned = argument.ty.written();
+        Vec.push(mut arguments, "{argument.name} = {pinned}");
+      }
+
+      let listed = joinTexts(arguments, ", ");
+      written = "{written}<{listed}>";
+    }
+
+    String.push(mut written, this.capabilities.written());
+
+    if (!this.effects.isEmpty()) {
+      let listed = this.effects.listed();
+      written = "{written} @effects({listed})";
+    }
+
+    return "{references}{written}";
+  }
+}
+
+// The texts with `separator` between each two.
+export let joinTexts(parts: Vec<String>, separator: str): String {
+  let mut text = String.new();
+  let mut first = true;
+
+  for (let part in parts) {
+    if (!first) {
+      String.push(mut text, separator);
+    }
+
+    String.push(mut text, part);
+    first = false;
+  }
+
+  return text;
+}
+
+impl Function = {
+  // Returns the declared receiver mode when the first parameter is `this`,
+  // `mut this` or `move this`, which the parser types `&Self`, `&mut Self`
+  // and `Self`. Returns `None` when there is no `this`-named first
+  // parameter.
+  let declaredReceiver(this): Option<ReceiverMode> {
+    if (Vec.len(this.parameters) == 0) {
+      return Option.None;
+    }
+
+    let first: View<Parameter> = this.parameters[0];
+
+    if (first.name != "this") {
+      return Option.None;
+    }
+
+    // A bare `this` defaults to `&Self`.
+    if (first.ty is .Some { value: ty }) {
+      if (Vec.len(ty.path) != 1 || ty.path[0] != "Self") {
+        return Option.None;
+      }
+
+      if (Vec.len(ty.references) == 0) {
+        return Option.Some { value: ReceiverMode.Consume };
+      }
+
+      if (Vec.len(ty.references) == 1) {
+        if (ty.references[0] == ReferenceKind.Shared) {
+          return Option.Some { value: ReceiverMode.Shared };
+        }
+
+        return Option.Some { value: ReceiverMode.Mutable };
+      }
+
+      return Option.None;
+    }
+
+    return Option.Some { value: ReceiverMode.Shared };
+  }
+}
+
+impl Block = {
+  // Whether the block holds only a value: a tail, or a lambda's
+  // `=> expression` body.
+  let holdsOnlyValue(this): bool {
+    return Vec.len(this.statements) == 0 || Option.isSome(this.expressionBody());
+  }
+
+  // The expression of a lambda written `=> expression`, with no braces: the
+  // parser makes it a `return` with the expression's span (06 §15.08
+  // "Lambdas"). A written `return` starts at its keyword.
+  let expressionBody(this): Option<View<Expression>> {
+    if (Vec.len(this.statements) != 1) {
+      return Option.None;
+    }
+
+    if (this.statements[0] is Return { value: Some { value: value }, span: span }) {
+      if (span == value.span && this.span == value.span) {
+        return Option.Some { value: value };
+      }
+    }
+
+    return Option.None;
+  }
+}
+
+impl Expression = {
+  // Whether this condition tests a pattern with `is` where its bindings
+  // reach: alone, or through `&&` and `||` (01 §05.03 "`is` expressions").
+  let testsPattern(this): bool {
+    if (this.kind is Is { value: _, pattern: _ }) {
+      return true;
+    }
+
+    if (this.kind is Binary { operator: operator, left: left, right: right }) {
+      return
+        (operator == BinaryOperator.And || operator == BinaryOperator.Or)
+        && (left.testsPattern() || right.testsPattern());
+    }
+
+    return false;
+  }
+}

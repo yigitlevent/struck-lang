@@ -1,0 +1,73 @@
+import command_line:test_helpers(below, cliProject, ensureRun, exitedWith, struckIn, struckWith);
+import driver:test_helpers(writeFile);
+
+
+// `struck run` (05 §14.01.05).
+
+// A project whose manifest has the scripts `fail`, `args` and `where`.
+let scripted(label: str): String {
+  let root = cliProject(label, "", "let main() \{ }");
+  writeFile(root, "struck.json", "\{\n  \"name\": \"demo\",\n  \"version\": \"0.1.0\",\n  \"scripts\": \{\n    \"fail\": \"exit 7\",\n    \"args\": \"printf '%s|'\",\n    \"where\": \"pwd\"\n  }\n}");
+  return root;
+}
+
+test "acceptsAScriptExitCodePassedThrough" {
+  let root = scripted("run-exit");
+  let run = struckIn(root, "run fail");
+  ensureRun(exitedWith(run, 7), "the script's code", run);
+  let _ = Directory.remove(root);
+}
+
+test "acceptsArgumentsWithSpacesIntact" {
+  let root = scripted("run-args");
+  let mut arguments: Vec<String> = Vec.new();
+
+  let given: Array<str, 6> = ["run", "args", "a b", "--flag", "", "c"];
+
+  for (let argument in given) {
+    Vec.push(mut arguments, String.from(argument));
+  }
+
+  let run = struckWith(root, arguments);
+  ensureRun(exitedWith(run, 0), "the script runs", run);
+  ensureRun(run.stdout == "a b|--flag||c|", "each argument intact", run);
+  let _ = Directory.remove(root);
+}
+
+test "acceptsTheNearestManifestAboveTheWorkingDirectory" {
+  let root = scripted("run-upward");
+  let run = struckIn(below(root, "src"), "run where");
+  ensureRun(exitedWith(run, 0), "the script runs", run);
+  let shown = Result.expect(Path.of(run.stdout.trim()).canonical(), "a directory");
+  let expected = Result.expect(Path.of(root).canonical(), "the root");
+  ensureRun(shown.text == expected.text, "the script runs at the project root", run);
+  let _ = Directory.remove(root);
+}
+
+test "rejectsAnUnknownScriptWithExit1" {
+  let root = scripted("run-unknown");
+  let run = struckIn(root, "run deploy");
+  ensureRun(exitedWith(run, 1), "an unknown script", run);
+
+  ensureRun(run.stderr.contains("no script `deploy`")
+    && run.stderr.contains("args, fail, where"), "it names the scripts there are", run);
+
+  let _ = Directory.remove(root);
+}
+
+test "rejectsRunWithoutAManifestWithExit1" {
+  let root = cliProject("run-none", "", "let main() \{ }");
+  let run = struckIn(root, "run fail");
+  ensureRun(exitedWith(run, 1), "no manifest", run);
+  ensureRun(run.stderr.contains("no `struck.json`"), "a clear message", run);
+  let _ = Directory.remove(root);
+}
+
+test "rejectsRunWithAnInvalidManifestWithExit1" {
+  let root = cliProject("run-invalid", "", "let main() \{ }");
+  writeFile(root, "struck.json", "\{ \"name\": \"demo\" }");
+  let run = struckIn(root, "run fail");
+  ensureRun(exitedWith(run, 1), "an invalid manifest", run);
+  ensureRun(run.stderr.contains("struck.json:1:1: error[M0003]"), "the manifest's diagnostics", run);
+  let _ = Directory.remove(root);
+}

@@ -1,0 +1,238 @@
+import driver:test_helpers(freshRoot, writeFile);
+import sai:test_helpers(at, call, callError, callErrorText, canonicalAt, canonicalOf, jsonText, lenAt, saiAt, saiProject, textAt);
+
+
+// `change.analyze`: the semantic diff (05 §13.07).
+
+let changesTypes(): str { return "type Point = \{ x: i32; y: i32; }\n"; }
+
+let changesSource(): str {
+  return "let main(): i32 \{ return measure(Point \{ x: 1; y: 2; }, 3); }\nlet measure(point: Point, scale: i32): i32 \{ return point.x * scale; }\n";
+}
+
+// The project of `changesTypes` and `changesSource` analyzed against a base
+// of other text for `types/main.srd` and `src/main.sr`.
+let against(types: str, source: str): Json {
+  let root = saiProject(changesTypes(), changesSource());
+  return analyze(root, types, source);
+}
+
+let analyze(root: str, types: str, source: str): Json {
+  let baseTypes = jsonText(types);
+  let baseSource = jsonText(source);
+  return call(saiAt(root), "change.analyze", "\{\"base\": \{\"sources\": [\{\"path\": \"types/main.srd\", \"source\": {baseTypes}}, \{\"path\": \"src/main.sr\", \"source\": {baseSource}}]}}");
+}
+
+// Each change as `name kind`, joined with `|`.
+let changes(result: Json): String {
+  let count = lenAt(result, "changes");
+  let mut found = String.new();
+  let mut index: usize = 0;
+
+  while (index < count) {
+    if (index > 0) {
+      String.push(mut found, "|");
+    }
+
+    let name = textAt(result, "changes.{index}.symbol.name");
+    let kind = textAt(result, "changes.{index}.change");
+    String.push(mut found, "{name} {kind}");
+    index = index + 1;
+  }
+
+  return found;
+}
+
+// The one change of `name` and `kind`.
+let change(result: Json, name: str, kind: str): Json {
+  let count = lenAt(result, "changes");
+  let mut index: usize = 0;
+
+  while (index < count) {
+    if (textAt(result, "changes.{index}.symbol.name") == name && textAt(result, "changes.{index}.change") == kind) {
+      return at(result, "changes.{index}");
+    }
+
+    index = index + 1;
+  }
+
+  panic("a {kind} change of {name}");
+}
+
+// Whether the array at `path` holds the text `text`.
+let arrayHolds(value: Json, path: str, text: str): bool {
+  let count = lenAt(value, path);
+  let mut index: usize = 0;
+
+  while (index < count) {
+    if (textAt(value, "{path}.{index}") == text) {
+      return true;
+    }
+
+    index = index + 1;
+  }
+
+  return false;
+}
+
+let u64At(value: Json, path: str): Option<u64> { return at(value, path).asU64(); }
+
+test "acceptsNoChangesAgainstItself" {
+  let root = saiProject(changesTypes(), changesSource());
+  let result = call(saiAt(root), "change.analyze", "\{\"base\": \{}}");
+  assert(canonicalAt(result, "changes") == "[]");
+  assert(canonicalAt(result, "base_diagnostics") == "[]");
+  assert(canonicalAt(result, "diagnostics") == "[]");
+}
+
+test "acceptsNoChangesAgainstAnotherRootWithTheSameText" {
+  let root = saiProject(changesTypes(), changesSource());
+  let base = freshRoot("sai-changes-base");
+  writeFile(base, "types/main.srd", changesTypes());
+  writeFile(base, "src/main.sr", changesSource());
+  let baseRoot = jsonText(base);
+  let result = call(saiAt(root), "change.analyze", "\{\"base\": \{\"root\": {baseRoot}}}");
+  assert(canonicalAt(result, "changes") == "[]");
+}
+
+test "acceptsNoChangesForAReformattedFile" {
+  let result = against(changesTypes(), "let main(): i32 \{\n    return measure(Point \{ x: 1; y: 2; }, 3);\n}\n\n\nlet measure(point: Point, scale: i32): i32 \{\n    return point.x * scale;\n}\n");
+  assert(canonicalAt(result, "changes") == "[]");
+}
+
+test "acceptsAnAddedAndARemovedFunction" {
+  let result = against(changesTypes(), "let main(): i32 \{ return measure(Point \{ x: 1; y: 2; }, 3); }\nlet measure(point: Point, scale: i32): i32 \{ return point.x * scale; }\nlet gone(): i32 \{ return 0; }\n");
+  assert(changes(result) == "gone removed");
+  let gone = change(result, "gone", "removed");
+  assert(at(gone, "after").isNull());
+  assert(textAt(gone, "before.declaration.path") == "src/main.sr");
+  let added = against(changesTypes(), "let main(): i32 \{ return 0; }\n");
+  assert(changes(added) == "measure added");
+  assert(at(change(added, "measure", "added"), "before").isNull());
+}
+
+test "acceptsARetypedParameterAsASignatureChange" {
+  let result = against(changesTypes(), "let main(): i32 \{ return measure(Point \{ x: 1; y: 2; }, 3); }\nlet measure(point: Point, scale: i64): i32 \{ return point.x; }\n");
+  assert(changes(result) == "measure signature");
+  let retyped = change(result, "measure", "signature");
+  assert(textAt(retyped, "before.parameters.1.type.name") == "i64");
+  assert(textAt(retyped, "after.parameters.1.type.name") == "i32");
+}
+
+test "acceptsARenamedParameterAsNoSignatureChange" {
+  let result = against(changesTypes(), "let main(): i32 \{ return measure(Point \{ x: 1; y: 2; }, 3); }\nlet measure(point: Point, factor: i32): i32 \{ return point.x * factor; }\n");
+  assert(canonicalAt(result, "changes") == "[]");
+}
+
+test "acceptsAParameterMadeMutAsAnOwnershipChange" {
+  let root = saiProject(changesTypes(), "let main(): i32 \{ let mut p = Point \{ x: 1; y: 2; }; return measure(mut p, 3); }\nlet measure(mut point: Point, scale: i32): i32 \{ point.x = 0; return point.x * scale; }\n");
+  let result = analyze(root, changesTypes(), changesSource());
+  assert(canonicalAt(result, "diagnostics") == "[]");
+  let owned = change(result, "measure", "ownership");
+  assert(textAt(owned, "before.parameters.0.passing") == "shared_borrow");
+  assert(textAt(owned, "after.parameters.0.passing") == "mutable_borrow");
+  let found = changes(result);
+  let mut resigned = false;
+
+  for (let item in found.split("|")) {
+    if (item == "measure signature") {
+      resigned = true;
+    }
+  }
+
+  assert(!resigned);
+}
+
+test "acceptsAnAllocationAsAnEffectAndAnAllocationChange" {
+  let root = saiProject(changesTypes(), "@effects(alloc) let main(): i32 \{ return measure(Point \{ x: 1; y: 2; }, 3); }\nlet measure(point: Point, scale: i32): i32 \{ let b = Box.new(scale); return point.x * b; }\n");
+  let result = analyze(root, changesTypes(), changesSource());
+  assert(canonicalAt(result, "diagnostics") == "[]");
+  let effects = change(result, "measure", "effects");
+  assert(canonicalAt(effects, "before.names") == "[]");
+  assert(canonicalAt(effects, "after.names") == canonicalOf("[\"alloc\"]"));
+  let allocated = change(result, "measure", "allocations");
+  assert(u64At(allocated, "before") == Option.Some(0));
+  assert(u64At(allocated, "after") == Option.Some(1));
+}
+
+test "acceptsAnExportAsAVisibilityChange" {
+  let root = saiProject(changesTypes(), "let main(): i32 \{ return measure(Point \{ x: 1; y: 2; }, 3); }\nexport let measure(point: Point, scale: i32): i32 \{ return point.x * scale; }\n");
+  let result = analyze(root, changesTypes(), changesSource());
+  assert(changes(result) == "measure visibility");
+  let visibility = change(result, "measure", "visibility");
+  assert(at(visibility, "before").asBool() == Option.Some(false));
+  assert(at(visibility, "after").asBool() == Option.Some(true));
+}
+
+test "acceptsAFieldWithoutOrdAsADerivedImplChange" {
+  let root = saiProject("type Point = \{ x: i32; y: i32; items: UnorderedMap<i32, i32>; }\n", "let main(): i32 \{ return 0; }\n");
+  let result = analyze(root, changesTypes(), "let main(): i32 \{ return 0; }\n");
+  let derivedImpls = change(result, "Point", "derived_impls");
+  assert(arrayHolds(derivedImpls, "before", "Ord"));
+  assert(!arrayHolds(derivedImpls, "after", "Ord"));
+  let _ = change(result, "Point", "fields");
+}
+
+test "acceptsReorderedFieldsAsAFieldChange" {
+  let root = saiProject("type Point = \{ y: i32; x: i32; }\n", "let main(): i32 \{ return 0; }\n");
+  let result = analyze(root, changesTypes(), "let main(): i32 \{ return 0; }\n");
+  let fields = change(result, "Point", "fields");
+  assert(textAt(fields, "before.0.name") == "x");
+  assert(textAt(fields, "after.0.name") == "y");
+}
+
+test "acceptsAWiderFieldAsALayoutChange" {
+  let root = saiProject("type Point = \{ x: i64; y: i32; }\n", "let main(): i32 \{ return 0; }\n");
+  let result = analyze(root, changesTypes(), "let main(): i32 \{ return 0; }\n");
+  let layout = change(result, "Point", "layout");
+  assert(u64At(layout, "before.size") == Option.Some(8));
+  assert(u64At(layout, "after.size") == Option.Some(16));
+}
+
+test "acceptsAnAddedVariantAsAVariantChange" {
+  let root = saiProject("type Shape = | Dot | Line \{ length: i32 } | Square \{ side: i32 }\n", "let main(): i32 \{ return 0; }\n");
+  let result = analyze(root, "type Shape = | Dot | Line \{ length: i32 }\n", "let main(): i32 \{ return 0; }\n");
+  let variants = change(result, "Shape", "variants");
+  assert(lenAt(variants, "before") == 2);
+  assert(lenAt(variants, "after") == 3);
+}
+
+test "acceptsABaseWithErrorsAsItsDiagnostics" {
+  let result = against(changesTypes(), "let main(): i32 \{ return measure(Point \{ x: 1; y: 2; }, 3); }\nlet measure(point: Point, scale: i32): i32 \{ return true; }\n");
+  assert(lenAt(result, "base_diagnostics") > 0);
+  assert(canonicalAt(result, "diagnostics") == "[]");
+}
+
+let changedProject(): String {
+  return saiProject("type Point = \{ y: i32; x: i64; }\n", "export let main(): i32 \{ return 0; }\nlet extra(): i32 \{ return 1; }\n");
+}
+
+test "acceptsTheSameChangesTwice" {
+  let root = changedProject();
+  let first = analyze(root, changesTypes(), changesSource());
+  let second = analyze(root, changesTypes(), changesSource());
+  assert(String.len(changes(first)) > 0);
+  assert(canonicalAt(first, "changes") == canonicalAt(second, "changes"));
+}
+
+test "acceptsBoundedChangesWithAContinuation" {
+  let root = changedProject();
+  let baseTypes = jsonText(changesTypes());
+  let baseSource = jsonText(changesSource());
+  let result = call(saiAt(root), "change.analyze", "\{\"base\": \{\"sources\": [\{\"path\": \"types/main.srd\", \"source\": {baseTypes}}, \{\"path\": \"src/main.sr\", \"source\": {baseSource}}]}, \"output_budget\": \{\"max_items\": 1}}");
+  assert(lenAt(result, "changes") == 1);
+  assert(Option.isSome(at(result, "meta.continuation").asText()));
+}
+
+test "rejectsABaseRootThatIsNotThere" {
+  let root = saiProject(changesTypes(), changesSource());
+  let error = callError(saiAt(root), "change.analyze", "\{\"base\": \{\"root\": \"/nowhere/at/all\"}}");
+  assert(error is .Operation { error: _ });
+  assert(callErrorText(error) == "project.not_found");
+}
+
+test "rejectsARelativeBaseRoot" {
+  let root = saiProject(changesTypes(), changesSource());
+  let error = callError(saiAt(root), "change.analyze", "\{\"base\": \{\"root\": \"base\"}}");
+  assert(error is .InvalidParams { message: _ });
+}

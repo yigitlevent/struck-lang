@@ -1,0 +1,94 @@
+import sai:test_helpers(at, call, jsonText, lenAt, saiAt, saiProject, textAt);
+
+
+// `signature.help`.
+
+let signatureTypes(): str {
+  return "type Point = \{ x: i32; y: i32; }\nimpl Point = \{ let shift(this, dx: i32, dy: i32): Point; }";
+}
+
+let prefix(): str {
+  return "let add(a: i32, b: i32): i32 \{ return a + b; }\nimpl Point = \{ let shift(this, dx: i32, dy: i32): Point \{ return Point \{ x: this.x + dx; y: this.y + dy; }; } }\nlet main(): i32 \{\n    let p = Point \{ x: 1; y: 2; };\n    ";
+}
+
+let suffix(): str { return "\n    return 0;\n}\n"; }
+
+// `signature.help` with `typed` written where the cursor is, given as
+// unsaved text: the cursor is at the end of `typed`.
+let helpAt(typed: str): Json {
+  let start = prefix();
+  let end = suffix();
+  let root = saiProject(signatureTypes(), "{start}{end}");
+  let sai = saiAt(root);
+  let offset = String.len(start) + String.len(typed);
+  let types = jsonText(signatureTypes());
+  let source = jsonText("{start}{typed}{end}");
+  return call(sai, "signature.help", "\{\"path\": \"src/main.sr\", \"offset\": {offset}, \"sources\": [\{\"path\": \"types/main.srd\", \"source\": {types}}, \{\"path\": \"src/main.sr\", \"source\": {source}}]}");
+}
+
+// The parameters' labels, cut from the signature's label, joined with `|`.
+let parameters(signature: Json): String {
+  let label = textAt(signature, "label");
+  let count = lenAt(signature, "parameters");
+  let mut found = String.new();
+  let mut index: usize = 0;
+
+  while (index < count) {
+    let start = usize.fromLossy(Option.unwrap(at(signature, "parameters.{index}.start").asU64()));
+    let end = usize.fromLossy(Option.unwrap(at(signature, "parameters.{index}.end").asU64()));
+
+    if (index > 0) {
+      String.push(mut found, "|");
+    }
+
+    String.push(mut found, Option.unwrap(label.slice(start, end)));
+    index = index + 1;
+  }
+
+  return found;
+}
+
+let activeParameter(result: Json): Option<u64> {
+  return at(result, "signature.active_parameter").asU64();
+}
+
+test "acceptsTheSignatureAtAnUnfinishedCall" {
+  let result = helpAt("let s = add(");
+  let signature = at(result, "signature");
+  assert(textAt(signature, "label") == "let add(a: i32, b: i32): i32");
+  assert(parameters(signature) == "a: i32|b: i32");
+  assert(activeParameter(result) == Option.Some(0));
+  assert(textAt(signature, "symbol.name") == "add");
+}
+
+test "acceptsTheCurrentArgumentAfterAComma" {
+  let typings: Array<str, 3> = ["let s = add(1, ", "let s = add(add(1, 2), 3", "let s = add(1, 2"];
+
+  for (let typed in typings) {
+    let result = helpAt(typed);
+    assert(activeParameter(result) == Option.Some(1));
+  }
+
+  // Inside the inner call, the inner call's argument counts.
+  let result = helpAt("let s = add(add(1, ");
+  assert(activeParameter(result) == Option.Some(1));
+}
+
+test "acceptsNoSignatureOutsideACall" {
+  let typings: Array<str, 3> = ["let s = 1", "let s = add(1, 2);", "let s = (1 + "];
+
+  for (let typed in typings) {
+    let result = helpAt(typed);
+    assert(at(result, "signature").isNull());
+  }
+}
+
+test "acceptsAMethodCallWithoutItsReceiver" {
+  let result = helpAt("let q = p.shift(1, ");
+  assert(parameters(at(result, "signature")) == "dx: i32|dy: i32");
+  assert(activeParameter(result) == Option.Some(1));
+  // Through the type, the receiver is the first argument (03 §09.01 rule 2).
+  let through = helpAt("let q = Point.shift(&p, ");
+  assert(parameters(at(through, "signature")) == "this|dx: i32|dy: i32");
+  assert(activeParameter(through) == Option.Some(1));
+}

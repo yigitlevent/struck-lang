@@ -1,0 +1,264 @@
+import driver:test_helpers(freshRoot, writeFile);
+import sai:test_helpers(at, atSource, atTypes, brokenStatement, call, inheritedSource, inheritedTypes, jsonText, offsetOf, saiAt, textAt);
+
+
+// `scope.names` (04 §11.03).
+
+// The project of `types/main.srd` (left out when `types` is empty) and
+// `src/main.sr`, in a folder of its own for `label`.
+let projectFor(label: str, types: str, source: str): String {
+  let root = freshRoot("sai-scope-{label}");
+
+  if (String.len(types) > 0) {
+    writeFile(root, "types/main.srd", types);
+  }
+
+  writeFile(root, "src/main.sr", source);
+  return root;
+}
+
+// `scope.names` at `offset` in `src/main.sr`, given as its unsaved text.
+let namesAt(sai: Sai, types: str, source: str, offset: usize): Json {
+  return call(sai, "scope.names", "\{\"path\": \"src/main.sr\", \"offset\": {offset}, \"sources\": [\{\"path\": \"types/main.srd\", \"source\": {jsonText(types)}}, \{\"path\": \"src/main.sr\", \"source\": {jsonText(source)}}]}");
+}
+
+// Each name and its kind.
+let listed(result: Json): Vec<(String, String)> {
+  let mut found: Vec<(String, String)> = Vec.new();
+  let names = at(result, "names");
+
+  if (names is .Array { items }) {
+    for (let item in items) {
+      Vec.push(mut found, (textAt(item, "name"), textAt(item, "kind")));
+    }
+  }
+
+  return found;
+}
+
+// Whether `names` has `name` as a `kind`.
+let lists(names: Vec<(String, String)>, name: str, kind: str): bool {
+  let mut found = false;
+
+  for (let entry in names) {
+    if (entry is (listedName, listedKind)) {
+      if (listedName == name && listedKind == kind) {
+        found = true;
+      }
+    }
+  }
+
+  return found;
+}
+
+// Whether `names` has `name` as any kind.
+let listsName(names: Vec<(String, String)>, name: str): bool {
+  let mut found = false;
+
+  for (let entry in names) {
+    if (entry is (listedName, ignored)) {
+      if (listedName == name) {
+        found = true;
+      }
+    }
+  }
+
+  return found;
+}
+
+// The names as `name kind` lines.
+let namesText(names: Vec<(String, String)>): String {
+  let mut text = String.new();
+
+  for (let entry in names) {
+    if (entry is (listedName, listedKind)) {
+      String.push(mut text, "{listedName} {listedKind}\n");
+    }
+  }
+
+  return text;
+}
+
+test "acceptsScopeNamesInsideAFunction" {
+  let root = projectFor("acceptsScopeNamesInsideAFunction", atTypes(), atSource());
+  let sai = saiAt(root);
+  // Just before `let s`: `p` is declared, `s` isn't yet.
+  let offset = offsetOf(atSource(), "let s =", 0);
+  let result = namesAt(sai, atTypes(), atSource(), offset);
+  let names = listed(result);
+  assert(textAt(result, "context") == "scope");
+
+  let wanted: Array<(str, str), 4> = [
+    ("p", "local"),
+    ("helper", "function"),
+    ("main", "function"),
+    ("Point", "type"),
+  ];
+
+  for (let pair in wanted) {
+    if (pair is (name, kind)) {
+      assert(lists(names, name, kind));
+    }
+  }
+
+  // Not `s` (declared later) nor `n` (another function's).
+  assert(!listsName(names, "s") && !listsName(names, "n"));
+  let mut detail = String.new();
+  let count = Vec.len(names);
+  let mut index: usize = 0;
+
+  while (index < count) {
+    if (textAt(result, "names.{index}.name") == "p" && String.len(detail) == 0) {
+      detail = textAt(result, "names.{index}.detail");
+    }
+
+    index = index + 1;
+  }
+
+  // `p`'s type.
+  assert(detail == "main:Point");
+}
+
+test "acceptsScopeNamesAfterADotInUnparsedSource" {
+  let root = projectFor("acceptsScopeNamesAfterADotInUnparsedSource", atTypes(), atSource());
+  let sai = saiAt(root);
+  // Mid-typing: `p.` and `p.s` don't parse as statements.
+  let typings: Array<str, 2> = ["p.", "p.s"];
+
+  for (let typed in typings) {
+    let source = "impl Point = \{ let sum(this): i32 \{ return this.x; } }\nlet main(): i32 \{\n    let p = Point \{ x: 1; y: 2; };\n    {typed}\n    return 0;\n}\n";
+    let offset = offsetOf(source, typed, 0) + String.len(typed);
+    let result = namesAt(sai, atTypes(), source, offset);
+    let names = listed(result);
+    assert(textAt(result, "context") == "member");
+    let wanted: Array<(str, str), 3> = [("x", "field"), ("y", "field"), ("sum", "method")];
+
+    for (let pair in wanted) {
+      if (pair is (name, kind)) {
+        assert(lists(names, name, kind));
+      }
+    }
+
+    // Only members.
+    assert(!listsName(names, "main"));
+  }
+}
+
+test "acceptsScopeNamesListsMissingMatchVariants" {
+  let types = "type Shape = | Circle \{ r: i32 } | Square \{ s: i32 } | Dot;";
+  let source = "let area(move shape: Shape): i32 \{\n    return match (shape) \{\n        Shape.Dot => \{ 0 }\n        \n    };\n}\n";
+  let root = projectFor("acceptsScopeNamesListsMissingMatchVariants", types, source);
+  let sai = saiAt(root);
+  let offset = offsetOf(source, "        \n", 0) + 8;
+  let result = namesAt(sai, types, source, offset);
+  let names = listed(result);
+  assert(textAt(result, "context") == "match_arm");
+  // The missing variants.
+  assert(lists(names, "Shape.Circle", "variant") && lists(names, "Shape.Square", "variant"));
+  // Not the listed one.
+  assert(!listsName(names, "Shape.Dot"));
+}
+
+test "acceptsScopeNamesAfterALeadingDotListsMissingMatchVariants" {
+  let types = "type Shape = | Circle \{ r: i32 } | Square \{ s: i32 } | Dot;";
+  let typings: Array<str, 2> = [".", ".Sq"];
+
+  for (let typed in typings) {
+    let source = "let area(move shape: Shape): i32 \{\n    return match (shape) \{\n        .Dot => \{ 0 }\n        {typed}\n    };\n}\n";
+    let root = projectFor("acceptsScopeNamesAfterALeadingDotListsMissingMatchVariants{typed}", types, source);
+    let sai = saiAt(root);
+    let offset = offsetOf(source, "{typed}\n", 0) + String.len(typed);
+    let result = namesAt(sai, types, source, offset);
+    let names = listed(result);
+    assert(textAt(result, "context") == "match_arm");
+    // The missing variants, by name.
+    assert(lists(names, "Circle", "variant") && lists(names, "Square", "variant"));
+    // Not the listed one.
+    assert(!listsName(names, "Dot"));
+  }
+}
+
+test "acceptsScopeNamesAfterATypeNameListsItsFunctions" {
+  let source = "let main(): i32 \{\n    let v: Vec<i32> = Vec.new();\n    Vec.\n    return 0;\n}\n";
+  let root = projectFor("acceptsScopeNamesAfterATypeNameListsItsFunctions", atTypes(), source);
+  let sai = saiAt(root);
+  let offset = offsetOf(source, "Vec.\n", 0) + 4;
+  let result = namesAt(sai, atTypes(), source, offset);
+  let names = listed(result);
+  assert(textAt(result, "context") == "member");
+  // The prelude's `Vec.push` and `Vec.len`.
+  assert(listsName(names, "push"));
+  assert(listsName(names, "len"));
+}
+
+test "acceptsScopeNamesWhileTypingAValue" {
+  let source = "let main(): i32 \{\n    let count = 1;\n    let zz = Re\n    return count;\n}\n";
+  let root = projectFor("acceptsScopeNamesWhileTypingAValue", atTypes(), source);
+  let sai = saiAt(root);
+  let offset = offsetOf(source, "= Re", 0) + 4;
+  let result = namesAt(sai, atTypes(), source, offset);
+  let names = listed(result);
+  assert(lists(names, "Result", "type"));
+  assert(lists(names, "Option", "type"));
+  assert(lists(names, "count", "local"));
+}
+
+test "acceptsScopeNamesInAFileWithAParseError" {
+  let types = "type Point = \{ x: i32; y: i32; }";
+  let source = brokenStatement().replace("return p.x;", "p.\n    return 0;");
+  let root = projectFor("acceptsScopeNamesInAFileWithAParseError", types, source);
+  let sai = saiAt(root);
+  let offset = offsetOf(source, "p.\n", 0) + 2;
+  let names = listed(namesAt(sai, types, source, offset));
+  // `p.` lists the fields despite the broken statement.
+  assert(lists(names, "x", "field"));
+}
+
+test "acceptsScopeNamesAtAnOffsetInsideACharacter" {
+  let source = "// é\nlet main(): i32 \{ return 0; }\n";
+  let root = projectFor("acceptsScopeNamesAtAnOffsetInsideACharacter", "", source);
+  let sai = saiAt(root);
+  // Byte 4 is the second byte of `é`.
+  let result = namesAt(sai, "", source, 4);
+  // An answer, not a panic.
+  let names = at(result, "names");
+  assert(names is .Array { items: _ });
+}
+
+test "acceptsScopeNamesListingAnInheritedMethod" {
+  let root = projectFor("acceptsScopeNamesListingAnInheritedMethod", inheritedTypes(), inheritedSource());
+  let sai = saiAt(root);
+  let source = inheritedSource().replace("return s.doubled();", "s.\n return 0;");
+  let offset = offsetOf(source, "s.\n", 0) + 2;
+  let result = namesAt(sai, inheritedTypes(), source, offset);
+  let names = listed(result);
+  assert(lists(names, "area", "method"));
+  assert(lists(names, "doubled", "method"));
+}
+
+test "acceptsScopeNamesAfterATypeParameterListsItsAssociatedTypes" {
+  let types = "trait Stream = \{ type Item; let next(mut this): Option<Self.Item>; }trait Sized2 = \{ type Unit; type Scale; }trait Plain = \{ let go(this): unit; }";
+  let source = "let first<S: Stream + Sized2 + Plain>(mut s: S): S. \{\n    return 0;\n}\n";
+  let root = projectFor("acceptsScopeNamesAfterATypeParameterListsItsAssociatedTypes", types, source);
+  let sai = saiAt(root);
+  let offset = offsetOf(source, "S. \{", 0) + 2;
+  let result = namesAt(sai, types, source, offset);
+  let names = listed(result);
+  assert(textAt(result, "context") == "member");
+  // The associated types of `S`'s bounds.
+  assert(namesText(names) == "Item type\nScale type\nUnit type\n");
+}
+
+// After `Square.` a method may be named as a value (03 §09.01), so its
+// methods are listed.
+test "acceptsScopeNamesAfterATypeListingItsMethods" {
+  let types = "type Square = \{ side: i32; } impl Square = \{ let area(this): i32; let unit(): Square; }";
+  let source = "let main(): i32 \{\n    let f = Square.\n    return 0;\n}\n";
+  let root = projectFor("acceptsScopeNamesAfterATypeListingItsMethods", types, source);
+  let sai = saiAt(root);
+  let offset = offsetOf(source, "Square.\n", 0) + 7;
+  let result = namesAt(sai, types, source, offset);
+  let names = listed(result);
+  assert(lists(names, "area", "method"));
+  assert(lists(names, "unit", "method"));
+}

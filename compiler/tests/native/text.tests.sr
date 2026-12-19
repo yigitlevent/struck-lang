@@ -1,0 +1,123 @@
+import driver(checkProject);
+import driver:test_helpers(mainRoot);
+import native(buildAndRun, clangAvailable);
+import native:test_helpers(aborts, compare, returns, returnsProject);
+import project:scan(loadProject);
+
+
+// Text operations (02 §07.06.15), natively and interpreted: each `text/valid/`
+// fixture returns, natively, the text its manifest entry pins for the
+// interpreter.
+
+// Runs the `text/valid/<name>` fixture natively and compares with its pinned
+// run.
+let returnsPinned(name: str): unit {
+  let source = Result.expect(File.readText("../tests/fixtures/conformance/text/valid/{name}/src/main.sr"), "the fixture reads");
+  let manifest = Result.expect(File.readText("../tests/fixtures/conformance/manifest.json"), "the manifest reads");
+  let parsed = Result.expect(Json.parse(manifest), "the manifest is JSON");
+  let id = "text-valid-{name}";
+  let mut index = 0usize;
+  let mut pinned: Option<String> = Option.None;
+
+  if (parsed.get("projects") is .Some(projects)) {
+    while (Option.isSome(projects.at(index))) {
+      let entry = Option.unwrap(projects.at(index));
+
+      if (entry.get("id") is .Some(found) && found.asText() is .Some(text) && text == id) {
+        if (entry.get("run") is .Some(run) && run.get("returns") is .Some(value) && value.asText() is .Some(returned)) {
+          pinned = Option.Some { value: String.from(returned) };
+        }
+      }
+
+      index = index + 1;
+    }
+  }
+
+  let expected = Option.expect(move pinned, "no pinned run for {id}");
+  returnsProject("", source, expected);
+}
+
+test "acceptsTrimAndSliceNatively" {
+  returnsPinned("trim-and-slice");
+}
+
+test "acceptsSplitAndLinesNatively" {
+  returnsPinned("split-and-lines");
+}
+
+test "acceptsStrMethodsOnAStringNatively" {
+  returnsPinned("string-receiver");
+}
+
+// A byte of a text in constant time, which `slice` checks its ends with
+// (02 §07.06.05).
+test "acceptsTheByteAtAnOffsetNatively" {
+  returnsProject("", "let main(): u32 \{ let t = \"aé\"; return u32.from(String.byteAt(t, 0)) * 65536 + u32.from(String.byteAt(t, 1)) * 256 + u32.from(String.byteAt(t, 2)); }", "6407081");
+}
+
+test "rejectsABytePastTheEndNatively" {
+  let found = compare("let main(): u8 \{ return String.byteAt(\"ab\", 2); }");
+
+  if (found is .Some(ran)) {
+    if (ran is (did, destroyed) && did is .Aborted(report)) {
+      assert(report.contains("index") && report.contains("1:"));
+    }
+    else {
+      panic("the read must abort");
+    }
+  }
+}
+
+test "rejectsAnEmptySeparatorNatively" {
+  aborts("let main(): usize \{ return \"ab\".split(\"\") |> Sequence.count(); }", "panic at src/main.sr:1:28: an empty separator");
+}
+
+test "rejectsAnEmptyPatternNatively" {
+  aborts("let main(): String \{ return \"ab\".replace(\"\", \"x\"); }", "panic at src/main.sr:1:29: an empty separator");
+}
+
+test "acceptsSearchesNatively" {
+  returnsPinned("searches");
+}
+
+test "acceptsReplaceRepeatCaseAndJoinNatively" {
+  returnsPinned("replace-and-join");
+}
+
+test "acceptsIntegerParsingNatively" {
+  returnsPinned("parse-integers");
+}
+
+test "acceptsFloatParsingNatively" {
+  returnsPinned("parse-floats");
+}
+
+test "acceptsAFloatRoundTripNatively" {
+  returnsPinned("float-round-trip");
+}
+
+// 10,000 bit patterns of each type, natively only: the interpreter runs
+// the fixture's 200.
+test "acceptsAFloatRoundTripOfTenThousandPatternsNatively" {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  let fixture = Result.expect(File.readText("../tests/fixtures/conformance/text/valid/float-round-trip/src/main.sr"), "the fixture reads");
+  let source = fixture.replace("let count: u32 = 200;", "let count: u32 = 10000;");
+  assert(source != fixture);
+  let root = mainRoot("", source);
+  let loaded = Result.expect(loadProject(root), "the project loads");
+  let checked = checkProject(move loaded);
+  let native = Result.expect(buildAndRun(checked, "main", "-O2", Option.None), "the program builds");
+  let returned = native.returned();
+  assert(returned is .Some(value) && value == "\"19948 0\"");
+}
+
+test "acceptsUtf8DecodingOfValidInvalidAndTruncatedBytesNatively" {
+  returnsPinned("utf8-decoding");
+}
+
+test "acceptsAMatchedOptionalViewNatively" {
+  returns("let make(text: str): Option<str> \{ return Option.Some \{ value: text }; }let cut(text: str): str \{return match (make(text)) \{| Option.Some some => \{ some.value }| Option.None => \{ \"\" }};}let main(): usize \{ return String.len(cut(\"bcd\")); }", "3");
+}

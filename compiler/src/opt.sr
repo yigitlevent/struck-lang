@@ -1,0 +1,2324 @@
+import opt:elide(elide);
+import opt:loops(loops);
+import opt:ranges(ranges);
+
+
+// Optimization passes over the typed IR (04 §11.04), run between lowering
+// and emission. Each keeps the program's meaning: what it returns, prints
+// and aborts with (and where), what it allocates and when it destroys what.
+// Each can be switched off (`Passes`), and each reports what it did as
+// `Remark`s with their source locations.
+//
+// - `fold`: integer and `bool` arithmetic, comparisons and casts of
+//   constants become constants, and a local assigned one constant once is
+//   replaced by it where it is read. Overflow checks of constants
+//   (`checked`) fold too, so a branch to an abort that can't happen goes.
+//   A branch or switch on a constant becomes a jump. Floats are not
+//   folded, which keeps strict IEEE behavior without a proof.
+// - `deadCode`: blocks no path reaches, and assignments of a pure value
+//   to a local nothing reads.
+// - `inline`: a call of a small function that doesn't call itself is
+//   replaced by its body (once; inlined bodies are not inlined again).
+//
+// - `elide`: allocation elimination (02 §06.03). A box that never leaves
+//   its function may become a local, so an optimized program may run
+//   out of memory later than the source says, or not at all.
+// - `ranges`: a `checked` add, sub or mul of operands widened from
+//   narrower integers loses its abort branch when their ranges prove the
+//   result fits (`i64.from(a) * i64.from(b)` with `i32` operands).
+// - `loops`: a counted loop with a straight-line body gets its fixed
+//   statements moved before it and, when its bounds checks can be tested
+//   once before it, a copy without them (`opt:loops`).
+
+impl Passes = {
+  let all(): Passes {
+    return Passes {
+      fold: true;
+      deadCode: true;
+      inline: true;
+      elide: true;
+      ranges: true;
+      loops: true;
+    };
+  }
+
+  let none(): Passes {
+    return Passes {
+      fold: false;
+      deadCode: false;
+      inline: false;
+      elide: false;
+      ranges: false;
+      loops: false;
+    };
+  }
+
+  // The passes of a `clang` optimization level.
+  let forLevel(level: str): Passes {
+    if (level == "-O0") {
+      return Passes.none();
+    }
+
+    return Passes.all();
+  }
+}
+
+// What a pass did, or why it didn't, where.
+export let makeRemark(pass: str, applied: bool, symbol: String, message: str, loc: Option<Loc>): Remark {
+  return Remark {
+    pass: String.from(pass);
+    applied: applied;
+    function: symbol.clone();
+    message: String.from(message);
+    loc: loc;
+    provenChecks: Vec.new();
+  };
+}
+
+// The largest body (statements and terminators) `inline` copies.
+let inlineLimit(): usize { return 12; }
+
+// How often `fold` and `deadCode` repeat at most; each round may expose
+// more to the next.
+let rounds(): usize { return 8; }
+
+// Runs `passes` over `module` and gives their remarks.
+export let optimize(mut module: IrModule, passes: Passes): Vec<Remark> {
+  let mut remarks: Vec<Remark> = Vec.new();
+
+  if (passes.inline) {
+    inline(mut module, mut remarks);
+  }
+
+  if (passes.elide) {
+    elide(mut module, mut remarks);
+  }
+
+  let types: Vec<TypeDef> = module.types.clone();
+
+  for (let index in 0..Vec.len(module.functions)) {
+    optimizeFunction(mut module.functions[index], types, passes, mut remarks);
+  }
+
+  return remarks;
+}
+
+// The passes that work on one function, in order.
+let optimizeFunction(mut function: IrFunction, types: Vec<TypeDef>, passes: Passes, mut remarks: Vec<Remark>): unit {
+  let mut round = 0usize;
+  let mut more = true;
+
+  while (more && round < rounds()) {
+    let mut changed = false;
+
+    if (passes.fold) {
+      if (fold(mut function, mut remarks)) {
+        changed = true;
+      }
+    }
+
+    if (passes.deadCode) {
+      if (deadCode(mut function, mut remarks)) {
+        changed = true;
+      }
+    }
+
+    more = changed;
+    round += 1;
+  }
+
+  if (passes.ranges) {
+    if (ranges(mut function, mut remarks) && passes.deadCode) {
+      let _ = deadCode(mut function, mut remarks);
+    }
+  }
+
+  if (passes.loops) {
+    loops(types, mut function, mut remarks);
+  }
+}
+
+// ----- small helpers ---------------------------------------------------
+
+// `count` zeros.
+export let zeros(count: usize): Vec<usize> {
+  let mut found: Vec<usize> = Vec.withCapacity(count);
+
+  for (let at in 0..count) {
+    Vec.push(mut found, 0usize);
+  }
+
+  return found;
+}
+
+// `count` falses.
+export let falses(count: usize): Vec<bool> {
+  let mut found: Vec<bool> = Vec.withCapacity(count);
+
+  for (let at in 0..count) {
+    Vec.push(mut found, false);
+  }
+
+  return found;
+}
+
+// Adds `by` to the count of `local`, which starts at 0.
+export let bumpCount(mut counts: UnorderedMap<u32, usize>, local: u32, by: usize): unit {
+  let mut total = by;
+
+  if (UnorderedMap.get(counts, local) is .Some(existing)) {
+    total = existing + by;
+  }
+
+  let _ = UnorderedMap.insert(mut counts, local, total);
+}
+
+// ----- visiting places and operands ------------------------------------
+//
+// Rust visits operands and places through closures that change them in
+// place. Here each form lists its operands (or places) as a `Vec`, in a
+// fixed order, and `with…` gives the form back with the list's entries put
+// where those were. A pass reads the list, changes what it wants, and
+// writes it back.
+
+// The operands of an rvalue, in the order `withRvalueOperands` takes them
+// back.
+export let rvalueOperands(rvalue: Rvalue): Vec<Operand> {
+  let mut found: Vec<Operand> = Vec.new();
+
+  match (rvalue) {
+    | Use { operand } => {
+        Vec.push(mut found, operand.clone());
+      }
+    | Unary { op: _, operand } => {
+        Vec.push(mut found, operand.clone());
+      }
+    | Cast { kind: _, operand, target: _ } => {
+        Vec.push(mut found, operand.clone());
+      }
+    | Length { operand } => {
+        Vec.push(mut found, operand.clone());
+      }
+    | Repeat { operand, count: _ } => {
+        Vec.push(mut found, operand.clone());
+      }
+    | AtomicRmw { op: _, place: _, operand } => {
+        Vec.push(mut found, operand.clone());
+      }
+    | CompareExchange { place: _, expected, new: replacement } => {
+        Vec.push(mut found, expected.clone());
+        Vec.push(mut found, replacement.clone());
+      }
+    | Binary { op: _, left, right } => {
+        Vec.push(mut found, left.clone());
+        Vec.push(mut found, right.clone());
+      }
+    | Checked { op: _, left, right } => {
+        Vec.push(mut found, left.clone());
+        Vec.push(mut found, right.clone());
+      }
+    | Compare { op: _, left, right } => {
+        Vec.push(mut found, left.clone());
+        Vec.push(mut found, right.clone());
+      }
+    | Aggregate { kind: _, operands } => {
+        for (let operand in operands) {
+          Vec.push(mut found, operand.clone());
+        }
+      }
+    | MakeDyn { pointer, vtable: _ } => {
+        Vec.push(mut found, pointer.clone());
+      }
+    | EmptyBuffer { element: _, arena } => {
+        if (arena is .Some(held)) {
+          Vec.push(mut found, held.clone());
+        }
+      }
+    | Reserve { ty: _, arena } => {
+        if (arena is .Some(held)) {
+          Vec.push(mut found, held.clone());
+        }
+      }
+    | MakeSlice { kind: _, start: _, length } => {
+        Vec.push(mut found, length.clone());
+      }
+    | Column { row: _, column: _, columns, capacity } => {
+        Vec.push(mut found, columns.clone());
+        Vec.push(mut found, capacity.clone());
+      }
+    | Ref { mutable: _, place: _ } => {}
+    | Discriminant { place: _ } => {}
+    | AtomicLoad { place: _ } => {}
+  };
+
+  return found;
+}
+
+// `arena` again, with its operand taken from the front of `operands`.
+let arenaOperand(arena: Option<Operand>, operands: Vec<Operand>): Option<Operand> {
+  if (Option.isSome(arena)) {
+    return Option.Some { value: operands[0].clone() };
+  }
+
+  return Option.None;
+}
+
+// `rvalue` with its operands replaced, in the order `rvalueOperands` gives.
+export let withRvalueOperands(rvalue: Rvalue, operands: Vec<Operand>): Rvalue {
+  return match (rvalue) {
+    | Use { operand: _ } => {
+        Rvalue.Use { operand: operands[0].clone() }
+      }
+    | Unary { op, operand: _ } => {
+        Rvalue.Unary { op: op; operand: operands[0].clone() }
+      }
+    | Cast { kind, operand: _, target } => {
+        Rvalue.Cast { kind: kind; operand: operands[0].clone(); target: target.clone() }
+      }
+    | Length { operand: _ } => {
+        Rvalue.Length { operand: operands[0].clone() }
+      }
+    | Repeat { operand: _, count } => {
+        Rvalue.Repeat { operand: operands[0].clone(); count: count }
+      }
+    | AtomicRmw { op, place, operand: _ } => {
+        Rvalue.AtomicRmw { op: op; place: place.clone(); operand: operands[0].clone() }
+      }
+    | CompareExchange { place, expected: _, new: _ } => {
+        Rvalue.CompareExchange {
+          place: place.clone();
+          expected: operands[0].clone();
+          new: operands[1].clone();
+        }
+      }
+    | Binary { op, left: _, right: _ } => {
+        Rvalue.Binary { op: op; left: operands[0].clone(); right: operands[1].clone() }
+      }
+    | Checked { op, left: _, right: _ } => {
+        Rvalue.Checked { op: op; left: operands[0].clone(); right: operands[1].clone() }
+      }
+    | Compare { op, left: _, right: _ } => {
+        Rvalue.Compare { op: op; left: operands[0].clone(); right: operands[1].clone() }
+      }
+    | Aggregate { kind, operands: _ } => {
+        Rvalue.Aggregate { kind: kind.clone(); operands: operands.clone() }
+      }
+    | MakeDyn { pointer: _, vtable } => {
+        Rvalue.MakeDyn { pointer: operands[0].clone(); vtable: vtable }
+      }
+    | EmptyBuffer { element, arena } => {
+        Rvalue.EmptyBuffer { element: element.clone(); arena: arenaOperand(arena, operands) }
+      }
+    | Reserve { ty, arena } => {
+        Rvalue.Reserve { ty: ty.clone(); arena: arenaOperand(arena, operands) }
+      }
+    | MakeSlice { kind, start, length: _ } => {
+        Rvalue.MakeSlice { kind: kind; start: start.clone(); length: operands[0].clone() }
+      }
+    | Column { row, column, columns: _, capacity: _ } => {
+        Rvalue.Column {
+          row: row;
+          column: column;
+          columns: operands[0].clone();
+          capacity: operands[1].clone();
+        }
+      }
+    | Ref { mutable: _, place: _ } => {
+        rvalue.clone()
+      }
+    | Discriminant { place: _ } => {
+        rvalue.clone()
+      }
+    | AtomicLoad { place: _ } => {
+        rvalue.clone()
+      }
+  };
+}
+
+// The operands of an abort's report.
+let abortOperands(abort: AbortKind): Vec<Operand> {
+  let mut found: Vec<Operand> = Vec.new();
+
+  match (abort) {
+    | Overflow => {}
+    | DivideByZero => {}
+    | Unreachable => {}
+    | Bounds { index, length } => {
+        Vec.push(mut found, index.clone());
+        Vec.push(mut found, length.clone());
+      }
+    | Panic { message } => {
+        Vec.push(mut found, message.clone());
+      }
+    | Boundary { offset } => {
+        Vec.push(mut found, offset.clone());
+      }
+    | Assert { sides } => {
+        if (sides is .Some(pair)) {
+          if (pair is (left, right)) {
+          Vec.push(mut found, left.clone());
+          Vec.push(mut found, right.clone());
+        }
+        }
+      }
+  };
+
+  return found;
+}
+
+let withAbortOperands(abort: AbortKind, operands: Vec<Operand>): AbortKind {
+  return match (abort) {
+    | Overflow => {
+        AbortKind.Overflow
+      }
+    | DivideByZero => {
+        AbortKind.DivideByZero
+      }
+    | Unreachable => {
+        AbortKind.Unreachable
+      }
+    | Bounds { index: _, length: _ } => {
+        AbortKind.Bounds { index: operands[0].clone(); length: operands[1].clone() }
+      }
+    | Panic { message: _ } => {
+        AbortKind.Panic { message: operands[0].clone() }
+      }
+    | Boundary { offset: _ } => {
+        AbortKind.Boundary { offset: operands[0].clone() }
+      }
+    | Assert { sides } => {
+        withAssertSides(sides, operands)
+      }
+  };
+}
+
+let withAssertSides(sides: Option<(Operand, Operand)>, operands: Vec<Operand>): AbortKind {
+  if (Option.isSome(sides)) {
+    return AbortKind.Assert {
+      sides: Option.Some { value: (operands[0].clone(), operands[1].clone()) };
+    };
+  }
+
+  return AbortKind.Assert { sides: Option.None };
+}
+
+// The operands from `at` on.
+let operandsFrom(operands: Vec<Operand>, at: usize): Vec<Operand> {
+  let mut found: Vec<Operand> = Vec.new();
+
+  for (let index in at..Vec.len(operands)) {
+    Vec.push(mut found, operands[index].clone());
+  }
+
+  return found;
+}
+
+// The operands of a terminator, in the order `withTerminatorOperands` takes
+// them back: a call's function pointer, if any, then its arguments.
+export let terminatorOperands(kind: TerminatorKind): Vec<Operand> {
+  let mut found: Vec<Operand> = Vec.new();
+
+  match (kind) {
+    | Goto { target: _ } => {}
+    | Branch { condition, then: _, otherwise: _ } => {
+        Vec.push(mut found, condition.clone());
+      }
+    | Switch { value, cases: _, default: _ } => {
+        Vec.push(mut found, value.clone());
+      }
+    | Call { callee, args, destination: _, next: _ } => {
+        if (callee is .Indirect { pointer }) {
+        Vec.push(mut found, pointer.clone());
+      }
+
+        for (let arg in args) {
+        Vec.push(mut found, arg.clone());
+      }
+      }
+    | Return { value } => {
+        Vec.push(mut found, value.clone());
+      }
+    | Abort { kind: abort } => {
+        Vec.extend(mut found, abortOperands(abort));
+      }
+  };
+
+  return found;
+}
+
+export let withTerminatorOperands(kind: TerminatorKind, operands: Vec<Operand>): TerminatorKind {
+  return match (kind) {
+    | Goto { target: _ } => {
+        kind.clone()
+      }
+    | Branch { condition: _, then, otherwise } => {
+        TerminatorKind.Branch { condition: operands[0].clone(); then: then; otherwise: otherwise }
+      }
+    | Switch { value: _, cases, default } => {
+        TerminatorKind.Switch { value: operands[0].clone(); cases: cases.clone(); default: default }
+      }
+    | Call { callee, args: _, destination, next } => {
+        withCallOperands(callee, destination, next, operands)
+      }
+    | Return { value: _ } => {
+        TerminatorKind.Return { value: operands[0].clone() }
+      }
+    | Abort { kind: abort } => {
+        TerminatorKind.Abort { kind: withAbortOperands(abort, operands) }
+      }
+  };
+}
+
+let withCallOperands(callee: Callee, destination: Option<IrPlace>, next: Option<u32>, operands: Vec<Operand>): TerminatorKind {
+  if (callee is .Indirect { pointer: _ }) {
+    return TerminatorKind.Call {
+      callee: Callee.Indirect { pointer: operands[0].clone() };
+      args: operandsFrom(operands, 1);
+      destination: destination.clone();
+      next: next;
+    };
+  }
+
+  return TerminatorKind.Call {
+    callee: callee.clone();
+    args: operands.clone();
+    destination: destination.clone();
+    next: next;
+  };
+}
+
+// The operands of a statement, in the order `withStatementOperands` takes
+// them back.
+export let statementOperands(kind: StatementKind): Vec<Operand> {
+  let mut found: Vec<Operand> = Vec.new();
+
+  match (kind) {
+    | Assign { place: _, value } => {
+        Vec.extend(mut found, rvalueOperands(value));
+      }
+    | Drop { place: _ } => {}
+    | Free { place: _ } => {}
+    | Resize { buffer: _, old, new: resized, ok: _ } => {
+        Vec.push(mut found, old.clone());
+        Vec.push(mut found, resized.clone());
+      }
+    | MoveSlots { source: _, target: _, count } => {
+        Vec.push(mut found, count.clone());
+      }
+    | AtomicStore { place: _, value } => {
+        Vec.push(mut found, value.clone());
+      }
+    | TableResize { row: _, columns: _, count, old, new: resized, ok: _ } => {
+        Vec.push(mut found, count.clone());
+        Vec.push(mut found, old.clone());
+        Vec.push(mut found, resized.clone());
+      }
+  };
+
+  return found;
+}
+
+export let withStatementOperands(kind: StatementKind, operands: Vec<Operand>): StatementKind {
+  return match (kind) {
+    | Assign { place, value } => {
+        StatementKind.Assign { place: place.clone(); value: withRvalueOperands(value, operands) }
+      }
+    | Drop { place: _ } => {
+        kind.clone()
+      }
+    | Free { place: _ } => {
+        kind.clone()
+      }
+    | Resize { buffer, old: _, new: _, ok } => {
+        StatementKind.Resize {
+          buffer: buffer.clone();
+          old: operands[0].clone();
+          new: operands[1].clone();
+          ok: ok.clone();
+        }
+      }
+    | MoveSlots { source, target, count: _ } => {
+        StatementKind.MoveSlots {
+          source: source.clone();
+          target: target.clone();
+          count: operands[0].clone();
+        }
+      }
+    | AtomicStore { place, value: _ } => {
+        StatementKind.AtomicStore { place: place.clone(); value: operands[0].clone() }
+      }
+    | TableResize { row, columns, count: _, old: _, new: _, ok } => {
+        StatementKind.TableResize {
+          row: row;
+          columns: columns.clone();
+          count: operands[0].clone();
+          old: operands[1].clone();
+          new: operands[2].clone();
+          ok: ok.clone();
+        }
+      }
+  };
+}
+
+// Every operand of the function, in block order.
+export let functionOperands(function: IrFunction): Vec<Operand> {
+  let mut found: Vec<Operand> = Vec.new();
+
+  for (let block in function.blocks) {
+    for (let statement in block.statements) {
+      Vec.extend(mut found, statementOperands(statement.kind));
+    }
+
+    Vec.extend(mut found, terminatorOperands(block.terminator.kind));
+  }
+
+  return found;
+}
+
+// The place an operand copies or moves.
+export let readPlace(operand: Operand): Option<IrPlace> {
+  if (operand is .Copy { place }) {
+    return Option.Some { value: place.clone() };
+  }
+
+  if (operand is .Move { place }) {
+    return Option.Some { value: place.clone() };
+  }
+
+  return Option.None;
+}
+
+// The place an operand copies.
+export let copyPlace(operand: Operand): Option<IrPlace> {
+  if (operand is .Copy { place }) {
+    return Option.Some { value: place.clone() };
+  }
+
+  return Option.None;
+}
+
+// The places of the operands that read one, in order.
+export let operandPlaces(operands: Vec<Operand>): Vec<IrPlace> {
+  let mut found: Vec<IrPlace> = Vec.new();
+
+  for (let operand in operands) {
+    if (readPlace(operand) is .Some(place)) {
+      Vec.push(mut found, place.clone());
+    }
+  }
+
+  return found;
+}
+
+// `operands` with the places of those that read one taken from `places`,
+// starting at `at`.
+export let withOperandPlaces(operands: Vec<Operand>, places: Vec<IrPlace>, at: usize): Vec<Operand> {
+  let mut found: Vec<Operand> = Vec.new();
+  let mut next = at;
+
+  for (let operand in operands) {
+    if (operand is .Copy { place: _ }) {
+      Vec.push(mut found, Operand.Copy { place: places[next].clone() });
+      next += 1;
+    }
+    else if (operand is .Move { place: _ }) {
+      Vec.push(mut found, Operand.Move { place: places[next].clone() });
+      next += 1;
+    }
+    else {
+      Vec.push(mut found, operand.clone());
+    }
+  }
+
+  return found;
+}
+
+// The place an rvalue names besides its operands.
+let rvalueDirectPlace(rvalue: Rvalue): Option<IrPlace> {
+  return match (rvalue) {
+    | Ref { mutable: _, place } => {
+        Option.Some { value: place.clone() }
+      }
+    | Discriminant { place } => {
+        Option.Some { value: place.clone() }
+      }
+    | AtomicLoad { place } => {
+        Option.Some { value: place.clone() }
+      }
+    | AtomicRmw { op: _, place, operand: _ } => {
+        Option.Some { value: place.clone() }
+      }
+    | CompareExchange { place, expected: _, new: _ } => {
+        Option.Some { value: place.clone() }
+      }
+    | MakeSlice { kind: _, start, length: _ } => {
+        Option.Some { value: start.clone() }
+      }
+    | Use { operand: _ } => {
+        Option.None
+      }
+    | Binary { op: _, left: _, right: _ } => {
+        Option.None
+      }
+    | Checked { op: _, left: _, right: _ } => {
+        Option.None
+      }
+    | Unary { op: _, operand: _ } => {
+        Option.None
+      }
+    | Compare { op: _, left: _, right: _ } => {
+        Option.None
+      }
+    | Cast { kind: _, operand: _, target: _ } => {
+        Option.None
+      }
+    | Aggregate { kind: _, operands: _ } => {
+        Option.None
+      }
+    | Repeat { operand: _, count: _ } => {
+        Option.None
+      }
+    | MakeDyn { pointer: _, vtable: _ } => {
+        Option.None
+      }
+    | Length { operand: _ } => {
+        Option.None
+      }
+    | EmptyBuffer { element: _, arena: _ } => {
+        Option.None
+      }
+    | Reserve { ty: _, arena: _ } => {
+        Option.None
+      }
+    | Column { row: _, column: _, columns: _, capacity: _ } => {
+        Option.None
+      }
+  };
+}
+
+// `rvalue` with the place `rvalueDirectPlace` gives replaced.
+let withRvalueDirectPlace(rvalue: Rvalue, replacement: IrPlace): Rvalue {
+  return match (rvalue) {
+    | Ref { mutable, place: _ } => {
+        Rvalue.Ref { mutable: mutable; place: replacement.clone() }
+      }
+    | Discriminant { place: _ } => {
+        Rvalue.Discriminant { place: replacement.clone() }
+      }
+    | AtomicLoad { place: _ } => {
+        Rvalue.AtomicLoad { place: replacement.clone() }
+      }
+    | AtomicRmw { op, place: _, operand } => {
+        Rvalue.AtomicRmw { op: op; place: replacement.clone(); operand: operand.clone() }
+      }
+    | CompareExchange { place: _, expected, new: fresh } => {
+        Rvalue.CompareExchange {
+          place: replacement.clone();
+          expected: expected.clone();
+          new: fresh.clone();
+        }
+      }
+    | MakeSlice { kind, start: _, length } => {
+        Rvalue.MakeSlice { kind: kind; start: replacement.clone(); length: length.clone() }
+      }
+    | Use { operand: _ } => {
+        rvalue.clone()
+      }
+    | Binary { op: _, left: _, right: _ } => {
+        rvalue.clone()
+      }
+    | Checked { op: _, left: _, right: _ } => {
+        rvalue.clone()
+      }
+    | Unary { op: _, operand: _ } => {
+        rvalue.clone()
+      }
+    | Compare { op: _, left: _, right: _ } => {
+        rvalue.clone()
+      }
+    | Cast { kind: _, operand: _, target: _ } => {
+        rvalue.clone()
+      }
+    | Aggregate { kind: _, operands: _ } => {
+        rvalue.clone()
+      }
+    | Repeat { operand: _, count: _ } => {
+        rvalue.clone()
+      }
+    | MakeDyn { pointer: _, vtable: _ } => {
+        rvalue.clone()
+      }
+    | Length { operand: _ } => {
+        rvalue.clone()
+      }
+    | EmptyBuffer { element: _, arena: _ } => {
+        rvalue.clone()
+      }
+    | Reserve { ty: _, arena: _ } => {
+        rvalue.clone()
+      }
+    | Column { row: _, column: _, columns: _, capacity: _ } => {
+        rvalue.clone()
+      }
+  };
+}
+
+// The `ok` place of a resize, if it has one.
+let pushOk(mut found: Vec<IrPlace>, ok: Option<IrPlace>): unit {
+  if (ok is .Some(place)) {
+    Vec.push(mut found, place.clone());
+  }
+}
+
+// The places of a statement, those in its operands too, in the order
+// `withStatementPlaces` takes them back.
+export let statementPlaces(kind: StatementKind): Vec<IrPlace> {
+  let mut found: Vec<IrPlace> = Vec.new();
+
+  match (kind) {
+    | Assign { place, value } => {
+        Vec.push(mut found, place.clone());
+
+        if (rvalueDirectPlace(value) is .Some(direct)) {
+        Vec.push(mut found, direct.clone());
+      }
+
+        Vec.extend(mut found, operandPlaces(rvalueOperands(value)));
+      }
+    | Drop { place } => {
+        Vec.push(mut found, place.clone());
+      }
+    | Free { place } => {
+        Vec.push(mut found, place.clone());
+      }
+    | AtomicStore { place, value: _ } => {
+        Vec.push(mut found, place.clone());
+        Vec.extend(mut found, operandPlaces(statementOperands(kind)));
+      }
+    | Resize { buffer, old: _, new: _, ok } => {
+        Vec.push(mut found, buffer.clone());
+        Vec.extend(mut found, operandPlaces(statementOperands(kind)));
+        pushOk(mut found, ok.clone());
+      }
+    | MoveSlots { source, target, count: _ } => {
+        Vec.push(mut found, source.clone());
+        Vec.push(mut found, target.clone());
+        Vec.extend(mut found, operandPlaces(statementOperands(kind)));
+      }
+    | TableResize { row: _, columns, count: _, old: _, new: _, ok } => {
+        Vec.push(mut found, columns.clone());
+        Vec.extend(mut found, operandPlaces(statementOperands(kind)));
+        pushOk(mut found, ok.clone());
+      }
+  };
+
+  return found;
+}
+
+// `kind` with its places replaced, in the order `statementPlaces` gives.
+export let withStatementPlaces(kind: StatementKind, places: Vec<IrPlace>): StatementKind {
+  return match (kind) {
+    | Assign { place: _, value } => {
+        withAssignPlaces(value, places)
+      }
+    | Drop { place: _ } => {
+        StatementKind.Drop { place: places[0].clone() }
+      }
+    | Free { place: _ } => {
+        StatementKind.Free { place: places[0].clone() }
+      }
+    | AtomicStore { place: _, value } => {
+        withAtomicStorePlaces(value, places)
+      }
+    | Resize { buffer: _, old, new: resized, ok } => {
+        withResizePlaces(old, resized, ok, places)
+      }
+    | MoveSlots { source: _, target: _, count } => {
+        withMoveSlotsPlaces(count, places)
+      }
+    | TableResize { row, columns: _, count, old, new: resized, ok } => {
+        withTableResizePlaces(row, count, old, resized, ok, places)
+      }
+  };
+}
+
+let withAtomicStorePlaces(value: Operand, places: Vec<IrPlace>): StatementKind {
+  let operands = withOperandPlaces(vec1(value), places, 1);
+  return StatementKind.AtomicStore { place: places[0].clone(); value: operands[0].clone() };
+}
+
+let withResizePlaces(old: Operand, resized: Operand, ok: Option<IrPlace>, places: Vec<IrPlace>): StatementKind {
+  let operands = withOperandPlaces(vec2(old, resized), places, 1);
+  let after = 1 + Vec.len(operandPlaces(vec2(old, resized)));
+
+  return StatementKind.Resize {
+    buffer: places[0].clone();
+    old: operands[0].clone();
+    new: operands[1].clone();
+    ok: okAt(ok, places, after);
+  };
+}
+
+let withMoveSlotsPlaces(count: Operand, places: Vec<IrPlace>): StatementKind {
+  let operands = withOperandPlaces(vec1(count), places, 2);
+
+  return StatementKind.MoveSlots {
+    source: places[0].clone();
+    target: places[1].clone();
+    count: operands[0].clone();
+  };
+}
+
+let withTableResizePlaces(row: u32, count: Operand, old: Operand, resized: Operand, ok: Option<IrPlace>, places: Vec<IrPlace>): StatementKind {
+  let operands = withOperandPlaces(vec3(count, old, resized), places, 1);
+  let after = 1 + Vec.len(operandPlaces(vec3(count, old, resized)));
+
+  return StatementKind.TableResize {
+    row: row;
+    columns: places[0].clone();
+    count: operands[0].clone();
+    old: operands[1].clone();
+    new: operands[2].clone();
+    ok: okAt(ok, places, after);
+  };
+}
+
+let vec1(a: Operand): Vec<Operand> {
+  let mut found: Vec<Operand> = Vec.new();
+  Vec.push(mut found, a.clone());
+  return found;
+}
+
+let vec2(a: Operand, b: Operand): Vec<Operand> {
+  let mut found = vec1(a);
+  Vec.push(mut found, b.clone());
+  return found;
+}
+
+let vec3(a: Operand, b: Operand, c: Operand): Vec<Operand> {
+  let mut found = vec2(a, b);
+  Vec.push(mut found, c.clone());
+  return found;
+}
+
+// `ok`, its place taken from `places` at `at` when it has one.
+let okAt(ok: Option<IrPlace>, places: Vec<IrPlace>, at: usize): Option<IrPlace> {
+  if (Option.isSome(ok)) {
+    return Option.Some { value: places[at].clone() };
+  }
+
+  return Option.None;
+}
+
+// An assignment of `value` whose places come from `places`: the destination
+// first, then the rvalue's own place, then those in its operands.
+let withAssignPlaces(value: Rvalue, places: Vec<IrPlace>): StatementKind {
+  let mut rebuilt = value.clone();
+  let mut at = 1usize;
+
+  if (Option.isSome(rvalueDirectPlace(value))) {
+    rebuilt = withRvalueDirectPlace(value, places[1]);
+    at = 2;
+  }
+
+  let operands = withOperandPlaces(rvalueOperands(rebuilt), places, at);
+
+  return StatementKind.Assign {
+    place: places[0].clone();
+    value: withRvalueOperands(rebuilt, operands);
+  };
+}
+
+// The places of a terminator, those in its operands too, in the order
+// `withTerminatorPlaces` takes them back.
+export let terminatorPlaces(kind: TerminatorKind): Vec<IrPlace> {
+  let mut found: Vec<IrPlace> = Vec.new();
+
+  if (kind is .Call { callee: _, args: _, destination, next: _ }) {
+    pushOk(mut found, destination.clone());
+  }
+
+  Vec.extend(mut found, operandPlaces(terminatorOperands(kind)));
+  return found;
+}
+
+export let withTerminatorPlaces(kind: TerminatorKind, places: Vec<IrPlace>): TerminatorKind {
+  if (kind is .Call { callee: _, args: _, destination, next: _ }) {
+    if (Option.isSome(destination)) {
+      let called = withOperandPlaces(terminatorOperands(kind), places, 1);
+      let rebuilt = withTerminatorOperands(kind, called);
+      return withCallDestination(rebuilt, places[0]);
+    }
+  }
+
+  let operands = withOperandPlaces(terminatorOperands(kind), places, 0);
+  return withTerminatorOperands(kind, operands);
+}
+
+// A call with its destination replaced.
+let withCallDestination(kind: TerminatorKind, destination: IrPlace): TerminatorKind {
+  if (kind is .Call { callee, args, destination: _, next }) {
+    return TerminatorKind.Call {
+      callee: callee.clone();
+      args: args.clone();
+      destination: Option.Some { value: destination.clone() };
+      next: next;
+    };
+  }
+
+  return kind.clone();
+}
+
+// The locals a place mentions: its root's and its index locals.
+export let mentioned(place: IrPlace): Vec<u32> {
+  let mut found: Vec<u32> = Vec.new();
+  let root: View<Root> = place.root;
+
+  if (root is .Local { index }) {
+    Vec.push(mut found, index);
+  }
+
+  for (let projection in place.projections) {
+    if (projection is .Index { local }) {
+      Vec.push(mut found, local);
+    }
+  }
+
+  return found;
+}
+
+// Whether `place` mentions `local`.
+export let mentionsLocal(place: IrPlace, local: u32): bool {
+  let found = mentioned(place);
+
+  for (let mention in found) {
+    if (mention == local) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// How often each local is mentioned in the function.
+let mentions(function: IrFunction): Vec<usize> {
+  let mut counts = zeros(Vec.len(function.locals));
+
+  for (let block in function.blocks) {
+    for (let statement in block.statements) {
+      countMentions(statementPlaces(statement.kind), mut counts);
+    }
+
+    countMentions(terminatorPlaces(block.terminator.kind), mut counts);
+  }
+
+  return counts;
+}
+
+let countMentions(places: Vec<IrPlace>, mut counts: Vec<usize>): unit {
+  for (let place in places) {
+    let found = mentioned(place);
+
+    for (let local in found) {
+      let at = usize.fromLossy(local);
+      counts[at] = counts[at] + 1;
+    }
+  }
+}
+
+// The local a place is, whole.
+export let bareLocal(place: IrPlace): Option<u32> {
+  let root: View<Root> = place.root;
+
+  if (Vec.len(place.projections) == 0) {
+    if (root is .Local { index }) {
+      return Option.Some { value: index };
+    }
+  }
+
+  return Option.None;
+}
+
+// Whether `place` is `local`, whole.
+export let isBareLocal(place: IrPlace, local: u32): bool {
+  if (bareLocal(place) is .Some(found)) {
+    return found == local;
+  }
+
+  return false;
+}
+
+// The place and rvalue of an assignment.
+export let assignParts(kind: StatementKind): Option<(IrPlace, Rvalue)> {
+  if (kind is .Assign { place, value }) {
+    return Option.Some { value: (place.clone(), value.clone()) };
+  }
+
+  return Option.None;
+}
+
+// The condition and the two targets of a branch.
+export let branchParts(kind: TerminatorKind): Option<(Operand, u32, u32)> {
+  if (kind is .Branch { condition, then, otherwise }) {
+    return Option.Some { value: (condition.clone(), then, otherwise) };
+  }
+
+  return Option.None;
+}
+
+// The condition of a branch.
+export let branchCondition(kind: TerminatorKind): Option<Operand> {
+  if (kind is .Branch { condition, then: _, otherwise: _ }) {
+    return Option.Some { value: condition.clone() };
+  }
+
+  return Option.None;
+}
+
+// The comparison, its two operands, of an rvalue that compares.
+export let compareParts(rvalue: Rvalue): Option<(CmpOp, Operand, Operand)> {
+  if (rvalue is .Compare { op, left, right }) {
+    return Option.Some { value: (op, left.clone(), right.clone()) };
+  }
+
+  return Option.None;
+}
+
+// ----- fold ------------------------------------------------------------
+
+let fold(mut function: IrFunction, mut remarks: Vec<Remark>): bool {
+  let symbol = function.symbol.clone();
+  let mut changed = false;
+
+  // Rvalues of constants become constants.
+  for (let b in 0..Vec.len(function.blocks)) {
+    let count = Vec.len(function.blocks[b].statements);
+
+    for (let s in 0..count) {
+      if (foldStatement(mut function.blocks[b].statements[s])) {
+        changed = true;
+      }
+    }
+  }
+
+  // A local assigned one known value once, and only read as a whole (or a
+  // tuple's field), is that value where it is read.
+  let counts = mentions(function);
+  let localCount = Vec.len(function.locals);
+  let mut assignedCount = zeros(localCount);
+  let mut assignedValue: Vec<Option<OptKnown>> = Vec.new();
+
+  for (let at in 0..localCount) {
+    Vec.push(mut assignedValue, Option.None);
+  }
+
+  for (let block in function.blocks) {
+    for (let statement in block.statements) {
+      let parts = assignParts(statement.kind);
+
+      if (parts is .Some((place, rvalue))) {
+        if (bareLocal(place) is .Some(local)) {
+          let at = usize.fromLossy(local);
+          assignedCount[at] = assignedCount[at] + 1;
+          assignedValue[at] = knownValue(rvalue);
+        }
+      }
+    }
+  }
+
+  let mut values: UnorderedMap<u32, OptKnown> = UnorderedMap.new();
+  let operands = functionOperands(function);
+
+  for (let at in 0..localCount) {
+    let local = u32.fromLossy(at);
+
+    if (local >= function.params && assignedCount[at] == 1) {
+      if (assignedValue[at] is .Some(value)) {
+        // Every mention but the assignment must be a read we can replace.
+        let reads = countReads(operands, local, value);
+
+        if (counts[at] == reads + 1) {
+          let _ = UnorderedMap.insert(mut values, local, value.clone());
+        }
+      }
+    }
+  }
+
+  if (UnorderedMap.len(values) > 0) {
+    let replaced = replaceReads(mut function, values);
+
+    if (replaced > 0) {
+      changed = true;
+      Vec.push(mut remarks, makeRemark("fold", true, symbol, "replaced {replaced} reads of constant locals", function.loc));
+    }
+  }
+
+  // A branch or switch on a constant is a jump.
+  for (let b in 0..Vec.len(function.blocks)) {
+    let target = constantTarget(function.blocks[b].terminator.kind);
+
+    if (target is .Some(destination)) {
+      let loc = function.blocks[b].terminator.loc;
+      function.blocks[b].terminator.kind = TerminatorKind.Goto { target: destination };
+      changed = true;
+      Vec.push(mut remarks, makeRemark("fold", true, symbol, "a branch on a constant became a jump", loc));
+    }
+  }
+
+  return changed;
+}
+
+// Folds the rvalue of an assignment; whether it changed.
+let foldStatement(mut statement: IrStatement): bool {
+  let folded = foldedKind(statement.kind);
+
+  if (Option.isSome(folded)) {
+    statement.kind = Option.unwrap(move folded);
+    return true;
+  }
+
+  return false;
+}
+
+// The assignment `kind` becomes when its rvalue folds to another.
+let foldedKind(kind: StatementKind): Option<StatementKind> {
+  let parts = assignParts(kind);
+
+  if (parts is .Some((place, rvalue))) {
+    if (foldRvalue(rvalue) is .Some(folded)) {
+      if (folded != rvalue) {
+        return Option.Some {
+          value: StatementKind.Assign { place: place.clone(); value: folded.clone() };
+        };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// How many of `operands` read the replaceable part of `local`, which holds
+// `known`.
+let countReads(operands: Vec<Operand>, local: u32, known: OptKnown): usize {
+  let mut reads = 0usize;
+
+  for (let operand in operands) {
+    if (readPlace(operand) is .Some(place)) {
+      if (Option.isSome(heldConstant(place, local, known))) {
+        reads += 1;
+      }
+    }
+  }
+
+  return reads;
+}
+
+// Replaces every read of a local of `values` that `replacement` allows by
+// its constant; how many it replaced.
+let replaceReads(mut function: IrFunction, values: UnorderedMap<u32, OptKnown>): usize {
+  let mut replaced = 0usize;
+
+  for (let b in 0..Vec.len(function.blocks)) {
+    let count = Vec.len(function.blocks[b].statements);
+
+    for (let s in 0..count) {
+      let before = replaced;
+      let operands = replaceOperands(statementOperands(function.blocks[b].statements[s].kind), values, mut replaced);
+
+      if (replaced > before) {
+        function.blocks[b].statements[s].kind = withStatementOperands(function.blocks[b].statements[s].kind, operands);
+      }
+    }
+
+    let before = replaced;
+    let operands = replaceOperands(terminatorOperands(function.blocks[b].terminator.kind), values, mut replaced);
+
+    if (replaced > before) {
+      function.blocks[b].terminator.kind = withTerminatorOperands(function.blocks[b].terminator.kind, operands);
+    }
+  }
+
+  return replaced;
+}
+
+let replaceOperands(operands: Vec<Operand>, values: UnorderedMap<u32, OptKnown>, mut replaced: usize): Vec<Operand> {
+  let mut found: Vec<Operand> = Vec.new();
+
+  for (let operand in operands) {
+    if (replacedOperand(operand, values) is .Some(constant)) {
+      Vec.push(mut found, constant.clone());
+      replaced = replaced + 1;
+    }
+    else {
+      Vec.push(mut found, operand.clone());
+    }
+  }
+
+  return found;
+}
+
+// The constant a read of a local of `values` becomes.
+let replacedOperand(operand: Operand, values: UnorderedMap<u32, OptKnown>): Option<Operand> {
+  if (readPlace(operand) is .Some(place)) {
+    let root: View<Root> = place.root;
+
+    if (root is .Local { index }) {
+      if (UnorderedMap.get(values, index) is .Some(value)) {
+        if (heldConstant(place, index, value) is .Some(constant)) {
+          return Option.Some { value: Operand.Const { value: constant.clone() } };
+        }
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// The target of a branch or switch on a constant.
+let constantTarget(kind: TerminatorKind): Option<u32> {
+  if (kind is .Branch { condition, then, otherwise }) {
+    if (condition is .Const { value: constant }) {
+      if (constant is .Bool { value: flag }) {
+        if (flag) {
+          return Option.Some { value: then };
+        }
+
+        return Option.Some { value: otherwise };
+      }
+    }
+  }
+
+  if (kind is .Switch { value, cases, default }) {
+    if (value is .Const { value: constant }) {
+      if (constant is .Int { value: number, kind: _ }) {
+        return Option.Some { value: caseTarget(cases, number, default) };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// The block of the first case equal to `number`, else `default`.
+let caseTarget(cases: Vec<(i128, u32)>, number: i128, default: u32): u32 {
+  for (let entry in cases) {
+    if (entry is (code, target)) {
+      if (code == number) {
+        return target;
+      }
+    }
+  }
+
+  return default;
+}
+
+// The constant `place` reads when `local` holds `known`: the whole of a
+// constant, or a field of a tuple of them.
+let heldConstant(place: IrPlace, local: u32, known: OptKnown): Option<Constant> {
+  if (place.root != Root.Local { index: local }) {
+    return Option.None;
+  }
+
+  if (known is .One { value: constant }) {
+    if (Vec.len(place.projections) == 0) {
+      return Option.Some { value: constant.clone() };
+    }
+  }
+
+  if (known is .Tuple { values: constants }) {
+    if (Vec.len(place.projections) == 1) {
+      let projection: View<IrProjection> = place.projections[0];
+
+      if (projection is .Field { index: field }) {
+        if (Vec.get(constants, usize.fromLossy(field)) is .Some(found)) {
+          return Option.Some { value: found.clone() };
+        }
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// What an assignment gives when `fold` can name it.
+let knownValue(rvalue: Rvalue): Option<OptKnown> {
+  if (rvalue is .Use { operand }) {
+    if (operand is .Const { value: constant }) {
+      if (foldable(constant)) {
+        return Option.Some { value: OptKnown.One { value: constant.clone() } };
+      }
+    }
+
+    return Option.None;
+  }
+
+  if (rvalue is .Aggregate { kind, operands }) {
+    if (kind is .Tuple) {
+      return knownTuple(operands);
+    }
+  }
+
+  return Option.None;
+}
+
+// The tuple of constants `operands` are, if each is one `fold` propagates.
+let knownTuple(operands: Vec<Operand>): Option<OptKnown> {
+  let mut constants: Vec<Constant> = Vec.new();
+
+  for (let operand in operands) {
+    if (foldableConstant(operand) is .Some(constant)) {
+      Vec.push(mut constants, constant.clone());
+    }
+    else {
+      return Option.None;
+    }
+  }
+
+  return Option.Some { value: OptKnown.Tuple { values: constants } };
+}
+
+// The constants `fold` propagates: integers, `bool`s, `char`s and `()`.
+let foldable(constant: Constant): bool {
+  return match (constant) {
+    | Int { value: _, kind }      => { !isWide(kind) }
+    | Bool { value: _ }           => { true }
+    | Char { value: _ }           => { true }
+    | Unit                        => { true }
+    | Float { value: _, kind: _ } => { false }
+    | Str { value: _ }            => { false }
+    | Bytes { value: _ }          => { false }
+    | Function { symbol: _ }      => { false }
+  };
+}
+
+// `fold` leaves 128-bit integers alone: its arithmetic is on `i128`s, and a
+// `u128` is held as its bits (04 §11.02.06).
+let isWide(kind: IntKind): bool { return kind == IntKind.I128 || kind == IntKind.U128; }
+
+// `value` wrapped to `kind`'s width and signedness.
+let wrap(value: i128, kind: IntKind): i128 {
+  let bits = kind.bits();
+  let mask = (1i128 << bits) - 1;
+  let low = value & mask;
+
+  if (kind.signed() && (((low >> (bits - 1)) & 1) == 1)) {
+    return low - (1i128 << bits);
+  }
+
+  return low;
+}
+
+// An integer constant of `kind` read as unsigned.
+let unsigned(value: i128, kind: IntKind): i128 { return value & ((1i128 << kind.bits()) - 1); }
+
+// The constant of an operand, when `fold` propagates it.
+let foldableConstant(operand: Operand): Option<Constant> {
+  if (operand is .Const { value }) {
+    if (foldable(value)) {
+      return Option.Some { value: value.clone() };
+    }
+  }
+
+  return Option.None;
+}
+
+// The value of `kind` an integer, `bool` or `char` constant is.
+let intOf(constant: Constant): Option<(i128, Option<IntKind>)> {
+  if (constant is .Int { value, kind }) {
+    if (!isWide(kind)) {
+      return Option.Some { value: (value, Option.Some { value: kind }) };
+    }
+
+    return Option.None;
+  }
+
+  if (constant is .Bool { value }) {
+    if (value) {
+      return Option.Some { value: (1i128, Option.None) };
+    }
+
+    return Option.Some { value: (0i128, Option.None) };
+  }
+
+  if (constant is .Char { value }) {
+    return Option.Some { value: (i128.from(u32.from(value)), Option.None) };
+  }
+
+  return Option.None;
+}
+
+// The rvalue that uses the integer `value` of `kind`.
+let intRvalue(value: i128, kind: IntKind): Rvalue {
+  return Rvalue.Use { operand: Operand.Const { value: Constant.Int { value: value; kind: kind } } };
+}
+
+let boolRvalue(value: bool): Rvalue {
+  return Rvalue.Use { operand: Operand.Const { value: Constant.Bool { value: value } } };
+}
+
+// The constant `rvalue` computes, when its operands are constants.
+export let foldRvalue(rvalue: Rvalue): Option<Rvalue> {
+  if (rvalue is .Binary { op, left, right }) {
+    return foldBinary(op, left, right);
+  }
+
+  if (rvalue is .Checked { op, left, right }) {
+    return foldChecked(op, left, right);
+  }
+
+  if (rvalue is .Unary { op, operand }) {
+    return foldUnary(op, operand);
+  }
+
+  if (rvalue is .Compare { op, left, right }) {
+    return foldCompare(op, left, right);
+  }
+
+  if (rvalue is .Cast { kind, operand, target }) {
+    return foldCast(kind, operand, target);
+  }
+
+  return Option.None;
+}
+
+let foldBinary(op: BinOp, left: Operand, right: Operand): Option<Rvalue> {
+  let first = foldableConstant(left) |> try;
+  let second = foldableConstant(right) |> try;
+
+  if (first is .Int { value: a, kind }) {
+    if (second is .Int { value: b, kind: _ }) {
+      return foldIntBinary(op, a, kind, b);
+    }
+  }
+
+  if (first is .Bool { value: a }) {
+    if (second is .Bool { value: b }) {
+      if (op == BinOp.And) {
+        return Option.Some { value: boolRvalue(a && b) };
+      }
+
+      if (op == BinOp.Or) {
+        return Option.Some { value: boolRvalue(a || b) };
+      }
+
+      if (op == BinOp.Xor) {
+        return Option.Some { value: boolRvalue(a != b) };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// `a op b` on integers of `kind`, wrapped.
+let foldIntBinary(op: BinOp, a: i128, kind: IntKind, b: i128): Option<Rvalue> {
+  let mut value = 0i128;
+
+  if (op == BinOp.Add) {
+    value = a + b;
+  }
+  else if (op == BinOp.Sub) {
+    value = a - b;
+  }
+  else if (op == BinOp.Mul) {
+    let product = a.checkedMul(b) |> try;
+    value = product;
+  }
+  else if (op == BinOp.Div || op == BinOp.Rem) {
+    // Lowering checks the divisor and the overflow first; what it didn't
+    // rule out stays for the program.
+    if (b == 0) {
+      return Option.None;
+    }
+
+    if (wrap(a, kind) != a || wrap(a / b, kind) != a / b) {
+      return Option.None;
+    }
+
+    if (op == BinOp.Div) {
+      value = a / b;
+    }
+    else {
+      value = a % b;
+    }
+  }
+  else if (op == BinOp.And) {
+    value = a & b;
+  }
+  else if (op == BinOp.Or) {
+    value = a | b;
+  }
+  else if (op == BinOp.Xor) {
+    value = a ^ b;
+  }
+  else {
+    // A shift by the width or more is LLVM's poison.
+    if (b < 0 || b >= i128.from(kind.bits())) {
+      return Option.None;
+    }
+
+    let amount = u32.fromLossy(b);
+
+    if (op == BinOp.Shl) {
+      value = a << amount;
+    }
+    else if (kind.signed()) {
+      value = a >> amount;
+    }
+    else {
+      value = unsigned(a, kind) >> amount;
+    }
+  }
+
+  return Option.Some { value: intRvalue(wrap(value, kind), kind) };
+}
+
+let foldChecked(op: BinOp, left: Operand, right: Operand): Option<Rvalue> {
+  let first = foldableConstant(left) |> try;
+  let second = foldableConstant(right) |> try;
+
+  if (first is .Int { value: a, kind }) {
+    if (second is .Int { value: b, kind: _ }) {
+      return foldCheckedInts(op, a, kind, b);
+    }
+  }
+
+  return Option.None;
+}
+
+// The `(result, overflowed)` tuple of `a op b` on integers of `kind`.
+let foldCheckedInts(op: BinOp, a: i128, kind: IntKind, b: i128): Option<Rvalue> {
+  let mut value = 0i128;
+
+  if (op == BinOp.Add) {
+    value = a + b;
+  }
+  else if (op == BinOp.Sub) {
+    value = a - b;
+  }
+  else if (op == BinOp.Mul) {
+    let product = a.checkedMul(b) |> try;
+    value = product;
+  }
+  else {
+    return Option.None;
+  }
+
+  let result = wrap(value, kind);
+  let mut operands: Vec<Operand> = Vec.new();
+  Vec.push(mut operands, Operand.Const { value: Constant.Int { value: result; kind: kind } });
+  Vec.push(mut operands, Operand.Const { value: Constant.Bool { value: result != value } });
+  return Option.Some { value: Rvalue.Aggregate { kind: AggregateKind.Tuple; operands: operands } };
+}
+
+let foldUnary(op: UnOp, operand: Operand): Option<Rvalue> {
+  let constant = foldableConstant(operand) |> try;
+
+  if (constant is .Int { value: a, kind }) {
+    if (op == UnOp.Neg) {
+      return Option.Some { value: intRvalue(wrap(0 - a, kind), kind) };
+    }
+
+    if (op == UnOp.Not) {
+      return Option.Some { value: intRvalue(wrap(!a, kind), kind) };
+    }
+  }
+
+  if (constant is .Bool { value: a }) {
+    if (op == UnOp.Not) {
+      return Option.Some { value: boolRvalue(!a) };
+    }
+  }
+
+  return Option.None;
+}
+
+let foldCompare(op: CmpOp, left: Operand, right: Operand): Option<Rvalue> {
+  let first = foldableConstant(left) |> try;
+  let second = foldableConstant(right) |> try;
+  let leftInt = intOf(first) |> try;
+  let rightInt = intOf(second) |> try;
+  let (leftValue, leftKind) = leftInt;
+  let (rightValue, rightKind) = rightInt;
+  let mut a = leftValue;
+  let mut b = rightValue;
+
+  if (leftKind is .Some(kind)) {
+    if (!kind.signed()) {
+      a = unsigned(leftValue, kind);
+      b = unsigned(rightValue, kind);
+    }
+  }
+
+  return Option.Some { value: boolRvalue(comparesAs(op, a, b)) };
+}
+
+let comparesAs(op: CmpOp, a: i128, b: i128): bool {
+  return match (op) {
+    | Eq => { a == b }
+    | Ne => { a != b }
+    | Lt => { a < b }
+    | Le => { a <= b }
+    | Gt => { a > b }
+    | Ge => { a >= b }
+  };
+}
+
+let foldCast(kind: CastKind, operand: Operand, target: IrType): Option<Rvalue> {
+  if (kind == CastKind.IntToInt) {
+    if (target is .Int { kind: to }) {
+      if (!isWide(to)) {
+        let constant = foldableConstant(operand) |> try;
+        let parts = intOf(constant) |> try;
+        let (value, ignored) = parts;
+        return Option.Some { value: intRvalue(wrap(value, to), to) };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// ----- dead code -------------------------------------------------------
+
+let deadCode(mut function: IrFunction, mut remarks: Vec<Remark>): bool {
+  let symbol = function.symbol.clone();
+  let mut changed = threadJumps(mut function);
+
+  // Blocks no path from the entry reaches.
+  let mut reached = falses(Vec.len(function.blocks));
+  let mut work: Vec<u32> = Vec.new();
+  Vec.push(mut work, 0u32);
+
+  while (Vec.len(work) > 0) {
+    let block = Vec.remove(mut work, Vec.len(work) - 1);
+    let at = usize.fromLossy(block);
+
+    if (!reached[at]) {
+      reached[at] = true;
+      let next = successors(function.blocks[at].terminator.kind);
+
+      for (let target in next) {
+        Vec.push(mut work, target);
+      }
+    }
+  }
+
+  let mut unreached = 0usize;
+
+  for (let flag in reached) {
+    if (flag == false) {
+      unreached += 1;
+    }
+  }
+
+  if (unreached > 0) {
+    removeBlocks(mut function, reached);
+    changed = true;
+    Vec.push(mut remarks, makeRemark("dead_code", true, symbol, "removed {unreached} unreachable blocks", function.loc));
+  }
+
+  // Pure assignments to locals nothing else mentions.
+  let counts = mentions(function);
+  let mut pureTargets = zeros(Vec.len(function.locals));
+
+  for (let block in function.blocks) {
+    for (let statement in block.statements) {
+      let parts = assignParts(statement.kind);
+
+      if (parts is .Some((place, rvalue))) {
+        if (bareLocal(place) is .Some(local)) {
+          if (isPure(rvalue)) {
+            let at = usize.fromLossy(local);
+            pureTargets[at] = pureTargets[at] + 1;
+          }
+        }
+      }
+    }
+  }
+
+  let mut dead = falses(Vec.len(function.locals));
+
+  for (let at in 0..Vec.len(function.locals)) {
+    dead[at] =
+      u32.fromLossy(at) >= function.params
+      && pureTargets[at] > 0
+      && pureTargets[at] == counts[at];
+  }
+
+  let mut removed = 0usize;
+
+  for (let b in 0..Vec.len(function.blocks)) {
+    removed += removeDeadStatements(mut function.blocks[b], dead);
+  }
+
+  if (removed > 0) {
+    changed = true;
+    Vec.push(mut remarks, makeRemark("dead_code", true, symbol, "removed {removed} assignments nothing reads", function.loc));
+  }
+
+  return changed;
+}
+
+// Drops the blocks `reached` doesn't mark and renumbers the jumps to those
+// left.
+let removeBlocks(mut function: IrFunction, reached: Vec<bool>): unit {
+  let mut renumber: Vec<u32> = Vec.new();
+  let mut next = 0u32;
+
+  for (let flag in reached) {
+    Vec.push(mut renumber, next);
+
+    if (flag) {
+      next += 1;
+    }
+  }
+
+  let mut blocks = Mem.replace(mut function.blocks, Vec.new());
+  let mut kept: Vec<IrBlock> = Vec.new();
+  let mut at = 0usize;
+
+  for (let block in Vec.drain(mut blocks)) {
+    if (reached[at]) {
+      let mut moved = block;
+      moved.terminator.kind = retarget(moved.terminator.kind, renumber);
+      Vec.push(mut kept, move moved);
+    }
+
+    at += 1;
+  }
+
+  function.blocks = kept;
+}
+
+// Removes the assignments of pure values to the locals `dead` marks from
+// the block; how many it removed.
+let removeDeadStatements(mut block: IrBlock, dead: Vec<bool>): usize {
+  let mut statements = Mem.replace(mut block.statements, Vec.new());
+  let mut kept: Vec<IrStatement> = Vec.new();
+  let mut removed = 0usize;
+
+  for (let statement in Vec.drain(mut statements)) {
+    if (isDeadAssignment(statement, dead)) {
+      removed += 1;
+    }
+    else {
+      Vec.push(mut kept, move statement);
+    }
+  }
+
+  block.statements = kept;
+  return removed;
+}
+
+// Whether `statement` assigns a pure value to a dead local.
+let isDeadAssignment(statement: IrStatement, dead: Vec<bool>): bool {
+  let parts = assignParts(statement.kind);
+
+  if (parts is .Some((place, rvalue))) {
+    if (bareLocal(place) is .Some(local)) {
+      return dead[usize.fromLossy(local)] && isPure(rvalue);
+    }
+  }
+
+  return false;
+}
+
+// Sends each jump to a block that only jumps on straight to where that
+// block goes; the emptied blocks become unreachable.
+let threadJumps(mut function: IrFunction): bool {
+  let count = Vec.len(function.blocks);
+  let mut forward: Vec<u32> = Vec.new();
+
+  for (let start in 0..count) {
+    let mut at = start;
+    let mut steps = 0usize;
+    let mut more = true;
+
+    // A loop of empty blocks runs forever; leave it as it is.
+    while (more) {
+      let jump = onlyJumps(function.blocks[at]);
+
+      if (jump is .Some(target)) {
+        steps += 1;
+        let next = usize.fromLossy(target);
+
+        if (next == start || steps > count) {
+          at = start;
+          more = false;
+        }
+        else {
+          at = next;
+        }
+      }
+      else {
+        more = false;
+      }
+    }
+
+    Vec.push(mut forward, u32.fromLossy(at));
+  }
+
+  let mut identity = true;
+
+  for (let index in 0..count) {
+    if (usize.fromLossy(forward[index]) != index) {
+      identity = false;
+    }
+  }
+
+  if (identity) {
+    return false;
+  }
+
+  let mut changed = false;
+
+  for (let b in 0..count) {
+    let after = retarget(function.blocks[b].terminator.kind, forward);
+
+    if (after != function.blocks[b].terminator.kind) {
+      function.blocks[b].terminator.kind = after;
+      changed = true;
+    }
+  }
+
+  return changed;
+}
+
+// Where a block with no statements that ends in a jump goes.
+let onlyJumps(block: IrBlock): Option<u32> {
+  if (Vec.len(block.statements) == 0) {
+    let kind: View<TerminatorKind> = block.terminator.kind;
+
+    if (kind is .Goto { target }) {
+      return Option.Some { value: target };
+    }
+  }
+
+  return Option.None;
+}
+
+// Whether an operand only reads: a constant or a copy.
+let plain(operand: Operand): bool { return !(operand is .Move { place: _ }); }
+
+// Whether every operand of `operands` is plain.
+let allPlain(operands: Vec<Operand>): bool {
+  for (let operand in operands) {
+    if (!plain(operand)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+// An rvalue that only computes: no allocation, no move, no abort.
+let isPure(rvalue: Rvalue): bool {
+  return match (rvalue) {
+    | Use { operand } => {
+        plain(operand)
+      }
+    | Unary { op: _, operand } => {
+        plain(operand)
+      }
+    | Cast { kind: _, operand, target: _ } => {
+        plain(operand)
+      }
+    | Length { operand } => {
+        plain(operand)
+      }
+    | Binary { op: _, left, right } => {
+        plain(left) && plain(right)
+      }
+    | Checked { op: _, left, right } => {
+        plain(left) && plain(right)
+      }
+    | Compare { op: _, left, right } => {
+        plain(left) && plain(right)
+      }
+    | Aggregate { kind, operands } => {
+        !(kind is .Box) && allPlain(operands)
+      }
+    | Repeat { operand, count: _ } => {
+        plain(operand)
+      }
+    | Ref { mutable: _, place: _ } => {
+        true
+      }
+    | Discriminant { place: _ } => {
+        true
+      }
+    | MakeDyn { pointer: _, vtable: _ } => {
+        false
+      }
+    | EmptyBuffer { element: _, arena: _ } => {
+        false
+      }
+    | Reserve { ty: _, arena: _ } => {
+        false
+      }
+    | MakeSlice { kind: _, start: _, length: _ } => {
+        false
+      }
+    | AtomicLoad { place: _ } => {
+        false
+      }
+    | AtomicRmw { op: _, place: _, operand: _ } => {
+        false
+      }
+    | CompareExchange { place: _, expected: _, new: _ } => {
+        false
+      }
+    | Column { row: _, column: _, columns: _, capacity: _ } => {
+        false
+      }
+  };
+}
+
+// The blocks a terminator can go to.
+export let successors(kind: TerminatorKind): Vec<u32> {
+  let mut found: Vec<u32> = Vec.new();
+
+  match (kind) {
+    | Goto { target } => {
+        Vec.push(mut found, target);
+      }
+    | Branch { condition: _, then, otherwise } => {
+        Vec.push(mut found, then);
+        Vec.push(mut found, otherwise);
+      }
+    | Switch { value: _, cases, default } => {
+        for (let entry in cases) {
+        if (entry is (code, target)) {
+          Vec.push(mut found, target);
+        }
+      }
+
+        Vec.push(mut found, default);
+      }
+    | Call { callee: _, args: _, destination: _, next } => {
+        if (next is .Some(block)) {
+          Vec.push(mut found, block);
+        }
+      }
+    | Return { value: _ } => {}
+    | Abort { kind: _ } => {}
+  };
+
+  return found;
+}
+
+// `kind` with each block it names replaced by its entry of `map`.
+let retarget(kind: TerminatorKind, map: Vec<u32>): TerminatorKind {
+  return match (kind) {
+    | Goto { target } => {
+        TerminatorKind.Goto { target: map[usize.fromLossy(target)] }
+      }
+    | Branch { condition, then, otherwise } => {
+        TerminatorKind.Branch {
+          condition: condition.clone();
+          then: map[usize.fromLossy(then)];
+          otherwise: map[usize.fromLossy(otherwise)];
+        }
+      }
+    | Switch { value, cases, default } => {
+        TerminatorKind.Switch {
+          value: value.clone();
+          cases: retargetCases(cases, map);
+          default: map[usize.fromLossy(default)];
+        }
+      }
+    | Call { callee, args, destination, next } => {
+        TerminatorKind.Call {
+          callee: callee.clone();
+          args: args.clone();
+          destination: destination.clone();
+          next: retargetNext(next, map);
+        }
+      }
+    | Return { value: _ } => {
+        kind.clone()
+      }
+    | Abort { kind: _ } => {
+        kind.clone()
+      }
+  };
+}
+
+let retargetCases(cases: Vec<(i128, u32)>, map: Vec<u32>): Vec<(i128, u32)> {
+  let mut found: Vec<(i128, u32)> = Vec.new();
+
+  for (let entry in cases) {
+    if (entry is (code, target)) {
+      Vec.push(mut found, (code, map[usize.fromLossy(target)]));
+    }
+  }
+
+  return found;
+}
+
+let retargetNext(next: Option<u32>, map: Vec<u32>): Option<u32> {
+  if (next is .Some(block)) {
+    return Option.Some { value: map[usize.fromLossy(block)] };
+  }
+
+  return Option.None;
+}
+
+// ----- inline ----------------------------------------------------------
+
+let inline(mut module: IrModule, mut remarks: Vec<Remark>): unit {
+  // The bodies as they were: inlined code isn't inlined again.
+  let mut bodies: UnorderedMap<String, IrFunction> = UnorderedMap.new();
+
+  for (let function in module.functions) {
+    let _ = UnorderedMap.insert(mut bodies, function.symbol.clone(), function.clone());
+  }
+
+  for (let index in 0..Vec.len(module.functions)) {
+    inlineCalls(mut module.functions[index], bodies, mut remarks);
+  }
+}
+
+// Inlines the calls of the function's blocks, those of inlined bodies too.
+let inlineCalls(mut function: IrFunction, bodies: UnorderedMap<String, IrFunction>, mut remarks: Vec<Remark>): unit {
+  let mut at = 0usize;
+
+  while (at < Vec.len(function.blocks)) {
+    inlineAt(mut function, at, bodies, mut remarks);
+    at += 1;
+  }
+}
+
+// The function a block's call names, if it is a direct call that returns.
+let directCallee(kind: TerminatorKind): Option<String> {
+  if (kind is .Call { callee, args: _, destination: _, next }) {
+    if (Option.isSome(next)) {
+      if (callee is .Direct { symbol }) {
+        return Option.Some { value: symbol.clone() };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// Whether the call a block ends in stores its result.
+let hasDestination(kind: TerminatorKind): bool {
+  if (kind is .Call { callee: _, args: _, destination, next: _ }) {
+    return Option.isSome(destination);
+  }
+
+  return false;
+}
+
+// Inlines the call ending block `at`, or says why not.
+let inlineAt(mut function: IrFunction, at: usize, bodies: UnorderedMap<String, IrFunction>, mut remarks: Vec<Remark>): unit {
+  let target = directCallee(function.blocks[at].terminator.kind);
+
+  if (target is .Some(symbol)) {
+    if (UnorderedMap.get(bodies, symbol.clone()) is .Some(callee)) {
+      let reason = whyNot(callee, hasDestination(function.blocks[at].terminator.kind));
+      let loc = function.blocks[at].terminator.loc;
+
+      if (reason is .Some(why)) {
+        if (callee.symbol != function.symbol && callee.linkage == Linkage.Internal) {
+          Vec.push(mut remarks, makeRemark("inline", false, function.symbol, "`{callee.symbol}` not inlined: {why}", loc));
+        }
+      }
+      else {
+        let body = callee.clone();
+        Vec.push(mut remarks, makeRemark("inline", true, function.symbol, "inlined `{body.symbol}`", loc));
+        splice(mut function, at, body);
+      }
+    }
+  }
+}
+
+// Why `callee` can't be inlined, if it can't.
+let whyNot(callee: IrFunction, hasResultPlace: bool): Option<String> {
+  if (callee.linkage != Linkage.Internal || callee.abi != Abi.Struck) {
+    return Option.Some { value: String.from("it is called from outside the module") };
+  }
+
+  if (callsItself(callee)) {
+    return Option.Some { value: String.from("it calls itself") };
+  }
+
+  if (abortsWithoutLocation(callee)) {
+    // Its abort report names it, not a source location.
+    return Option.Some { value: String.from("it aborts without a source location") };
+  }
+
+  if (callee.size() > inlineLimit()) {
+    return Option.Some { value: String.from("its body is too large") };
+  }
+
+  if (!hasResultPlace && callee.result != IrType.Unit) {
+    return Option.Some { value: String.from("its result is not used") };
+  }
+
+  return Option.None;
+}
+
+let abortsWithoutLocation(function: IrFunction): bool {
+  for (let block in function.blocks) {
+    let kind: View<TerminatorKind> = block.terminator.kind;
+
+    if (kind is .Abort { kind: _ }) {
+      if (Option.isNone(block.terminator.loc)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+let callsItself(function: IrFunction): bool {
+  for (let block in function.blocks) {
+    let kind: View<TerminatorKind> = block.terminator.kind;
+
+    if (kind is .Call { callee, args: _, destination: _, next: _ }) {
+      if (callee is .Direct { symbol }) {
+        if (symbol == function.symbol) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+// `place` with `base` added to every local it names.
+let shiftPlace(place: IrPlace, base: u32): IrPlace {
+  let mut root = place.root.clone();
+  let kind: View<Root> = place.root;
+
+  if (kind is .Local { index }) {
+    root = Root.Local { index: index + base };
+  }
+
+  let mut projections: Vec<IrProjection> = Vec.new();
+
+  for (let projection in place.projections) {
+    if (projection is .Index { local }) {
+      Vec.push(mut projections, IrProjection.Index { local: local + base });
+    }
+    else {
+      Vec.push(mut projections, projection.clone());
+    }
+  }
+
+  return IrPlace { root: root; projections: projections };
+}
+
+let shiftPlaces(places: Vec<IrPlace>, base: u32): Vec<IrPlace> {
+  let mut found: Vec<IrPlace> = Vec.new();
+
+  for (let place in places) {
+    Vec.push(mut found, shiftPlace(place, base));
+  }
+
+  return found;
+}
+
+// Adds `base` to every local the function's places name.
+let shiftLocals(mut function: IrFunction, base: u32): unit {
+  for (let b in 0..Vec.len(function.blocks)) {
+    let count = Vec.len(function.blocks[b].statements);
+
+    for (let s in 0..count) {
+      let places = shiftPlaces(statementPlaces(function.blocks[b].statements[s].kind), base);
+      function.blocks[b].statements[s].kind = withStatementPlaces(function.blocks[b].statements[s].kind, places);
+    }
+
+    let places = shiftPlaces(terminatorPlaces(function.blocks[b].terminator.kind), base);
+    function.blocks[b].terminator.kind = withTerminatorPlaces(function.blocks[b].terminator.kind, places);
+  }
+}
+
+// The value a `return` gives.
+let returnValue(kind: TerminatorKind): Option<Operand> {
+  if (kind is .Return { value }) {
+    return Option.Some { value: value.clone() };
+  }
+
+  return Option.None;
+}
+
+// Replaces the call ending block `at` with `callee`'s body: its locals and
+// blocks are appended, its parameters take the arguments, and each `return`
+// stores into the call's destination and jumps to its `next`.
+let splice(mut function: IrFunction, at: usize, callee: IrFunction): unit {
+  let kind: TerminatorKind = function.blocks[at].terminator.kind.clone();
+  let .Call { callee: _, args, destination, next } = kind else { return; };
+  let .Some { value: successor } = next else { return; };
+  let base = u32.fromLossy(Vec.len(function.locals));
+  let first = u32.fromLossy(Vec.len(function.blocks));
+
+  for (let local in callee.locals) {
+    Vec.push(mut function.locals, local.clone());
+  }
+
+  let loc = function.blocks[at].terminator.loc;
+  // Code inlined into inlined code keeps the outer call's site.
+  let mut inlinedAt = function.blocks[at].inlinedAt;
+
+  if (Option.isNone(inlinedAt)) {
+    inlinedAt = loc;
+  }
+
+  let mut number = 0u32;
+
+  for (let arg in args) {
+    Vec.push(mut function.blocks[at].statements, IrStatement {
+      kind: StatementKind.Assign {
+        place: IrPlace.ofLocal(base + number);
+        value: Rvalue.Use { operand: arg.clone() };
+      };
+      loc: loc;
+    });
+
+    number += 1;
+  }
+
+  function.blocks[at].terminator = IrTerminator {
+    kind: TerminatorKind.Goto { target: first };
+    loc: loc;
+  };
+
+  let mut body = callee.clone();
+  shiftLocals(mut body, base);
+  let mut shift: Vec<u32> = Vec.new();
+
+  for (let block in 0..Vec.len(body.blocks)) {
+    Vec.push(mut shift, u32.fromLossy(block) + first);
+  }
+
+  let mut blocks = Mem.replace(mut body.blocks, Vec.new());
+
+  for (let block in Vec.drain(mut blocks)) {
+    let mut item = block;
+    item.terminator.kind = retarget(item.terminator.kind, shift);
+    let returned = returnValue(item.terminator.kind);
+
+    if (returned is .Some(value)) {
+      if (destination is .Some(place)) {
+        Vec.push(mut item.statements, IrStatement {
+          kind: StatementKind.Assign {
+            place: place.clone();
+            value: Rvalue.Use { operand: value.clone() };
+          };
+          loc: item.terminator.loc;
+        });
+      }
+
+      item.terminator.kind = TerminatorKind.Goto { target: successor };
+    }
+
+    item.inlinedAt = inlinedAt;
+    Vec.push(mut function.blocks, move item);
+  }
+}

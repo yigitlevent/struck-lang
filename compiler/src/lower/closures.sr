@@ -1,0 +1,786 @@
+// Closures: a lambda's value is a record of what it captured, its
+// environment, and its body a function that takes a pointer to that record
+// first. Calling a closure calls that function directly: every closure type
+// is known after monomorphization.
+//
+// A capture follows the interpreter's: a borrow keeps a reference to the
+// variable, a copy or a move keeps the value. A closure is destroyed as its
+// environment is, so a moved capture is destroyed with it, last captured
+// first (03 §09.02).
+
+import ast(joinTexts);
+import lower:common(expressionAt, mangle);
+import typecheck(layoutTypeName);
+import typecheck:closures(isCopyType);
+
+
+// `text` without any leading `prefix`.
+let withoutPrefix(text: String, prefix: str): String {
+  let mut rest: String = text.clone();
+  let mut more = true;
+
+  while (more) {
+    more = false;
+
+    if (String.len(rest) >= String.len(prefix)) {
+      let head = str.slice(rest, 0usize, String.len(prefix));
+
+      if (Option.isSome(head)) {
+        if (Option.unwrap(move head) == prefix) {
+          let tail = str.slice(rest, String.len(prefix), String.len(rest));
+
+          if (Option.isSome(tail)) {
+            rest = String.from(Option.unwrap(move tail));
+            more = true;
+          }
+        }
+      }
+    }
+  }
+
+  return rest.clone();
+}
+
+// The unit constant as an operand.
+let unitValue(): Operand { return Operand.Const { value: Constant.Unit }; }
+
+// The field `index` of the environment a closure function takes first.
+let environmentField(index: usize): IrPlace {
+  let mut place = IrPlace.ofLocal(0u32);
+  Vec.push(mut place.projections, IrProjection.Deref);
+  Vec.push(mut place.projections, IrProjection.Field { index: u32.fromLossy(index) });
+
+  return place;
+}
+
+// The place of the captured value `at` of the environment `root`.
+let capturedPlace(root: u32, move mut projections: Vec<IrProjection>, at: usize, byReference: bool): IrPlace {
+  Vec.push(mut projections, IrProjection.Field { index: u32.fromLossy(at) });
+
+  if (byReference) {
+    Vec.push(mut projections, IrProjection.Deref);
+  }
+
+  return IrPlace { root: Root.Local { index: root }; projections: projections };
+}
+
+impl Lowerer = {
+  let typeLabels(this, checked: CheckedProject, types: Vec<Type>): String {
+    let mut labels: Vec<String> = Vec.new();
+
+    for (let ty in types) {
+      Vec.push(mut labels, this.typeLabel(checked, ty));
+    }
+
+    return joinTexts(labels, ", ");
+  }
+
+  let typeLabel(this, checked: CheckedProject, ty: Type): String {
+    if (ty is .Closure { lambda: _, parameters: _, result: _, generics: _ }) {
+      return withoutPrefix(this.closureBase(checked, ty), "_S.");
+    }
+
+    if (ty is .Function { parameters, result }) {
+      let listed = this.typeLabels(checked, parameters);
+      let shown = this.typeLabel(checked, result);
+
+      return "fn({listed}) -> {shown}";
+    }
+
+    if (ty is .Named { key, arguments }) {
+      if (Vec.len(arguments) > 0) {
+        let listed = this.typeLabels(checked, arguments);
+
+        return "{key.name}<{listed}>";
+      }
+    }
+
+    if (ty is .Tuple { elements }) {
+      let listed = this.typeLabels(checked, elements);
+
+      return "({listed})";
+    }
+
+    if (ty is .DynamicFunction { parameters, result, effects: _, capabilities: _ }) {
+      let listed = this.typeLabels(checked, parameters);
+      let shown = this.typeLabel(checked, result);
+
+      return "dyn Fn({listed}) -> {shown}";
+    }
+
+    if (ty is .DynamicTrait { traitKey, arguments, associated, effects: _, capabilities: _ }) {
+      let mut parts: Vec<String> = Vec.new();
+
+      for (let argument in arguments) {
+        Vec.push(mut parts, this.typeLabel(checked, argument));
+      }
+
+      for (let entry in associated) {
+        if (entry is (name, associatedType)) {
+          let shown = this.typeLabel(checked, associatedType);
+          Vec.push(mut parts, "{name} = {shown}");
+        }
+      }
+
+      if (Vec.len(parts) == 0) {
+        return "dyn {traitKey.name}";
+      }
+
+      let listed = joinTexts(parts, ", ");
+
+      return "dyn {traitKey.name}<{listed}>";
+    }
+
+    if (ty is .Reference { mutable, target }) {
+      let shown = this.typeLabel(checked, target);
+
+      if (mutable) {
+        return "&mut {shown}";
+      }
+
+      return "&{shown}";
+    }
+
+    return layoutTypeName(ty);
+  }
+
+  let closureBase(this, checked: CheckedProject, ty: Type): String {
+    let .Closure { lambda, parameters: _, result: _, generics } = ty.clone() else {
+      return String.from("");
+    };
+
+    let module: View<ResolvedModule> = checked.resolved.modules[usize.fromLossy(u32.from(lambda.module))];
+    let node = u32.from(lambda.node);
+    let base = mangle(module.modulePath, "lambda.{node}");
+
+    return this.instanceSymbol(checked, base, generics);
+  }
+
+  let instanceSymbol(this, checked: CheckedProject, base: str, arguments: Vec<Type>): String {
+    if (Vec.len(arguments) == 0) {
+      return String.from(base);
+    }
+
+    let names = this.typeLabels(checked, arguments);
+
+    return "{base}<{names}>";
+  }
+
+  let partialFunction(mut this, symbol: str, env: IrType, once: bool, move callee: Callee, fields: Vec<IrType>, slots: Vec<Option<usize>>, parameters: Vec<IrType>, move result: IrType): unit {
+    let mut locals: Vec<Local> = Vec.new();
+
+    Vec.push(mut locals, Local {
+      ty: IrType.pointer(once, env.clone());
+      name: Option.Some { value: String.from("env") };
+    });
+
+    for (let parameter in parameters) {
+      Vec.push(mut locals, Local { ty: parameter.clone(); name: Option.None });
+    }
+
+    let params = u32.fromLossy(Vec.len(locals));
+    let mut next = 1u32;
+    let mut args: Vec<Operand> = Vec.new();
+
+    for (let slot in slots) {
+      if (slot is .Some(at)) {
+        let place = environmentField(at);
+
+        if (this.isCopy(fields[at])) {
+          Vec.push(mut args, Operand.Copy { place: place });
+        }
+        else {
+          Vec.push(mut args, Operand.Move { place: place });
+        }
+      }
+      else {
+        let local = next;
+        next += 1;
+        let held: View<Local> = locals[usize.fromLossy(local)];
+
+        if (this.isCopy(held.ty)) {
+          Vec.push(mut args, Operand.Copy { place: IrPlace.ofLocal(local) });
+        }
+        else {
+          Vec.push(mut args, Operand.Move { place: IrPlace.ofLocal(local) });
+        }
+      }
+    }
+
+    let mut target = callee;
+
+    if (target is .Indirect { pointer: _ }) {
+      target = Callee.Indirect { pointer: Operand.Copy { place: environmentField(0usize) } };
+    }
+
+    let returnsValue = !(result is .Unit) && !(result is .Never);
+    let mut destination: Option<IrPlace> = Option.None;
+
+    if (returnsValue) {
+      Vec.push(mut locals, Local { ty: result.clone(); name: Option.None });
+      destination = Option.Some { value: IrPlace.ofLocal(u32.fromLossy(Vec.len(locals)) - 1u32) };
+    }
+
+    let never = result is .Never;
+    let mut after: Option<u32> = Option.None;
+
+    if (!never) {
+      after = Option.Some { value: 1u32 };
+    }
+
+    let mut blocks: Vec<IrBlock> = Vec.new();
+
+    Vec.push(mut blocks, IrBlock {
+      statements: Vec.new();
+      terminator: IrTerminator {
+        kind: TerminatorKind.Call {
+          callee: target;
+          args: args;
+          destination: destination.clone();
+          next: after;
+        };
+        loc: Option.None;
+      };
+      inlinedAt: Option.None;
+    });
+
+    if (!never) {
+      let mut value = unitValue();
+
+      if (destination is .Some(place)) {
+        value = Operand.Move { place: place.clone() };
+      }
+
+      Vec.push(mut blocks, IrBlock {
+        statements: Vec.new();
+        terminator: IrTerminator { kind: TerminatorKind.Return { value: value }; loc: Option.None };
+        inlinedAt: Option.None;
+      });
+    }
+
+    Vec.push(mut this.module.functions, IrFunction {
+      symbol: String.from(symbol);
+      linkage: Linkage.Internal;
+      abi: Abi.Struck;
+      params: params;
+      locals: locals;
+      result: result;
+      blocks: blocks;
+      loc: Option.None;
+      instance: Option.None;
+    });
+  }
+
+  // A new closure type: its environment record of `fields` and its
+  // lambda's function, which is queued when the lambda is met.
+  let closureInfo(mut this, checked: CheckedProject, ty: Type, move fields: Vec<Field>, mutable: bool, once: bool): unit {
+    let symbol = this.closureBase(checked, ty.clone());
+    let label = withoutPrefix(symbol.clone(), "_S.");
+    let index = u32.fromLossy(Vec.len(this.module.types));
+
+    Vec.push(mut this.module.types, TypeDef {
+      name: label;
+      repr: Repr.Default;
+      align: Option.None;
+      flatten: Vec.new();
+      kind: TypeDefKind.Record { fields: fields };
+      drop: Option.None;
+      collection: Option.None;
+    });
+
+    if (isCopyType(ty.clone(), checked.analysis.types.copyTypes)) {
+      UnorderedSet.insert(mut this.copyTypes, index);
+    }
+
+    OrderedMap.insert(mut this.closures, ty.clone(), LowerClosureInfo {
+      symbol: symbol;
+      env: IrType.Named { index: index };
+      mutable: mutable;
+      once: once;
+    });
+  }
+}
+
+impl FnLowerer = {
+  let forLambda(checked: CheckedProject, mut cx: Lowerer, move queued: Queued): Lowered<FnLowerer> {
+    let body: View<LowerBody> = queued.body;
+
+    let .Lambda { lambda } = body else { panic("only lambdas are lowered here"); };
+
+    let .Some(syntax) = expressionAt(checked, lambda.expression) else {
+      panic("a lambda with no syntax");
+    };
+
+    let kind: View<ExpressionKind> = syntax.kind;
+
+    let .Lambda { isMove: _, parameters, body: _, parameterSpans: _ } = kind else {
+      panic("a lambda with no syntax");
+    };
+
+    let mut made = FnLowerer {
+      module: queued.module;
+      function: Option.None;
+      initializer: Option.None;
+      symbol: queued.symbol.clone();
+      params: u32.fromLossy(Vec.len(parameters)) + 1u32;
+      locals: Vec.new();
+      blocks: Vec.new();
+      current: 0u32;
+      vars: UnorderedMap.new();
+      result: IrType.Unit;
+      stack: Vec.new();
+      subst: queued.subst.clone();
+      lambda: Option.Some { value: lambda.clone() };
+      captured: UnorderedMap.new();
+      evaluated: UnorderedMap.new();
+      piped: Option.None;
+      preset: Option.None;
+      plans: UnorderedMap.new();
+      sequences: Vec.new();
+      chains: Vec.new();
+      bindLog: Option.None;
+      derived: Option.None;
+      writing: false;
+    };
+
+    let env = made.local(IrType.pointer(lambda.mutable, lambda.env.clone()), Option.Some {
+      value: String.from("env");
+    });
+
+    // A closure called once is the body's: it takes the environment over, so
+    // its drops see what the body moved out.
+    let mut first: Vec<IrProjection> = Vec.from([IrProjection.Deref]);
+    let mut root = env;
+
+    if (lambda.once) {
+      made.newBlock();
+      let loc = made.loc(checked, mut cx, syntax.span);
+      let owned = made.local(lambda.env.clone(), Option.None);
+
+      let whole = made.read(cx, IrPlace {
+        root: Root.Local { index: env };
+        projections: first.clone();
+      }, lambda.env.clone(), loc);
+
+      made.assign(IrPlace.ofLocal(owned), Rvalue.Use { operand: whole }, loc);
+      made.own(cx, owned, false);
+      root = owned;
+      first = Vec.new();
+    }
+
+    for (let at in 0..Vec.len(lambda.captures)) {
+      let entry: View<(NodeKey, bool)> = lambda.captures[at];
+
+      if (entry is (node, byReference)) {
+        UnorderedMap.insert(mut made.captured, node.clone(), capturedPlace(root, first.clone(), at, byReference));
+      }
+    }
+
+    let (parameterTypes, resultType) = lambda.signature.clone();
+
+    for (let at in 0..Vec.len(parameters)) {
+      if (at < Vec.len(parameterTypes)) {
+        let parameter: View<Parameter> = parameters[at];
+        let ty = made.irType(checked, mut cx, parameterTypes[at], parameter.span) |> try;
+        let local = made.local(move ty, Option.Some { value: parameter.name.clone() });
+        made.own(cx, local, true);
+        let variable = made.key(checked, parameter.id);
+        UnorderedMap.insert(mut made.vars, variable, local);
+      }
+    }
+
+    made.result = made.irType(checked, mut cx, resultType, syntax.span) |> try;
+
+    return Result.Ok { value: made };
+  }
+
+  let closure(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, parameters: Vec<Parameter>, body: Block, loc: Loc): Lowered<LowerValue> {
+    let key = this.key(checked, expression.id);
+
+    let .Some(ty) = this.checkedType(checked, cx, key.clone()) else {
+      return Result.Err {
+        error: this.error(checked, cx, expression.span, String.from("a lambda with no closure type"));
+      };
+    };
+
+    let .Closure { lambda: _, parameters: parameterTypes, result, generics: _ } = ty.clone() else {
+      return Result.Err {
+        error: this.error(checked, cx, expression.span, String.from("a lambda with no closure type"));
+      };
+    };
+
+    let types: View<TypeCheckOutput> = checked.analysis.types;
+    let mut captures: Vec<Capture> = Vec.new();
+
+    if (OrderedMap.get(types.captures, key.clone()) is .Some(found)) {
+      captures = found.clone();
+    }
+
+    let once = OrderedSet.contains(checked.analysis.calledOnce, key.clone());
+    let mut fields: Vec<Field> = Vec.new();
+    let mut values: Vec<Operand> = Vec.new();
+    let mut kept: Vec<(NodeKey, bool)> = Vec.new();
+    let mut mutable = false;
+
+    for (let capture in captures) {
+      let found = this.localPlace(capture.declaration.clone());
+
+      if (Option.isNone(found)) {
+        let message = "a capture of `{capture.name}` with no place";
+
+        return Result.Err { error: this.error(checked, cx, expression.span, message) };
+      }
+
+      let place = Option.unwrap(move found);
+      let varType = this.placeType(cx, place.clone());
+
+      let borrowed =
+        capture.kind == CaptureKind.Borrow
+        || capture.kind == CaptureKind.BorrowMutable;
+
+      let mut fieldType = varType.clone();
+      let mut value = unitValue();
+
+      if (borrowed) {
+        let borrow = capture.kind == CaptureKind.BorrowMutable;
+
+        if (borrow) {
+          mutable = true;
+        }
+
+        let pointer = IrType.pointer(borrow, varType.clone());
+
+        value = this.temp(cx, pointer.clone(), Rvalue.Ref {
+          mutable: borrow;
+          place: place.clone();
+        }, loc);
+
+        fieldType = pointer;
+      }
+      else {
+        if (capture.kind == CaptureKind.Move) {
+          mutable = true;
+        }
+
+        value = this.read(cx, place.clone(), varType.clone(), loc);
+      }
+
+      Vec.push(mut kept, (capture.declaration.clone(), borrowed));
+      Vec.push(mut fields, Field { name: capture.name.clone(); ty: fieldType });
+      Vec.push(mut values, move value);
+    }
+
+    // A closure a lambda returns may have its environment already, made
+    // when a caller needed its type.
+    if (!OrderedMap.contains(cx.closures, ty.clone())) {
+      cx.closureInfo(checked, ty.clone(), move fields, mutable, once);
+    }
+
+    let .Some(held) = OrderedMap.get(cx.closures, ty.clone()) else {
+      panic("a closure type made above");
+    };
+
+    let info: LowerClosureInfo = held.clone();
+    let env = info.env.clone();
+
+    if (!UnorderedSet.contains(cx.queued, info.symbol.clone())) {
+      UnorderedSet.insert(mut cx.queued, info.symbol.clone());
+      let returned: View<Type> = result;
+      this.returnedClosure(checked, mut cx, returned.clone(), expression.span) |> try;
+
+      let siteOf = SyntaxSite { module: this.module; node: expression.id; span: expression.span };
+
+      Deque.pushBack(mut cx.queue, Queued {
+        symbol: info.symbol.clone();
+        module: this.module;
+        body: LowerBody.Lambda {
+          lambda: LambdaBody {
+            expression: siteOf;
+            env: env.clone();
+            mutable: info.mutable;
+            once: info.once;
+            captures: kept;
+            signature: (parameterTypes.clone(), result.clone());
+          };
+        };
+        subst: this.subst.clone();
+        instance: Option.None;
+      });
+    }
+
+    let .Named { index: recordIndex } = env.clone() else { panic("an environment is a record"); };
+
+    return lowerSome(this.temp(cx, env.clone(), Rvalue.Aggregate {
+      kind: AggregateKind.Record { ty: recordIndex };
+      operands: values;
+    }, loc));
+  }
+
+  // A closure that a lambda returns, made in its body (03 §09.02): its
+  // environment is made now, from its captures' types, so a caller can
+  // hold the returned value before the body is lowered.
+  let returnedClosure(mut this, checked: CheckedProject, mut cx: Lowerer, result: Type, span: Span): Lowered<unit> {
+    let .Closure { lambda, parameters: _, result: innerResult, generics: _ } = result.clone() else {
+      return Result.Ok { value: () };
+    };
+
+    if (OrderedMap.contains(cx.closures, result.clone())) {
+      return Result.Ok { value: () };
+    }
+
+    let types: View<TypeCheckOutput> = checked.analysis.types;
+    let mut captures: Vec<Capture> = Vec.new();
+
+    if (OrderedMap.get(types.captures, lambda.clone()) is .Some(found)) {
+      captures = found.clone();
+    }
+
+    let mut fields: Vec<Field> = Vec.new();
+    let mut mutable = false;
+
+    for (let capture in captures) {
+      let checkedOf = this.checkedType(checked, cx, capture.reference.clone());
+
+      if (Option.isNone(checkedOf)) {
+        let message = "a capture of `{capture.name}` with no type";
+
+        return Result.Err { error: this.error(checked, cx, span, message) };
+      }
+
+      let varType = this.irType(checked, mut cx, Option.unwrap(move checkedOf), span) |> try;
+
+      let borrowed =
+        capture.kind == CaptureKind.Borrow
+        || capture.kind == CaptureKind.BorrowMutable;
+
+      if (capture.kind == CaptureKind.BorrowMutable || capture.kind == CaptureKind.Move) {
+        mutable = true;
+      }
+
+      let mut fieldType = varType.clone();
+
+      if (borrowed) {
+        fieldType = IrType.pointer(capture.kind == CaptureKind.BorrowMutable, move varType);
+      }
+
+      Vec.push(mut fields, Field { name: capture.name.clone(); ty: fieldType });
+    }
+
+    let once = OrderedSet.contains(checked.analysis.calledOnce, lambda.clone());
+    cx.closureInfo(checked, result.clone(), move fields, mutable, once);
+
+    let inner: View<Type> = innerResult;
+
+    return this.returnedClosure(checked, mut cx, inner.clone(), span);
+  }
+
+  let localPlace(this, node: NodeKey): Option<IrPlace> {
+    if (UnorderedMap.get(this.captured, node.clone()) is .Some(place)) {
+      return Option.Some { value: place.clone() };
+    }
+
+    if (UnorderedMap.get(this.vars, node.clone()) is .Some(local)) {
+      return Option.Some { value: IrPlace.ofLocal(local) };
+    }
+
+    return Option.None;
+  }
+
+  let closureCall(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, callee: Expression, closure: Type, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue> {
+    let found = this.closureEnv(checked, mut cx, call, callee, closure, loc) |> try;
+
+    let .Some(target) = found else { return Result.Ok { value: Option.None }; };
+
+    let (symbol, env) = target.clone();
+
+    return this.callWith(checked, mut cx, call, move symbol, Vec.from([env]), arguments, loc);
+  }
+
+  let closureEnv(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, callee: Expression, closure: Type, loc: Loc): Lowered<Option<(String, Operand)>> {
+    // The callee first: a lambda written in place (`x |> (y => …)`)
+    // makes its closure type as it is lowered.
+    let located = this.placeOrTemporary(checked, mut cx, callee, loc) |> try;
+
+    let .Some(found) = located else { return Result.Ok { value: Option.None }; };
+
+    let .Some(held) = OrderedMap.get(cx.closures, closure.clone()) else {
+      return Result.Err {
+        error: this.unsupported(checked, cx, call.span, "a call of a closure made elsewhere");
+      };
+    };
+
+    let info: LowerClosureInfo = held.clone();
+
+    let (startPlace, startType) = found.clone();
+    let (reached, placeType) = this.derefAll(move startPlace, move startType);
+    let mut place = reached;
+
+    // A partial holding an owned argument is consumed: it moves to a local no
+    // drop sees, and its function moves the argument out.
+    if (info.once) {
+      if (place.root is .Local { index }) {
+        if (Vec.len(place.projections) == 0) {
+          UnorderedSet.insert(mut cx.calledOnce, (this.symbol.clone(), index));
+        }
+      }
+
+      let moved = this.read(cx, place.clone(), placeType.clone(), loc);
+      let local = this.local(placeType.clone(), Option.None);
+      this.assign(IrPlace.ofLocal(local), Rvalue.Use { operand: moved }, loc);
+      place = IrPlace.ofLocal(local);
+    }
+
+    let env = this.temp(cx, IrType.pointer(info.mutable, placeType.clone()), Rvalue.Ref {
+      mutable: info.mutable;
+      place: place;
+    }, loc);
+
+    return Result.Ok { value: Option.Some { value: (info.symbol.clone(), env) } };
+  }
+
+  let partial(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, move callee: Callee, move args: Vec<Operand>, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue> {
+    let key = this.key(checked, call.id);
+    let found = this.checkedType(checked, cx, key);
+
+    let .Some(ty) = found else {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, String.from("a partial application with no closure type"));
+      };
+    };
+
+    if (!(ty is .Closure { lambda: _, parameters: _, result: _, generics: _ })) {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, String.from("a partial application with no closure type"));
+      };
+    }
+
+    // Each slot of the full call: a field of the environment, or the next
+    // parameter.
+    let mut slots: Vec<Option<usize>> = Vec.new();
+    let mut fields: Vec<IrType> = Vec.new();
+    let mut values: Vec<Operand> = Vec.new();
+
+    // A function pointer is the environment's first field; a `dyn` method's
+    // receiver is its first argument, as in the full call.
+    let mut applied: Callee = callee;
+    let mut pointerOperand: Option<Operand> = Option.None;
+
+    if (applied is .Indirect { pointer }) {
+      pointerOperand = Option.Some { value: pointer.clone() };
+    }
+
+    if (pointerOperand is .Some(pointer)) {
+      let pointerType = this.operandType(checked, cx, pointer.clone(), call) |> try;
+      Vec.push(mut fields, move pointerType);
+      Vec.push(mut values, pointer.clone());
+      applied = Callee.Indirect { pointer: unitValue() };
+    }
+
+    for (let arg in args) {
+      let argType = this.operandType(checked, cx, arg.clone(), call) |> try;
+      Vec.push(mut slots, Option.Some { value: Vec.len(fields) });
+      Vec.push(mut fields, move argType);
+      Vec.push(mut values, arg.clone());
+    }
+
+    let mut parameters: Vec<IrType> = Vec.new();
+
+    for (let argument in arguments) {
+      let argumentKind: View<ExpressionKind> = argument.kind;
+
+      if (argumentKind is .Placeholder) {
+        Vec.push(mut slots, Option.None);
+        let placeholderType = this.typeOf(checked, mut cx, argument) |> try;
+        Vec.push(mut parameters, move placeholderType);
+      }
+      else {
+        let argumentType = this.typeOf(checked, mut cx, argument) |> try;
+        let evaluated = this.expression(checked, mut cx, argument) |> try;
+
+        let .Some(value) = evaluated else { return Result.Ok { value: Option.None }; };
+
+        Vec.push(mut slots, Option.Some { value: Vec.len(fields) });
+        Vec.push(mut fields, move argumentType);
+        Vec.push(mut values, value.clone());
+      }
+    }
+
+    let mut once = false;
+
+    for (let field in fields) {
+      if (!cx.isCopy(field)) {
+        once = true;
+      }
+    }
+
+    let mut env: IrType = IrType.Unit;
+
+    if (OrderedMap.get(cx.closures, ty.clone()) is .Some(info)) {
+      env = info.env.clone();
+    }
+    else {
+      let .Closure { lambda: _, parameters: _, result: closureResult, generics: _ } = ty.clone() else {
+        panic("matched above");
+      };
+
+      let result = this.irType(checked, mut cx, closureResult, call.span) |> try;
+      let symbol = cx.closureBase(checked, ty.clone());
+      let index = u32.fromLossy(Vec.len(cx.module.types));
+      let mut recordFields: Vec<Field> = Vec.new();
+
+      for (let at in 0..Vec.len(fields)) {
+        Vec.push(mut recordFields, Field { name: "_{at}"; ty: fields[at].clone() });
+      }
+
+      Vec.push(mut cx.module.types, TypeDef {
+        name: withoutPrefix(symbol.clone(), "_S.");
+        repr: Repr.Default;
+        align: Option.None;
+        flatten: Vec.new();
+        kind: TypeDefKind.Record { fields: recordFields };
+        drop: Option.None;
+        collection: Option.None;
+      });
+
+      if (!once) {
+        UnorderedSet.insert(mut cx.copyTypes, index);
+      }
+
+      env = IrType.Named { index: index };
+      cx.partialFunction(symbol.clone(), env.clone(), once, move applied, fields.clone(), slots.clone(), parameters.clone(), move result);
+
+      OrderedMap.insert(mut cx.closures, ty.clone(), LowerClosureInfo {
+        symbol: symbol;
+        env: env.clone();
+        mutable: once;
+        once: once;
+      });
+    }
+
+    let .Named { index: recordIndex } = env.clone() else { panic("an environment is a record"); };
+
+    return lowerSome(this.temp(cx, env.clone(), Rvalue.Aggregate {
+      kind: AggregateKind.Record { ty: recordIndex };
+      operands: values;
+    }, loc));
+  }
+
+  let operandType(this, checked: CheckedProject, cx: Lowerer, operand: Operand, call: Expression): Lowered<IrType> {
+    if (operand is .Copy { place }) {
+      return Result.Ok { value: this.placeType(cx, place.clone()) };
+    }
+
+    if (operand is .Move { place }) {
+      return Result.Ok { value: this.placeType(cx, place.clone()) };
+    }
+
+    return Result.Err {
+      error: this.error(checked, cx, call.span, String.from("a constant held by a partial application"));
+    };
+  }
+}
+
+// A value that is `operand`.
+let lowerSome(operand: Operand): Lowered<LowerValue> {
+  return Result.Ok { value: Option.Some { value: operand.clone() } };
+}

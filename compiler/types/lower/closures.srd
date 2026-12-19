@@ -1,20 +1,84 @@
-// A lambda to lower as a function. Rust borrows the lambda's expression,
-// parameters and body (`&'a Expression`, `&'a [Parameter]`, `&'a Block`);
-// here the lambda is named by its expression's node (`NodeId`), and the
-// parameters and body are read from that expression.
+// A lambda to lower as a function. Its parameters and body are read from its
+// expression.
 type LambdaBody = {
-  expression: NodeId;
+  pub expression: SyntaxSite;
   // The closure's environment record.
-  env: IrType;
+  pub env: IrType;
   // Whether the body reaches its environment through `&mut`: it holds a
   // mutable borrow or a value moved in.
-  mutable: bool;
+  pub mutable: bool;
   // Whether the body moves a capture out, so a call consumes the closure
   // (03 §09.02): the body owns its environment and drops what it left there.
-  once: bool;
+  pub once: bool;
   // Each captured variable, by its declaring node, in field order, and
   // whether its field holds a reference to it.
-  captures: Vec<(NodeKey, bool)>;
+  pub captures: Vec<(NodeKey, bool)>;
   // The lambda's parameters and result.
-  signature: (Vec<Type>, Type);
+  pub signature: (Vec<Type>, Type);
+}
+
+// A closure type lowered so far.
+type LowerClosureInfo = {
+  // The lambda's function.
+  pub symbol: String;
+  pub env: IrType;
+  pub mutable: bool;
+  // A lambda that moves a capture out, or a partial application holding an
+  // owned argument: it is called once and the call consumes it
+  // (03 §09.02).
+  pub once: bool;
+}
+
+impl Lowerer = {
+  // The labels of `types`, joined with commas.
+  let typeLabels(this, checked: CheckedProject, types: Vec<Type>): String;
+  // How a type reads in a symbol or a type's name: as `src/layout`
+  // names it, but a closure by its lambda and a function value by its
+  // signature, so two instantiations never share a name.
+  let typeLabel(this, checked: CheckedProject, ty: Type): String;
+  // A closure type's lambda function: `_S`, its module, `lambda` and
+  // the lambda's node, then the arguments of the generic bodies around
+  // it. It names the closure's environment too.
+  let closureBase(this, checked: CheckedProject, ty: Type): String;
+  // A generic instantiation's symbol: the generic's, then its type
+  // arguments (04 §11.02 Artifacts).
+  let instanceSymbol(this, checked: CheckedProject, base: str, arguments: Vec<Type>): String;
+  // A partial application's function: its environment pointer, then a
+  // parameter for each `$`; it calls the applied function with the
+  // environment's fields and its parameters in their slots. A field
+  // that isn't copied moves out: such a partial is called once.
+  let partialFunction(mut this, symbol: str, env: IrType, once: bool, move callee: Callee, fields: Vec<IrType>, slots: Vec<Option<usize>>, parameters: Vec<IrType>, move result: IrType): unit;
+  // A new closure type: its environment record of `fields` and its
+  // lambda's function, which is queued when the lambda is met.
+  let closureInfo(mut this, checked: CheckedProject, ty: Type, move fields: Vec<Field>, mutable: bool, once: bool): unit;
+}
+
+impl FnLowerer = {
+  // The function that lowers a lambda's body: its environment pointer,
+  // then its parameters; each captured variable is a place in the
+  // environment, or behind the reference kept there.
+  let forLambda(checked: CheckedProject, mut cx: Lowerer, move queued: Queued): Lowered<FnLowerer>;
+  // A lambda's value: its environment, made of its captures in order.
+  // Its body is queued the first time this closure type is made.
+  let closure(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, parameters: Vec<Parameter>, body: Block, loc: Loc): Lowered<LowerValue>;
+  // A closure that a lambda returns, made in its body (03 §09.02): its
+  // environment is made now, from its captures' types, so a caller can
+  // hold the returned value before the body is lowered.
+  let returnedClosure(mut this, checked: CheckedProject, mut cx: Lowerer, result: Type, span: Span): Lowered<unit>;
+  // The place of a local variable: a local of this function, or one a
+  // lambda captured.
+  let localPlace(this, node: NodeKey): Option<IrPlace>;
+  // A call of a closure, `f(x)`: its lambda's function, given a pointer
+  // to the closure's environment.
+  let closureCall(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, callee: Expression, closure: Type, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue>;
+  // A closure's function and the pointer to its environment it is
+  // called with: `None` when the code diverged.
+  let closureEnv(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, callee: Expression, closure: Type, loc: Loc): Lowered<Option<(String, Operand)>>;
+  // A partial application, `f($, 2)`: a closure whose environment holds
+  // what the call was given (`args` first, then each argument that
+  // isn't a `$`), evaluated now, and whose function calls `callee` with
+  // them and its own parameters in the `$`s' places (03 §09.01).
+  let partial(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, move callee: Callee, move args: Vec<Operand>, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue>;
+  // The type of an operand the lowering made.
+  let operandType(this, checked: CheckedProject, cx: Lowerer, operand: Operand, call: Expression): Lowered<IrType>;
 }

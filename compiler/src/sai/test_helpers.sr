@@ -1,0 +1,253 @@
+import driver:test_helpers(mainRoot);
+import interp:test_helpers(outcomeText, runProject);
+import sai:json(copyJson);
+
+
+// The default SAI test project: a record, a union and one function.
+export let defaultTypes(): str {
+  return "type Point = \{ y: i32; x: i32; }type Shape = | Empty | Circle \{ radius: f32 }";
+}
+
+export let defaultSource(): str {
+  return "export let add(left: i32, right: i32): i32 \{ return left + right; }";
+}
+
+// A project of a schema module and a code module; its root.
+export let saiProject(types: str, source: str): String { return mainRoot(types, source); }
+
+// A session on the project at `root`.
+export let saiAt(root: str): Sai { return Sai.new(String.from(root)); }
+
+// The result of `method` with the params written as JSON text; a failed
+// call fails the test.
+export let call(sai: Sai, method: str, params: str): Json {
+  return match (sai.dispatch(method, parsed(params))) {
+    | Ok { value }  => { value }
+    | Err { error } => { panic("{method} failed: {callErrorText(error)}") }
+  };
+}
+
+// The error of `method` with the params written as JSON text; a call that
+// succeeds fails the test.
+export let callError(sai: Sai, method: str, params: str): SaiCallError {
+  return match (sai.dispatch(method, parsed(params))) {
+    | Ok { value: _ } => { panic("{method} succeeded") }
+    | Err { error }   => { error }
+  };
+}
+
+// The `sai_code` of a failed operation, or the error's kind.
+export let callErrorText(error: SaiCallError): String {
+  return match (error) {
+    | MethodNotFound               => { String.from("method not found") }
+    | .InvalidParams { message }   => { "invalid params: {message}" }
+    | .Operation { error: failed } => { failed.saiCode.clone() }
+    | .Internal { message }        => { "internal: {message}" }
+  };
+}
+
+// `text` parsed as JSON; text that isn't JSON fails the test.
+export let parsed(text: str): Json {
+  return Result.expect(Json.parse(text), "the params are JSON");
+}
+
+// A copy of the value at `path` in `value`: keys and array indices joined
+// by `.` (`diagnostics.0.code`); `Json.Null` when there is none.
+export let at(value: Json, path: str): Json {
+  if (String.len(path) == 0) {
+    return copyJson(value);
+  }
+
+  let (head, rest) = match (str.find(path, ".")) {
+    | Some(dot) => {
+        (Option.unwrap(path.slice(0, dot)), Option.unwrap(path.slice(dot + 1, String.len(path))))
+      }
+    | None => {
+        (path, "")
+      }
+  };
+
+  return match (step(value, head)) {
+    | Some(inner) => { at(inner, rest) }
+    | None        => { Json.Null }
+  };
+}
+
+let step(value: Json, key: str): Option<Json> {
+  if (value is .Array { items }) {
+    let .Ok(index) = usize.parse(key) else { return Option.None; };
+
+    if (index < Vec.len(items)) {
+      return Option.Some(copyJson(items[index]));
+    }
+
+    return Option.None;
+  }
+
+  return match (value.get(key)) {
+    | Some(inner) => { Option.Some(copyJson(inner)) }
+    | None        => { Option.None }
+  };
+}
+
+// The text at `path`; empty when it is no string.
+export let textAt(value: Json, path: str): String {
+  return match (at(value, path).asText()) {
+    | Some(text) => { String.from(text) }
+    | None       => { String.new() }
+  };
+}
+
+// The length of the array at `path`; 0 when it is no array.
+export let lenAt(value: Json, path: str): usize {
+  let found = at(value, path);
+
+  if (found is .Array { items }) {
+    return Vec.len(items);
+  }
+
+  return 0;
+}
+
+// The value at `path` written as JSON.
+export let jsonAt(value: Json, path: str): String {
+  return Result.expect(at(value, path).write(), "the value writes");
+}
+
+// What running `main` of the project at `root` gives, as the interpreter
+// reports it.
+export let runMain(root: str): String { return outcomeText(runProject(root)); }
+
+// A project whose `main` moves a value twice, with an extern block.
+export let moveAndExternTypes(): str { return "type Bin = \{ value: i32; }"; }
+
+export let moveAndExternSource(): str {
+  return "let consume(move value: Bin) \{ }let main(move value: Bin) \{consume(move value);consume(move value);}extern \"C\" \{import let add(x: i32): i32;@link_name(\"counter\") import let mut count: i32;}";
+}
+
+// The text of the file at `path` in the project at `root`.
+export let readAt(root: str, path: str): String {
+  return Result.expect(File.readText("{root}/{path}"), "the file reads");
+}
+
+// SAI 1.5.0.
+export let initializeAt(sai: Sai, version: str): Json {
+  return call(sai, "sai.initialize", "\{\"supported_schema_versions\": [\"{version}\"]}");
+}
+
+// Unions, tuples, generic instantiations and tables are laid out exactly,
+// named by type text.
+export let layoutOf(sai: Sai, name: str): Json {
+  return call(sai, "layout.inspect", "\{\"type\": \{\"module\": \"main\", \"name\": \"{name}\"}, \"target\": \"x86_64-unknown-linux-gnu\"}");
+}
+
+// `symbol.at`, the symbol under a cursor.
+export let atTypes(): str {
+  return "type Point = \{ x: i32; y: i32; }\nimpl Point = \{ let sum(this): i32; }";
+}
+
+export let atSource(): str {
+  return "let helper(n: i32): i32 \{ return n; }\nimpl Point = \{ let sum(this): i32 \{ return this.x + this.y; } }\nlet main(): i32 \{ let p = Point \{ x: 1; y: 2; }; let s = p.sum(); return helper(s + p.x); }";
+}
+
+// The text a range (`path`, `start_byte`, `end_byte`) covers.
+export let rangeText(types: str, source: str, range: Json): String {
+  let text = if (textAt(range, "path") == "types/main.srd") {
+    String.from(types)
+  }
+  else {
+    String.from(source)
+  };
+
+  let start = usize.fromLossy(Option.unwrap(at(range, "start_byte").asU64()));
+  let end = usize.fromLossy(Option.unwrap(at(range, "end_byte").asU64()));
+  return String.from(Option.unwrap(text.slice(start, end)));
+}
+
+// A function body with one broken statement, then a good function.
+export let brokenStatement(): str {
+  return "let broken(): i32 \{\n    let a = (1 + ;\n    return missing;\n}\nlet main(): i32 \{\n    let p = Point \{ x: 1; y: 2; };\n    return p.x;\n}\n";
+}
+
+// Each diagnostic's code and primary path.
+export let diagnosticCodes(result: Json): Vec<(String, String)> {
+  let mut found: Vec<(String, String)> = Vec.new();
+  let count = lenAt(result, "diagnostics");
+  let mut index: usize = 0;
+
+  while (index < count) {
+    Vec.push(mut found, (textAt(result, "diagnostics.{index}.code"), textAt(result, "diagnostics.{index}.primary.path")));
+    index = index + 1;
+  }
+
+  return found;
+}
+
+// An inherited default method, through every SAI operation.
+export let inheritedTypes(): str {
+  return "trait Measure = \{let area(this): i32;let doubled(this): i32 \{ return this.area() * 2; }}type Square = \{ side: i32; }impl Square = \{ when Measure; }";
+}
+
+export let inheritedSource(): str {
+  return "impl Square = \{ when Measure \{ let area(this): i32 \{ return this.side * this.side; } } }\nlet main(): i32 \{ let s = Square \{ side: 3; }; return s.doubled(); }\n";
+}
+
+// `text` written as a JSON string, quotes and escapes included, to put in
+// params written as JSON text.
+export let jsonText(text: str): String {
+  let value = Json.Text { value: String.from(text) };
+  return Result.expect(value.write(), "the text writes");
+}
+
+// Fails the test with `about` written out when `holds` is false.
+export let assertAbout(holds: bool, about: Json): unit {
+  if (!holds) {
+    let written = Result.expect(about.write(), "the value writes");
+    panic("assertion failed: {written}");
+  }
+}
+
+// Whether the value at `path` equals the JSON `expected`, keys in any order
+// as `serde_json` compares.
+export let sameJson(value: Json, path: str, expected: str): bool {
+  let found = at(value, path);
+  let wanted = parsed(expected);
+
+  return
+    Result.expect(found.writeCanonical(), "the value writes")
+    == Result.expect(wanted.writeCanonical(), "the value writes");
+}
+
+// Whether the object at `path` has a field `key`; `false` when it is no
+// object.
+export let hasField(value: Json, path: str, key: str): bool {
+  let found = at(value, path);
+  return Option.isSome(found.get(key));
+}
+
+// The byte offset of the `nth` (from 0) occurrence of `needle` in `text`;
+// a missing one fails the test.
+export let offsetOf(text: str, needle: str, nth: usize): usize {
+  let mut start: usize = 0;
+  let mut left = nth;
+  let mut found = Option.unwrap(Option.unwrap(text.slice(start, String.len(text))).find(needle));
+
+  while (left > 0) {
+    start = start + found + 1;
+    found = Option.unwrap(Option.unwrap(text.slice(start, String.len(text))).find(needle));
+    left = left - 1;
+  }
+
+  return start + found;
+}
+
+// The value at `path` written with sorted keys: two equal values give the
+// same text, as `serde_json`'s `==` ignores key order.
+export let canonicalAt(value: Json, path: str): String {
+  return Result.expect(at(value, path).writeCanonical(), "the value writes");
+}
+
+// The JSON `text` written with sorted keys, to compare with `canonicalAt`.
+export let canonicalOf(text: str): String {
+  return Result.expect(parsed(text).writeCanonical(), "the value writes");
+}

@@ -1,0 +1,71 @@
+import lower:memory(lowerValue, noValue, unitOperand);
+
+
+// `assert(condition)` (05 §13.08). A comparison's sides are evaluated
+// once, before they are compared, and a false assert's abort carries
+// them, so its report shows both as the interpreter does.
+
+// Whether `operator` compares its two sides.
+let isComparison(operator: BinaryOperator): bool {
+  return
+    operator == BinaryOperator.Equal
+    || operator == BinaryOperator.NotEqual
+    || operator == BinaryOperator.Less
+    || operator == BinaryOperator.LessEqual
+    || operator == BinaryOperator.Greater
+    || operator == BinaryOperator.GreaterEqual;
+}
+
+impl FnLowerer = {
+  let assert(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue> {
+    if (Vec.len(arguments) != 1) {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, String.from("`assert` takes one condition"));
+      };
+    }
+
+    let condition: View<Expression> = arguments[0];
+    let kind: View<ExpressionKind> = condition.kind;
+    let mut sides: Option<(Operand, Operand)> = Option.None;
+
+    if (kind is .Binary { operator, left, right }) {
+      if (isComparison(operator)) {
+        let first = this.placeOrTemporary(checked, mut cx, left, loc) |> try;
+        let .Some { value: a } = first else { return noValue(); };
+        let second = this.placeOrTemporary(checked, mut cx, right, loc) |> try;
+        let .Some { value: b } = second else { return noValue(); };
+        let (leftPlace, leftType) = a;
+        let (rightPlace, rightType) = b;
+        let leftOperand = Operand.Copy { place: leftPlace.clone() };
+        let rightOperand = Operand.Copy { place: rightPlace.clone() };
+
+        sides = Option.Some { value: (leftOperand, rightOperand) };
+
+        let leftKey = this.key(checked, left.id);
+        let rightKey = this.key(checked, right.id);
+        let _ = UnorderedMap.insert(mut this.evaluated, leftKey, (leftPlace, leftType));
+        let _ = UnorderedMap.insert(mut this.evaluated, rightKey, (rightPlace, rightType));
+      }
+    }
+
+    let result = this.expression(checked, mut cx, condition);
+    UnorderedMap.clear(mut this.evaluated);
+
+    let evaluated = result |> try;
+    let .Some { value: holds } = evaluated else { return noValue(); };
+    let fails = this.newBlock();
+    let done = this.newBlock();
+
+    this.terminate(TerminatorKind.Branch {
+      condition: holds.clone();
+      then: done;
+      otherwise: fails;
+    }, loc);
+
+    this.switchTo(fails);
+    this.terminate(TerminatorKind.Abort { kind: AbortKind.Assert { sides: sides.clone() } }, loc);
+    this.switchTo(done);
+
+    return lowerValue(unitOperand());
+  }
+}

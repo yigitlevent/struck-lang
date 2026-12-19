@@ -1,0 +1,2702 @@
+// The declarations of a module and the
+// types, the `Parser`'s methods that read them.
+import ast(anonymousVariantName);
+import parser(maxNesting);
+
+
+// The position of the first attribute named `name`.
+let attributePosition(attributes: Vec<Attribute>, name: str): Option<usize> {
+  let mut index = 0;
+
+  while (index < Vec.len(attributes)) {
+    if (attributes[index].name == name) {
+      return Option.Some { value: index };
+    }
+
+    index = index + 1;
+  }
+
+  return Option.None;
+}
+
+// The text of `span`, or nothing where it is not a whole range of `text`.
+let sourceSlice(text: str, span: Span): String {
+  let written =
+    text.slice(usize.fromLossy(span.start), usize.fromLossy(span.end))
+    |> Option.unwrapOr("");
+
+  return String.from(written);
+}
+
+// `text` without the line breaks at its start and end.
+let trimNewlines(text: str): str {
+  let mut low = 0;
+  let mut to = String.len(text);
+
+  while (low < to && String.byteAt(text, low) == b'\n') {
+    low = low + 1;
+  }
+
+  while (to > low && String.byteAt(text, to - 1) == b'\n') {
+    to = to - 1;
+  }
+
+  return text.slice(low, to) |> Option.unwrapOr("");
+}
+
+// The one string literal argument of an `@link_name(...)`, if it has just that.
+let linkNameOf(attribute: Attribute): Option<String> {
+  if (Vec.len(attribute.arguments) != 1) {
+    return Option.None;
+  }
+
+  let argument = attribute.arguments[0].clone();
+
+  if (argument is Literal { literal: literal }) {
+    if (literal is String { text: text }) {
+      return Option.Some { value: text.clone() };
+    }
+  }
+
+  return Option.None;
+}
+
+// What a declaration of this kind is called where `export` is not allowed on
+// a schema declaration; empty for any other.
+let schemaName(kind: DeclarationKind): str {
+  if (kind is Type { declaration: declaration }) {
+    if (Option.isSome(declaration.tableOptions)) {
+      return "table";
+    }
+
+    return "type";
+  }
+
+  if (kind is Trait { declaration: declaration }) {
+    return "trait";
+  }
+
+  return "";
+}
+
+// What a declaration of this kind is called where `export` is not allowed on
+// an import, extern or impl declaration; empty for any other.
+let forbiddenName(kind: DeclarationKind): str {
+  if (kind is Import { declaration: declaration }) {
+    return "import";
+  }
+
+  if (kind is Extern { declaration: declaration }) {
+    return "extern";
+  }
+
+  if (kind is Impl { declaration: declaration }) {
+    return "impl";
+  }
+
+  return "";
+}
+
+impl Parser = {
+  let new(source: SourceFile, move lexical: LexOutput): Parser {
+    let mut tokens = lexical.tokens;
+    let mut diagnostics = lexical.diagnostics;
+    reservedNames(source, mut tokens, mut diagnostics);
+
+    // The parser holds its own copy of the file, which fits, as `source` does.
+    let file = Result.unwrap(SourceFile.new(String.from(source.path()), String.from(source.text())));
+
+    return Parser {
+      source: file;
+      base: 0;
+      tokens: tokens;
+      position: 0;
+      diagnostics: diagnostics;
+      nextId: 0;
+      depth: 0;
+      reportedTooDeep: false;
+      unsizedHead: false;
+      boundHead: false;
+      parameterHead: false;
+      viewedArgument: false;
+      sections: Vec.new();
+      shorthand: Option.None;
+      matchStages: Vec.new();
+      bodyReturns: false;
+      statementReturns: false;
+      tests: 0;
+    };
+  }
+
+  // Enters one more level of nesting. Past `maxNesting()` it reports
+  // `P0010` (once per file) and returns `false`; the caller then gives up
+  // on the construct, and `leave` must still be called.
+  let enter(mut this): bool {
+    this.depth = this.depth + 1;
+
+    if (this.depth <= maxNesting()) {
+      return true;
+    }
+
+    if (!this.reportedTooDeep) {
+      this.reportedTooDeep = true;
+      let limit = maxNesting();
+      let range = this.source.range(this.current().span);
+      this.error("P0010", "code is nested more than {limit} levels deep", move range);
+    }
+
+    return false;
+  }
+
+  // Enters `levels` levels at once; on failure none stay entered.
+  let enterLevels(mut this, levels: usize): bool {
+    let mut entered = 1;
+
+    while (entered <= levels) {
+      if (!this.enter()) {
+        this.leave(entered);
+        return false;
+      }
+
+      entered = entered + 1;
+    }
+
+    return true;
+  }
+
+  let leave(mut this, levels: usize): unit {
+    this.depth = this.depth - levels;
+  }
+
+  // Runs `parse` one level deeper, or reports `P0010` instead.
+  let nested<T, F: Fn(mut Parser) -> Option<T>>(mut this, move parse: F): Option<T> {
+    let result = if (this.enter()) {
+      parse(mut this)
+    }
+    else {
+      Option.None
+    };
+
+    this.leave(1);
+    return result;
+  }
+
+  // A new node id, unique within this module.
+  let nodeId(mut this): NodeId {
+    let id = NodeId.from(this.nextId);
+    this.nextId = this.nextId + 1;
+    return id;
+  }
+
+  let isSrd(this): bool { return this.source.path().endsWith(".srd"); }
+
+  // Reports `message` at `span`.
+  let errorAt(mut this, code: str, message: str, span: Span): unit {
+    let range = this.source.range(span);
+    this.error(code, String.from(message), move range);
+  }
+
+  // `from a, b` after a result: no clause of the grammar, as what a
+  // view views is inferred from the body (02 §06.01.01 rule 1). A
+  // syntax error, and the names after it are skipped.
+  let skipFromClause(mut this): unit {
+    if (!this.atKeyword(Keyword.From)) {
+      return;
+    }
+
+    let written = this.bump().span;
+    this.oldForm(written, "`\{` or `;`", "from");
+
+    let mut more = true;
+
+    while (more && Option.isSome(this.takeThisOrParamName())) {
+      more = Option.isSome(this.takeSymbol(Symbol.Comma));
+    }
+  }
+
+  // Parses `<T: Bound + Bound = Default, U>` (06 §15.16 `type_parameters`), or
+  // nothing when the next token is not `<`.
+  let parseTypeParameters(mut this): Vec<TypeParameter> {
+    let mut parameters: Vec<TypeParameter> = Vec.new();
+
+    if (Option.isNone(this.takeSymbol(Symbol.Less))) {
+      return parameters;
+    }
+
+    let mut more = true;
+
+    while (more && !this.atEof() && !this.atSymbol(Symbol.Greater)) {
+      let start = this.current().span.start;
+      let identified = this.expectIdentifier("expected a type parameter name");
+
+      let .Some { value: pair } = identified else {
+        this.skipAngleArgumentsWithin(1);
+        return parameters;
+      };
+
+      let (name, _) = pair;
+      let mut bounds: Vec<TypeExpression> = Vec.new();
+
+      if (Option.isSome(this.takeSymbol(Symbol.Colon))) {
+        bounds = this.parseBounds();
+      }
+
+      let mut default: Option<TypeExpression> = Option.None;
+
+      if (Option.isSome(this.takeSymbol(Symbol.Assign))) {
+        this.unsizedHead = true;
+        default = this.parseTypeExpression();
+      }
+
+      let id = this.nodeId();
+      let end = this.previous().span.end;
+
+      Vec.push(mut parameters, TypeParameter {
+        id: id;
+        name: name;
+        bounds: bounds;
+        default: default;
+        span: Span { start: start; end: end };
+      });
+
+      more = Option.isSome(this.takeSymbol(Symbol.Comma));
+    }
+
+    this.expectClosingAngle("expected `>` after the type parameters");
+    return parameters;
+  }
+
+  // Parses `Bound + Bound` (06 §15.16 `trait_bound`).
+  let parseBounds(mut this): Vec<TypeExpression> {
+    let mut bounds: Vec<TypeExpression> = Vec.new();
+
+    let mut more = true;
+
+    while (more) {
+      // `Fn(A) -> R` (06 §15.16 `fn_bound`).
+      if (this.atIdentifier("Fn") && this.peekN(1).kind == TokenKind.Symbol {
+        symbol: Symbol.LeftParen;
+      }) {
+        let start = this.current().span.start;
+        let parsed = this.parseCallableType(start, Vec.new(), false);
+
+        if (Option.isSome(parsed)) {
+          Vec.push(mut bounds, Option.unwrap(move parsed));
+        }
+      }
+      else {
+        this.unsizedHead = true;
+        let parsed = this.parseTypeExpression();
+
+        if (Option.isSome(parsed)) {
+          Vec.push(mut bounds, Option.unwrap(move parsed));
+        }
+      }
+
+      more = Option.isSome(this.takeSymbol(Symbol.Plus));
+    }
+
+    return bounds;
+  }
+
+  // Parses a `where` clause after a function's result (06
+  // §15.16 `where_clause`).
+  let parseWhereClause(mut this): Vec<WherePredicate> {
+    let mut predicates: Vec<WherePredicate> = Vec.new();
+
+    if (!this.takeKeyword(Keyword.Where)) {
+      return predicates;
+    }
+
+    let mut more = true;
+
+    while (more) {
+      let parsed = this.parseWherePredicate();
+      more = Option.isSome(parsed);
+
+      if (more) {
+        Vec.push(mut predicates, Option.unwrap(move parsed));
+        more = Option.isSome(this.takeSymbol(Symbol.Comma));
+      }
+    }
+
+    return predicates;
+  }
+
+  // One `where` predicate, `T: Bound + Bound`; `None`, after its error,
+  // where none is written.
+  let parseWherePredicate(mut this): Option<WherePredicate> {
+    let start = this.current().span.start;
+
+    if (this.atSymbol(Symbol.LeftBrace) || this.atSymbol(Symbol.Semicolon)) {
+      this.unexpected("expected a `where` predicate, as in `where T: Copy`");
+      return Option.None;
+    }
+
+    this.unsizedHead = true;
+    this.boundHead = true;
+    let .Some { value: ty } = this.parseTypeExpression() else { return Option.None; };
+
+    if (!this.expectSymbol(Symbol.Colon, "expected `:` and a bound after the type")) {
+      return Option.None;
+    }
+
+    let bounds = this.parseBounds();
+    let end = this.previous().span.end;
+
+    return Option.Some {
+      value: WherePredicate { ty: ty; bounds: bounds; span: Span { start: start; end: end } };
+    };
+  }
+
+  let parseModule(move this): ParseOutput {
+    let mut declarations: Vec<Declaration> = Vec.new();
+
+    while (!this.atEof()) {
+      // Sections of a block that failed to parse are dropped with it,
+      // as are its `match ($)` subjects.
+      Vec.clear(mut this.sections);
+      Vec.clear(mut this.matchStages);
+      let startPosition = this.position;
+      let attributeStart = this.current().span.start;
+      let mut attributes = this.parseAttributes();
+      let exportStart = this.current().span.start;
+      let exported = this.takeKeyword(Keyword.Export);
+
+      let start = if (Vec.len(attributes) > 0) {
+        attributes[0].span.start
+      }
+      else {
+        this.current().span.start
+      };
+
+      let isTable = this.atKeyword(Keyword.Table);
+      let keywordSpan = this.current().span;
+      let mut kind: Option<DeclarationKind> = Option.None;
+
+      if (this.atKeyword(Keyword.Type) && !this.isSrd()) {
+        this.errorAt("P0003", "type declarations are only allowed in `.srd` files", this.current().span);
+        this.bump();
+        this.synchronizeDeclaration();
+      }
+      else if (this.atKeyword(Keyword.Type)) {
+        kind = this.parseTypeDeclaration();
+      }
+      else if (this.atKeyword(Keyword.Let) && this.isSrd()) {
+        this.errorAt("P0004", "let declarations are not allowed in `.srd` files", this.current().span);
+        this.bump();
+        this.synchronizeDeclaration();
+      }
+      else if (this.atKeyword(Keyword.Let)) {
+        kind = this.parseLetDeclaration();
+      }
+      else if (this.atKeyword(Keyword.Test) && this.isSrd()) {
+        this.errorAt("P0004", "test declarations are not allowed in `.srd` files", this.current().span);
+        this.bump();
+        this.synchronizeDeclaration();
+      }
+      else if (this.atKeyword(Keyword.Test)) {
+        kind = this.parseTestDeclaration();
+      }
+      else if (this.atKeyword(Keyword.Import) && this.isSrd()) {
+        this.errorAt("P0005", "import declarations are not allowed in `.srd` files", this.current().span);
+        this.bump();
+        this.synchronizeDeclaration();
+      }
+      else if (this.atKeyword(Keyword.Extern) && this.isSrd()) {
+        this.errorAt("P0006", "extern declarations are not allowed in `.srd` files", this.current().span);
+        this.bump();
+        this.synchronizeDeclaration();
+      }
+      else if (this.atKeyword(Keyword.Trait) && !this.isSrd()) {
+        this.errorAt("P0003", "trait declarations are only allowed in `.srd` files", this.current().span);
+        this.bump();
+        this.synchronizeDeclaration();
+      }
+      else if (this.atKeyword(Keyword.Trait)) {
+        kind = this.parseTraitDeclaration();
+      }
+      else if (this.atKeyword(Keyword.Impl)) {
+        kind = this.parseImplDeclaration(Option.None);
+      }
+      // `unsafe impl …`: the long form (P0028) or a block (T0080).
+      else if (this.atKeyword(Keyword.Unsafe) && this.peekN(1).kind == TokenKind.Keyword {
+        keyword: Keyword.Impl;
+      }) {
+        let unsafeStart = this.bump().span.start;
+        kind = this.parseImplDeclaration(Option.Some { value: unsafeStart });
+      }
+      else if (this.atKeyword(Keyword.Import)) {
+        kind = this.parseImportDeclaration();
+      }
+      else if (this.atKeyword(Keyword.Extern)) {
+        kind = this.parseExternDeclaration();
+      }
+      else if (this.atKeyword(Keyword.Table) && !this.isSrd()) {
+        this.errorAt("P0003", "table declarations are only allowed in `.srd` files", this.current().span);
+        this.bump();
+        this.synchronizeDeclaration();
+      }
+      else if (this.atKeyword(Keyword.Table)) {
+        let handles = this.takeHandles(mut attributes);
+        let (sorted, sortedSpan) = this.takeSorted(mut attributes);
+
+        kind = this.parseTableDeclaration(TableOptions {
+          handles: handles;
+          sorted: sorted;
+          sortedSpan: sortedSpan;
+        });
+      }
+      else if (this.atKeyword(Keyword.Const)) {
+        this.unsupported("`const` declarations are not supported yet");
+        this.bump();
+        this.synchronizeDeclaration();
+      }
+      else if (this.atKeyword(Keyword.Match)) {
+        this.unexpected("`match` is an expression, not a declaration");
+        this.synchronizeDeclaration();
+      }
+      else {
+        this.unexpected("expected a declaration");
+        this.synchronizeDeclaration();
+      }
+
+      if (!isTable) {
+        this.rejectTableOption(mut attributes, "handles");
+        this.rejectTableOption(mut attributes, "sorted");
+      }
+
+      let taken = match (kind) {
+        | Option.Some { value } => {
+            Option.Some { value: this.takeEffects(move value, mut attributes, attributeStart) }
+          }
+        | Option.None => {
+            Option.None
+          }
+      };
+
+      if (Option.isSome(taken)) {
+        let declared = Option.unwrap(move taken);
+
+        // `export` on a schema declaration (06 §15.16): P0007, with
+        // the repair that deletes it; the declaration stays.
+        let schemaText = schemaName(declared);
+
+        if (exported && String.len(schemaText) > 0) {
+          let mut diagnostic = Diagnostic.error("P0007", "`export` is not allowed on {schemaText} declarations", this.source.range(keywordSpan));
+
+          let mut edits: Vec<TextEdit> = Vec.new();
+
+          Vec.push(mut edits, TextEdit {
+            range: this.source.range(Span { start: exportStart; end: keywordSpan.start });
+            replacement: String.new();
+          });
+
+          Vec.push(mut diagnostic.repairs, Repair {
+            label: String.from("delete `export`");
+            certainty: RepairCertainty.Proven;
+            edits: edits;
+          });
+
+          Vec.push(mut this.diagnostics, move diagnostic);
+          let end = this.previous().span.end;
+
+          Vec.push(mut declarations, Declaration {
+            attributes: attributes;
+            exported: false;
+            kind: declared;
+            span: Span { start: start; end: end };
+          });
+        }
+        else {
+          // Forbid `export` on import, extern, and impl declarations
+          if (exported) {
+            let forbidden = forbiddenName(declared);
+
+            if (String.len(forbidden) > 0) {
+              this.errorAt("P0007", "`export` is not allowed on {forbidden} declarations", keywordSpan);
+            }
+            else {
+              let end = this.previous().span.end;
+
+              Vec.push(mut declarations, Declaration {
+                attributes: attributes;
+                exported: exported;
+                kind: declared;
+                span: Span { start: start; end: end };
+              });
+            }
+          }
+          else {
+            let end = this.previous().span.end;
+
+            Vec.push(mut declarations, Declaration {
+              attributes: attributes;
+              exported: exported;
+              kind: declared;
+              span: Span { start: start; end: end };
+            });
+          }
+
+          // A `match ($)` no stage took is outside a pipeline (06
+          // §15.08 "Pipelines").
+          while (Vec.len(this.matchStages) > 0) {
+            let span = Vec.remove(mut this.matchStages, 0);
+            this.matchStageError(span, "`match ($)` matches a pipeline's piped value; write it as a stage, `x |> match ($) \{ … }`");
+          }
+
+          // A block's `when` sections follow it.
+          Vec.extend(mut declarations, Sequence.collect(Vec.drain(mut this.sections)));
+        }
+      }
+      else if (this.position == startPosition) {
+        this.bump();
+      }
+      else if (!this.atDeclarationStart()) {
+        this.synchronizeDeclaration();
+      }
+    }
+
+    return ParseOutput {
+      tree: Module { declarations: declarations; nodeCount: this.nextId };
+      diagnostics: this.diagnostics;
+    };
+  }
+
+  // Takes a table declaration's `@handles` out of its attributes.
+  let takeHandles(mut this, mut attributes: Vec<Attribute>): bool {
+    let mut handles = false;
+
+    while (Option.isSome(attributePosition(attributes, "handles"))) {
+      let position = Option.unwrap(attributePosition(attributes, "handles"));
+
+      let attribute = Vec.remove(mut attributes, position);
+
+      if (Vec.len(attribute.arguments) > 0) {
+        this.errorAt("P0001", "`@handles` takes no arguments", attribute.span);
+      }
+      else if (handles) {
+        this.errorAt("P0001", "a table takes one `@handles`", attribute.span);
+      }
+      else {
+        handles = true;
+      }
+    }
+
+    return handles;
+  }
+
+  // Takes a table declaration's `@sorted(column, …)` out of its
+  // attributes: the key columns and the attribute's span (02 §07.02.06).
+  // A second `@sorted` or an argument that is not a name is P0001; the
+  // type checker judges the names.
+  let takeSorted(mut this, mut attributes: Vec<Attribute>): (Vec<SortColumn>, Option<Span>) {
+    let mut columns: Vec<SortColumn> = Vec.new();
+    let mut sortedSpan: Option<Span> = Option.None;
+
+    while (Option.isSome(attributePosition(attributes, "sorted"))) {
+      let position = Option.unwrap(attributePosition(attributes, "sorted"));
+
+      let attribute = Vec.remove(mut attributes, position);
+
+      if (Option.isSome(sortedSpan)) {
+        this.errorAt("P0001", "a table takes one `@sorted`", attribute.span);
+      }
+      else {
+        sortedSpan = Option.Some { value: attribute.span };
+        let mut index = 0;
+
+        while (index < Vec.len(attribute.arguments) && index < Vec.len(attribute.argumentSpans)) {
+          let argument = attribute.arguments[index].clone();
+          let span = attribute.argumentSpans[index];
+
+          match (argument) {
+            | AttributeArgument.Identifier { name } => {
+                Vec.push(mut columns, SortColumn { name: name; span: span });
+              }
+            | AttributeArgument.Literal { literal } => {
+                this.errorAt("P0001", "`@sorted` takes the names of the row's fields", span);
+              }
+          };
+
+          index = index + 1;
+        }
+      }
+    }
+
+    return (columns, sortedSpan);
+  }
+
+  // `@handles` or `@sorted` on anything but a table declaration
+  // (02 §07.01).
+  let rejectTableOption(mut this, mut attributes: Vec<Attribute>, name: str): unit {
+    while (Option.isSome(attributePosition(attributes, name))) {
+      let position = Option.unwrap(attributePosition(attributes, name));
+
+      let span = Vec.remove(mut attributes, position).span;
+      this.errorAt("P0001", "`@{name}` applies only to a `table` declaration", span);
+    }
+  }
+
+  // `table Player { … };`: the row record, with `@flatten` allowed on
+  // its fields; `table Shape | Circle { … } | Dot;`: a union, one
+  // sub-table per variant (02 §07.01).
+  let parseTableDeclaration(mut this, move options: TableOptions): Option<DeclarationKind> {
+    let start = this.bump().span.start;
+    let (name, _) = this.expectIdentifier("expected a table name") |> try;
+
+    let definition = if (this.atSymbol(Symbol.Pipe)) {
+      let variants = this.parseVariantList(true) |> try;
+      TypeDefinition.Union { variants: variants }
+    }
+    else if (this.atSymbol(Symbol.LeftBrace)) {
+      let fields = this.parseFieldList(false, true) |> try;
+      TypeDefinition.Record { fields: fields }
+    }
+    else {
+      this.unexpected("expected `\{` and the row's fields, or `|` and the variants, after the table name");
+      return Option.None;
+    };
+
+    this.endDeclaration("expected `;` after table declaration");
+    let span = Span { start: start; end: this.previous().span.end };
+
+    return Option.Some {
+      value: DeclarationKind.Type {
+        declaration: TypeDeclaration {
+          name: name;
+          typeParameters: Vec.new();
+          definition: definition;
+          tableOptions: Option.Some { value: options };
+          span: span;
+        };
+      };
+    };
+  }
+
+  // Moves a function's `@effects` attribute into the function. On any
+  // other declaration `@effects` is an error: an extern item takes it
+  // inside the block (03 §09.03).
+  let takeEffects(mut this, move kind: DeclarationKind, mut attributes: Vec<Attribute>, attributeStart: u32): DeclarationKind {
+    let position = attributePosition(attributes, "effects");
+
+    let .Function { function } = kind else {
+      if (position is Some { value: found }) {
+        let span = Vec.remove(mut attributes, found).span;
+        this.errorAt("P0001", "`@effects` applies only to functions, method signatures and extern items", span);
+      }
+
+      return kind;
+    };
+
+    let mut effects: Option<Effects> = Option.None;
+
+    if (position is Some { value: found }) {
+      let attribute = Vec.remove(mut attributes, found);
+      effects = Option.Some { value: this.effectsAttribute(attribute) };
+    }
+
+    let second = attributePosition(attributes, "effects");
+
+    if (second is Some { value: at }) {
+      let span = attributes[at].span;
+      this.errorAt("P0001", "a function takes one `@effects`; list every effect in it", span);
+    }
+
+    let mut made = function;
+    made.effects = effects;
+    made.attributeStart = attributeStart;
+    return DeclarationKind.Function { function: made };
+  }
+
+  // The attributes before a method in an `impl` or `trait` block: only
+  // `@effects`, and only on an `.srd` signature (06 §15.06).
+  let parseMemberEffects(mut this): Option<Effects> {
+    let mut effects: Option<Effects> = Option.None;
+    let attributes = this.parseAttributes();
+
+    for (let attribute in attributes) {
+      if (attribute.name != "effects") {
+        this.errorAt("P0001", "only `@effects` is valid on a method", attribute.span);
+      }
+      else if (Option.isSome(effects)) {
+        this.errorAt("P0001", "a method takes one `@effects`; list every effect in it", attribute.span);
+      }
+      else if (!this.isSrd()) {
+        this.errorAt("P0001", "`@effects` belongs on the method's signature in the `.srd` file", attribute.span);
+      }
+      else {
+        effects = Option.Some { value: this.effectsAttribute(attribute) };
+      }
+    }
+
+    return effects;
+  }
+
+  // `@effects(io, unsafe)`: each argument must be an effect name.
+  let effectsAttribute(mut this, attribute: Attribute): Effects {
+    let mut set = EffectSet.empty();
+
+    for (let argument in attribute.arguments) {
+      let written = argument.clone();
+
+      match (written) {
+        | AttributeArgument.Identifier { name } => {
+            let named = this.effectNamed(name, attribute.span);
+
+            if (named is Some { value: effect }) {
+            let _ = set.insert(effect);
+          }
+          }
+        | AttributeArgument.Literal { literal } => {
+            this.errorAt("P0001", "`@effects` takes effect names, as in `@effects(io)`", attribute.span);
+          }
+      };
+    }
+
+    return Effects { set: set; span: attribute.span };
+  }
+
+  // The effect `name` names. Any other name is P0012: the one place an
+  // effect's name is read (`effect`).
+  let effectNamed(mut this, name: str, span: Span): Option<Effect> {
+    let effect = Effect.parse(name);
+
+    if (Option.isNone(effect)) {
+      let everything = EffectSet.everything();
+      let listed = everything.written();
+      this.errorAt("P0012", "`{name}` is not an effect; the effects are {listed}", span);
+    }
+
+    return effect;
+  }
+
+  let parseAttributes(mut this): Vec<Attribute> {
+    let mut attributes: Vec<Attribute> = Vec.new();
+    let mut more = true;
+
+    while (more && this.atSymbol(Symbol.At)) {
+      let parsed = this.parseAttribute();
+      more = Option.isSome(parsed);
+
+      if (more) {
+        Vec.push(mut attributes, Option.unwrap(move parsed));
+      }
+    }
+
+    return attributes;
+  }
+
+  // One attribute, from its `@`; `None` where no name follows.
+  let parseAttribute(mut this): Option<Attribute> {
+    let start = this.bump().span.start;
+    // `@dyn trait` (01 §05.04): the one keyword that names an attribute.
+    let mut name = String.new();
+
+    if (this.takeKeyword(Keyword.Dyn)) {
+      name = String.from("dyn");
+    }
+    else {
+      let identified = this.expectIdentifier("expected an attribute name");
+
+      let .Some { value: pair } = identified else { return Option.None; };
+
+      let (found, _) = pair;
+      name = found;
+    }
+
+    let mut arguments: Vec<AttributeArgument> = Vec.new();
+    let mut argumentSpans: Vec<Span> = Vec.new();
+
+    if (Option.isSome(this.takeSymbol(Symbol.LeftParen))) {
+      let mut more = true;
+
+      while (more && !this.atEof() && !this.atSymbol(Symbol.RightParen)) {
+        let argumentStart = this.current().span.start;
+        let parsed = this.parseAttributeArgument();
+
+        match (parsed) {
+          | Option.Some { value } => {
+              Vec.push(mut arguments, move value);
+
+              Vec.push(mut argumentSpans, Span {
+              start: argumentStart;
+              end: this.previous().span.end;
+            });
+            }
+          | Option.None => {
+              this.unexpected("expected an attribute argument");
+              this.bump();
+            }
+        };
+
+        more = Option.isSome(this.takeSymbol(Symbol.Comma));
+      }
+
+      this.expectSymbol(Symbol.RightParen, "expected `)` after attribute arguments");
+    }
+
+    let end = this.previous().span.end;
+
+    return Option.Some {
+      value: Attribute {
+        name: name;
+        arguments: arguments;
+        argumentSpans: argumentSpans;
+        span: Span { start: start; end: end };
+      };
+    };
+  }
+
+  let parseAttributeArgument(mut this): Option<AttributeArgument> {
+    if (this.current().kind == TokenKind.Identifier) {
+      let name = this.takeIdentifier() |> try;
+      return Option.Some { value: AttributeArgument.Identifier { name: name } };
+    }
+
+    // `@effects(unsafe)`: the effect is named by its keyword.
+    if (this.takeKeyword(Keyword.Unsafe)) {
+      return Option.Some { value: AttributeArgument.Identifier { name: String.from("unsafe") } };
+    }
+
+    // `@derive(copy)`, written from habit: the type checker says how
+    // `Copy` is stated (01 §05.04.07).
+    if (this.takeKeyword(Keyword.Copy)) {
+      return Option.Some { value: AttributeArgument.Identifier { name: String.from("copy") } };
+    }
+
+    this.plainLiteralOnly("an attribute's argument");
+    let literal = this.parseLiteral() |> try;
+    return Option.Some { value: AttributeArgument.Literal { literal: literal } };
+  }
+
+  let parseTypeDeclaration(mut this): Option<DeclarationKind> {
+    let start = this.bump().span.start;
+    let isSchema = this.takeKeyword(Keyword.Schema);
+    let (name, _) = this.expectIdentifier("expected a type name") |> try;
+    let typeParameters = this.parseTypeParameters();
+    this.expectSymbol(Symbol.Assign, "expected `=` after type name");
+
+    let definition = if (this.atSymbol(Symbol.LeftBrace)) {
+      let fields = this.parseFields(false) |> try;
+
+      let made = if (isSchema) {
+        TypeDefinition.Schema { fields: fields }
+      }
+      else {
+        TypeDefinition.Record { fields: fields }
+      };
+
+      made
+    }
+    else if (this.atSymbol(Symbol.Pipe)) {
+      let variants = this.parseVariants() |> try;
+      TypeDefinition.Union { variants: variants }
+    }
+    else if (!isSchema && this.takeKeyword(Keyword.Nominal)) {
+      let ty = this.parseTypeExpression() |> try;
+      TypeDefinition.Nominal { ty: ty }
+    }
+    else if (!isSchema) {
+      if (!this.atTypeStart()) {
+        this.unexpected("expected a record body, a union variant list, `nominal` and a type, or the type an alias names");
+        return Option.None;
+      }
+
+      let ty = this.parseTypeExpression() |> try;
+      TypeDefinition.Alias { ty: ty }
+    }
+    else {
+      this.unexpected("expected a schema's record body");
+      return Option.None;
+    };
+
+    this.endDeclaration("expected `;` after type declaration");
+    let span = Span { start: start; end: this.previous().span.end };
+
+    return Option.Some {
+      value: DeclarationKind.Type {
+        declaration: TypeDeclaration {
+          name: name;
+          typeParameters: typeParameters;
+          definition: definition;
+          tableOptions: Option.None;
+          span: span;
+        };
+      };
+    };
+  }
+
+  let parseFields(mut this, allowFinalSeparatorOmission: bool): Option<Vec<FieldDeclaration>> {
+    return this.parseFieldList(allowFinalSeparatorOmission, false);
+  }
+
+  // A record body. `@flatten` is allowed only in a table declaration.
+  let parseFieldList(mut this, allowFinalSeparatorOmission: bool, inTable: bool): Option<Vec<FieldDeclaration>> {
+    this.expectSymbol(Symbol.LeftBrace, "expected `\{`");
+    let mut fields: Vec<FieldDeclaration> = Vec.new();
+
+    while (!this.atEof() && !this.atSymbol(Symbol.RightBrace)) {
+      let flatten = this.fieldAttributes(inTable);
+      let isPub = this.takeKeyword(Keyword.Pub);
+      let start = this.current().span.start;
+      let identified = this.expectIdentifier("expected a field name");
+
+      // Past a missing name, and at a closing `}`, the loop's test ends it.
+      if (Option.isNone(identified)) {
+        this.synchronizeField();
+      }
+      else {
+        let (name, _) = Option.unwrap(move identified);
+        this.expectSymbol(Symbol.Colon, "expected `:` after field name");
+        let ty = this.parseTypeExpression() |> try;
+        let end = this.previous().span.end;
+
+        Vec.push(mut fields, FieldDeclaration {
+          name: name;
+          ty: ty;
+          span: Span { start: start; end: end };
+          isPub: isPub;
+          flatten: flatten;
+        });
+
+        let separated = Option.isSome(this.takeSymbol(Symbol.Semicolon));
+
+        if (!separated && !(allowFinalSeparatorOmission && this.atSymbol(Symbol.RightBrace))) {
+          this.unexpected("expected `;` after field declaration");
+          this.synchronizeField();
+        }
+      }
+    }
+
+    this.expectSymbol(Symbol.RightBrace, "expected `}` after fields");
+    return Option.Some { value: fields };
+  }
+
+  // A field's attributes: `@flatten` in a table, nothing elsewhere.
+  let fieldAttributes(mut this, inTable: bool): bool {
+    let mut flatten = false;
+    let attributes = this.parseAttributes();
+
+    for (let attribute in attributes) {
+      let name = attribute.name.clone();
+
+      if (name != "flatten") {
+        this.errorAt("P0001", "`@{name}` is not a field attribute; a table field takes `@flatten`", attribute.span);
+      }
+      else if (!inTable) {
+        this.errorAt("P0001", "`@flatten` applies only to a field of a `table` declaration", attribute.span);
+      }
+      else if (Vec.len(attribute.arguments) > 0) {
+        this.errorAt("P0001", "`@flatten` takes no arguments", attribute.span);
+      }
+      else if (flatten) {
+        this.errorAt("P0001", "a field takes one `@flatten`", attribute.span);
+      }
+      else {
+        flatten = true;
+      }
+    }
+
+    return flatten;
+  }
+
+  let parseVariants(mut this): Option<Vec<VariantDeclaration>> {
+    return this.parseVariantList(false);
+  }
+
+  // A union body; in a table declaration a variant's field may take
+  // `@flatten` (02 §07.01).
+  let parseVariantList(mut this, inTable: bool): Option<Vec<VariantDeclaration>> {
+    let mut variants: Vec<VariantDeclaration> = Vec.new();
+
+    while (Option.isSome(this.takeSymbol(Symbol.Pipe))) {
+      let start = this.previous().span.start;
+      let mut name = String.new();
+      let mut form: VariantForm = VariantForm.Named;
+      let mut fields: Option<Vec<FieldDeclaration>> = Option.None;
+      let mut constant: Option<Literal> = Option.None;
+
+      if (this.atSymbol(Symbol.LeftBrace)) {
+        let parsed = this.parseFieldList(true, inTable) |> try;
+        name = anonymousVariantName(parsed);
+        form = VariantForm.AnonymousRecord;
+        fields = Option.Some { value: parsed };
+      }
+      else {
+        let signed = this.takeSignedLiteral("a literal variant");
+
+        match (signed) {
+          | Option.Some { value } => {
+              name = value.sourceText();
+              form = VariantForm.LiteralValue;
+              constant = Option.Some { value: value };
+            }
+          | Option.None => {
+              let (written, _) = this.expectIdentifier("expected a variant name") |> try;
+              name = written;
+
+              if (Option.isSome(this.takeSymbol(Symbol.Assign))) {
+              let taken = this.takeSignedLiteral("a constant variant's value");
+
+              let .Some { value: literal } = taken else {
+                this.unexpected("expected a literal value for constant variant");
+                return Option.None;
+              };
+
+              constant = Option.Some { value: literal };
+            }
+            else if (this.atSymbol(Symbol.LeftBrace)) {
+              let parsed = this.parseFieldList(true, inTable) |> try;
+              fields = Option.Some { value: parsed };
+            }
+            }
+        };
+      }
+
+      let end = this.previous().span.end;
+
+      Vec.push(mut variants, VariantDeclaration {
+        name: name;
+        form: form;
+        fields: fields;
+        constant: constant;
+        span: Span { start: start; end: end };
+      });
+    }
+
+    if (Vec.len(variants) == 0) {
+      this.unexpected("expected at least one union variant");
+      return Option.None;
+    }
+
+    return Option.Some { value: variants };
+  }
+
+  let parseLetDeclaration(mut this): Option<DeclarationKind> {
+    let start = this.bump().span.start;
+    let recursive = this.takeKeyword(Keyword.Rec);
+
+    let mutable = if (recursive) {
+      false
+    }
+    else {
+      this.takeKeyword(Keyword.Mut)
+    };
+
+    let mut mode: BindingMode = BindingMode.Value;
+
+    if (!recursive && !mutable && this.atKeyword(Keyword.Ref)) {
+      this.removedRef(false);
+
+      if (this.takeKeyword(Keyword.Mut)) {
+        mode = BindingMode.MutableBorrow;
+      }
+      else {
+        mode = BindingMode.SharedBorrow;
+      }
+    }
+
+    let (name, _) = this.expectIdentifier("expected a binding or function name") |> try;
+
+    if (this.atSymbol(Symbol.LeftParen) || this.atSymbol(Symbol.Less)) {
+      if (mutable || mode != BindingMode.Value) {
+        this.unexpected("function declarations cannot use binding modifiers");
+      }
+
+      let function = this.parseFunctionAfterName(start, recursive, move name) |> try;
+      return Option.Some { value: DeclarationKind.Function { function: function } };
+    }
+
+    if (recursive) {
+      this.unexpected("`let rec` must declare a function");
+      return Option.None;
+    }
+
+    let binding = this.parseBindingAfterName(start, mutable, mode, move name, false) |> try;
+    return Option.Some { value: DeclarationKind.Binding { binding: binding } };
+  }
+
+  let parseBindingAfterName(mut this, start: u32, mutable: bool, mode: BindingMode, move name: String, local: bool): Option<Binding> {
+    let mut annotation: Option<TypeExpression> = Option.None;
+
+    if (Option.isSome(this.takeSymbol(Symbol.Colon))) {
+      annotation = this.parseTypeExpression();
+    }
+
+    this.expectSymbol(Symbol.Assign, "expected `=` in binding declaration");
+
+    let value = if (local) {
+      this.parseBindingValue() |> try
+    }
+    else {
+      this.parseExpression() |> try
+    };
+
+    this.expectSymbol(Symbol.Semicolon, "expected `;` after binding declaration");
+    let id = this.nodeId();
+
+    return Option.Some {
+      value: Binding {
+        id: id;
+        mutable: mutable;
+        mode: mode;
+        name: name;
+        annotation: annotation;
+        value: value;
+        span: Span { start: start; end: this.previous().span.end };
+      };
+    };
+  }
+
+  // A local `let`'s value: `move place` states that the `let` moves the
+  // place (02 §06.01.04 "A `let` from a place", rule 5), as the `move`
+  // mark on an argument does; `move` before a lambda is a `move` lambda.
+  let parseBindingValue(mut this): Option<Expression> {
+    if (!this.atKeyword(Keyword.Move) || this.moveStartsLambda()) {
+      return this.parseExpression();
+    }
+
+    let start = this.bump().span.start;
+    let operand = this.parseExpression() |> try;
+    let span = Span { start: start; end: operand.span.end };
+    let id = this.nodeId();
+
+    return Option.Some {
+      value: Expression {
+        id: id;
+        kind: ExpressionKind.Unary { operator: UnaryOperator.Move; operand: Box.new(move operand) };
+        span: span;
+      };
+    };
+  }
+
+  // `test "name" { … }` (05 §13.08): a function with no parameters and a
+  // `unit` result, named `test#N` in file order.
+  let parseTestDeclaration(mut this): Option<DeclarationKind> {
+    let start = this.bump().span.start;
+    this.plainLiteralOnly("a test's name");
+    let nameToken = this.bump();
+    let nameKind = nameToken.kind.clone();
+    let mut name = String.new();
+
+    // `test` before anything but a string is read as a name.
+    if (nameKind is StringLiteral { value: written }) {
+      name = written.clone();
+    }
+
+    if (!this.atSymbol(Symbol.LeftBrace)) {
+      this.unexpected("expected `\{` after the test's name: a test takes no parameters");
+      this.synchronizeDeclaration();
+      return Option.None;
+    }
+
+    let body = this.parseBlock(false) |> try;
+    this.noSemicolonAfterBrace();
+    let number = this.tests;
+    let functionName = "test#{number}";
+    this.tests = this.tests + 1;
+    let id = this.nodeId();
+
+    return Option.Some {
+      value: DeclarationKind.Function {
+        function: Function {
+          id: id;
+          recursive: false;
+          name: functionName;
+          typeParameters: Vec.new();
+          parameters: Vec.new();
+          result: Option.None;
+          whereClause: Vec.new();
+          body: Option.Some { value: body };
+          effects: Option.None;
+          attributeStart: start;
+          signature: Option.None;
+          testName: Option.Some { value: (name, nameToken.span) };
+          span: Span { start: start; end: this.previous().span.end };
+        };
+      };
+    };
+  }
+
+  let parseFunctionAfterName(mut this, start: u32, recursive: bool, move name: String): Option<Function> {
+    let typeParameters = this.parseTypeParameters();
+    this.expectSymbol(Symbol.LeftParen, "expected `(` after function name");
+    let mut parameters: Vec<Parameter> = Vec.new();
+
+    let mut more = true;
+
+    while (more && !this.atEof() && !this.atSymbol(Symbol.RightParen)) {
+      let paramStart = this.current().span.start;
+      let (mode, mutable) = this.takeParameterMode();
+      let (paramName, nameSpan) = this.takeThisOrParamName() |> try;
+      let mut ty: Option<TypeExpression> = Option.None;
+
+      if (Option.isSome(this.takeSymbol(Symbol.Colon))) {
+        this.unsizedHead = true;
+        this.parameterHead = true;
+        ty = this.parseTypeExpression();
+      }
+
+      let typed = this.parameterType(mode, paramName, nameSpan, move ty);
+      let id = this.nodeId();
+      let end = this.previous().span.end;
+
+      Vec.push(mut parameters, Parameter {
+        id: id;
+        name: paramName;
+        ty: typed;
+        mode: mode;
+        mutable: mutable;
+        span: Span { start: paramStart; end: end };
+      });
+
+      more = Option.isSome(this.takeSymbol(Symbol.Comma));
+    }
+
+    this.expectSymbol(Symbol.RightParen, "expected `)` after parameters");
+    let mut result: Option<TypeExpression> = Option.None;
+
+    if (Option.isSome(this.takeSymbol(Symbol.Colon))) {
+      result = this.parseTypeExpression();
+    }
+
+    this.skipFromClause();
+    let whereClause = this.parseWhereClause();
+    let mut body: Option<Block> = Option.None;
+
+    if (this.atSymbol(Symbol.LeftBrace)) {
+      // Normal function with body: parseBlock consumes the `{`
+      let mut returns = false;
+
+      if (result is .Some { value: ty }) {
+        returns = !(Vec.len(ty.path) == 1 && (ty.path[0] == "unit" || ty.path[0] == "never"));
+      }
+
+      this.bodyReturns = returns;
+      let block = this.parseBlock(false) |> try;
+      this.noSemicolonAfterBrace();
+      body = Option.Some { value: block };
+    }
+    else {
+      let semicolon = this.takeSymbol(Symbol.Semicolon);
+
+      if (semicolon is Some { value: token }) {
+        // A bodyless signature is only allowed in `.srd` schema files.
+        if (!this.isSrd()) {
+          this.errorAt("P0009", "function `{name}` needs a body; bodyless signatures belong in `.srd` files", Span {
+            start: start;
+            end: token.span.end;
+          });
+        }
+      }
+      else {
+        this.unexpected("expected `\{` to begin function body or `;` after result type");
+        return Option.None;
+      }
+    }
+
+    let id = this.nodeId();
+
+    return Option.Some {
+      value: Function {
+        id: id;
+        recursive: recursive;
+        name: name;
+        typeParameters: typeParameters;
+        parameters: parameters;
+        result: result;
+        whereClause: whereClause;
+        body: body;
+        effects: Option.None;
+        attributeStart: start;
+        signature: Option.None;
+        testName: Option.None;
+        span: Span { start: start; end: this.previous().span.end };
+      };
+    };
+  }
+
+  // `impl …`, after `unsafe` when `unsafeStart` gives where it starts.
+  // Each `when Trait` section of the block becomes its own impl, queued
+  // in `sections` (01 §05.04).
+  let parseImplDeclaration(mut this, unsafeStart: Option<u32>): Option<DeclarationKind> {
+    let implStart = this.bump().span.start;
+    let start = Option.unwrapOr(unsafeStart, implStart);
+    let head = this.position;
+    let typeParameters = this.parseTypeParameters();
+    let targetAt = this.position;
+    this.unsizedHead = true;
+    let first = this.parseTypeExpression() |> try;
+    let longForm = this.atKeyword(Keyword.For);
+    let mut traitRef: Option<TypeExpression> = Option.None;
+    let mut target = first;
+
+    if (this.takeKeyword(Keyword.For)) {
+      this.unsizedHead = true;
+      let second = this.parseTypeExpression() |> try;
+      traitRef = Option.Some { value: target };
+      target = second;
+    }
+
+    this.expectSymbol(Symbol.Assign, "expected `=` after impl target");
+    this.expectSymbol(Symbol.LeftBrace, "expected `\{` after impl target");
+    let mut methods: Vec<Function> = Vec.new();
+    let mut associatedTypes: Vec<AssociatedTypeBinding> = Vec.new();
+    let mut hasSections = false;
+
+    while (!this.atEof() && !this.atSymbol(Symbol.RightBrace)) {
+      let unsafeSection =
+        this.atKeyword(Keyword.Unsafe)
+        && this.peekN(1).kind == TokenKind.Keyword { keyword: Keyword.When };
+
+      if (this.atKeyword(Keyword.When) || unsafeSection) {
+        let block = if (Option.isNone(traitRef)) {
+          Option.Some { value: (head, targetAt) }
+        }
+        else {
+          Option.None
+        };
+
+        this.parseWhenSection(block) |> try;
+        hasSections = true;
+      }
+      else {
+        this.parseImplMember(mut associatedTypes, mut methods) |> try;
+      }
+    }
+
+    let close = this.current().span;
+    this.expectSymbol(Symbol.RightBrace, "expected `}` after impl methods");
+
+    if (longForm) {
+      if (traitRef is .Some { value: traitValue }) {
+        this.longFormImpl(start, Option.isSome(unsafeStart), head, traitValue, target, close);
+      }
+    }
+
+    this.endDeclaration("expected `;` after impl block");
+    let onlySections = hasSections && Vec.len(methods) == 0 && Vec.len(associatedTypes) == 0;
+
+    return Option.Some {
+      value: DeclarationKind.Impl {
+        declaration: ImplDeclaration {
+          typeParameters: typeParameters;
+          traitRef: traitRef;
+          target: target;
+          associatedTypes: associatedTypes;
+          methods: methods;
+          isUnsafe: Option.isSome(unsafeStart);
+          section: false;
+          onlySections: onlySections;
+          span: Span { start: start; end: this.previous().span.end };
+        };
+      };
+    };
+  }
+
+  // One member of an impl block or a `when` section: an associated type
+  // or a method. `None` stops the block.
+  let parseImplMember(mut this, mut associatedTypes: Vec<AssociatedTypeBinding>, mut methods: Vec<Function>): Option<unit> {
+    if (this.atKeyword(Keyword.Type)) {
+      let binding = this.parseAssociatedTypeBinding();
+
+      if (Option.isSome(binding)) {
+        Vec.push(mut associatedTypes, Option.unwrap(move binding));
+      }
+
+      return Option.Some { value: () };
+    }
+
+    let attributeStart = this.current().span.start;
+    let effects = this.parseMemberEffects();
+
+    if (!this.atKeyword(Keyword.Let)) {
+      this.unexpected("expected a method declaration");
+      this.synchronizeDeclaration();
+      return Option.Some { value: () };
+    }
+
+    let method = this.parseMemberFunction("impl members must be functions") |> try;
+
+    if (Option.isSome(method)) {
+      let mut made = Option.unwrap(move method);
+      made.effects = effects;
+      made.attributeStart = attributeStart;
+      this.checkMethodBodyPlacement(made);
+      Vec.push(mut methods, move made);
+    }
+
+    return Option.Some { value: () };
+  }
+
+  // `impl Type = { when Trait { … } }`: an impl is a `when` section of its
+  // type's block (01 §05.04.06), so the long form is P0028, whose proven
+  // repair writes the section in a block of its own. A blanket impl's
+  // block is on its type parameter: `impl<T: Show> T = { when Loud; }`.
+  let longFormImpl(mut this, start: u32, isUnsafe: bool, head: usize, traitRef: TypeExpression, target: TypeExpression, close: Span): unit {
+    let text = this.source.text();
+    let low = usize.fromLossy(this.tokens[head].span.start);
+    let to = usize.fromLossy(traitRef.span.start);
+    let rawParameters = text.slice(low, to) |> Option.unwrapOr("");
+    let parameters = String.from(rawParameters.trim());
+    let traitText = sourceSlice(text, traitRef.span);
+    let targetText = sourceSlice(text, target.span);
+
+    let between =
+      text.slice(usize.fromLossy(target.span.end), usize.fromLossy(close.start))
+      |> Option.unwrapOr("");
+
+    let brace = between.find("\{");
+    let mut opening = 0;
+
+    if (brace is Some { value: at }) {
+      opening = at + 1;
+    }
+
+    let inner = between.slice(opening, String.len(between)) |> Option.unwrapOr("");
+
+    let unsafePrefix = if (isUnsafe) {
+      "unsafe "
+    }
+    else {
+      ""
+    };
+
+    let whenText = "{unsafePrefix}when {traitText}";
+    let multiline = inner.contains("\n");
+    let empty = String.len(inner.trim()) == 0;
+
+    let section = if (empty) {
+      "{whenText};"
+    }
+    else {
+      let mut members = String.new();
+
+      for (let line in String.lines(trimNewlines(inner))) {
+        if (String.len(line.trim()) == 0) {
+          String.push(mut members, "\n");
+        }
+        else {
+          String.push(mut members, "  {line}\n");
+        }
+      }
+
+      if (multiline) {
+        "{whenText} \{\n{members}  }"
+      }
+      else {
+        "{whenText} \{{inner}}"
+      }
+    };
+
+    let replacement = if (multiline && !empty) {
+      "impl{parameters} {targetText} = \{\n  {section}\n}"
+    }
+    else {
+      "impl{parameters} {targetText} = \{ {section} }"
+    };
+
+    let range = this.source.range(Span { start: start; end: close.end });
+    let mut diagnostic = Diagnostic.error("P0028", "an impl is a `when` section of its type's block: `impl{parameters} {targetText} = \{ {whenText} … }`", this.source.range(traitRef.span));
+
+    let mut edits: Vec<TextEdit> = Vec.new();
+    Vec.push(mut edits, TextEdit { range: range; replacement: replacement });
+
+    Vec.push(mut diagnostic.repairs, Repair {
+      label: "write `{whenText}` in `{targetText}`'s block";
+      certainty: RepairCertainty.Proven;
+      edits: edits;
+    });
+
+    Vec.push(mut this.diagnostics, move diagnostic);
+  }
+
+  // `when Trait;` or `when Trait { … }` (01 §05.04). `block` gives where
+  // the type's block writes its type parameters and its target; `None`
+  // in an `impl Trait for Type`, where a section is P0001.
+  let parseWhenSection(mut this, block: Option<(usize, usize)>): Option<unit> {
+    let start = this.current().span.start;
+    let isUnsafe = this.takeKeyword(Keyword.Unsafe);
+    this.bump();
+
+    if (Option.isNone(block)) {
+      this.errorAt("P0001", "a `when` section belongs in the type's own `impl` block", this.previous().span);
+    }
+
+    this.unsizedHead = true;
+    let traitRef = this.parseTypeExpression() |> try;
+    let mut methods: Vec<Function> = Vec.new();
+    let mut associatedTypes: Vec<AssociatedTypeBinding> = Vec.new();
+
+    if (Option.isNone(this.takeSymbol(Symbol.Semicolon))) {
+      this.expectSymbol(Symbol.LeftBrace, "expected `;` or `\{` after the section's trait");
+
+      while (!this.atEof() && !this.atSymbol(Symbol.RightBrace)) {
+        if (this.atKeyword(Keyword.When)) {
+          this.unexpected("a `when` section can't hold another");
+          this.synchronizeDeclaration();
+        }
+        else {
+          this.parseImplMember(mut associatedTypes, mut methods) |> try;
+        }
+      }
+
+      this.expectSymbol(Symbol.RightBrace, "expected `}` after the section");
+      this.noSemicolonAfterBrace();
+    }
+
+    let span = Span { start: start; end: this.previous().span.end };
+
+    let .Some { value: pair } = block else { return Option.Some { value: () }; };
+
+    let (head, targetAt) = pair;
+
+    // The block's type parameters and target, parsed again from their
+    // tokens: new nodes, at the text the user wrote.
+    let resume = this.position;
+    let reported = Vec.len(this.diagnostics);
+    this.position = head;
+    let typeParameters = this.parseTypeParameters();
+    this.position = targetAt;
+    this.unsizedHead = true;
+    let parsedTarget = this.parseTypeExpression();
+
+    while (Vec.len(this.diagnostics) > reported) {
+      let _ = Vec.remove(mut this.diagnostics, Vec.len(this.diagnostics) - 1);
+    }
+
+    this.position = resume;
+    let .Some { value: target } = parsedTarget else { return Option.None; };
+
+    Vec.push(mut this.sections, Declaration {
+      attributes: Vec.new();
+      exported: false;
+      kind: DeclarationKind.Impl {
+        declaration: ImplDeclaration {
+          typeParameters: typeParameters;
+          traitRef: Option.Some { value: traitRef };
+          target: target;
+          associatedTypes: associatedTypes;
+          methods: methods;
+          isUnsafe: isUnsafe;
+          section: true;
+          onlySections: false;
+          span: span;
+        };
+      };
+      span: span;
+    });
+
+    return Option.Some { value: () };
+  }
+
+  // Parses `let name(...)...;` inside an `impl` or `trait` block. `None`
+  // stops the block; `Some(None)` skips a member that is not a function.
+  let parseMemberFunction(mut this, notFunction: str): Option<Option<Function>> {
+    let methodStart = this.bump().span.start;
+    let recursive = this.takeKeyword(Keyword.Rec);
+    let (name, _) = this.expectMemberName("expected a method name") |> try;
+
+    if (!this.atSymbol(Symbol.LeftParen) && !this.atSymbol(Symbol.Less)) {
+      this.unexpected(notFunction);
+      this.synchronizeDeclaration();
+      return Option.Some { value: Option.None };
+    }
+
+    let function = this.parseFunctionAfterName(methodStart, recursive, move name) |> try;
+    return Option.Some { value: Option.Some { value: function } };
+  }
+
+  // `type Item = i32;` in an impl. It declares a type, so it belongs in
+  // the `.srd` file (P0003).
+  let parseAssociatedTypeBinding(mut this): Option<AssociatedTypeBinding> {
+    let start = this.bump().span.start;
+
+    if (!this.isSrd()) {
+      this.errorAt("P0003", "associated types are only declared in `.srd` files", this.previous().span);
+    }
+
+    let (name, _) = this.expectIdentifier("expected an associated type name") |> try;
+    this.expectSymbol(Symbol.Assign, "expected `=` after the associated type name");
+    this.unsizedHead = true;
+    let ty = this.parseTypeExpression() |> try;
+    this.expectSymbol(Symbol.Semicolon, "expected `;` after the associated type");
+    let id = this.nodeId();
+
+    return Option.Some {
+      value: AssociatedTypeBinding {
+        id: id;
+        name: name;
+        ty: ty;
+        span: Span { start: start; end: this.previous().span.end };
+      };
+    };
+  }
+
+  // Parses `trait Name<T> = { type Item: Bound; let f(this): R; };` (06
+  // §15.16 `trait_declaration`). Only `.srd` files reach here.
+  let parseTraitDeclaration(mut this): Option<DeclarationKind> {
+    let start = this.bump().span.start;
+    let (name, _) = this.expectIdentifier("expected a trait name") |> try;
+    let typeParameters = this.parseTypeParameters();
+    this.expectSymbol(Symbol.Assign, "expected `=` after the trait name");
+    this.expectSymbol(Symbol.LeftBrace, "expected `\{` to begin the trait");
+    let mut methods: Vec<Function> = Vec.new();
+    let mut associatedTypes: Vec<AssociatedType> = Vec.new();
+
+    while (!this.atEof() && !this.atSymbol(Symbol.RightBrace)) {
+      if (this.atKeyword(Keyword.Type)) {
+        let itemStart = this.bump().span.start;
+        let (itemName, _) = this.expectIdentifier("expected an associated type name") |> try;
+        let mut bounds: Vec<TypeExpression> = Vec.new();
+
+        if (Option.isSome(this.takeSymbol(Symbol.Colon))) {
+          bounds = this.parseBounds();
+        }
+
+        this.expectSymbol(Symbol.Semicolon, "expected `;` after the associated type");
+        let id = this.nodeId();
+        let end = this.previous().span.end;
+
+        Vec.push(mut associatedTypes, AssociatedType {
+          id: id;
+          name: itemName;
+          bounds: bounds;
+          span: Span { start: itemStart; end: end };
+        });
+      }
+      else {
+        let attributeStart = this.current().span.start;
+        let effects = this.parseMemberEffects();
+
+        if (!this.atKeyword(Keyword.Let)) {
+          this.unexpected("expected a method signature or an associated type");
+          this.synchronizeDeclaration();
+        }
+        else {
+          let method = this.parseMemberFunction("trait members must be functions") |> try;
+
+          if (Option.isSome(method)) {
+            let mut made = Option.unwrap(move method);
+            made.effects = effects;
+            made.attributeStart = attributeStart;
+            // A body here is the method's default.
+            Vec.push(mut methods, move made);
+          }
+        }
+      }
+    }
+
+    this.expectSymbol(Symbol.RightBrace, "expected `}` after the trait");
+    this.endDeclaration("expected `;` after the trait");
+    let id = this.nodeId();
+
+    return Option.Some {
+      value: DeclarationKind.Trait {
+        declaration: TraitDeclaration {
+          id: id;
+          name: name;
+          typeParameters: typeParameters;
+          associatedTypes: associatedTypes;
+          methods: methods;
+          span: Span { start: start; end: this.previous().span.end };
+        };
+      };
+    };
+  }
+
+  // Method bodies belong in the mirrored `.sr` file, not in `.srd`.
+  let checkMethodBodyPlacement(mut this, method: Function): unit {
+    if (this.isSrd() && Option.isSome(method.body)) {
+      let name = method.name.clone();
+      this.errorAt("P0008", "method `{name}` has a body in a `.srd` file; move the body to the mirrored `.sr` file", method.span);
+    }
+  }
+
+  let parseImportDeclaration(mut this): Option<DeclarationKind> {
+    let start = this.bump().span.start;
+    let mut module: Vec<String> = Vec.new();
+    let (first, _) = this.expectIdentifier("expected a module path") |> try;
+    Vec.push(mut module, move first);
+
+    while (Option.isSome(this.takeSymbol(Symbol.Colon))) {
+      let (part, _) = this.expectIdentifier("expected a module path segment") |> try;
+      Vec.push(mut module, move part);
+    }
+
+    this.expectSymbol(Symbol.LeftParen, "expected `(` before imported names");
+    let mut items: Vec<ImportItem> = Vec.new();
+
+    let mut more = true;
+
+    while (more && !this.atEof() && !this.atSymbol(Symbol.RightParen)) {
+      let itemStart = this.current().span.start;
+      let (name, _) = this.expectIdentifier("expected an imported name") |> try;
+      let mut alias: Option<String> = Option.None;
+
+      if (this.takeKeyword(Keyword.As)) {
+        alias = this.takeIdentifier();
+
+        if (Option.isNone(alias)) {
+          this.unexpected("expected an alias after `as`");
+        }
+      }
+
+      let end = this.previous().span.end;
+
+      Vec.push(mut items, ImportItem {
+        name: name;
+        alias: alias;
+        span: Span { start: itemStart; end: end };
+      });
+
+      more = Option.isSome(this.takeSymbol(Symbol.Comma));
+    }
+
+    this.expectSymbol(Symbol.RightParen, "expected `)` after imported names");
+    this.expectSymbol(Symbol.Semicolon, "expected `;` after import");
+
+    return Option.Some {
+      value: DeclarationKind.Import {
+        declaration: ImportDeclaration {
+          module: module;
+          items: items;
+          span: Span { start: start; end: this.previous().span.end };
+        };
+      };
+    };
+  }
+
+  let parseExternDeclaration(mut this): Option<DeclarationKind> {
+    let start = this.bump().span.start;
+    this.plainLiteralOnly("an `extern` ABI");
+    let current = this.current().kind.clone();
+    let mut abi = String.new();
+
+    if (current is StringLiteral { value: written }) {
+      this.bump();
+      abi = written.clone();
+    }
+    else {
+      this.unexpected("expected an ABI string literal after `extern`");
+      return Option.None;
+    }
+
+    this.expectSymbol(Symbol.LeftBrace, "expected `\{` after the ABI string");
+    let mut items: Vec<ExternItem> = Vec.new();
+
+    while (!this.atEof() && !this.atSymbol(Symbol.RightBrace)) {
+      let before = this.position;
+      let parsed = this.parseExternItem();
+
+      match (parsed) {
+        | Option.Some { value } => {
+            Vec.push(mut items, move value);
+          }
+        | Option.None => {
+            this.synchronizeStatement();
+
+            if (this.position == before && !this.atSymbol(Symbol.RightBrace)) {
+            this.bump();
+          }
+          }
+      };
+    }
+
+    this.expectSymbol(Symbol.RightBrace, "expected `}` after extern items");
+    this.endDeclaration("expected `;` after extern block");
+
+    return Option.Some {
+      value: DeclarationKind.Extern {
+        declaration: ExternDeclaration {
+          abi: abi;
+          items: items;
+          span: Span { start: start; end: this.previous().span.end };
+        };
+      };
+    };
+  }
+
+  let parseExternItem(mut this): Option<ExternItem> {
+    let mut linkName: Option<String> = Option.None;
+    let mut linkNameSpan: Option<Span> = Option.None;
+    let mut effects: Option<Effects> = Option.None;
+    let attributes = this.parseAttributes();
+
+    for (let attribute in attributes) {
+      if (attribute.name == "effects" && Option.isNone(effects)) {
+        effects = Option.Some { value: this.effectsAttribute(attribute) };
+      }
+      else if (attribute.name == "effects") {
+        this.unexpected("an extern item takes one `@effects`; list every effect in it");
+        return Option.None;
+      }
+      else if (attribute.name == "link_name") {
+        let named = linkNameOf(attribute);
+
+        if (named is Some { value: written }) {
+          linkName = Option.Some { value: written.clone() };
+          linkNameSpan = Option.Some { value: attribute.span };
+        }
+        else {
+          this.unexpected("`@link_name` takes one string literal");
+          return Option.None;
+        }
+      }
+      else {
+        this.unexpected("only `@link_name` and `@effects` are valid on extern items");
+        return Option.None;
+      }
+    }
+
+    let start = this.current().span.start;
+    let mut direction: ExternDirection = ExternDirection.Import;
+
+    if (this.takeKeyword(Keyword.Import)) {
+      direction = ExternDirection.Import;
+    }
+    else if (this.takeKeyword(Keyword.Export)) {
+      direction = ExternDirection.Export;
+    }
+    else {
+      this.unexpected("expected `import` or `export`");
+      return Option.None;
+    }
+
+    let written = effects.clone();
+
+    if (written is Some { value: stated }) {
+      if (direction == ExternDirection.Export) {
+        this.errorAt("P0001", "`@effects` belongs on the exported function's own declaration, not its `extern` item", stated.span);
+      }
+    }
+
+    if (!this.takeKeyword(Keyword.Let)) {
+      this.unexpected("expected `let` in extern item");
+      return Option.None;
+    }
+
+    let mutable = this.takeKeyword(Keyword.Mut);
+    let (name, _) = this.expectIdentifier("expected an extern name") |> try;
+
+    if (this.atSymbol(Symbol.LeftParen)) {
+      if (mutable) {
+        this.unexpected("`mut` is not valid on an extern function");
+        return Option.None;
+      }
+
+      let parameters = this.parseExternParameters() |> try;
+      this.expectSymbol(Symbol.Colon, "expected `:` before the extern result type");
+      this.unsizedHead = true;
+      let result = this.parseTypeExpression() |> try;
+      this.expectSymbol(Symbol.Semicolon, "expected `;` after extern function");
+
+      return Option.Some {
+        value: ExternItem.Function {
+          function: ExternFunction {
+            direction: direction;
+            name: name;
+            parameters: parameters;
+            result: result;
+            linkName: linkName;
+            linkNameSpan: linkNameSpan;
+            effects: effects;
+            span: Span { start: start; end: this.previous().span.end };
+          };
+        };
+      };
+    }
+    else {
+      if (written is Some { value: stated }) {
+        this.errorAt("P0001", "`@effects` applies to extern functions; using extern data is `unsafe`", stated.span);
+      }
+
+      this.expectSymbol(Symbol.Colon, "expected `:` before the extern data type");
+      this.unsizedHead = true;
+      let ty = this.parseTypeExpression() |> try;
+      this.expectSymbol(Symbol.Semicolon, "expected `;` after extern data item");
+
+      return Option.Some {
+        value: ExternItem.Data {
+          data: ExternData {
+            direction: direction;
+            mutable: mutable;
+            name: name;
+            ty: ty;
+            linkName: linkName;
+            linkNameSpan: linkNameSpan;
+            span: Span { start: start; end: this.previous().span.end };
+          };
+        };
+      };
+    }
+  }
+
+  let parseExternParameters(mut this): Option<Vec<Parameter>> {
+    this.expectSymbol(Symbol.LeftParen, "expected `(` after extern function name");
+    let mut parameters: Vec<Parameter> = Vec.new();
+
+    let mut more = true;
+
+    while (more && !this.atEof() && !this.atSymbol(Symbol.RightParen)) {
+      let paramStart = this.current().span.start;
+      let (mode, mutable) = this.takeParameterMode();
+      let (paramName, nameSpan) = this.expectIdentifier("expected a parameter name") |> try;
+      let mut ty: Option<TypeExpression> = Option.None;
+
+      if (Option.isSome(this.takeSymbol(Symbol.Colon))) {
+        this.unsizedHead = true;
+        this.parameterHead = true;
+        ty = this.parseTypeExpression();
+      }
+
+      let typed = this.parameterType(mode, paramName, nameSpan, move ty);
+      let id = this.nodeId();
+      let end = this.previous().span.end;
+
+      Vec.push(mut parameters, Parameter {
+        id: id;
+        name: paramName;
+        ty: typed;
+        mode: mode;
+        mutable: mutable;
+        span: Span { start: paramStart; end: end };
+      });
+
+      more = Option.isSome(this.takeSymbol(Symbol.Comma));
+    }
+
+    this.expectSymbol(Symbol.RightParen, "expected `)` after parameters");
+    return Option.Some { value: parameters };
+  }
+
+  // Whether a type expression can start at the current token.
+  let atTypeStart(this): bool {
+    return
+      this.current().kind == TokenKind.Identifier
+      || this.atKeyword(Keyword.Dyn)
+      || this.atKeyword(Keyword.SelfType)
+      || this.atSymbol(Symbol.LeftParen)
+      || this.atSymbol(Symbol.Ampersand)
+      || this.atSymbol(Symbol.AndAnd);
+  }
+
+  let parseTypeExpression(mut this): Option<TypeExpression> {
+    let unsizedHead = this.unsizedHead;
+    this.unsizedHead = false;
+    let parameterHead = this.parameterHead;
+    this.parameterHead = false;
+    let boundHead = this.boundHead;
+    this.boundHead = false;
+    let start = this.current().span.start;
+    let mut references: Vec<ReferenceKind> = Vec.new();
+    let mut taking = true;
+
+    while (taking) {
+      if (Option.isSome(this.takeSymbol(Symbol.AndAnd))) {
+        Vec.push(mut references, ReferenceKind.Shared);
+        Vec.push(mut references, ReferenceKind.Shared);
+      }
+      else if (Option.isSome(this.takeSymbol(Symbol.Ampersand))) {
+        if (this.takeKeyword(Keyword.Mut)) {
+          Vec.push(mut references, ReferenceKind.Mutable);
+        }
+        else {
+          Vec.push(mut references, ReferenceKind.Shared);
+        }
+      }
+      else {
+        taking = false;
+      }
+    }
+
+    // Each `&` is a level of the type.
+    if (!this.enterLevels(Vec.len(references))) {
+      return Option.None;
+    }
+
+    this.leave(Vec.len(references));
+
+    // `dyn Fn(...)` is a callable type; `dyn Trait<…>` a trait object
+    // (01 §05.04), its path and arguments read like a type's.
+    if (this.atSymbol(Symbol.LeftParen)) {
+      return this.parseTupleType(start, move references);
+    }
+
+    let dynamic = this.takeKeyword(Keyword.Dyn);
+
+    if (dynamic && this.atIdentifier("Fn")) {
+      return this.parseCallableType(start, move references, true);
+    }
+
+    if (this.atIdentifier("Fn") && this.peekN(1).kind == TokenKind.Symbol {
+      symbol: Symbol.LeftParen;
+    }) {
+      this.unexpected("`Fn(...)` without `dyn` is a bound, as in `F: Fn(i32) -> i32`; write `dyn Fn(...)` for a callable a parameter reads");
+      this.skipTypeExpressionTail();
+      return Option.None;
+    }
+
+    let pathStart = this.current().span.start;
+    let (firstName, _) = this.takeSelfOrTypeName() |> try;
+    let mut first = firstName;
+
+    // `physics2d:Body` names a dependency's type (06 §15.12 "Names from
+    // other packages"); the key is lowercase, so `T: Copy` stays a bound.
+    // The formatter writes it tight. A `where` predicate's subject is a
+    // type parameter, so `where i32: Copy` reads a bound there.
+    let mut package: Option<String> = Option.None;
+
+    if (!boundHead && this.atSymbol(Symbol.Colon) && String.len(first) > 0 && String.byteAt(first, 0) >= b'a' && String.byteAt(first, 0) <= b'z' && this.peekN(1).kind == TokenKind.Identifier) {
+      this.takeSymbol(Symbol.Colon);
+      let (name, _) = this.expectIdentifier("expected a type name after the package") |> try;
+      package = Option.Some { value: first };
+      first = name;
+    }
+
+    let mut path: Vec<String> = Vec.new();
+    Vec.push(mut path, move first);
+
+    while (Option.isSome(this.takeSymbol(Symbol.Dot))) {
+      let (part, _) = this.expectIdentifier("expected a type path segment") |> try;
+      Vec.push(mut path, move part);
+    }
+
+    let pathEnd = this.previous().span.end;
+    let mut arguments: Vec<TypeExpression> = Vec.new();
+    let mut associated: Vec<AssociatedTypeArgument> = Vec.new();
+
+    if (this.atSymbol(Symbol.Less)) {
+      // `View<str>` is `&str`, not a view of a view.
+      this.viewedArgument = Vec.len(path) == 1 && (path[0] == "View" || path[0] == "ViewMut");
+      let parsed = this.parseTypeArguments(true) |> try;
+      let (written, named) = parsed;
+      arguments = written;
+      associated = named;
+    }
+
+    // `dyn Show + Send`: the thread capabilities it states (03 §10.01).
+    let capabilities = if (dynamic) {
+      this.parseDynCapabilities()
+    }
+    else {
+      Capabilities { send: false; sync: false }
+    };
+
+    // `dyn Show @effects(io)`: what dropping it may do (03 §09.03).
+    let mut effects = EffectSet.empty();
+
+    if (dynamic && this.atSymbol(Symbol.At)) {
+      let parsedEffects = this.parseTypeEffects("only `@effects(...)` may follow a `dyn` type");
+
+      match (parsedEffects) {
+        | Result.Ok { value } => {
+            effects = value;
+          }
+        | Result.Err { error } => {
+            this.skipTypeTailWithin(error);
+            return Option.None;
+          }
+      };
+    }
+
+    let span = Span { start: start; end: this.previous().span.end };
+
+    // `View<T>` is `&T` and `ViewMut<T>` is `&mut T`; a view of a view
+    // is a view (02 §06.01.07).
+    if (Vec.len(path) == 1 && Vec.len(arguments) == 1 && Vec.len(associated) == 0 && !dynamic) {
+      let mut viewKind: Option<ReferenceKind> = Option.None;
+
+      if (path[0] == "View") {
+        viewKind = Option.Some { value: ReferenceKind.Shared };
+      }
+      else if (path[0] == "ViewMut") {
+        viewKind = Option.Some { value: ReferenceKind.Mutable };
+      }
+
+      if (viewKind is Some { value: kind }) {
+        let mut viewed = Vec.remove(mut arguments, 0);
+
+        if (kind == ReferenceKind.Mutable) {
+          this.viewMutOfSlice(span, viewed);
+        }
+
+        if (Vec.len(viewed.references) > 0) {
+          if (kind == ReferenceKind.Shared) {
+            viewed.references[0] = ReferenceKind.Shared;
+          }
+        }
+        else {
+          Vec.push(mut viewed.references, kind);
+        }
+
+        let mut written = references;
+        Vec.extend(mut written, move viewed.references);
+        viewed.references = written;
+        viewed.span = span;
+        return Option.Some { value: viewed };
+      }
+    }
+
+    // `SliceMut<T>` is the writable view of a slice (02 §06.01.07).
+    if (!dynamic && Vec.len(associated) == 0 && Vec.len(arguments) == 1 && Vec.len(path) == 1 && path[0] == "SliceMut") {
+      path = Vec.new();
+      Vec.push(mut path, String.from("Slice"));
+      Vec.push(mut references, ReferenceKind.Mutable);
+    }
+
+    if (!parameterHead) {
+      this.referenceInType(span);
+    }
+
+    // A bare `str` or `Slice<T>` is a view where a value is wanted.
+    let view =
+      !unsizedHead
+      && Vec.len(references) == 0
+      && !dynamic
+      && Vec.len(path) == 1
+      && ((path[0] == "str" && Vec.len(arguments) == 0)
+        || (path[0] == "Slice" && Vec.len(arguments) == 1));
+
+    if (view) {
+      Vec.push(mut references, ReferenceKind.Shared);
+    }
+
+    let id = this.nodeId();
+
+    return Option.Some {
+      value: TypeExpression {
+        package: package;
+        id: id;
+        path: path;
+        arguments: arguments;
+        associated: associated;
+        references: references;
+        callable: Option.None;
+        dynamic: dynamic;
+        effects: effects;
+        capabilities: capabilities;
+        constant: Option.None;
+        tuple: false;
+        pathSpan: Span { start: pathStart; end: pathEnd };
+        span: Span { start: start; end: this.previous().span.end };
+      };
+    };
+  }
+
+  // `(A, B, …)` (06 §15.16 `tuple_type`): two or more elements.
+  let parseTupleType(mut this, start: u32, move references: Vec<ReferenceKind>): Option<TypeExpression> {
+    this.bump(); // `(`
+
+    if (!this.enterLevels(1)) {
+      return Option.None;
+    }
+
+    let mut elements: Vec<TypeExpression> = Vec.new();
+    let mut complete = true;
+
+    let mut more = true;
+
+    while (more && !this.atEof() && !this.atSymbol(Symbol.RightParen)) {
+      let parsed = this.parseTypeExpression();
+
+      match (parsed) {
+        | Option.Some { value } => { Vec.push(mut elements, move value); }
+        | Option.None           => { complete = false; }
+      };
+
+      more = complete && Option.isSome(this.takeSymbol(Symbol.Comma));
+    }
+
+    this.leave(1);
+
+    if (!complete) {
+      this.skipTypeTailWithin(1);
+      return Option.None;
+    }
+
+    if (!this.expectSymbol(Symbol.RightParen, "expected `,` or `)` in a tuple type")) {
+      return Option.None;
+    }
+
+    let span = Span { start: start; end: this.previous().span.end };
+    let text = this.source.slice(span) |> Option.unwrapOr("");
+
+    if (Vec.len(elements) < 2 || text.endsWith(",)")) {
+      this.errorAt("P0014", "a tuple type has two or more elements, as in `(i32, bool)`, and no trailing `,`", span);
+    }
+
+    let id = this.nodeId();
+
+    return Option.Some {
+      value: TypeExpression {
+        package: Option.None;
+        id: id;
+        path: Vec.new();
+        arguments: elements;
+        associated: Vec.new();
+        references: references;
+        callable: Option.None;
+        dynamic: false;
+        effects: EffectSet.empty();
+        capabilities: Capabilities { send: false; sync: false };
+        constant: Option.None;
+        tuple: true;
+        pathSpan: span;
+        span: span;
+      };
+    };
+  }
+
+  // Parses `<A, B, Item = C>` (06 §15.16 `type_arguments`). Associated-type
+  // arguments come after the others; a turbofish takes none
+  // (`associated` false). Constant arguments are P0002: arrays
+  // build them. `None` after an error, with the arguments skipped.
+  let parseTypeArguments(mut this, associated: bool): Option<(Vec<TypeExpression>, Vec<AssociatedTypeArgument>)> {
+    this.bump(); // `<`
+
+    // The arguments are a level of the type.
+    if (!this.enterLevels(1)) {
+      return Option.None;
+    }
+
+    let arguments = this.parseTypeArgumentList(associated);
+    this.leave(1);
+
+    if (Option.isNone(arguments)) {
+      this.skipAngleArgumentsWithin(1);
+    }
+
+    return arguments;
+  }
+
+  let parseTypeArgumentList(mut this, allowAssociated: bool): Option<(Vec<TypeExpression>, Vec<AssociatedTypeArgument>)> {
+    let mut arguments: Vec<TypeExpression> = Vec.new();
+    let mut associated: Vec<AssociatedTypeArgument> = Vec.new();
+
+    let mut more = true;
+
+    while (more && !this.atEof() && !this.atSymbol(Symbol.Greater)) {
+      let current = this.current().kind.clone();
+
+      if (current is IntegerLiteral { suffix: literalSuffix }) {
+        let constant = this.parseConstantTypeArgument() |> try;
+        Vec.push(mut arguments, move constant);
+      }
+      else if (current == TokenKind.Identifier && this.peekN(1).kind == TokenKind.Symbol {
+        symbol: Symbol.Assign;
+      }) {
+        if (!allowAssociated) {
+          this.unexpected("a turbofish names types only, not `Item = …`");
+          return Option.None;
+        }
+
+        let start = this.current().span.start;
+        let (name, _) = this.expectIdentifier("expected an associated type name") |> try;
+        this.bump(); // `=`
+        this.unsizedHead = true;
+        let ty = this.parseTypeExpression() |> try;
+        let end = this.previous().span.end;
+
+        Vec.push(mut associated, AssociatedTypeArgument {
+          name: name;
+          ty: ty;
+          span: Span { start: start; end: end };
+        });
+      }
+      else if (Vec.len(associated) > 0) {
+        this.unexpected("type arguments come before associated-type arguments, as in `Trait<A, Item = B>`");
+        return Option.None;
+      }
+      else {
+        this.unsizedHead = this.viewedArgument;
+        this.viewedArgument = false;
+        let argument = this.parseTypeExpression() |> try;
+        Vec.push(mut arguments, move argument);
+      }
+
+      more = Option.isSome(this.takeSymbol(Symbol.Comma));
+    }
+
+    if (!this.expectClosingAngle("expected `>` after the type arguments")) {
+      return Option.None;
+    }
+
+    return Option.Some { value: (arguments, associated) };
+  }
+
+  // A constant argument, the `4` of `Array<f32, 4>` (02 §07.03): a plain
+  // decimal literal. The checker decides where one may stand.
+  let parseConstantTypeArgument(mut this): Option<TypeExpression> {
+    let token = this.current().clone();
+    let text = this.source.slice(token.span) |> Option.unwrapOr("");
+    let mut value: Option<u64> = Option.None;
+    let kind = token.kind.clone();
+
+    if (kind is IntegerLiteral { suffix: suffix }) {
+      if (Option.isNone(suffix)) {
+        match (u64.parse(text)) {
+          | Result.Ok { value: parsed } => { value = Option.Some { value: parsed }; }
+          | Result.Err { error }        => {}
+        };
+      }
+    }
+
+    let .Some { value: number } = value else {
+      this.unexpected("a constant argument is a plain decimal literal, as in `Array<f32, 4>`");
+      return Option.None;
+    };
+
+    this.bump();
+    let mut path: Vec<String> = Vec.new();
+    Vec.push(mut path, String.of(number));
+    let id = this.nodeId();
+
+    return Option.Some {
+      value: TypeExpression {
+        package: Option.None;
+        id: id;
+        path: path;
+        arguments: Vec.new();
+        associated: Vec.new();
+        references: Vec.new();
+        callable: Option.None;
+        dynamic: false;
+        effects: EffectSet.empty();
+        capabilities: Capabilities { send: false; sync: false };
+        constant: Option.Some { value: number };
+        tuple: false;
+        pathSpan: token.span;
+        span: token.span;
+      };
+    };
+  }
+
+  // `Fn(A, B) -> R @effects(io)` after `dyn` (06 §15.16 `function_type`).
+  let parseCallableType(mut this, start: u32, move references: Vec<ReferenceKind>, dynamic: bool): Option<TypeExpression> {
+    // A callable type nests types, so it is a level of its own.
+    if (!this.enterLevels(1)) {
+      return Option.None;
+    }
+
+    let callable = this.parseCallableParts(dynamic);
+    this.leave(1);
+
+    let parts = match (callable) {
+      | Result.Ok { value } => {
+          value
+        }
+      | Result.Err { error } => {
+          // Skip past the parentheses the failure left open, then the
+          // rest of the type, so the enclosing list sees one error.
+          this.skipTypeTailWithin(error);
+          return Option.None;
+        }
+    };
+
+    let (parsedCallable, capabilities) = parts;
+    let end = this.previous().span.end;
+    let id = this.nodeId();
+
+    return Option.Some {
+      value: TypeExpression {
+        package: Option.None;
+        id: id;
+        path: Vec.new();
+        arguments: Vec.new();
+        associated: Vec.new();
+        references: references;
+        callable: Option.Some { value: Box.new(move parsedCallable) };
+        dynamic: dynamic;
+        effects: EffectSet.empty();
+        capabilities: capabilities;
+        constant: Option.None;
+        tuple: false;
+        pathSpan: Span { start: start; end: end };
+        span: Span { start: start; end: end };
+      };
+    };
+  }
+
+  // Parses `Fn(A, B) -> R @effects(e)`. On failure, gives how many
+  // parentheses it left open.
+  // After `dyn`, `+ Send` may follow the result (03 §10.01); in a bound,
+  // `+` starts the next bound.
+  let parseCallableParts(mut this, dynamic: bool): Result<(CallableType, Capabilities), usize> {
+    this.bump(); // `Fn`
+
+    if (!this.expectSymbol(Symbol.LeftParen, "expected `(` after `Fn`")) {
+      return Result.Err { error: 0 };
+    }
+
+    let mut parameters: Vec<TypeExpression> = Vec.new();
+    let mut modes: Vec<ParameterMode> = Vec.new();
+
+    let mut more = true;
+
+    while (more && !this.atSymbol(Symbol.RightParen) && !this.atEof()) {
+      let (mode, _) = this.takeParameterMode();
+      this.unsizedHead = true;
+      this.parameterHead = true;
+      let parsed = this.parseTypeExpression();
+
+      let .Some { value: first } = parsed else { return Result.Err { error: 1 }; };
+
+      let mut parameter = first;
+      this.referenceInParameter(mode, Option.None, parameter);
+
+      if (mode == ParameterMode.Mut) {
+        Vec.insert(mut parameter.references, 0, ReferenceKind.Mutable);
+      }
+
+      Vec.push(mut parameters, move parameter);
+      Vec.push(mut modes, mode);
+
+      more = Option.isSome(this.takeSymbol(Symbol.Comma));
+    }
+
+    if (!this.expectSymbol(Symbol.RightParen, "expected `)` after the parameter types")) {
+      return Result.Err { error: 1 };
+    }
+
+    if (!this.expectSymbol(Symbol.Arrow, "expected `->` and a result type: `dyn Fn(A) -> R`")) {
+      return Result.Err { error: 0 };
+    }
+
+    let parsedResult = this.parseTypeExpression();
+
+    let .Some { value: result } = parsedResult else { return Result.Err { error: 0 }; };
+
+    let capabilities = if (dynamic) {
+      this.parseDynCapabilities()
+    }
+    else {
+      Capabilities { send: false; sync: false }
+    };
+
+    let effectsStated = this.atSymbol(Symbol.At);
+    let mut effects = EffectSet.empty();
+
+    if (effectsStated) {
+      effects = this.parseTypeEffects("only `@effects(...)` may follow a `dyn Fn` type") |> try;
+    }
+
+    return Result.Ok {
+      value: (CallableType {
+        parameters: parameters;
+        modes: modes;
+        result: result;
+        effects: effects;
+        effectsStated: effectsStated;
+      }, capabilities);
+    };
+  }
+
+  // `+ Send + Sync` after a `dyn` type (03 §10.01): a `+` there always
+  // extends the `dyn` type. Any other name is P0022.
+  let parseDynCapabilities(mut this): Capabilities {
+    let mut capabilities = Capabilities { send: false; sync: false };
+
+    let mut more = true;
+
+    while (more && this.atSymbol(Symbol.Plus)) {
+      this.bump();
+      let token = this.current().clone();
+      let identified = this.expectIdentifier("expected `Send` or `Sync` after `+`");
+      more = Option.isSome(identified);
+
+      if (more) {
+        let (name, _) = Option.unwrap(move identified);
+
+        if (name == "Send") {
+          capabilities.send = true;
+        }
+        else if (name == "Sync") {
+          capabilities.sync = true;
+        }
+        else {
+          this.errorAt("P0022", "only `Send` and `Sync` may follow `+` in a `dyn` type, not `{name}`; write other bounds on a type parameter", token.span);
+        }
+
+        // A generic argument list after the name is part of the error.
+        if (this.atSymbol(Symbol.Less)) {
+          let _ = this.parseTypeArguments(true);
+        }
+      }
+    }
+
+    return capabilities;
+  }
+
+  // `@effects(a, b)` after a `dyn` type; any other attribute is P0001
+  // with `other`. On failure, gives how many parentheses it left open.
+  let parseTypeEffects(mut this, other: str): Result<EffectSet, usize> {
+    let next = this.peekN(1).clone();
+    let nextText = this.source.slice(next.span) |> Option.unwrapOr("");
+
+    if (next.kind != TokenKind.Identifier || nextText != "effects") {
+      this.unexpected(other);
+      return Result.Err { error: 0 };
+    }
+
+    this.bump();
+    this.bump();
+
+    if (!this.expectSymbol(Symbol.LeftParen, "expected `(` after `@effects`")) {
+      return Result.Err { error: 0 };
+    }
+
+    let mut effects = EffectSet.empty();
+
+    let mut more = true;
+
+    while (more && !this.atSymbol(Symbol.RightParen) && !this.atEof()) {
+      let mut effect = String.new();
+      let mut span = this.current().span;
+
+      if (this.atKeyword(Keyword.Unsafe)) {
+        span = this.bump().span;
+        effect = String.from("unsafe");
+      }
+      else {
+        let identified = this.expectIdentifier("expected an effect name");
+
+        let .Some { value: pair } = identified else { return Result.Err { error: 1 }; };
+
+        let (written, writtenSpan) = pair;
+        effect = written;
+        span = writtenSpan;
+      }
+
+      let named = this.effectNamed(effect, span);
+
+      if (named is Some { value: found }) {
+        let _ = effects.insert(found);
+      }
+
+      more = Option.isSome(this.takeSymbol(Symbol.Comma));
+    }
+
+    if (!this.expectSymbol(Symbol.RightParen, "expected `)` after the effects")) {
+      return Result.Err { error: 1 };
+    }
+
+    return Result.Ok { value: effects };
+  }
+
+  let atIdentifier(this, text: str): bool {
+    let token = this.current().clone();
+
+    if (token.kind != TokenKind.Identifier) {
+      return false;
+    }
+
+    let written = this.source.slice(token.span) |> Option.unwrapOr("");
+    return written == text;
+  }
+
+  let skipTypeExpressionTail(mut this): unit {
+    this.skipTypeTailWithin(0);
+  }
+
+  // Like `skipTypeExpressionTail`, starting `parentheses` deep.
+  let skipTypeTailWithin(mut this, parentheses: usize): unit {
+    let mut open = parentheses;
+    let mut brackets = 0;
+    let mut angles = 0;
+
+    while (!this.atEof()) {
+      let current = this.currentSymbol();
+
+      if (open == 0 && brackets == 0 && angles == 0 && Option.isSome(current)) {
+        let symbol = Option.expect(current, "a symbol");
+
+        if (symbol == Symbol.Comma || symbol == Symbol.Semicolon || symbol == Symbol.RightParen || symbol == Symbol.RightBrace || symbol == Symbol.LeftBrace || symbol == Symbol.Assign
+          // The `>` closing the type arguments this type is in.
+          || symbol == Symbol.Greater) {
+          return;
+        }
+      }
+
+      if (Option.isSome(current)) {
+        let symbol = Option.expect(current, "a symbol");
+
+        if (symbol == Symbol.LeftParen) {
+          open = open + 1;
+        }
+        else if (symbol == Symbol.RightParen && open > 0) {
+          open = open - 1;
+        }
+        else if (symbol == Symbol.LeftBracket) {
+          brackets = brackets + 1;
+        }
+        else if (symbol == Symbol.RightBracket && brackets > 0) {
+          brackets = brackets - 1;
+        }
+        else if (symbol == Symbol.Less) {
+          angles = angles + 1;
+        }
+        else if (symbol == Symbol.Greater && angles > 0) {
+          angles = angles - 1;
+        }
+      }
+
+      this.bump();
+    }
+  }
+
+  // Skips to just past the `>` that closes `depth` open `<`, stopping
+  // early at a `;` or `{`.
+  let skipAngleArgumentsWithin(mut this, depth: usize): unit {
+    let mut open = depth;
+
+    while (!this.atEof() && open > 0) {
+      if (this.atSymbol(Symbol.Semicolon) || this.atSymbol(Symbol.LeftBrace)) {
+        return;
+      }
+
+      if (Option.isSome(this.takeSymbol(Symbol.Less))) {
+        open = open + 1;
+      }
+      else if (Option.isSome(this.takeSymbol(Symbol.Greater))) {
+        open = open - 1;
+      }
+      else {
+        this.bump();
+      }
+    }
+  }
+}
+
+// `test` starts a test only before its name's string (05 §13.08). Anywhere
+// else it was a name before it became a keyword, so it is reported (P0025)
+// and read as that name: the file still parses and resolves, and the
+// resolver adds a repair that renames it with every use.
+export let reservedNames(source: SourceFile, mut tokens: Vec<Token>, mut diagnostics: Vec<Diagnostic>): unit {
+  let mut index = 0;
+
+  while (index < Vec.len(tokens)) {
+    let isTest = tokens[index].kind == TokenKind.Keyword { keyword: Keyword.Test };
+    let mut beforeString = false;
+
+    if (index + 1 < Vec.len(tokens)) {
+      let next = tokens[index + 1].kind.clone();
+
+      if (next is StringLiteral { value: plain }) {
+        beforeString = true;
+      }
+
+      if (next is InterpolatedString { pieces: pieces }) {
+        beforeString = true;
+      }
+    }
+
+    if (isTest && !beforeString) {
+      tokens[index].kind = TokenKind.Identifier;
+      Vec.push(mut diagnostics, Diagnostic.error("P0025", String.from("`test` is a keyword; rename it"), source.range(tokens[index].span)));
+    }
+
+    index = index + 1;
+  }
+}

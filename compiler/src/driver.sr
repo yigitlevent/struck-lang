@@ -1,26 +1,281 @@
-import effects(computeEffects);
+// Runs the frontend passes in order and merges their results:
+// `load → parse → resolve → typecheck → ownership → effects → ffi → semantic
+// model`.
+//
+// Each pass returns its own output; only the driver knows the order and
+// merges and sorts the diagnostics.
+
+import diagnostic(dropFollowOnErrors, sortDiagnostics);
+import effects(checkEffects);
+import ffi(validateFfiWith);
+import layout(typeTable);
 import lexer(lex);
-import ownership(checkOwnership);
+import ownership(analyzeSafetyWith);
 import parser(parse);
-import resolver(resolve);
-import typecheck(typecheck);
+import parser:nesting(nestingDiagnostics);
+import progress(phaseEffects, phaseModel, phaseTypes);
+import project:packages(isPackagePath);
+import resolver(resolve, resolveProjectWith);
+import semantic(buildSemanticModel);
+import semantic:closures(captureCopyWarnings);
+import target(defaultTarget, target);
+import typecheck(checkTypesWith, typecheck);
+import typecheck:elaborate(elaborate);
 
 
-// Stages 1 to 6 on one file; a stage's diagnostics join the result in order.
+// The stack size `onLargeStack` gives a computation: enough that code within
+// the parser's nesting limit (`maxNesting`) checks with a wide margin, even
+// in a debug build.
+export let analysisStackBytes(): usize { return 64 * 1024 * 1024; }
+
+// Runs `work` on a thread with an `analysisStackBytes` stack and returns its
+// result. Every pass recurses over the syntax tree, so entry points that
+// take source from outside (SAI requests) run here. A panic in `work` ends
+// the process (03 §09.05).
+export let onLargeStack<T: Send, F: Send + Fn() -> T @effects(alloc, io, panic, block)>(move work: F): T {
+  let worker = Thread.spawnWithStack(move work, analysisStackBytes());
+  return JoinHandle.join(move worker);
+}
+
+// Runs the passes after resolution: types, ownership, then FFI.
+export let analyze(mut resolved: ResolvedProject): DriverAnalysis {
+  return analyzeFor(mut resolved, Option.None);
+}
+
+// `analyze` for `entry`, or the manifest's target when `None`, or the
+// default; the manifest check has already rejected a triple that isn't in
+// the table.
+export let analyzeFor(mut resolved: ResolvedProject, entry: Option<TargetEntry>): DriverAnalysis {
+  return analyzeWith(mut resolved, entry, Arc.new(CheckProgress.new()));
+}
+
+// `analyzeFor`, advancing `progress` through the passes.
+export let analyzeWith(mut resolved: ResolvedProject, entry: Option<TargetEntry>, progress: Arc<CheckProgress>): DriverAnalysis {
+  progress.begin(phaseTypes(), 0);
+  let mut types = checkTypesWith(resolved, progress.clone());
+  progress.mark("elaborate");
+  elaborate(mut resolved, mut types);
+  progress.mark("ownership");
+  // Ownership, then effects: the effects pass reads the values each function
+  // drops, which the ownership pass finds.
+  let safety = analyzeSafetyWith(resolved, types, progress.clone());
+  progress.begin(phaseEffects(), 0);
+  progress.mark("effects");
+  let effects = checkEffects(safety.lookups, resolved, types, safety.drops);
+  progress.mark("ffi and merge");
+  let chosen = chosenTarget(resolved, entry);
+  let mut declared = typeTable(resolved, types);
+  let ffi = validateFfiWith(resolved, types, chosen, declared);
+  declared.target = chosen;
+  let captures = captureCopyWarnings(types, declared);
+  let mut found: Vec<Diagnostic> = Vec.new();
+  append(mut found, resolved.diagnostics);
+  append(mut found, types.diagnostics);
+  append(mut found, safety.diagnostics);
+  append(mut found, effects.diagnostics);
+  append(mut found, ffi);
+  append(mut found, captures);
+  dropFollowOnErrors(mut found);
+
+  // After: a nesting error leaves a whole tree, so it buries nothing.
+  for (let module in resolved.modules) {
+    append(mut found, nestingDiagnostics(module.ast, module.source));
+  }
+
+  // 05 §14.01.09: a dependency's warnings are not shown.
+  let mut shown: Vec<Diagnostic> = Vec.new();
+
+  for (let diagnostic in Vec.drain(mut found)) {
+    if (diagnostic.severity == Severity.Error || !isPackagePath(diagnostic.primary.path)) {
+      Vec.push(mut shown, move diagnostic);
+    }
+  }
+
+  sortDiagnostics(mut shown);
+
+  return DriverAnalysis {
+    types: types;
+    safetyFacts: safety.facts;
+    effects: effects.known;
+    computedEffects: effects.computed;
+    effectCauses: effects.causes;
+    closureEffects: effects.closures;
+    pipelines: effects.pipelines;
+    threadSites: effects.threadSites;
+    calledOnce: safety.calledOnce;
+    parallelLoops: safety.parallelLoops;
+    resultSources: safety.resultSources;
+    indexDisjointness: safety.indexDisjointness;
+    methodFields: safety.methodFields;
+    diagnostics: shown;
+  };
+}
+
+let chosenTarget(resolved: ResolvedProject, entry: Option<TargetEntry>): TargetEntry {
+  if (entry is .Some(given)) {
+    return given.clone();
+  }
+
+  let written: View<Option<Manifest>> = resolved.manifest;
+
+  if (written is .Some(manifest)) {
+    if (target(manifest.target) is .Some(named)) {
+      return named.clone();
+    }
+  }
+
+  return defaultTarget();
+}
+
+// Resolves and analyzes a loaded project and builds its semantic model.
+export let checkProject(move project: Project): CheckedProject {
+  return checkProjectFor(move project, Option.None);
+}
+
+// `checkProject` for `entry` (`struck build --target`), or the manifest's
+// target when `None`.
+export let checkProjectFor(move project: Project, entry: Option<TargetEntry>): CheckedProject {
+  return checkProjectWith(move project, entry, Arc.new(CheckProgress.new()));
+}
+
+// `checkProjectFor`, advancing `progress` as the passes run.
+export let checkProjectWith(move project: Project, entry: Option<TargetEntry>, progress: Arc<CheckProgress>): CheckedProject {
+  progress.resetTimes();
+  let mut resolved = resolveProjectWith(project, progress.clone());
+  let analysis = analyzeWith(mut resolved, entry, progress.clone());
+  progress.begin(phaseModel(), 0);
+  progress.mark("semantic model");
+  let model = buildSemanticModel(resolved, analysis);
+
+  return CheckedProject {
+    project: project;
+    resolved: resolved;
+    analysis: analysis;
+    model: model;
+    testsLeft: 0;
+  };
+}
+
+impl CheckedProject = {
+  let programName(this): String {
+    let written: View<Option<Manifest>> = this.resolved.manifest;
+
+    if (written is .Some(manifest)) {
+      return manifest.name.clone();
+    }
+
+    return Option.unwrapOr(Path.of(this.project.root).fileName(), String.from("main"));
+  }
+}
+
+// How many checked projects `CheckCache` keeps.
+let checkCacheSize(): usize { return 4; }
+
+impl CheckCache = {
+  let new(): CheckCache {
+    return CheckCache { recent: Mutex.new(Vec.new()); progress: Arc.new(CheckProgress.new()) };
+  }
+
+  let kept(this, project: Project): Option<(Arc<CheckedProject>, String)> {
+    return keptFor(this.recent, project);
+  }
+
+  let check(this, move project: Project, snapshot: String, work: dyn Fn(move Project) -> CheckedProject @effects(alloc, io, panic, block)): Arc<CheckedProject> {
+    if (keptFor(this.recent, project) is .Some(found)) {
+      if (found is (checked, seen)) {
+        return checked.clone();
+      }
+    }
+
+    // The check runs with no lock held, so a request for a project that is
+    // already kept never waits for it.
+    let checked = Arc.new(work(move project));
+    keep(this.recent, checked.clone(), snapshot);
+    return checked;
+  }
+}
+
+// The kept result for `project`, with its snapshot, made the most recent.
+let keptFor(recent: Mutex<Vec<(Arc<CheckedProject>, String)>>, project: Project): Option<(Arc<CheckedProject>, String)> {
+  let mut held = Mutex.lock(recent);
+
+  if (keptPosition(held, project) is .Some(position)) {
+    let found = Vec.remove(mut held, position);
+    Vec.push(mut held, found.clone());
+    return Option.Some { value: found };
+  }
+
+  return Option.None;
+}
+
+let keep(recent: Mutex<Vec<(Arc<CheckedProject>, String)>>, checked: Arc<CheckedProject>, snapshot: String): unit {
+  let mut held = Mutex.lock(recent);
+
+  if (Vec.len(held) == checkCacheSize()) {
+    let _ = Vec.remove(mut held, 0);
+  }
+
+  Vec.push(mut held, (checked.clone(), snapshot.clone()));
+}
+
+let keptPosition(recent: Vec<(Arc<CheckedProject>, String)>, project: Project): Option<usize> {
+  for (let position in 0..Vec.len(recent)) {
+    if (recent[position] is (checked, seen)) {
+      if (sameSources(checked.project, project)) {
+        return Option.Some { value: position };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// Whether two loaded projects have the same root and the same files, with
+// the same contents. Contents are compared in full, so a hash collision can
+// never serve a stale result.
+let sameSources(left: Project, right: Project): bool {
+  if (left.root != right.root || left.prelude != right.prelude) {
+    return false;
+  }
+
+  if (!sameManifest(left.manifest, right.manifest) || Vec.len(left.modules) != Vec.len(right.modules)) {
+    return false;
+  }
+
+  for (let index in 0..Vec.len(left.modules)) {
+    if (left.modules[index].sourcePath != right.modules[index].sourcePath) {
+      return false;
+    }
+
+    if (left.modules[index].source.text() != right.modules[index].source.text()) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+let sameManifest(left: Option<SourceFile>, right: Option<SourceFile>): bool {
+  if (left is .Some(before)) {
+    if (right is .Some(after)) {
+      return before.text() == after.text();
+    }
+
+    return false;
+  }
+
+  return Option.isNone(right);
+}
+
+// The stages on one file; a stage's diagnostics join the result in order.
 export let check(source: SourceFile): CheckOutput {
   let mut diagnostics: Vec<Diagnostic> = Vec.new();
-  let tokens = lex(source);
-  append(mut diagnostics, tokens.diagnostics);
-  let parsed = parse(tokens);
+  let parsed = parse(source, lex(source));
   append(mut diagnostics, parsed.diagnostics);
   let resolved = resolve(parsed.tree);
   append(mut diagnostics, resolved.diagnostics);
   let typed = typecheck(parsed.tree, resolved.resolution);
   append(mut diagnostics, typed.diagnostics);
-  let owned = checkOwnership(parsed.tree, typed.typing);
-  append(mut diagnostics, owned.diagnostics);
-  let effects = computeEffects(parsed.tree, typed.typing);
-  append(mut diagnostics, effects.diagnostics);
   return CheckOutput { diagnostics: diagnostics };
 }
 

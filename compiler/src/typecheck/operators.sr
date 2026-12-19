@@ -1,0 +1,599 @@
+// Operators on user types (01 §05.04).
+//
+// An operator on a user type, a type parameter or a `dyn` type is a static
+// call of a prelude operator trait's method: `a + b` is `Add.add`, `a == b`
+// is `Eq.eq`, `g[i]` is `Index.index`. Numbers, `bool`, `char` and `str`
+// have the operators built in, and they satisfy the matching trait bounds
+// without an impl.
+import project:prelude(preludeModule);
+import typecheck(displayType, halfType, isFloat, isNumeric, rawPointer, unwrapReferenceType);
+import typecheck:bits(shiftAmount);
+import typecheck:closures(isCopyType);
+import typecheck:generic_impls(matchPattern);
+import typecheck:traits(compatible);
+
+
+// The prelude trait behind an arithmetic operator, and the operator.
+export let arithmeticTrait(operator: BinaryOperator): Option<(String, String)> {
+  if (operator is .Add) {
+    return Option.Some((String.from("Add"), String.from("+")));
+  }
+
+  if (operator is .Subtract) {
+    return Option.Some((String.from("Sub"), String.from("-")));
+  }
+
+  if (operator is .Multiply) {
+    return Option.Some((String.from("Mul"), String.from("*")));
+  }
+
+  if (operator is .Divide) {
+    return Option.Some((String.from("Div"), String.from("/")));
+  }
+
+  if (operator is .Remainder) {
+    return Option.Some((String.from("Rem"), String.from("%")));
+  }
+
+  if (operator is .BitAnd) {
+    return Option.Some((String.from("BitAnd"), String.from("&")));
+  }
+
+  if (operator is .BitOr) {
+    return Option.Some((String.from("BitOr"), String.from("|")));
+  }
+
+  if (operator is .BitXor) {
+    return Option.Some((String.from("BitXor"), String.from("^")));
+  }
+
+  if (operator is .ShiftLeft) {
+    return Option.Some((String.from("Shl"), String.from("<<")));
+  }
+
+  if (operator is .ShiftRight) {
+    return Option.Some((String.from("Shr"), String.from(">>")));
+  }
+
+  return Option.None;
+}
+
+// The prelude trait behind a compound assignment, and the operator.
+export let assignmentTrait(operator: BinaryOperator): Option<(String, String)> {
+  if (operator is .Add) {
+    return Option.Some((String.from("AddAssign"), String.from("+=")));
+  }
+
+  if (operator is .Subtract) {
+    return Option.Some((String.from("SubAssign"), String.from("-=")));
+  }
+
+  if (operator is .Multiply) {
+    return Option.Some((String.from("MulAssign"), String.from("*=")));
+  }
+
+  if (operator is .Divide) {
+    return Option.Some((String.from("DivAssign"), String.from("/=")));
+  }
+
+  if (operator is .Remainder) {
+    return Option.Some((String.from("RemAssign"), String.from("%=")));
+  }
+
+  if (operator is .BitAnd) {
+    return Option.Some((String.from("BitAndAssign"), String.from("&=")));
+  }
+
+  if (operator is .BitOr) {
+    return Option.Some((String.from("BitOrAssign"), String.from("|=")));
+  }
+
+  if (operator is .BitXor) {
+    return Option.Some((String.from("BitXorAssign"), String.from("^=")));
+  }
+
+  if (operator is .ShiftLeft) {
+    return Option.Some((String.from("ShlAssign"), String.from("<<=")));
+  }
+
+  if (operator is .ShiftRight) {
+    return Option.Some((String.from("ShrAssign"), String.from(">>=")));
+  }
+
+  return Option.None;
+}
+
+export let preludeTrait(name: str): SymbolKey {
+  return SymbolKey {
+    module: Vec.from([String.from(preludeModule())]);
+    name: String.from(name);
+    kind: SymbolKind.Trait;
+  };
+}
+
+// Whether an operator on `ty` goes through an operator trait rather than
+// the built-in rules: a declared type, a type parameter or a `dyn` type.
+export let takesOperatorTraits(ty: Type): bool {
+  return
+    ty is Named { key: _, arguments: _ }
+    || ty is Parameter { node: _, name: _, bounds: _ }
+    || ty is DynamicTrait { traitKey: _, arguments: _, associated: _, effects: _, capabilities: _ };
+}
+
+// Whether the key names something the prelude declares.
+let inPrelude(key: SymbolKey): bool {
+  return Vec.len(key.module) == 1 && key.module[0] == preludeModule();
+}
+
+// The associated types a built-in impl gives: `Output` is `ty`.
+let outputOf(ty: Type): Vec<(String, Type)> {
+  return Vec.from([(String.from("Output"), ty.clone())]);
+}
+
+// An impl with no trait arguments and no associated types.
+let plainView(): Option<OperatorView> { return Option.Some((Vec.new(), Vec.new())); }
+
+// An impl with the trait argument `argument` and no associated types.
+let argumentView(argument: Type): Option<OperatorView> {
+  return Option.Some((Vec.from([argument.clone()]), Vec.new()));
+}
+
+// An impl with no trait arguments and the associated type `Output`.
+let outputView(ty: Type): Option<OperatorView> { return Option.Some((Vec.new(), outputOf(ty))); }
+
+let isInteger(ty: Type): bool {
+  return ty is Integer { signed: _, bits: _ } || ty is .Isize || ty is .Usize;
+}
+
+let isSignedInteger(ty: Type): bool {
+  if (ty is Integer { signed: signed, bits: _ }) {
+    return signed;
+  }
+
+  return ty is .Isize;
+}
+
+impl TypeChecker = {
+  // The operator trait `traitKey` as the toolchain implements it for a
+  // builtin type: numbers have the arithmetic traits with `Output` the same
+  // type, signed numbers `Neg`, `bool` `Not`, numbers `Ord`, and `Eq` holds
+  // for numbers, `bool`, `char`, `str`, `()`, and references and prelude
+  // types whose arguments have it. `Clone` holds for the copy builtins.
+  let builtinImplementation(this, project: ResolvedProject, ty: Type, traitKey: SymbolKey): Option<OperatorView> {
+    if (!inPrelude(traitKey)) {
+      return Option.None;
+    }
+
+    let name = traitKey.name.clone();
+    let numeric = isNumeric(ty.clone());
+    let integer = isInteger(ty.clone());
+
+    if ((name == "Add" || name == "Sub" || name == "Mul" || name == "Div" || name == "Rem") && numeric) {
+      return Option.Some((Vec.from([ty.clone()]), outputOf(ty.clone())));
+    }
+
+    if ((name == "AddAssign" || name == "SubAssign" || name == "MulAssign" || name == "DivAssign" || name == "RemAssign") && numeric) {
+      return argumentView(ty.clone());
+    }
+
+    if (name == "Neg" && (isSignedInteger(ty.clone()) || isFloat(ty.clone()))) {
+      return outputView(ty.clone());
+    }
+
+    if (name == "Not" && (ty is .Bool || integer)) {
+      return outputView(ty.clone());
+    }
+
+    if ((name == "BitAnd" || name == "BitOr" || name == "BitXor") && integer) {
+      return Option.Some((Vec.from([ty.clone()]), outputOf(ty.clone())));
+    }
+
+    if ((name == "Shl" || name == "Shr") && integer) {
+      return Option.Some((Vec.from([shiftAmount()]), outputOf(ty.clone())));
+    }
+
+    if ((name == "BitAndAssign" || name == "BitOrAssign" || name == "BitXorAssign") && integer) {
+      return argumentView(ty.clone());
+    }
+
+    if ((name == "ShlAssign" || name == "ShrAssign") && integer) {
+      return argumentView(shiftAmount());
+    }
+
+    if ((name == "Ord" || name == "Number") && numeric) {
+      return plainView();
+    }
+
+    // `false` orders before `true` (01 §05.04.02).
+    if (name == "Ord" && ty is .Bool) {
+      return plainView();
+    }
+
+    if (name == "Float" && isFloat(ty.clone())) {
+      return plainView();
+    }
+
+    if (name == "Integer" && integer) {
+      return plainView();
+    }
+
+    if ((name == "WrappingArithmetic" || name == "SaturatingArithmetic" || name == "CheckedArithmetic" || name == "Rotate") && integer) {
+      return plainView();
+    }
+
+    if (name == "Eq" && this.builtinEq(project, ty.clone())) {
+      return plainView();
+    }
+
+    if (name == "Clone" && !takesOperatorTraits(ty.clone()) && !(ty is Tuple { elements: _ }) && isCopyType(ty.clone(), this.declarations.copyTypes)) {
+      return plainView();
+    }
+
+    // A record, a union or a tuple has these from its parts (01 §05.04.07).
+    if (this.derived(project, ty.clone(), name.clone()) is .Has) {
+      return plainView();
+    }
+
+    return Option.None;
+  }
+
+  let builtinEq(this, project: ResolvedProject, ty: Type): bool {
+    if (ty is .Unit || ty is .Bool || ty is .Char || ty is .Str) {
+      return true;
+    }
+
+    if (ty is Reference { mutable: _, target: target }) {
+      return this.hasOperator(project, target, "Eq");
+    }
+
+    // Pointers compare addresses, whatever they point at (02 §06.06).
+    if (Option.isSome(rawPointer(ty.clone()))) {
+      return true;
+    }
+
+    if (ty is Named { key: key, arguments: arguments }) {
+      if (inPrelude(key)) {
+        for (let argument in arguments) {
+          if (!this.hasOperator(project, argument.clone(), "Eq")) {
+            return false;
+          }
+        }
+
+        return true;
+      }
+    }
+
+    return isNumeric(ty.clone());
+  }
+
+  // Whether `ty` has the argument-free operator trait `name` (`Eq`,
+  // `Ord`).
+  let hasOperator(this, project: ResolvedProject, ty: Type, name: str): bool {
+    let bound = Bound { traitKey: preludeTrait(name); arguments: Vec.new(); associated: Vec.new() };
+    return this.satisfiesTraitBound(project, ty, bound);
+  }
+
+  // Every impl, built-in impl or bound that gives `ty` the operator trait
+  // `traitKey`.
+  let operatorViews(this, project: ResolvedProject, ty: Type, traitKey: SymbolKey): Vec<OperatorView> {
+    let resolved = this.resolveType(project, ty);
+    let mut views: Vec<OperatorView> = Vec.new();
+
+    if (resolved is Parameter { node: node, name: _, bounds: _ }) {
+      let held = this.heldBounds(node);
+
+      for (let bound in held) {
+        if (bound.traitKey == traitKey) {
+          Vec.push(mut views, (bound.arguments.clone(), bound.associated.clone()));
+        }
+      }
+
+      return views;
+    }
+
+    let implementations = this.instantiatedImplementations(project, resolved.clone(), traitKey.clone(), Option.None, 0);
+
+    for (let implementation in implementations) {
+      Vec.push(mut views, (implementation.arguments.clone(), implementation.associated.clone()));
+    }
+
+    if (Vec.len(views) == 0) {
+      let builtin = this.builtinImplementation(project, resolved, traitKey);
+
+      if (Option.isSome(builtin)) {
+        Vec.push(mut views, Option.unwrap(move builtin));
+      }
+    }
+
+    return views;
+  }
+
+  // The one view whose first argument (`Rhs`, `Idx`) fits `argument`,
+  // unified with it; T0036 or T0051 and `None` when there is none.
+  //
+  // The view's trait arguments are kept under `site`, the operator's node,
+  // so both backends call the method of the impl picked here.
+  let selectOperator(mut this, project: ResolvedProject, site: NodeKey, operand: Type, traitName: str, symbol: str, argument: Option<Type>, range: SourceRange): Option<OperatorView> {
+    let resolvedOperand = this.resolveType(project, operand);
+    let views = this.operatorViews(project, resolvedOperand.clone(), preludeTrait(traitName));
+    let mut fitting: Vec<OperatorView> = Vec.new();
+
+    if (argument is .Some(given)) {
+      let resolvedArgument = this.resolveType(project, given.clone());
+
+      for (let view in views) {
+        let (arguments, _) = view.clone();
+
+        if (Vec.len(arguments) > 0 && compatible(arguments[0].clone(), resolvedArgument.clone())) {
+          Vec.push(mut fitting, view.clone());
+        }
+      }
+    }
+    else {
+      for (let view in views) {
+        Vec.push(mut fitting, view.clone());
+      }
+    }
+
+    if (Vec.len(fitting) != 1) {
+      this.reportMissingOperator(project, resolvedOperand, traitName, symbol, argument, views, range.clone());
+      return Option.None;
+    }
+
+    let (viewArguments, viewAssociated) = fitting[0].clone();
+
+    if (argument is .Some(given)) {
+      if (Vec.len(viewArguments) > 0) {
+        this.unify(project, viewArguments[0].clone(), given.clone(), range.clone(), "operator operand");
+      }
+    }
+
+    OrderedMap.insert(mut this.output.operatorImpls, site, viewArguments.clone());
+    return Option.Some((viewArguments, viewAssociated));
+  }
+
+  // The number type an unsuffixed literal takes as the right operand of
+  // `traitName` on `left`: the `Rhs` of the one view whose `Rhs` is a
+  // number of the literal's kind (01 §05.04.02 "How an operator is
+  // resolved").
+  let literalOperandHint(this, project: ResolvedProject, left: Type, traitName: str, float: bool): Option<Type> {
+    let resolved = this.resolveType(project, left);
+
+    if (!takesOperatorTraits(resolved.clone())) {
+      return Option.None;
+    }
+
+    let views = this.operatorViews(project, resolved, preludeTrait(traitName));
+    let mut numbers: Vec<Type> = Vec.new();
+
+    for (let view in views) {
+      let (arguments, _) = view.clone();
+
+      if (Vec.len(arguments) > 0) {
+        let ty = this.resolveType(project, arguments[0].clone());
+
+        if (isNumeric(ty.clone()) && isFloat(ty.clone()) == float) {
+          Vec.push(mut numbers, move ty);
+        }
+      }
+    }
+
+    if (Vec.len(numbers) == 1) {
+      return Option.Some(numbers[0].clone());
+    }
+
+    return Option.None;
+  }
+
+  let reportMissingOperator(mut this, project: ResolvedProject, operand: Type, traitName: str, symbol: str, argument: Option<Type>, views: Vec<OperatorView>, range: SourceRange): unit {
+    if (operand is .Error) {
+      return;
+    }
+
+    if (argument is .Some(given)) {
+      if (given is .Error) {
+        return;
+      }
+    }
+
+    let shown = displayType(operand.clone());
+    // A read parameter `a: T` is a view of a `T`: the bound is on `T`.
+    let base = unwrapReferenceType(operand.clone());
+
+    if (base is Parameter { node: _, name: name, bounds: _ }) {
+      this.error("T0036", "`{symbol}` needs `{name}` to implement `{traitName}`; add the bound `{name}: {traitName}`", range.clone());
+      return;
+    }
+
+    // `Wrapping<f32> + …`: a generic impl matches, but not its bounds.
+    let mut unmet: Option<Type> = Option.None;
+    let wanted = preludeTrait(traitName);
+
+    for (let implementation in OrderedSet.items(this.declarations.implementations)) {
+      if (Option.isNone(unmet) && implementation.traitKey == wanted && Vec.len(implementation.parameters) > 0) {
+        let mut bindings: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+
+        if (matchPattern(implementation.target.clone(), operand.clone(), implementation.parameters.clone(), mut bindings)) {
+          unmet = Option.Some(implementation.target.clone());
+        }
+      }
+    }
+
+    let mut message: String = String.from("");
+
+    if (Vec.len(views) == 0 && Option.isSome(unmet)) {
+      let target = displayType(Option.unwrap(move unmet));
+      message = "`{shown}` does not meet the bounds of the `when {traitName}` section of `{target}`, so `{symbol}` is not defined for it";
+    }
+    else if (argument is .Some(given) && Vec.len(views) > 0) {
+      let argumentText = displayType(this.resolveType(project, given.clone()));
+      message = "`{shown}` has no `{traitName}<{argumentText}>` impl, so `{symbol}` with a `{argumentText}` is not defined";
+    }
+    else {
+      message = this.missingTraitMessage(project, operand.clone(), traitName, symbol);
+    }
+
+    this.error("T0051", move message, range.clone());
+  }
+
+  // The associated type `Output` a selected view gives; a bound that leaves
+  // it open gives the projection `T.Output` (01 §05.06).
+  let operatorOutput(mut this, project: ResolvedProject, operand: Type, traitName: str, view: OperatorView): Type {
+    let (arguments, associated) = view.clone();
+
+    for (let entry in associated) {
+      let (name, ty) = entry.clone();
+
+      if (name == "Output") {
+        return ty;
+      }
+    }
+
+    return Type.Projection {
+      base: Box.new(this.resolveType(project, operand));
+      traitKey: preludeTrait(traitName);
+      arguments: arguments;
+      associated: String.from("Output");
+    };
+  }
+
+  // `a + b` and the other arithmetic operators on a type that takes
+  // operator traits: `Output` of the impl whose `Rhs` fits `b`.
+  let inferArithmeticOperator(mut this, project: ResolvedProject, site: NodeKey, operator: BinaryOperator, left: Type, right: Type, range: SourceRange): Type {
+    let named = Option.unwrap(arithmeticTrait(operator));
+    let (traitName, symbol) = named;
+    let selected = this.selectOperator(project, site, left.clone(), traitName, symbol, Option.Some(right.clone()), range);
+
+    if (Option.isSome(selected)) {
+      return this.operatorOutput(project, left, traitName, Option.unwrap(move selected));
+    }
+
+    return Type.Error;
+  }
+
+  // `-a` and `!a` on a type that takes operator traits.
+  let inferUnaryOperator(mut this, project: ResolvedProject, site: NodeKey, traitName: str, symbol: str, operand: Type, range: SourceRange): Type {
+    let selected = this.selectOperator(project, site, operand.clone(), traitName, symbol, Option.None, range);
+
+    if (Option.isSome(selected)) {
+      return this.operatorOutput(project, operand, traitName, Option.unwrap(move selected));
+    }
+
+    return Type.Error;
+  }
+
+  // Why `symbol` is not defined for `ty`: the part that blocks a derived
+  // trait (01 §05.04.07), or the impl to write.
+  let missingTraitMessage(this, project: ResolvedProject, ty: Type, traitName: str, symbol: str): String {
+    let mut base = this.resolveType(project, ty);
+    let mut more = true;
+
+    while (more) {
+      let current = base.clone();
+
+      if (current is Reference { mutable: _, target: target }) {
+        base = this.resolveType(project, target);
+      }
+      else {
+        more = false;
+      }
+    }
+
+    let shown = displayType(base.clone());
+    let blocker = this.derivedBlocker(project, base, traitName);
+
+    if (Option.isSome(blocker)) {
+      let reason = Option.unwrap(move blocker);
+      return "`{shown}` has no `{traitName}`, so `{symbol}` is not defined for it: {reason}";
+    }
+
+    return "`{shown}` has no `{traitName}` impl, so `{symbol}` is not defined for it; add `when {traitName}` to `{shown}`'s block";
+  }
+
+  // `a == b`: the operands' common type must have `Eq`.
+  let requireEq(mut this, project: ResolvedProject, ty: Type, range: SourceRange): unit {
+    let resolved = this.resolveType(project, ty);
+
+    if (resolved == halfType()) {
+      this.halfOperand("equality", range.clone());
+      return;
+    }
+
+    if (resolved is Variable { id: _ } || resolved is .Error) {
+      return;
+    }
+
+    if (!takesOperatorTraits(resolved.clone()) && !(resolved is Reference { mutable: _, target: _ }) && !(resolved is Tuple { elements: _ })) {
+      return;
+    }
+
+    if (!this.hasOperator(project, resolved.clone(), "Eq") && !this.isPayloadFreeUnion(project, resolved.clone())) {
+      this.reportMissingOperator(project, resolved, "Eq", "==", Option.None, Vec.new(), range);
+    }
+  }
+
+  // Whether `ty` is a union none of whose variants holds a value, which
+  // compares with `==` without an `Eq` impl (01 §05.03 "Cheap variants").
+  let isPayloadFreeUnion(mut this, project: ResolvedProject, ty: Type): bool {
+    let found = this.unionOf(ty);
+
+    if (Option.isNone(found)) {
+      return false;
+    }
+
+    let union = Option.unwrap(move found);
+    let mut index: usize = 0;
+
+    while (index < Vec.len(union.variants)) {
+      if (Option.isSome(union.variants[index].fields)) {
+        return false;
+      }
+
+      if (Vec.len(this.variantFieldTypes(project, union, index)) != 0) {
+        return false;
+      }
+
+      index = index + 1;
+    }
+
+    return true;
+  }
+
+  // `g[i]` on a type that takes operator traits, through references:
+  // `Output` of the `Index` impl whose `Idx` fits `i`.
+  let inferIndexOperator(mut this, project: ResolvedProject, site: NodeKey, value: Type, index: Type, range: SourceRange): Type {
+    let selected = this.selectOperator(project, site, value.clone(), "Index", "[…]", Option.Some(index.clone()), range);
+
+    if (Option.isSome(selected)) {
+      return this.operatorOutput(project, value, "Index", Option.unwrap(move selected));
+    }
+
+    return Type.Error;
+  }
+
+  // `a op= b` on a type that takes operator traits.
+  let checkAssignmentOperator(mut this, project: ResolvedProject, site: NodeKey, operator: BinaryOperator, target: Type, value: Type, range: SourceRange): unit {
+    let named = Option.unwrap(assignmentTrait(operator));
+    let (traitName, symbol) = named;
+    let _ = this.selectOperator(project, site, target, traitName, symbol, Option.Some(value.clone()), range);
+  }
+
+  // Why `g[i]` can't be written: `g`'s type takes operator traits and has
+  // no `IndexMut` impl.
+  let indexWriteProblem(this, project: ResolvedProject, value: Type): Option<String> {
+    let through = unwrapReferenceType(this.resolveType(project, value));
+
+    if (!takesOperatorTraits(through.clone())) {
+      return Option.None;
+    }
+
+    let views = this.operatorViews(project, through.clone(), preludeTrait("IndexMut"));
+
+    if (Vec.len(views) == 0) {
+      let shown = displayType(through);
+      return Option.Some("`{shown}` has no `IndexMut` impl, so its elements can't be written");
+    }
+
+    return Option.None;
+  }
+}

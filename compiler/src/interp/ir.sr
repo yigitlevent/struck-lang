@@ -1,0 +1,1032 @@
+// The interpreter of the typed IR (04 §11.01.06): runs the module lowering
+// made, statement by statement, over memory of bytes laid out as native
+// code lays it out (04 §11.01.07). What a run writes, its results,
+// destroyed values, prints and output, is the stream the C runtime's
+// writers make, read back as a native run's is; the runtime's functions are
+// Struck functions over the same memory.
+
+import driver:type_text(debugString);
+import ir:key(typeKey);
+import ir:layout(irLayout);
+import lower(lowerFrom, lowerTests);
+import runtime(abortAssert, abortBoundary, abortBounds, abortDivideByZero, abortOutOfMemory, abortOverflow, abortPanic, abortUnreachable, entryAssertLeft, entryAssertRight, entryDrop, entryError, entryOutput, entryPrint, entryResult, panicValue);
+
+
+// The high bits of a function's address: a function of the module, an
+// extern, and the drop slot of a vtable whose type drops nothing.
+export let functionBits(): u64 { return 0xF000_0000_0000_0000; }
+export let externBits(): u64 { return 0xE000_0000_0000_0000; }
+export let noDrop(): u64 { return 0xD000_0000_0000_0000; }
+
+// How many test programs were lowered. There is no `static` to count in;
+// Rust's tests read a thread-local counter. Nothing counts here: it is
+// always 0.
+export let lowered(): usize { return 0; }
+
+// Runs the function `entry` of the project's code modules with no
+// arguments, within `limits`, given `inputs`. The project must have checked
+// without errors.
+export let runMain(checked: CheckedProject, entry: str, limits: Limits, inputs: RunInputs): Run {
+  let result = lowerFrom(checked, Option.Some { value: String.from(entry) });
+
+  if (result is .Err(error)) {
+    return ended(InterpOutcome.Unsupported { what: "lowering refused it: {error.text()}" });
+  }
+
+  let program = Result.unwrap(move result);
+
+  if (Option.isNone(program.entry)) {
+    return ended(InterpOutcome.Fault { what: "no function `{entry}` to run" });
+  }
+
+  let symbol = Option.unwrapOr(program.entry.clone(), String.new());
+  let map = Result.ok(checked.project.sourceMap());
+  return runLowered(checked, map, program, symbol, limits, inputs);
+}
+
+let runLowered(checked: CheckedProject, map: Option<SourceMap>, program: Program, symbol: str, limits: Limits, inputs: RunInputs): Run {
+  let mut machine = Machine.new(program.module, limits, Inputs.new(inputs.clone()), checked.programName());
+  let result = machine.start(program.module, symbol);
+  return machine.finish(program.module, move result, map);
+}
+
+// A run that ended before it started.
+let ended(move outcome: InterpOutcome): Run {
+  return Run {
+    outcome: outcome;
+    report: Option.None;
+    destroyed: Vec.new();
+    printed: Vec.new();
+    output: String.new();
+    errors: Vec.new();
+    shortOfMemory: Option.None;
+    stepsLeft: Option.None;
+    changedFiles: Vec.new();
+  };
+}
+
+// A memory fault as the stop it gives: Rust's `From<memory::Fault> for
+// Stop`.
+export let stopOf(move fault: Fault): Stop {
+  return match (fault) {
+    | Bad { why } => { Stop.Fault { what: why } }
+    | Full        => { Stop.Full }
+  };
+}
+
+// A memory step as a step of the run.
+let memoryStep<T>(move result: Result<T, Fault>): Step<T> {
+  return match (result) {
+    | Ok { value }  => { Result.Ok { value: value } }
+    | Err { error } => { Result.Err { error: stopOf(move error) } }
+  };
+}
+
+// The entries of the writers' bytes, each rendered as the interpreter
+// displays values (see `runtime/struck_rt.c` for the stream); an
+// unfinished last entry is dropped. Rust's `runtime::entries`, which
+// `native` reads a native run's output with.
+let entries(bytes: Slice<u8>): Vec<(u8, String)> {
+  let length = Slice.len(bytes);
+  let mut found: Vec<(u8, String)> = Vec.new();
+  let mut at: usize = 0;
+  let mut open = false;
+  let mut kind: u8 = 0;
+  let mut text: Vec<u8> = Vec.new();
+
+  while (at < length) {
+    let byte = bytes[at];
+    at = at + 1;
+
+    if (byte == 2 && at < length) {
+      open = true;
+      kind = bytes[at];
+      text = Vec.new();
+      at = at + 1;
+    }
+    else if (byte == 3) {
+      if (open) {
+        Vec.push(mut found, (kind, String.fromUtf8Lossy(text)));
+        text = Vec.new();
+        open = false;
+      }
+    }
+    else if (byte == 1 && at < length) {
+      let valueKind = bytes[at];
+      let (shown, next) = entryValue(bytes, valueKind, at + 1);
+      at = next;
+
+      if (open) {
+        for (let part in String.bytes(shown)) {
+          Vec.push(mut text, part);
+        }
+      }
+    }
+    else if (open) {
+      // The byte as the character of that code, in UTF-8.
+      if (byte < 128) {
+        Vec.push(mut text, byte);
+      }
+      else {
+        Vec.push(mut text, 192 | (byte >> 6));
+        Vec.push(mut text, 128 | (byte & 63));
+      }
+    }
+  }
+
+  return found;
+}
+
+// The text of one value of an entry: its kind byte `kind` came just before
+// `start`. Gives it and where the entry goes on.
+let entryValue(bytes: Slice<u8>, kind: u8, start: usize): (String, usize) {
+  let length = Slice.len(bytes);
+
+  if (kind == b'd' || kind == b'f') {
+    let mut width: usize = 8;
+
+    if (kind == b'd') {
+      width = 16;
+    }
+
+    let mut end = start + width;
+
+    if (end > length) {
+      end = length;
+    }
+
+    let bits = hexBits(bytes, start, end);
+
+    if (kind == b'd') {
+      return (doubleText(bits), end);
+    }
+
+    return (singleText(u32.fromLossy(bits)), end);
+  }
+
+  if (kind == b'c') {
+    let (code, next) = numberUntil(bytes, start, b';');
+    return (charText(code), next);
+  }
+
+  // A string, quoted as a value or as written ('b').
+  if (kind == b's' || kind == b'b') {
+    let (size, next) = numberUntil(bytes, start, b':');
+    let mut end = next + usize.fromLossy(size);
+
+    if (end > length) {
+      end = length;
+    }
+
+    let mut held: Vec<u8> = Vec.new();
+    let mut at = next;
+
+    while (at < end) {
+      Vec.push(mut held, bytes[at]);
+      at = at + 1;
+    }
+
+    let shown = String.fromUtf8Lossy(held);
+
+    if (kind == b's') {
+      return (debugString(shown), end);
+    }
+
+    return (shown, end);
+  }
+
+  return (String.new(), start);
+}
+
+// The digits of `bytes` up to the byte `stop`, as a number (0 when they
+// aren't one), and the place after `stop`.
+let numberUntil(bytes: Slice<u8>, start: usize, stop: u8): (u64, usize) {
+  let length = Slice.len(bytes);
+  let mut at = start;
+
+  while (at < length && bytes[at] != stop) {
+    at = at + 1;
+  }
+
+  let mut digits: Vec<u8> = Vec.new();
+  let mut next = start;
+
+  while (next < at) {
+    Vec.push(mut digits, bytes[next]);
+    next = next + 1;
+  }
+
+  let mut value: u64 = 0;
+
+  if (String.fromUtf8(move digits) is .Ok(text)) {
+    if (u64.parse(text) is .Ok(parsed)) {
+      value = parsed;
+    }
+  }
+
+  return (value, at + 1);
+}
+
+// The hexadecimal digits of `bytes` from `start` up to `end` as a number; 0
+// when they aren't all digits or there are none.
+let hexBits(bytes: Slice<u8>, start: usize, end: usize): u64 {
+  if (start >= end) {
+    return 0;
+  }
+
+  let mut value: u64 = 0;
+  let mut at = start;
+
+  while (at < end) {
+    let byte = bytes[at];
+    let mut digit: Option<u64> = Option.None;
+
+    if (byte >= b'0' && byte <= b'9') {
+      digit = Option.Some { value: u64.from(byte - b'0') };
+    }
+    else if (byte >= b'a' && byte <= b'f') {
+      digit = Option.Some { value: u64.from(byte - b'a' + 10) };
+    }
+    else if (byte >= b'A' && byte <= b'F') {
+      digit = Option.Some { value: u64.from(byte - b'A' + 10) };
+    }
+
+    if (digit is .Some(found)) {
+      value = value * 16 + found;
+    }
+    else {
+      return 0;
+    }
+
+    at = at + 1;
+  }
+
+  return value;
+}
+
+// The UTF-8 bytes of the Unicode scalar `scalar`.
+let utf8Of(scalar: u32): Vec<u8> {
+  let mut bytes: Vec<u8> = Vec.new();
+
+  if (scalar < 128) {
+    Vec.push(mut bytes, u8.fromLossy(scalar));
+  }
+  else if (scalar < 2048) {
+    Vec.push(mut bytes, u8.fromLossy(192 | (scalar >> 6)));
+    Vec.push(mut bytes, u8.fromLossy(128 | (scalar & 63)));
+  }
+  else if (scalar < 65536) {
+    Vec.push(mut bytes, u8.fromLossy(224 | (scalar >> 12)));
+    Vec.push(mut bytes, u8.fromLossy(128 | ((scalar >> 6) & 63)));
+    Vec.push(mut bytes, u8.fromLossy(128 | (scalar & 63)));
+  }
+  else {
+    Vec.push(mut bytes, u8.fromLossy(240 | (scalar >> 18)));
+    Vec.push(mut bytes, u8.fromLossy(128 | ((scalar >> 12) & 63)));
+    Vec.push(mut bytes, u8.fromLossy(128 | ((scalar >> 6) & 63)));
+    Vec.push(mut bytes, u8.fromLossy(128 | (scalar & 63)));
+  }
+
+  return bytes;
+}
+
+// The character of `code` as Rust's `{:?}` writes it: quoted, with the
+// escapes of a string, and `\u{fffd}` for a number that is no scalar.
+let charText(code: u64): String {
+  let mut scalar = u32.fromLossy(code);
+
+  if (scalar > 0x10FFFF || (scalar >= 0xD800 && scalar <= 0xDFFF)) {
+    scalar = 0xFFFD;
+  }
+
+  let bytes = utf8Of(scalar);
+  let character = String.fromUtf8Lossy(bytes);
+
+  if (character == "'") {
+    return String.from("'\\''");
+  }
+
+  if (character == "\"") {
+    return String.from("'\"'");
+  }
+
+  let quoted = debugString(character);
+  return "'{Option.unwrap(quoted.slice(1, String.len(quoted) - 1))}'";
+}
+
+// `2` to the power `exponent`, exactly, for each power a float holds.
+let powerOfTwo(exponent: i32): f64 {
+  let mut result: f64 = 1.0;
+  let mut base: f64 = 2.0;
+  let mut left = exponent;
+
+  if (exponent < 0) {
+    base = 0.5;
+    left = 0 - exponent;
+  }
+
+  while (left > 0) {
+    if (left % 2 == 1) {
+      result = result * base;
+    }
+
+    base = base * base;
+    left = left / 2;
+  }
+
+  return result;
+}
+
+// The text of the `f64` whose bits are `bits`, as Rust's `{}` writes it:
+// the shortest digits that read back, never with an exponent.
+let doubleText(bits: u64): String {
+  let negative = (bits >> 63u32) == 1u64;
+  let exponent = u32.fromLossy((bits >> 52u32) & 2047u64);
+  let mantissa = bits & 4503599627370495u64;
+  let mut magnitude: f64 = 0.0;
+
+  if (exponent == 2047) {
+    return specialText(negative, mantissa != 0u64);
+  }
+
+  if (exponent == 0) {
+    magnitude = f64.fromLossy(mantissa) * powerOfTwo(-1074);
+  }
+  else {
+    magnitude =
+      f64.fromLossy(mantissa + 4503599627370496u64)
+      * powerOfTwo(i32.fromLossy(exponent) - 1075);
+  }
+
+  if (mantissa == 0u64 && exponent == 0) {
+    return signedText(negative, "0");
+  }
+
+  return signedText(negative, plainDecimal("{magnitude}"));
+}
+
+// The text of the `f32` whose bits are `bits`, as Rust's `{}` writes it.
+let singleText(bits: u32): String {
+  let negative = (bits >> 31u32) == 1;
+  let exponent = (bits >> 23u32) & 255;
+  let mantissa = bits & 8388607;
+  let mut magnitude: f64 = 0.0;
+
+  if (exponent == 255) {
+    return specialText(negative, mantissa != 0);
+  }
+
+  if (mantissa == 0 && exponent == 0) {
+    return signedText(negative, "0");
+  }
+
+  if (exponent == 0) {
+    magnitude = f64.fromLossy(mantissa) * powerOfTwo(-149);
+  }
+  else {
+    magnitude = f64.fromLossy(mantissa + 8388608) * powerOfTwo(i32.fromLossy(exponent) - 150);
+  }
+
+  let single = f32.fromLossy(magnitude);
+  return signedText(negative, plainDecimal("{single}"));
+}
+
+let specialText(negative: bool, notANumber: bool): String {
+  if (notANumber) {
+    return String.from("NaN");
+  }
+
+  return signedText(negative, "inf");
+}
+
+let signedText(negative: bool, text: str): String {
+  if (negative) {
+    return "-{text}";
+  }
+
+  return String.from(text);
+}
+
+// `shown`, a positive float's text with a point and maybe an exponent
+// (`1.5`, `1.0e16`), as digits with no exponent and no needless zeros: Rust's
+// `{}` (`1`, `1.5`, `10000000000000000`, `0.00000015`).
+let plainDecimal(shown: str): String {
+  let mut digits: Vec<u8> = Vec.new();
+  let mut point: i64 = 0;
+  let mut pointSeen = false;
+  let mut exponent: i64 = 0;
+  let mut at: usize = 0;
+  let end = String.len(shown);
+
+  while (at < end) {
+    let byte = String.byteAt(shown, at);
+
+    if (byte == b'.') {
+      pointSeen = true;
+    }
+    else if (byte == b'e') {
+      if (shown.slice(at + 1, end) is .Some(written)) {
+        if (i64.parse(written) is .Ok(parsed)) {
+          exponent = parsed;
+        }
+      }
+
+      at = end;
+    }
+    else if (byte >= b'0' && byte <= b'9') {
+      if (!pointSeen) {
+        point = point + 1;
+      }
+
+      Vec.push(mut digits, byte);
+    }
+
+    at = at + 1;
+  }
+
+  let mut first: usize = 0;
+
+  while (first + 1 < Vec.len(digits) && digits[first] == b'0') {
+    first = first + 1;
+    point = point - 1;
+  }
+
+  let mut last = Vec.len(digits);
+
+  while (last > first + 1 && digits[last - 1] == b'0') {
+    last = last - 1;
+  }
+
+  return placedDigits(digits, first, last, point + exponent);
+}
+
+// The digits `first` to `last` of `digits`, with the decimal point `place`
+// digits from their start (0 puts it before them, a negative number puts
+// zeros between).
+let placedDigits(digits: Vec<u8>, first: usize, last: usize, place: i64): String {
+  let count = i64.fromLossy(last - first);
+  let mut out: Vec<u8> = Vec.new();
+
+  if (place <= 0) {
+    Vec.push(mut out, b'0');
+    Vec.push(mut out, b'.');
+    pushZeros(mut out, 0 - place);
+    pushDigits(mut out, digits, first, last);
+  }
+  else if (place >= count) {
+    pushDigits(mut out, digits, first, last);
+    pushZeros(mut out, place - count);
+  }
+  else {
+    let split = first + usize.fromLossy(place);
+    pushDigits(mut out, digits, first, split);
+    Vec.push(mut out, b'.');
+    pushDigits(mut out, digits, split, last);
+  }
+
+  return String.fromUtf8Lossy(out);
+}
+
+let pushZeros(mut out: Vec<u8>, count: i64): unit {
+  let mut left = count;
+
+  while (left > 0) {
+    Vec.push(mut out, b'0');
+    left = left - 1;
+  }
+}
+
+let pushDigits(mut out: Vec<u8>, digits: Vec<u8>, first: usize, last: usize): unit {
+  let mut at = first;
+
+  while (at < last) {
+    Vec.push(mut out, digits[at]);
+    at = at + 1;
+  }
+}
+
+// The texts of the entries of `kind`, in order.
+let entriesOf(all: Vec<(u8, String)>, kind: u8): Vec<String> {
+  let mut texts: Vec<String> = Vec.new();
+
+  for (let entry in all) {
+    if (entry is (found, text)) {
+      if (found == kind) {
+        Vec.push(mut texts, text.clone());
+      }
+    }
+  }
+
+  return texts;
+}
+
+// The text of the first entry of `kind`.
+let firstOf(all: Vec<(u8, String)>, kind: u8): Option<String> {
+  for (let entry in all) {
+    if (entry is (found, text)) {
+      if (found == kind) {
+        return Option.Some { value: text.clone() };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// The source range of `path` from `start` to `end`.
+let rangeOf(path: str, start: u32, end: u32): SourceRange {
+  return SourceRange { path: String.from(path); startByte: start; endByte: end };
+}
+
+impl InterpTestProgram = {
+  // Lowers `tests` of `checked`, which checked without errors, and the
+  // functions they reach.
+  let new(checked: CheckedProject, tests: Vec<SymbolKey>): InterpTestProgram {
+    let mut program: Result<Program, String> = Result.Err { error: String.new() };
+    let mut symbols: Vec<String> = Vec.new();
+
+    match (lowerTests(checked, tests)) {
+      | Ok { value } => {
+          symbols = value.tests.clone();
+          program = Result.Ok { value: value };
+        }
+      | Err { error } => {
+          program = Result.Err { error: error.text() };
+        }
+    };
+
+    let mut paired: Vec<(SymbolKey, String)> = Vec.new();
+    let mut at: usize = 0;
+
+    while (at < Vec.len(tests) && at < Vec.len(symbols)) {
+      Vec.push(mut paired, (tests[at].clone(), symbols[at].clone()));
+      at = at + 1;
+    }
+
+    return InterpTestProgram {
+      program: program;
+      map: Result.ok(checked.project.sourceMap());
+      tests: paired;
+    };
+  }
+
+  // Runs the test `key` within `limits`.
+  let run(this, checked: CheckedProject, key: SymbolKey, limits: Limits): Run {
+    let held: View<Result<Program, String>> = this.program;
+
+    if (held is .Err(why)) {
+      return ended(InterpOutcome.Unsupported { what: "lowering refused it: {why}" });
+    }
+
+    let mut symbol: Option<String> = Option.None;
+
+    for (let entry in this.tests) {
+      if (entry is (found, name)) {
+        if (Option.isNone(symbol) && found == key) {
+          symbol = Option.Some { value: name.clone() };
+        }
+      }
+    }
+
+    let .Some { value: name } = symbol else {
+      return ended(InterpOutcome.Fault { what: "no test `{key.name}` to run" });
+    };
+
+    if (held is .Ok(program)) {
+      return runLowered(checked, this.map, program, name, limits, RunInputs.empty());
+    }
+
+    return ended(InterpOutcome.Fault { what: "no test `{key.name}` to run" });
+  }
+}
+
+impl Machine = {
+  let new(module: IrModule, limits: Limits, move inputs: Inputs, move programName: String): Machine {
+    let mut hasPanicValue = false;
+    let mut functions: UnorderedMap<String, usize> = UnorderedMap.new();
+    let mut externs: UnorderedMap<String, usize> = UnorderedMap.new();
+    let mut infos: Vec<Option<FnInfo>> = Vec.new();
+    let mut index: usize = 0;
+
+    for (let function in module.functions) {
+      if (function.symbol == panicValue()) {
+        hasPanicValue = true;
+      }
+
+      UnorderedMap.insert(mut functions, function.symbol.clone(), index);
+      Vec.push(mut infos, Option.None);
+      index = index + 1;
+    }
+
+    index = 0;
+
+    for (let item in module.externs) {
+      if (item.symbol == panicValue()) {
+        hasPanicValue = true;
+      }
+
+      UnorderedMap.insert(mut externs, item.symbol.clone(), index);
+      index = index + 1;
+    }
+
+    let mut budget: Option<u64> = Option.None;
+
+    if (limits.budget is .Some(limit)) {
+      budget = Option.Some { value: u64.fromLossy(limit) };
+    }
+
+    return Machine {
+      memory: Memory.new();
+      out: Vec.new();
+      printed: 0;
+      destroyed: 0;
+      functions: functions;
+      externs: externs;
+      infos: infos;
+      layouts: UnorderedMap.new();
+      drops: UnorderedMap.new();
+      globals: UnorderedMap.new();
+      texts: UnorderedMap.new();
+      vtables: Vec.new();
+      panicValue: hasPanicValue;
+      programName: programName;
+      allocSite: InterpSite.Unknown;
+      callSite: InterpSite.Unknown;
+      uncounted: false;
+      reserved: Option.None;
+      live: 0;
+      budget: budget;
+      shortOfMemory: Option.None;
+      stepsLeft: limits.steps;
+      depth: 0;
+      depthLimit: limits.depth;
+      reverseParallel: limits.reverseParallel;
+      inputs: inputs;
+    };
+  }
+
+  // `struck_entry`: lays out the globals and vtables, runs the entry and
+  // writes its result.
+  let start(mut this, module: IrModule, entry: str): Step<unit> {
+    this.layOutStatics(module) |> try;
+    let found = UnorderedMap.get(this.functions, String.from(entry));
+
+    if (Option.isNone(found)) {
+      return Result.Err { error: Stop.Fault { what: "no entry function `{entry}`" } };
+    }
+
+    let index = Option.unwrap(found);
+
+    if (module.functions[index].params != 0) {
+      return Result.Err {
+        error: Stop.Fault { what: "the entry function `{entry}` takes parameters" };
+      };
+    }
+
+    let result = this.callFunction(module, index, Vec.new()) |> try;
+
+    if (module.functions[index].result is .Never) {
+      return Result.Err { error: Stop.Fault { what: "`{entry}` returned, but never returns" } };
+    }
+
+    let layout = this.layout(module, module.functions[index].result) |> try;
+    let slot = this.memory.allocate(layout.size);
+    memoryStep(this.memory.write(slot, result)) |> try;
+    this.begin(entryResult());
+    this.show(module, module.functions[index].result, slot) |> try;
+    this.end();
+    return Result.Ok { value: () };
+  }
+
+  // The globals' memory and values, and each vtable: its methods'
+  // addresses, its drop slot, then its type's size and alignment.
+  let layOutStatics(mut this, module: IrModule): Step<unit> {
+    for (let global in module.globals) {
+      if (!(global.linkage is .Import)) {
+        let mut bytes: Vec<u8> = Vec.new();
+        let init: View<Option<Constant>> = global.init;
+
+        if (init is .Some(constant)) {
+          bytes = this.constant(module, constant) |> try;
+        }
+        else {
+          let layout = this.layout(module, global.ty) |> try;
+          let mut left = layout.size;
+
+          while (left > 0) {
+            Vec.push(mut bytes, 0);
+            left = left - 1;
+          }
+        }
+
+        let address = this.memory.allocate(u64.fromLossy(Vec.len(bytes)));
+        memoryStep(this.memory.write(address, bytes)) |> try;
+        UnorderedMap.insert(mut this.globals, global.symbol.clone(), (address, global.ty.clone()));
+      }
+    }
+
+    for (let vtable in module.vtables) {
+      let mut bytes: Vec<u8> = Vec.new();
+
+      for (let method in vtable.methods) {
+        let address = this.functionAddress(method) |> try;
+        pushWord(mut bytes, address);
+      }
+
+      let mut drop = noDrop();
+      let held: View<Option<String>> = vtable.drop;
+
+      if (held is .Some(symbol)) {
+        drop = this.functionAddress(symbol) |> try;
+      }
+
+      let layout = this.layout(module, vtable.ty) |> try;
+      pushWord(mut bytes, drop);
+      pushWord(mut bytes, layout.size);
+      pushWord(mut bytes, layout.align);
+      let address = this.memory.allocate(u64.fromLossy(Vec.len(bytes)));
+      memoryStep(this.memory.write(address, bytes)) |> try;
+      Vec.push(mut this.vtables, address);
+    }
+
+    return Result.Ok { value: () };
+  }
+
+  let functionAddress(this, symbol: str): Step<u64> {
+    if (UnorderedMap.get(this.functions, String.from(symbol)) is .Some(index)) {
+      return Result.Ok { value: functionBits() | u64.fromLossy(index) };
+    }
+
+    if (UnorderedMap.get(this.externs, String.from(symbol)) is .Some(index)) {
+      return Result.Ok { value: externBits() | u64.fromLossy(index) };
+    }
+
+    return Result.Err { error: Stop.Fault { what: "no function `{symbol}`" } };
+  }
+
+  // The run as the tests read it: the entries the writers wrote, then how
+  // it ended. Rust passes a `locate` closure; here `map` names the places,
+  // as `runLowered`'s closure does.
+  let finish(move this, module: IrModule, move result: Step<unit>, map: Option<SourceMap>): Run {
+    let mut stopped = result;
+    let mut full = false;
+
+    if (stopped is .Err(stop)) {
+      full = stop is .Full;
+    }
+
+    if (full) {
+      stopped = Result.Err { error: this.outOfMemory(this.allocSite.clone()) };
+    }
+
+    let found = entries(this.out);
+    let mut outputBytes: Vec<u8> = Vec.new();
+
+    let outputs = entriesOf(found, entryOutput());
+
+    for (let digits in outputs) {
+      if (u8.parse(digits) is .Ok(byte)) {
+        Vec.push(mut outputBytes, byte);
+      }
+    }
+
+    let mut report: Option<String> = Option.None;
+
+    let outcome: InterpOutcome = match (stopped) {
+      | Ok { value: _ } => {
+          let mut results = entriesOf(found, entryResult());
+          let mut value = String.new();
+          let count = Vec.len(results);
+
+          if (count > 0) {
+          value = Vec.remove(mut results, count - 1);
+        }
+
+          InterpOutcome.Returned { value: value }
+        }
+      | Err { error } => {
+          match (error) {
+            | Exit { code } => {
+                InterpOutcome.Exited { code: code }
+              }
+            | Unsupported { what } => {
+                InterpOutcome.Unsupported { what: what }
+              }
+            | Fault { what } => {
+                InterpOutcome.Fault { what: what }
+              }
+            | Full => {
+                InterpOutcome.Fault { what: String.from("out of memory") }
+              }
+            | Limit { limit } => {
+                InterpOutcome.Limit { limit: limit }
+              }
+            | Abort { kind, site, message, index, length } => {
+                let (at, range) = this.siteText(module, site, map);
+                let text = String.fromUtf8Lossy(message);
+                let mut what = String.from("panic");
+
+                if (kind == abortOverflow()) {
+              what = String.from("overflow");
+            }
+            else if (kind == abortDivideByZero()) {
+              what = String.from("division by zero");
+            }
+            else if (kind == abortBounds()) {
+              what = String.from("index out of bounds");
+            }
+            else if (kind == abortUnreachable()) {
+              what = String.from("unreachable");
+            }
+            else if (kind == abortOutOfMemory()) {
+              what = String.from("out of memory");
+            }
+            else if (kind == abortAssert()) {
+              what = String.from("assert failed");
+            }
+
+                let left = firstOf(found, entryAssertLeft());
+                let right = firstOf(found, entryAssertRight());
+                let mut detail = String.new();
+
+                if (kind == abortPanic()) {
+              detail = ": {text}";
+            }
+            else if (kind == abortBoundary()) {
+              detail = ": byte {index} is not on a character boundary";
+            }
+            else if (kind == abortBounds()) {
+              detail = ": index {index}, length {length}";
+            }
+            else if (kind == abortAssert()) {
+              if (left is .Some(leftText)) {
+                if (right is .Some(rightText)) {
+                  detail = ": left {leftText}, right {rightText}";
+                }
+              }
+            }
+
+                report = Option.Some { value: "{what} at {at}{detail}" };
+
+                InterpOutcome.Aborted {
+              abort: abortOf(kind, move range, move text, index, length, move left, move right);
+            }
+              }
+          }
+        }
+    };
+
+    return Run {
+      outcome: outcome;
+      report: report;
+      destroyed: entriesOf(found, entryDrop());
+      printed: entriesOf(found, entryPrint());
+      output: String.fromUtf8Lossy(outputBytes);
+      errors: entriesOf(found, entryError());
+      shortOfMemory: this.shortOfMemory;
+      stepsLeft: this.stepsLeft;
+      changedFiles: this.inputs.changedFiles();
+    };
+  }
+
+  // The text an abort report names a site by, and its source range.
+  let siteText(this, module: IrModule, site: InterpSite, map: Option<SourceMap>): (String, SourceRange) {
+    return match (site) {
+      | Unknown            => { (String.from("?"), rangeOf("?", 0, 0)) }
+      | Null               => { (String.from("?"), rangeOf("?", 0, 0)) }
+      | At { loc, symbol } => { locatedSite(module, loc, symbol, map) }
+    };
+  }
+
+  // Counts one step of the run's budget of steps.
+  let step(mut this): Step<unit> {
+    if (Option.isSome(this.stepsLeft)) {
+      let left = Option.unwrap(this.stepsLeft);
+
+      if (left == 0) {
+        return Result.Err { error: Stop.Limit { limit: Limit.Steps } };
+      }
+
+      this.stepsLeft = Option.Some { value: left - 1 };
+    }
+
+    return Result.Ok { value: () };
+  }
+
+  let layout(mut this, module: IrModule, ty: IrType): Step<Rc<Layout>> {
+    let key = typeKey(ty);
+
+    if (UnorderedMap.get(this.layouts, key) is .Some(found)) {
+      return Result.Ok { value: found.clone() };
+    }
+
+    return match (irLayout(module, ty)) {
+      | Ok { value } => {
+          let shared = Rc.new(move value);
+          UnorderedMap.insert(mut this.layouts, move key, shared.clone());
+          Result.Ok { value: shared }
+        }
+      | Err { error } => {
+          Result.Err { error: Stop.Fault { what: error } }
+        }
+    };
+  }
+
+  let needsDrop(mut this, module: IrModule, ty: IrType): bool {
+    let key = typeKey(ty);
+
+    if (UnorderedMap.get(this.drops, key) is .Some(found)) {
+      return found;
+    }
+
+    let found = module.needsDrop(ty);
+    UnorderedMap.insert(mut this.drops, move key, found);
+    return found;
+  }
+
+  // Writes the start of an entry of `kind`.
+  let begin(mut this, kind: u8): unit {
+    if (kind == entryDrop()) {
+      this.destroyed = this.destroyed + 1;
+    }
+
+    Vec.push(mut this.out, 2);
+    Vec.push(mut this.out, kind);
+  }
+
+  let end(mut this): unit {
+    Vec.push(mut this.out, 3);
+  }
+}
+
+// Appends `value` as eight little-endian bytes.
+let pushWord(mut bytes: Vec<u8>, value: u64): unit {
+  let mut at: u32 = 0;
+
+  while (at < 8) {
+    Vec.push(mut bytes, u8.fromLossy(value >> (8 * at)));
+    at = at + 1;
+  }
+}
+
+// The text and range of a site `At` a location, or at the function's
+// symbol without one; `map` names the places as Rust's `locate` does.
+let locatedSite(module: IrModule, loc: Option<Loc>, symbol: str, map: Option<SourceMap>): (String, SourceRange) {
+  if (loc is .Some(place)) {
+    let mut path = String.new();
+
+    if (Vec.get(module.files, usize.fromLossy(place.file)) is .Some(file)) {
+      path = file.clone();
+    }
+
+    let range = rangeOf(path, place.start, place.end);
+    let mut text = path.clone();
+
+    if (map is .Some(sources)) {
+      if (sources.lineColumn(range) is .Some(position)) {
+        text = "{path}:{position.line}:{position.column}";
+      }
+    }
+
+    return (text, range);
+  }
+
+  return (String.from(symbol), rangeOf(symbol, 0, 0));
+}
+
+// The abort a report of `kind` gives (03 §09.05).
+let abortOf(kind: u32, move range: SourceRange, move message: String, index: u64, length: u64, move left: Option<String>, move right: Option<String>): Abort {
+  if (kind == abortOverflow()) {
+    return Abort.Overflow { range: range };
+  }
+
+  if (kind == abortDivideByZero()) {
+    return Abort.DivisionByZero { range: range };
+  }
+
+  if (kind == abortBounds()) {
+    return Abort.OutOfBounds {
+      index: usize.fromLossy(index);
+      length: usize.fromLossy(length);
+      range: range;
+    };
+  }
+
+  if (kind == abortUnreachable()) {
+    return Abort.Unreachable { range: range };
+  }
+
+  if (kind == abortOutOfMemory()) {
+    return Abort.OutOfMemory { range: range };
+  }
+
+  if (kind == abortAssert()) {
+    return Abort.Assert { left: left; right: right; range: range };
+  }
+
+  if (kind == abortBoundary()) {
+    return Abort.Panic { message: "byte {index} is not on a character boundary"; range: range };
+  }
+
+  return Abort.Panic { message: message; range: range };
+}

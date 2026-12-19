@@ -1,0 +1,1609 @@
+import ast(joinTexts);
+import diagnostic:catalog(explainDiagnosticCode);
+import driver(checkProject);
+import lexer(isReservedWord);
+import project:known(privateTypes);
+import project:prelude(preludeModule);
+import sai(jsonCheck, jsonItemsOf, jsonObject, jsonPut, jsonPutOptText, jsonReadItems, jsonReadOptText, jsonReadText, jsonRequired, jsonText);
+import sai:graph(projectSites);
+import semantic(typeExprText);
+import semantic:info(functionAt, functionForSymbol);
+
+
+// `symbol.inspect` with `examples` (04 §11.03.08, 05 §13.04): a usage
+// example built from a symbol's signature and checked by the compiler,
+// the mistakes a call can make, and the symbols next to it in the graph.
+
+impl UsageInfo = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPutOptText(mut fields, "example", this.example);
+    jsonPutOptText(mut fields, "reason", this.reason);
+    let mut mistakes: Vec<Json> = Vec.new();
+
+    for (let mistake in this.mistakes) {
+      Vec.push(mut mistakes, mistake.toJson());
+    }
+
+    let mut related: Vec<Json> = Vec.new();
+
+    for (let symbol in this.related) {
+      Vec.push(mut related, symbol.toJson());
+    }
+
+    jsonPut(mut fields, "mistakes", Json.Array { items: mistakes });
+    jsonPut(mut fields, "related", Json.Array { items: related });
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<UsageInfo, String> {
+    jsonCheck(value, "struct UsageInfo", "example reason mistakes related") |> try;
+    let example = jsonReadOptText(value, "example") |> try;
+    let reason = jsonReadOptText(value, "reason") |> try;
+    let mut mistakeItems = jsonReadItems(value, "mistakes", true) |> try;
+    let mut mistakes: Vec<MistakeInfo> = Vec.new();
+
+    for (let item in Vec.drain(mut mistakeItems)) {
+      Vec.push(mut mistakes, MistakeInfo.fromJson(item) |> try);
+    }
+
+    let mut relatedItems = jsonReadItems(value, "related", true) |> try;
+    let mut related: Vec<SymbolRef> = Vec.new();
+
+    for (let item in Vec.drain(mut relatedItems)) {
+      Vec.push(mut related, SymbolRef.fromJson(item) |> try);
+    }
+
+    return Result.Ok {
+      value: UsageInfo { example: example; reason: reason; mistakes: mistakes; related: related };
+    };
+  }
+}
+
+impl MistakeInfo = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "code", jsonText(this.code));
+    jsonPut(mut fields, "rule", jsonText(this.rule));
+    jsonPut(mut fields, "summary", jsonText(this.summary));
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<MistakeInfo, String> {
+    jsonCheck(value, "struct MistakeInfo", "code rule summary") |> try;
+    let code = jsonReadText(value, "code") |> try;
+    let rule = jsonReadText(value, "rule") |> try;
+
+    return Result.Ok {
+      value: MistakeInfo { code: code; rule: rule; summary: jsonReadText(value, "summary") |> try };
+    };
+  }
+}
+
+impl UsageValues = {
+  let typeInfo(this, checked: CheckedProject, module: str, name: str): Option<TypeInfo> {
+    for (let info in checked.model.types) {
+      if (info.typeName.module == module && info.typeName.name == name) {
+        return Option.Some { value: info.clone() };
+      }
+    }
+
+    return Option.None;
+  }
+
+  // The type that owns a method, with the stand-in for each of its type
+  // parameters.
+  let ownerType(this, checked: CheckedProject, module: str, owner: str): TypeExpr {
+    if (module == "builtin") {
+      return TypeExpr.Primitive { name: String.from(owner) };
+    }
+
+    let mut arguments: Vec<TypeArgument> = Vec.new();
+
+    if (this.typeInfo(checked, module, owner) is .Some(info)) {
+      for (let name in info.typeParameters) {
+        Vec.push(mut arguments, TypeArgument.Type {
+          typeExpr: TypeExpr.Parameter { name: name.clone() };
+        });
+      }
+    }
+
+    let named = TypeExpr.Named {
+      module: String.from(module);
+      name: String.from(owner);
+      arguments: arguments;
+    };
+
+    return this.complete(checked, named);
+  }
+
+  // `ty` with a type's default in place of each argument left out or still
+  // a parameter, where the type's declaration gives one: `Vec<T>` is
+  // `Vec<T, Global>`.
+  let complete(this, checked: CheckedProject, ty: TypeExpr): TypeExpr {
+    if (ty is .Named { module, name, arguments }) {
+      let mut completed: Vec<TypeArgument> = Vec.new();
+
+      for (let argument in arguments) {
+        Vec.push(mut completed, completeArgument(this, checked, argument));
+      }
+
+      let declared = this.declaredParameters(checked, module, name);
+      fillDefaults(mut completed, declared, module);
+
+      // A trailing argument that is the type's default is left out, as
+      // source writes it: `Vec<u8>`.
+      while (endsWithDefault(completed, declared)) {
+        let last = Vec.len(completed) - 1;
+        let _ = Vec.remove(mut completed, last);
+      }
+
+      return TypeExpr.Named { module: module.clone(); name: name.clone(); arguments: completed };
+    }
+
+    if (ty is .Reference { mutable, target }) {
+      let inner: View<TypeExpr> = target;
+
+      return TypeExpr.Reference {
+        mutable: mutable;
+        target: Box.new(this.complete(checked, inner));
+      };
+    }
+
+    if (ty is .Tuple { elements }) {
+      let mut completed: Vec<TypeExpr> = Vec.new();
+
+      for (let element in elements) {
+        Vec.push(mut completed, this.complete(checked, element));
+      }
+
+      return TypeExpr.Tuple { elements: completed };
+    }
+
+    return ty.clone();
+  }
+
+  let declaredParameters(this, checked: CheckedProject, module: str, name: str): Vec<(String, Option<String>)> {
+    for (let resolved in checked.resolved.modules) {
+      if (joinTexts(resolved.modulePath, ":") == module) {
+        if (typeParametersIn(resolved, name) is .Some(found)) {
+          return found.clone();
+        }
+      }
+    }
+
+    return Vec.new();
+  }
+
+  // `: T` for a local of type `ty`, or nothing when the example can't name
+  // the type or a `str` literal needs none.
+  let annotation(this, checked: CheckedProject, ty: TypeExpr, home: str): String {
+    if (isStr(ty)) {
+      return String.new();
+    }
+
+    if (this.sourceType(checked, ty, home) is .Some(text)) {
+      return ": {text}";
+    }
+
+    return String.new();
+  }
+
+  let isCopy(this, checked: CheckedProject, ty: TypeExpr): bool {
+    if (ty is .Primitive { name }) {
+      return name != "str";
+    }
+
+    if (ty is .Tuple { elements }) {
+      for (let element in elements) {
+        if (!this.isCopy(checked, element)) {
+          return false;
+        }
+      }
+
+      return true;
+    }
+
+    if (ty is .Named { module, name, arguments: _ }) {
+      let .Some(info) = this.typeInfo(checked, module, name) else { return false; };
+
+      for (let implemented in info.traits) {
+        if (implemented is .Named { module: _, name: traitName, arguments: _ }) {
+          if (traitName == "Copy") {
+            return true;
+          }
+        }
+      }
+    }
+
+    return false;
+  }
+
+  // A value of `ty` written as source, or why there is none.
+  let value(this, checked: CheckedProject, ty: TypeExpr, home: str, depth: u8): Result<String, String> {
+    if (depth > 3) {
+      return noValue(ty);
+    }
+
+    if (ty is .Primitive { name }) {
+      if (primitiveValue(name) is .Some(written)) {
+        return Result.Ok { value: written.clone() };
+      }
+
+      return noValue(ty);
+    }
+
+    if (ty is .Reference { mutable: _, target }) {
+      let inner: View<TypeExpr> = target;
+      return this.value(checked, inner, home, depth + 1);
+    }
+
+    if (ty is .Tuple { elements }) {
+      let mut values: Vec<String> = Vec.new();
+
+      for (let element in elements) {
+        Vec.push(mut values, this.value(checked, element, home, depth + 1) |> try);
+      }
+
+      let joined = joinTexts(values, ", ");
+      return Result.Ok { value: "({joined})" };
+    }
+
+    if (ty is .Function { parameters, result }) {
+      let mut names: Vec<String> = Vec.new();
+
+      for (let index in 0..Vec.len(parameters)) {
+        Vec.push(mut names, "p{index}");
+      }
+
+      let joined = joinTexts(names, ", ");
+      let inner: View<TypeExpr> = result;
+      let mut body = String.from("\{ }");
+
+      if (!isUnit(inner)) {
+        let returned = this.value(checked, inner, home, depth + 1) |> try;
+        body = "\{ return {returned}; }";
+      }
+
+      return Result.Ok { value: "({joined}) => {body}" };
+    }
+
+    if (ty is .Named { module, name, arguments }) {
+      return namedValue(this, checked, ty, module, name, arguments, home, depth);
+    }
+
+    return noValue(ty);
+  }
+
+  // A call that makes a value of the type `module:name`, so an example
+  // needs no field the type keeps private: `Type.new(…)`, else the first
+  // function of the type with no receiver that gives the type, else the
+  // first that gives an `Option` of it, unwrapped.
+  let constructor(this, checked: CheckedProject, module: str, name: str, home: str, depth: u8): Result<Option<String>, String> {
+    let prefix = SymbolKey.memberName(name, "");
+    let mut functions: Vec<usize> = Vec.new();
+
+    for (let index in 0..Vec.len(checked.model.symbols)) {
+      let info: View<SymbolInfo> = checked.model.symbols[index];
+
+      if (info.symbol.module == module && info.symbol.kind is .Method && info.symbol.name.startsWith(prefix)) {
+        Vec.push(mut functions, index);
+      }
+    }
+
+    let new = SymbolKey.memberName(name, "new");
+
+    for (let index in functions) {
+      if (checked.model.symbols[index].symbol.name == new) {
+        return this.call(checked, checked.model.symbols[index], home, depth);
+      }
+    }
+
+    if (constructorPass(this, checked, functions, module, name, home, depth, false) is .Some(made)) {
+      return Result.Ok { value: Option.Some { value: made.clone() } };
+    }
+
+    if (constructorPass(this, checked, functions, module, name, home, depth, true) is .Some(made)) {
+      return Result.Ok { value: Option.Some { value: made.clone() } };
+    }
+
+    return Result.Ok { value: Option.None };
+  }
+
+  // Whether the method `info` takes a receiver.
+  let hasReceiver(this, checked: CheckedProject, info: SymbolInfo): bool {
+    let key = methodKey(info.symbol);
+    let .Some(site) = functionForSymbol(checked.resolved, key) else { return true; };
+    let .Some(function) = functionAt(checked.resolved, site) else { return true; };
+    return Option.isSome(function.declaredReceiver());
+  }
+
+  // `Type.function(…)` with a value for each parameter, or `None` when a
+  // parameter is `mut`.
+  let call(this, checked: CheckedProject, info: SymbolInfo, home: str, depth: u8): Result<Option<String>, String> {
+    let stated: View<Option<SemanticSignature>> = info.signature;
+    let .Some(signature) = stated else { return Result.Ok { value: Option.None }; };
+    let substitutions = substitutionsOf(info);
+    let mut arguments: Vec<String> = Vec.new();
+
+    for (let parameter in signature.parameters) {
+      if (isMutMode(parameter.mode)) {
+        return Result.Ok { value: Option.None };
+      }
+
+      let completed = this.complete(checked, parameter.typeName);
+      let ty = standIn(completed, substitutions);
+      Vec.push(mut arguments, this.value(checked, ty, home, depth + 1) |> try);
+    }
+
+    let joined = joinTexts(arguments, ", ");
+    return Result.Ok { value: Option.Some { value: "{info.symbol.name}({joined})" } };
+  }
+
+  // `ty` as source, when the example's module can name it.
+  let sourceType(this, checked: CheckedProject, ty: TypeExpr, home: str): Option<String> {
+    if (ty is .Primitive { name }) {
+      return Option.Some { value: name.clone() };
+    }
+
+    if (ty is .Named { module, name, arguments }) {
+      if (module != home && module != preludeModule()) {
+        return Option.None;
+      }
+
+      let mut written: Vec<String> = Vec.new();
+
+      for (let argument in arguments) {
+        Vec.push(mut written, argumentSource(this, checked, argument, home) |> try);
+      }
+
+      if (Vec.len(written) == 0) {
+        return Option.Some { value: name.clone() };
+      }
+
+      let joined = joinTexts(written, ", ");
+      return Option.Some { value: "{name}<{joined}>" };
+    }
+
+    if (ty is .Tuple { elements }) {
+      let mut written: Vec<String> = Vec.new();
+
+      for (let element in elements) {
+        Vec.push(mut written, this.sourceType(checked, element, home) |> try);
+      }
+
+      let joined = joinTexts(written, ", ");
+      return Option.Some { value: "({joined})" };
+    }
+
+    return Option.None;
+  }
+}
+
+// A generic type parameter becomes this type in an example.
+let standInName(): str { return "i32"; }
+
+// The usage of each of `symbols`, in order. The examples are checked
+// together, in one check of the project with each example in a function of
+// its own.
+export let usages(checked: CheckedProject, symbols: Vec<SymbolInfo>): Vec<UsageInfo> {
+  let sites = projectSites(checked);
+  let mut examples: OrderedMap<usize, String> = OrderedMap.new();
+  let mut reasons: OrderedMap<usize, String> = OrderedMap.new();
+  let mut pending: Vec<Pending> = Vec.new();
+
+  for (let index in 0..Vec.len(symbols)) {
+    let info: View<SymbolInfo> = symbols[index];
+
+    match (exampleOf(checked, info)) {
+      | Ok { value: body } => {
+          Vec.push(mut pending, Pending {
+            index: index;
+            module: info.symbol.module.clone();
+            body: body;
+          });
+        }
+      | Err { error: reason } => {
+          OrderedMap.insert(mut reasons, index, move reason);
+        }
+    };
+  }
+
+  let mut found = verdictsOf(checked, pending);
+
+  if (Option.isNone(found)) {
+    // An error outside every example: check each on its own.
+    let mut each: Vec<Result<unit, String>> = Vec.new();
+
+    for (let example in pending) {
+      Vec.push(mut each, aloneVerdict(checked, example));
+    }
+
+    found = Option.Some { value: each };
+  }
+
+  let verdicts = Option.unwrapOr(move found, Vec.new());
+
+  for (let at in 0..Math.min(Vec.len(pending), Vec.len(verdicts))) {
+    let example: View<Pending> = pending[at];
+
+    if (verdicts[at] is .Err { error: reason }) {
+      OrderedMap.insert(mut reasons, example.index, reason.clone());
+    }
+    else {
+      OrderedMap.insert(mut examples, example.index, example.body.clone());
+    }
+  }
+
+  let mut made: Vec<UsageInfo> = Vec.new();
+
+  for (let index in 0..Vec.len(symbols)) {
+    let info: View<SymbolInfo> = symbols[index];
+
+    Vec.push(mut made, UsageInfo {
+      example: textAt(examples, index);
+      reason: textAt(reasons, index);
+      mistakes: mistakesOf(info);
+      related: relatedSymbols(sites, info.symbol);
+    });
+  }
+
+  return made;
+}
+
+// The verdict of one example checked on its own.
+let aloneVerdict(checked: CheckedProject, example: Pending): Result<unit, String> {
+  let mut one: Vec<Pending> = Vec.new();
+
+  Vec.push(mut one, Pending {
+    index: example.index;
+    module: example.module.clone();
+    body: example.body.clone();
+  });
+
+  let .Some(found) = verdictsOf(checked, one) else { return Result.Err { error: outsideError() }; };
+  let mut verdicts = found;
+  return Vec.remove(mut verdicts, 0);
+}
+
+let textAt(texts: OrderedMap<usize, String>, index: usize): Option<String> {
+  if (OrderedMap.get(texts, index) is .Some(text)) {
+    return Option.Some { value: text.clone() };
+  }
+
+  return Option.None;
+}
+
+let outsideError(): String {
+  return String.from("the example gives an error outside its own code");
+}
+
+// The rules a call can break, by the signature's parts.
+let mistakesOf(info: SymbolInfo): Vec<MistakeInfo> {
+  let mut codes: Vec<String> = Vec.new();
+
+  if (info.signature is .Some(signature)) {
+    if (Vec.len(signature.parameters) > 0) {
+      Vec.push(mut codes, String.from("T0005"));
+      Vec.push(mut codes, String.from("T0002"));
+    }
+
+    if (anyMode(signature, true)) {
+      Vec.push(mut codes, String.from("T0083"));
+      Vec.push(mut codes, String.from("T0013"));
+      Vec.push(mut codes, String.from("O0004"));
+    }
+
+    if (anyMode(signature, false)) {
+      Vec.push(mut codes, String.from("T0083"));
+      Vec.push(mut codes, String.from("O0001"));
+    }
+  }
+
+  if (Vec.len(info.constraints) > 0) {
+    Vec.push(mut codes, String.from("T0037"));
+  }
+
+  if (info.effects.status is .Known && Vec.len(info.effects.names) > 0) {
+    Vec.push(mut codes, String.from("O0016"));
+  }
+
+  let mut seen: OrderedSet<String> = OrderedSet.new();
+  let mut mistakes: Vec<MistakeInfo> = Vec.new();
+
+  for (let code in codes) {
+    if (OrderedSet.insert(mut seen, code.clone())) {
+      if (explainDiagnosticCode(code) is .Some(entry)) {
+        Vec.push(mut mistakes, MistakeInfo {
+          code: entry.code.clone();
+          rule: entry.rule.clone();
+          summary: entry.summary.clone();
+        });
+      }
+    }
+  }
+
+  return mistakes;
+}
+
+// Whether a parameter of `signature` is `mut` (`wantMut`) or `move`.
+let anyMode(signature: SemanticSignature, wantMut: bool): bool {
+  for (let parameter in signature.parameters) {
+    if (wantMut && isMutMode(parameter.mode)) {
+      return true;
+    }
+
+    if (!wantMut && isMoveMode(parameter.mode)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+let isMutMode(mode: Option<ParameterModeName>): bool {
+  if (mode is .Some(written)) {
+    return written is .Mut;
+  }
+
+  return false;
+}
+
+let isMoveMode(mode: Option<ParameterModeName>): bool {
+  if (mode is .Some(written)) {
+    return written is .Move;
+  }
+
+  return false;
+}
+
+// The symbols an edge joins to `symbol`, either way, sorted.
+let relatedSymbols(sites: Vec<Site>, symbol: SymbolRef): Vec<SymbolRef> {
+  let mut related: OrderedMap<(String, String, u8), SymbolRef> = OrderedMap.new();
+
+  for (let site in sites) {
+    if (otherEnd(site, symbol) is .Some(other)) {
+      if (!sameSymbol(other, symbol)) {
+        OrderedMap.insert(mut related, (other.module.clone(), other.name.clone(), kindRank(other.kind)), other.clone());
+      }
+    }
+  }
+
+  let mut found: Vec<SymbolRef> = Vec.new();
+
+  for (let other in OrderedMap.values(related)) {
+    Vec.push(mut found, other.clone());
+  }
+
+  return found;
+}
+
+// The symbol at the other end of `site` from `symbol`, when both ends are
+// symbols and one is `symbol`.
+let otherEnd(site: Site, symbol: SymbolRef): Option<SymbolRef> {
+  let source: View<GraphNode> = site.source;
+  let destination: View<GraphNode> = site.destination;
+  let .Symbol { symbol: begin } = source else { return Option.None; };
+  let .Symbol { symbol: finish } = destination else { return Option.None; };
+
+  if (sameSymbol(begin, symbol)) {
+    return Option.Some { value: finish.clone() };
+  }
+
+  if (sameSymbol(finish, symbol)) {
+    return Option.Some { value: begin.clone() };
+  }
+
+  return Option.None;
+}
+
+let sameSymbol(left: SymbolRef, right: SymbolRef): bool {
+  return
+    left.module == right.module
+    && left.name == right.name
+    && kindRank(left.kind) == kindRank(right.kind);
+}
+
+// The order of the kinds, as Rust's derived `Ord` gives it.
+let kindRank(kind: SemanticSymbolKind): u8 {
+  return match (kind) {
+    | Type     => { 0u8 }
+    | Function => { 1u8 }
+    | Value    => { 2u8 }
+    | Method   => { 3u8 }
+    | Variant  => { 4u8 }
+    | Trait    => { 5u8 }
+  };
+}
+
+// The resolver's key of the method `symbol`.
+let methodKey(symbol: SymbolRef): SymbolKey {
+  let mut module: Vec<String> = Vec.new();
+  let parts = String.split(symbol.module, ":");
+
+  for (let part in parts) {
+    Vec.push(mut module, String.from(part));
+  }
+
+  return SymbolKey { module: module; name: symbol.name.clone(); kind: SymbolKind.Method };
+}
+
+// The receiver mode of the function `key`, when it has one.
+let receiverOf(checked: CheckedProject, key: SymbolKey): Option<ReceiverMode> {
+  let site = functionForSymbol(checked.resolved, key) |> try;
+  let function = functionAt(checked.resolved, site) |> try;
+  return function.declaredReceiver();
+}
+
+// The example's statements, or why none can be written.
+let exampleOf(checked: CheckedProject, info: SymbolInfo): Result<String, String> {
+  let stated: View<Option<SemanticSignature>> = info.signature;
+
+  let .Some(signature) = stated else {
+    return Result.Err { error: String.from("the symbol is not a function") };
+  };
+
+  let values = UsageValues {};
+  let substitutions = substitutionsOf(info);
+  let home: View<String> = info.symbol.module;
+  let mut owner: Option<String> = Option.None;
+  let mut callee = info.symbol.name.clone();
+
+  if (info.symbol.kind is .Method) {
+    let key = SymbolKey {
+      module: Vec.new();
+      name: info.symbol.name.clone();
+      kind: SymbolKind.Method;
+    };
+
+    let parts = key.splitMember();
+
+    if (parts is .Some(pair)) {
+      if (pair is (ownerName, method)) {
+        owner = Option.Some { value: ownerName.clone() };
+        callee = method.clone();
+      }
+    }
+  }
+
+  let mut taken: OrderedSet<String> = OrderedSet.new();
+  OrderedSet.insert(mut taken, callee.clone());
+  let mut lines: Vec<String> = Vec.new();
+  let mut arguments: Vec<String> = Vec.new();
+  let mut receiver: Option<String> = Option.None;
+
+  if (owner is .Some(ownerName)) {
+    OrderedSet.insert(mut taken, ownerName.clone());
+
+    if (home == preludeModule() && isPrivate(ownerName)) {
+      return Result.Err {
+        error: "a method of `{ownerName}`, which belongs to the standard library";
+      };
+    }
+
+    if (receiverOf(checked, methodKey(info.symbol)) is .Some(mode)) {
+      let ty = standIn(values.ownerType(checked, home, ownerName), substitutions);
+      let mut wanted = ownerName.clone();
+
+      if (ty is .Primitive { name: _ }) {
+        wanted = String.from("value");
+      }
+
+      let name = localName(wanted, mut taken);
+      let value = values.value(checked, ty, home, 0) |> try;
+      let annotation = values.annotation(checked, ty, home);
+      Vec.push(mut lines, "let {mutPrefix(mode is .Mutable)}{name}{annotation} = {value};");
+      receiver = Option.Some { value: name };
+    }
+  }
+
+  for (let parameter in signature.parameters) {
+    let completed = values.complete(checked, parameter.typeName);
+    let ty = localType(standIn(completed, substitutions));
+    let name = localName(parameter.name, mut taken);
+    let value = values.value(checked, ty, home, 0) |> try;
+    let writable = isMutMode(parameter.mode);
+    let annotation = values.annotation(checked, ty, home);
+    Vec.push(mut lines, "let {mutPrefix(writable)}{name}{annotation} = {value};");
+
+    if (writable) {
+      Vec.push(mut arguments, "mut {name}");
+    }
+    else if (isMoveMode(parameter.mode) && !values.isCopy(checked, ty)) {
+      Vec.push(mut arguments, "move {name}");
+    }
+    else {
+      Vec.push(mut arguments, move name);
+    }
+  }
+
+  let joined = joinTexts(arguments, ", ");
+  let mut call = "{callee}({joined})";
+
+  if (owner is .Some(ownerName)) {
+    if (receiver is .Some(local)) {
+      call = "{local}.{callee}({joined})";
+    }
+    else {
+      call = "{ownerName}.{callee}({joined})";
+    }
+  }
+
+  let completedResult = values.complete(checked, signature.result);
+  let result = standIn(completedResult, substitutions);
+
+  if (isUnit(result) || isEmptyTuple(result)) {
+    Vec.push(mut lines, "{call};");
+  }
+  else {
+    let name = localName("result", mut taken);
+    let annotation = values.annotation(checked, result, home);
+    Vec.push(mut lines, "let {name}{annotation} = {call};");
+  }
+
+  return Result.Ok { value: joinTexts(lines, "\n") };
+}
+
+let mutPrefix(writable: bool): str {
+  if (writable) {
+    return "mut ";
+  }
+
+  return "";
+}
+
+let isUnit(ty: TypeExpr): bool {
+  if (ty is .Primitive { name }) {
+    return name == "unit";
+  }
+
+  return false;
+}
+
+let isEmptyTuple(ty: TypeExpr): bool {
+  if (ty is .Tuple { elements }) {
+    return Vec.len(elements) == 0;
+  }
+
+  return false;
+}
+
+// The type of the local an example passes for a parameter of type `ty`: a
+// `Vec` for a slice, which the call views.
+let localType(move ty: TypeExpr): TypeExpr {
+  if (ty is .Reference { mutable, target }) {
+    let inner: View<TypeExpr> = target;
+    let local = localType(inner.clone());
+
+    if (isVec(local)) {
+      return local;
+    }
+
+    return TypeExpr.Reference { mutable: mutable; target: Box.new(move local) };
+  }
+
+  if (ty is .Named { module, name, arguments }) {
+    if (module == preludeModule() && name == "Slice") {
+      let mut kept: Vec<TypeArgument> = Vec.new();
+
+      if (Vec.get(arguments, 0) is .Some(first)) {
+        Vec.push(mut kept, first.clone());
+      }
+
+      return TypeExpr.Named { module: module.clone(); name: String.from("Vec"); arguments: kept };
+    }
+  }
+
+  return ty;
+}
+
+let isVec(ty: TypeExpr): bool {
+  if (ty is .Named { module, name, arguments: _ }) {
+    return module == preludeModule() && name == "Vec";
+  }
+
+  return false;
+}
+
+let isPrivate(name: str): bool {
+  let names = privateTypes();
+
+  for (let one in names) {
+    if (one == name) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+let isStr(ty: TypeExpr): bool {
+  if (ty is .Primitive { name }) {
+    return name == "str";
+  }
+
+  if (ty is .Reference { mutable: _, target }) {
+    let inner: View<TypeExpr> = target;
+    return isStr(inner);
+  }
+
+  return false;
+}
+
+// `wanted`, or `wanted` with a number when another local has the name.
+let localName(wanted: str, mut taken: OrderedSet<String>): String {
+  let mut base = String.from(wanted);
+
+  if (wanted.slice(0, 1) is .Some(first)) {
+    base = first.toAsciiLower();
+    String.push(mut base, Option.unwrapOr(wanted.slice(1, String.len(wanted)), ""));
+  }
+
+  let mut name = base.clone();
+  let mut number: u32 = 2;
+
+  while (OrderedSet.contains(taken, name) || isReservedWord(name)) {
+    name = "{base}{number}";
+    number = number + 1;
+  }
+
+  OrderedSet.insert(mut taken, name.clone());
+  return name;
+}
+
+// What each of `info`'s type parameters becomes in an example: a lambda
+// for an `Fn` bound, `f64` for `Float`, `Global` for `Allocator`, and the
+// stand-in type otherwise.
+let substitutionsOf(info: SymbolInfo): OrderedMap<String, TypeExpr> {
+  let mut found: OrderedMap<String, TypeExpr> = OrderedMap.new();
+
+  for (let constraint in info.constraints) {
+    if (constraint.find(": ") is .Some(at)) {
+      let name = Option.unwrapOr(constraint.slice(0, at), "");
+      let bound = Option.unwrapOr(constraint.slice(at + 2, String.len(constraint)), "").trim();
+
+      if (boundType(bound) is .Some(ty)) {
+        OrderedMap.insert(mut found, String.from(name), ty.clone());
+      }
+    }
+  }
+
+  return found;
+}
+
+// The type a parameter with the bound `bound` becomes, if any.
+let boundType(bound: str): Option<TypeExpr> {
+  if (bound.startsWith("Fn(")) {
+    let rest = Option.unwrapOr(bound.slice(3, String.len(bound)), "");
+    let close = closingParen(rest) |> try;
+    let inside = Option.unwrapOr(rest.slice(0, close), "").trim();
+    let mut count: usize = 0;
+
+    if (String.len(inside) > 0) {
+      count = topLevelCommas(inside) + 1;
+    }
+
+    let after = Option.unwrapOr(rest.slice(close + 1, String.len(rest)), "").trim();
+    let mut resultText = "unit";
+
+    if (after.startsWith("->")) {
+      resultText = Option.unwrapOr(after.slice(2, String.len(after)), "").trim();
+    }
+
+    let result = fnResult(resultText) |> try;
+    let mut parameters: Vec<TypeExpr> = Vec.new();
+
+    for (let index in 0..count) {
+      Vec.push(mut parameters, TypeExpr.Primitive { name: String.from(standInName()) });
+    }
+
+    return Option.Some {
+      value: TypeExpr.Function { parameters: parameters; result: Box.new(move result) };
+    };
+  }
+
+  if (bound == "Float") {
+    return Option.Some { value: TypeExpr.Primitive { name: String.from("f64") } };
+  }
+
+  if (bound == "Integer" || bound == "Number") {
+    return Option.Some { value: TypeExpr.Primitive { name: String.from("i64") } };
+  }
+
+  if (bound == "Allocator") {
+    return Option.Some {
+      value: TypeExpr.Named {
+        module: String.from(preludeModule());
+        name: String.from("Global");
+        arguments: Vec.new();
+      };
+    };
+  }
+
+  return Option.None;
+}
+
+// The result type an `Fn` bound writes.
+let fnResult(text: str): Option<TypeExpr> {
+  if (text == "unit") {
+    return Option.Some { value: TypeExpr.Primitive { name: String.from("unit") } };
+  }
+
+  if (Option.isSome(primitiveValue(text))) {
+    return Option.Some { value: TypeExpr.Primitive { name: String.from(text) } };
+  }
+
+  // A byte past ASCII is taken as part of a letter.
+  for (let at in 0..String.len(text)) {
+    let byte = String.byteAt(text, at);
+
+    let letter =
+      (byte >= b'a' && byte <= b'z')
+      || (byte >= b'A' && byte <= b'Z')
+      || (byte >= b'0' && byte <= b'9')
+      || byte >= 128u8;
+
+    if (!letter) {
+      return Option.None;
+    }
+  }
+
+  return Option.Some { value: TypeExpr.Parameter { name: String.from(text) } };
+}
+
+// The index of the `)` that closes a list whose `(` came before `text`.
+let closingParen(text: str): Option<usize> {
+  let mut depth: usize = 0;
+
+  for (let index in 0..String.len(text)) {
+    let byte = String.byteAt(text, index);
+
+    if (byte == b'(' || byte == b'<') {
+      depth = depth + 1;
+    }
+    else if (byte == b')' && depth == 0) {
+      return Option.Some { value: index };
+    }
+    else if (byte == b')' || byte == b'>') {
+      depth = depth.saturatingSub(1);
+    }
+  }
+
+  return Option.None;
+}
+
+let topLevelCommas(text: str): usize {
+  let mut depth: usize = 0;
+  let mut commas: usize = 0;
+
+  for (let index in 0..String.len(text)) {
+    let byte = String.byteAt(text, index);
+
+    if (byte == b'(' || byte == b'<') {
+      depth = depth + 1;
+    }
+    else if (byte == b')' || byte == b'>') {
+      depth = depth.saturatingSub(1);
+    }
+    else if (byte == b',' && depth == 0) {
+      commas = commas + 1;
+    }
+  }
+
+  return commas;
+}
+
+// `ty` with each type parameter replaced as `substitutions` says, or by
+// the stand-in type.
+let standIn(ty: TypeExpr, substitutions: OrderedMap<String, TypeExpr>): TypeExpr {
+  if (ty is .Parameter { name }) {
+    // A parameter an `Fn` result names is replaced in turn; no bound names
+    // its own parameter.
+    if (OrderedMap.get(substitutions, name) is .Some(found)) {
+      let mut rest = substitutions.clone();
+      let _ = OrderedMap.remove(mut rest, name);
+      return standIn(found, rest);
+    }
+
+    return TypeExpr.Primitive { name: String.from(standInName()) };
+  }
+
+  if (ty is .Named { module, name, arguments }) {
+    let mut replaced: Vec<TypeArgument> = Vec.new();
+
+    for (let argument in arguments) {
+      if (argument is .Type { typeExpr }) {
+        Vec.push(mut replaced, TypeArgument.Type { typeExpr: standIn(typeExpr, substitutions) });
+      }
+      else {
+        Vec.push(mut replaced, argument.clone());
+      }
+    }
+
+    return TypeExpr.Named { module: module.clone(); name: name.clone(); arguments: replaced };
+  }
+
+  if (ty is .Reference { mutable, target }) {
+    let inner: View<TypeExpr> = target;
+    return TypeExpr.Reference { mutable: mutable; target: Box.new(standIn(inner, substitutions)) };
+  }
+
+  if (ty is .Tuple { elements }) {
+    return TypeExpr.Tuple { elements: standInAll(elements, substitutions) };
+  }
+
+  if (ty is .Function { parameters, result }) {
+    let inner: View<TypeExpr> = result;
+
+    return TypeExpr.Function {
+      parameters: standInAll(parameters, substitutions);
+      result: Box.new(standIn(inner, substitutions));
+    };
+  }
+
+  return ty.clone();
+}
+
+let standInAll(types: Vec<TypeExpr>, substitutions: OrderedMap<String, TypeExpr>): Vec<TypeExpr> {
+  let mut replaced: Vec<TypeExpr> = Vec.new();
+
+  for (let ty in types) {
+    Vec.push(mut replaced, standIn(ty, substitutions));
+  }
+
+  return replaced;
+}
+
+// One type argument completed as `UsageValues.complete` does.
+let completeArgument(values: UsageValues, checked: CheckedProject, argument: TypeArgument): TypeArgument {
+  if (argument is .Type { typeExpr }) {
+    return TypeArgument.Type { typeExpr: values.complete(checked, typeExpr) };
+  }
+
+  return argument.clone();
+}
+
+// Fills each argument left out with its parameter, and each argument still
+// a parameter with the declared default, named in `module`.
+let fillDefaults(mut arguments: Vec<TypeArgument>, declared: Vec<(String, Option<String>)>, module: str): unit {
+  for (let index in 0..Vec.len(declared)) {
+    if (declared[index] is (parameterName, default)) {
+      if (index >= Vec.len(arguments)) {
+        Vec.push(mut arguments, TypeArgument.Type {
+          typeExpr: TypeExpr.Parameter { name: parameterName.clone() };
+        });
+      }
+
+      if (default is .Some(written)) {
+        if (isParameterArgument(arguments[index])) {
+          let _ = Vec.remove(mut arguments, index);
+
+          Vec.insert(mut arguments, index, TypeArgument.Type {
+            typeExpr: TypeExpr.Named {
+              module: String.from(module);
+              name: written.clone();
+              arguments: Vec.new();
+            };
+          });
+        }
+      }
+    }
+  }
+}
+
+let isParameterArgument(argument: TypeArgument): bool {
+  if (argument is .Type { typeExpr }) {
+    return typeExpr is .Parameter { name: _ };
+  }
+
+  return false;
+}
+
+// Whether the last argument is a named type that its parameter's default
+// writes.
+let endsWithDefault(arguments: Vec<TypeArgument>, declared: Vec<(String, Option<String>)>): bool {
+  let count = Vec.len(arguments);
+
+  if (count == 0 || count > Vec.len(declared)) {
+    return false;
+  }
+
+  let last: View<TypeArgument> = arguments[count - 1];
+  let .Type { typeExpr } = last else { return false; };
+  let .Named { module: _, name: lastName, arguments: _ } = typeExpr else { return false; };
+
+  if (declared[count - 1] is (_, default)) {
+    if (default is .Some(written)) {
+      return written == lastName;
+    }
+  }
+
+  return false;
+}
+
+// The type parameters of the type `name` declared in `resolved`: each name
+// and its default as written.
+let typeParametersIn(resolved: ResolvedModule, name: str): Option<Vec<(String, Option<String>)>> {
+  for (let declaration in resolved.ast.declarations) {
+    let kind: View<DeclarationKind> = declaration.kind;
+
+    if (kind is .Type { declaration: declared }) {
+      if (declared.name == name) {
+        return Option.Some { value: parametersOf(declared) };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+let parametersOf(declared: TypeDeclaration): Vec<(String, Option<String>)> {
+  let mut found: Vec<(String, Option<String>)> = Vec.new();
+
+  for (let parameter in declared.typeParameters) {
+    let mut default: Option<String> = Option.None;
+
+    if (parameter.default is .Some(written)) {
+      default = Option.Some { value: written.written() };
+    }
+
+    Vec.push(mut found, (parameter.name.clone(), default));
+  }
+
+  return found;
+}
+
+// The source text of one type argument, when the example can name it.
+let argumentSource(values: UsageValues, checked: CheckedProject, argument: TypeArgument, home: str): Option<String> {
+  if (argument is .Type { typeExpr }) {
+    return values.sourceType(checked, typeExpr, home);
+  }
+
+  if (argument is .IntegerConstant { integerConstant }) {
+    return Option.Some { value: integerConstant.clone() };
+  }
+
+  return Option.None;
+}
+
+// Why there is no example value for `ty`.
+let noValue(ty: TypeExpr): Result<String, String> {
+  return Result.Err { error: "no example value for the type `{typeExprText(ty)}`" };
+}
+
+// A value of the named type `ty`, `module:name` with `arguments`.
+let namedValue(values: UsageValues, checked: CheckedProject, ty: TypeExpr, module: str, name: str, arguments: Vec<TypeArgument>, home: str, depth: u8): Result<String, String> {
+  let prelude = module == preludeModule();
+
+  if (prelude) {
+    if (name == "String") {
+      return Result.Ok { value: String.from("String.from(\"text\")") };
+    }
+
+    if (name == "Vec") {
+      return Result.Ok { value: String.from("Vec.new()") };
+    }
+
+    if (name == "Option") {
+      return Result.Ok { value: String.from("Option.None") };
+    }
+
+    if (name == "Array") {
+      return arrayValue(values, checked, ty, arguments, home, depth);
+    }
+
+    if (name == "Result") {
+      if (Vec.get(arguments, 0) is .Some(first)) {
+        if (first is .Type { typeExpr: ok }) {
+          let made = values.value(checked, ok, home, depth + 1) |> try;
+          return Result.Ok { value: "Result.Ok({made})" };
+        }
+      }
+    }
+
+    if (name == "Pointer" || name == "PointerMut") {
+      return Result.Err { error: "`{name}` is made only in unsafe code" };
+    }
+
+    if (isPrivate(name)) {
+      return Result.Err { error: "`{name}` belongs to the standard library" };
+    }
+  }
+
+  let built = values.constructor(checked, module, name, home, depth) |> try;
+
+  if (built is .Some(made)) {
+    return Result.Ok { value: made.clone() };
+  }
+
+  let .Some(info) = values.typeInfo(checked, module, name) else { return noValue(ty); };
+  let qualified = module == home || prelude;
+
+  if (info.kind is .Record && qualified && Vec.len(info.fields) > 0) {
+    return recordValue(values, checked, ty, info, name, arguments, home, depth);
+  }
+
+  if (info.kind is .Union && qualified) {
+    return unionValue(values, checked, ty, info, name, home, depth);
+  }
+
+  return noValue(ty);
+}
+
+// `[v, v, …]` for an `Array` of at most 32 elements.
+let arrayValue(values: UsageValues, checked: CheckedProject, ty: TypeExpr, arguments: Vec<TypeArgument>, home: str, depth: u8): Result<String, String> {
+  if (Vec.len(arguments) != 2) {
+    return noValue(ty);
+  }
+
+  let first: View<TypeArgument> = arguments[0];
+  let second: View<TypeArgument> = arguments[1];
+  let .Type { typeExpr: element } = first else { return noValue(ty); };
+  let .IntegerConstant { integerConstant } = second else { return noValue(ty); };
+  let .Ok(length) = usize.parse(integerConstant) else { return noValue(ty); };
+
+  if (length > 32) {
+    return noValue(ty);
+  }
+
+  let made = values.value(checked, element, home, depth + 1) |> try;
+  let mut items: Vec<String> = Vec.new();
+
+  for (let index in 0..length) {
+    Vec.push(mut items, made.clone());
+  }
+
+  let joined = joinTexts(items, ", ");
+  return Result.Ok { value: "[{joined}]" };
+}
+
+// A record literal whose fields take values; a field of type `T` takes the
+// type's argument for `T`.
+let recordValue(values: UsageValues, checked: CheckedProject, ty: TypeExpr, info: TypeInfo, name: str, arguments: Vec<TypeArgument>, home: str, depth: u8): Result<String, String> {
+  let mut given: OrderedMap<String, TypeExpr> = OrderedMap.new();
+
+  for (let index in 0..Math.min(Vec.len(info.typeParameters), Vec.len(arguments))) {
+    if (arguments[index] is .Type { typeExpr }) {
+      OrderedMap.insert(mut given, info.typeParameters[index].clone(), typeExpr.clone());
+    }
+  }
+
+  let mut fields: Vec<String> = Vec.new();
+
+  for (let field in info.fields) {
+    let stated: View<Option<TypeExpr>> = field.typeName;
+    let .Some(fieldType) = stated else { return noValue(ty); };
+    let replaced = standIn(fieldType, given);
+    let made = values.value(checked, replaced, home, depth + 1) |> try;
+    Vec.push(mut fields, "{field.name}: {made};");
+  }
+
+  let joined = joinTexts(fields, " ");
+  return Result.Ok { value: "{name} \{ {joined} }" };
+}
+
+// A unit variant, else a variant whose fields all take values.
+let unionValue(values: UsageValues, checked: CheckedProject, ty: TypeExpr, info: TypeInfo, name: str, home: str, depth: u8): Result<String, String> {
+  for (let variant in info.variants) {
+    if (variant.payloadKind is .Unit) {
+      return Result.Ok { value: "{name}.{variant.name}" };
+    }
+  }
+
+  // A variant with fields, each given a value.
+  for (let variant in info.variants) {
+    if ((variant.payloadKind is .Record || variant.payloadKind is .Struct) && Vec.len(variant.fields) > 0) {
+      if (variantFields(values, checked, variant, home, depth) is .Ok(joined)) {
+        return Result.Ok { value: "{name}.{variant.name} \{ {joined} }" };
+      }
+    }
+  }
+
+  return noValue(ty);
+}
+
+// `name: value;` for each field of `variant`, joined by spaces.
+let variantFields(values: UsageValues, checked: CheckedProject, variant: VariantInfo, home: str, depth: u8): Result<String, String> {
+  let mut fields: Vec<String> = Vec.new();
+
+  for (let field in variant.fields) {
+    let stated: View<Option<TypeExpr>> = field.typeName;
+
+    let .Some(fieldType) = stated else {
+      return noValue(TypeExpr.Primitive { name: String.from("unit") });
+    };
+
+    let made = values.value(checked, fieldType, home, depth + 1) |> try;
+    Vec.push(mut fields, "{field.name}: {made};");
+  }
+
+  return Result.Ok { value: joinTexts(fields, " ") };
+}
+
+// One pass of `UsageValues.constructor`: the first function of the type
+// with no receiver that gives it (`unwrap` false) or an `Option` of it.
+let constructorPass(values: UsageValues, checked: CheckedProject, functions: Vec<usize>, module: str, name: str, home: str, depth: u8, unwrap: bool): Option<String> {
+  for (let index in functions) {
+    let info: View<SymbolInfo> = checked.model.symbols[index];
+
+    if (info.signature is .Some(signature)) {
+      if (constructorFits(signature.result, module, name, unwrap) && !values.hasReceiver(checked, info)) {
+        if (callMade(values, checked, info, home, depth) is .Some(made)) {
+          if (unwrap) {
+            return Option.Some { value: "{made} |> Option.unwrap()" };
+          }
+
+          return Option.Some { value: made.clone() };
+        }
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// The call `UsageValues.call` writes, when it writes one.
+let callMade(values: UsageValues, checked: CheckedProject, info: SymbolInfo, home: str, depth: u8): Option<String> {
+  if (values.call(checked, info, home, depth) is .Ok(made)) {
+    return made.clone();
+  }
+
+  return Option.None;
+}
+
+// Whether `result` is the type `module:name`, or with `unwrap` an `Option`
+// of it.
+let constructorFits(result: TypeExpr, module: str, name: str, unwrap: bool): bool {
+  if (!unwrap) {
+    return givesType(result, module, name);
+  }
+
+  if (result is .Named { module: optionModule, name: optionName, arguments }) {
+    if (optionModule == preludeModule() && optionName == "Option") {
+      if (Vec.get(arguments, 0) is .Some(first)) {
+        if (first is .Type { typeExpr }) {
+          return givesType(typeExpr, module, name);
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+let givesType(ty: TypeExpr, module: str, name: str): bool {
+  if (ty is .Named { module: given, name: givenName, arguments: _ }) {
+    return given == module && givenName == name;
+  }
+
+  return false;
+}
+
+let primitiveValue(name: str): Option<String> {
+  if (name == "bool") {
+    return Option.Some { value: String.from("false") };
+  }
+
+  if (name == "char") {
+    return Option.Some { value: String.from("'a'") };
+  }
+
+  if (name == "str") {
+    return Option.Some { value: String.from("\"text\"") };
+  }
+
+  if (name == "unit") {
+    return Option.Some { value: String.from("()") };
+  }
+
+  let rest = Option.unwrapOr(name.slice(1, String.len(name)), "");
+
+  if (name.startsWith("f") && u32.parse(rest) is .Ok(_)) {
+    return Option.Some { value: String.from("0.0") };
+  }
+
+  if ((name.startsWith("i") || name.startsWith("u")) && (rest == "size" || u32.parse(rest) is .Ok(_))) {
+    return Option.Some { value: String.from("0") };
+  }
+
+  return Option.None;
+}
+
+// Each example's verdict, or `None` when an error lands outside them all.
+let verdictsOf(checked: CheckedProject, examples: Vec<Pending>): Option<Vec<Result<unit, String>>> {
+  if (Vec.len(examples) == 0) {
+    return Option.Some { value: Vec.new() };
+  }
+
+  let mut project = checked.project.clone();
+  let fresh = freshPath(project);
+  let mut texts: OrderedMap<String, String> = OrderedMap.new();
+  let mut regions: Vec<(String, usize, usize)> = Vec.new();
+
+  for (let number in 0..Vec.len(examples)) {
+    let example: View<Pending> = examples[number];
+    // An example goes into the code module of its symbol's module, or into
+    // a module of its own for a symbol with none (the prelude's).
+    let path = examplePath(project, example.module, fresh);
+    let mut text = Option.unwrapOr(OrderedMap.remove(mut texts, path), moduleText(project, path));
+
+    if (String.len(text) > 0 && !text.endsWith("\n")) {
+      String.push(mut text, "\n");
+    }
+
+    let start = String.len(text);
+    String.push(mut text, "\nlet usageExample{number}() \{\n");
+    let lines = String.lines(example.body);
+
+    for (let line in lines) {
+      String.push(mut text, "  ");
+      String.push(mut text, line);
+      String.push(mut text, "\n");
+    }
+
+    String.push(mut text, "}\n");
+    let end = String.len(text);
+    OrderedMap.insert(mut texts, path.clone(), move text);
+    Vec.push(mut regions, (path, start, end));
+  }
+
+  for (let entry in OrderedMap.entries(texts)) {
+    let .Ok(source) = ModuleSource.new(entry.key, entry.value.clone()) else { return Option.None; };
+    replaceModule(mut project, move source);
+  }
+
+  let before: OrderedSet<ErrorKey> = errorSet(checked);
+  let after = checkProject(move project);
+  let mut failures: Vec<Option<String>> = Vec.new();
+
+  for (let number in 0..Vec.len(examples)) {
+    Vec.push(mut failures, Option.None);
+  }
+
+  let found = errorKeys(after);
+
+  for (let diagnostic in found) {
+    if (regionOf(regions, diagnostic) is .Some(number)) {
+      if (Option.isNone(failures[number])) {
+        let _ = Vec.remove(mut failures, number);
+        Vec.insert(mut failures, number, Option.Some { value: failureText(diagnostic) });
+      }
+    }
+    else if (!OrderedSet.contains(before, diagnostic)) {
+      return Option.None;
+    }
+  }
+
+  let mut verdicts: Vec<Result<unit, String>> = Vec.new();
+
+  for (let failure in failures) {
+    if (failure is .Some(reason)) {
+      Vec.push(mut verdicts, Result.Err { error: reason.clone() });
+    }
+    else {
+      Vec.push(mut verdicts, Result.Ok { value: () });
+    }
+  }
+
+  return Option.Some { value: verdicts };
+}
+
+// The file an example for a symbol of `module` goes into.
+let examplePath(project: Project, module: str, fresh: str): String {
+  for (let source in project.modules) {
+    if (source.kind is .Code && !source.sourcePath.startsWith("<") && joinTexts(source.modulePath, ":") == module) {
+      return source.sourcePath.clone();
+    }
+  }
+
+  return String.from(fresh);
+}
+
+// The text of the project's file at `path`; empty for a new file.
+let moduleText(project: Project, path: str): String {
+  for (let source in project.modules) {
+    if (source.sourcePath == path) {
+      return String.from(source.source.text());
+    }
+  }
+
+  return String.new();
+}
+
+// Puts `source` in place of the module with its path, or adds it.
+let replaceModule(mut project: Project, move source: ModuleSource): unit {
+  for (let index in 0..Vec.len(project.modules)) {
+    if (project.modules[index].sourcePath == source.sourcePath) {
+      let _ = Vec.remove(mut project.modules, index);
+      Vec.insert(mut project.modules, index, move source);
+      return;
+    }
+  }
+
+  Vec.push(mut project.modules, move source);
+}
+
+// The example whose function holds the error `diagnostic`.
+let regionOf(regions: Vec<(String, usize, usize)>, diagnostic: ErrorKey): Option<usize> {
+  if (diagnostic is (_, _, place)) {
+    if (place is (path, start)) {
+      return regionAt(regions, path, usize.fromLossy(start));
+    }
+  }
+
+  return Option.None;
+}
+
+let regionAt(regions: Vec<(String, usize, usize)>, path: str, offset: usize): Option<usize> {
+  for (let index in 0..Vec.len(regions)) {
+    if (regions[index] is (region, begin, end)) {
+      if (region == path && begin <= offset && offset < end) {
+        return Option.Some { value: index };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+let failureText(diagnostic: ErrorKey): String {
+  if (diagnostic is (code, message, _)) {
+    return "the example doesn't check: {code} {message}";
+  }
+
+  return String.new();
+}
+
+let errorSet(checked: CheckedProject): OrderedSet<ErrorKey> {
+  let mut found: OrderedSet<ErrorKey> = OrderedSet.new();
+  let keys = errorKeys(checked);
+
+  for (let key in keys) {
+    OrderedSet.insert(mut found, key.clone());
+  }
+
+  return found;
+}
+
+let errorKeys(checked: CheckedProject): Vec<ErrorKey> {
+  let mut found: Vec<ErrorKey> = Vec.new();
+
+  for (let diagnostic in checked.model.diagnostics) {
+    if (diagnostic.severity == Severity.Error) {
+      Vec.push(mut found, (diagnostic.code.clone(), diagnostic.message.clone(), (diagnostic.primary.path.clone(), diagnostic.primary.startByte)));
+    }
+  }
+
+  return found;
+}
+
+// A code module path no file of the project has.
+let freshPath(project: Project): String {
+  let mut number: u32 = 0;
+
+  while (true) {
+    let mut path = String.from("src/usageexamples.sr");
+
+    if (number > 0) {
+      path = "src/usageexamples{number}.sr";
+    }
+
+    if (!pathTaken(project, path)) {
+      return path;
+    }
+
+    number = number + 1;
+  }
+
+  return String.new();
+}
+
+let pathTaken(project: Project, path: str): bool {
+  for (let module in project.modules) {
+    if (module.sourcePath == path) {
+      return true;
+    }
+  }
+
+  return false;
+}

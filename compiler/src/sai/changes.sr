@@ -1,0 +1,1823 @@
+import ast(joinTexts);
+import layout(typeTable);
+import layout:layouter(typeLayout);
+import parser(parseTypeText);
+import project:scan(loadProject as loadFromDisk);
+import sai:graph(enclosingDeclarations, innermost, projectSites);
+import sai:handlers(applyOverlays, decodeResult, typeOfText);
+import sai:helpers(outputOptions, projectError, sessionRoot);
+import sai:imports(jsonArray, jsonAsItems, jsonCheckObject, jsonDiagnostics, jsonFlag, jsonInvalidType, jsonNumber, jsonObject, jsonOptional, jsonPut, jsonPutOverlays, jsonPutText, jsonRanges, jsonReadBool, jsonReadBudget, jsonReadDiagnostics, jsonReadItems, jsonReadOptionalText, jsonReadOverlays, jsonReadRanges, jsonReadSymbols, jsonReadText, jsonReadTexts, jsonRequired, jsonSymbols, jsonText, jsonTexts);
+import sai:json(copyJson);
+import target(defaultTarget, supportedTriples, target as targetNamed);
+
+
+impl ChangeKind = {
+  let toJson(this): Json { return jsonText(changeKindName(this)); }
+
+  let fromJson(value: Json): Result<ChangeKind, String> {
+    let .Some(written) = value.asText() else {
+      return Result.Err(jsonInvalidType(value, "enum ChangeKind"));
+    };
+
+    let kinds: Array<ChangeKind, 13> = [
+      ChangeKind.Added,
+      ChangeKind.Removed,
+      ChangeKind.Visibility,
+      ChangeKind.Signature,
+      ChangeKind.Ownership,
+      ChangeKind.Effects,
+      ChangeKind.Allocations,
+      ChangeKind.Definition,
+      ChangeKind.Fields,
+      ChangeKind.Variants,
+      ChangeKind.Traits,
+      ChangeKind.DerivedImpls,
+      ChangeKind.Layout,
+    ];
+
+    for (let kind in kinds) {
+      if (changeKindName(kind) == written) {
+        return Result.Ok(kind);
+      }
+    }
+
+    return Result.Err(String.withText(String.from("unknown variant `"), written)
+      |> String.withText("`, expected one of `added`, `removed`, `visibility`, `signature`, `ownership`, `effects`, `allocations`, `definition`, `fields`, `variants`, `traits`, `derived_impls`, `layout`"));
+  }
+}
+
+impl ChangeAnalyzeParams = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+
+    if (this.base is .Some(base)) {
+      jsonPut(mut fields, "base", base.toJson());
+    }
+
+    if (this.symbols is .Some(symbols)) {
+      jsonPut(mut fields, "symbols", jsonSymbols(symbols));
+    }
+
+    jsonPutOverlays(mut fields, "sources", this.sources);
+    jsonPutText(mut fields, "target", this.target);
+
+    if (this.outputBudget is .Some(budget)) {
+      jsonPut(mut fields, "output_budget", budget.toJson());
+    }
+
+    jsonPutText(mut fields, "continuation", this.continuation);
+    jsonPutText(mut fields, "expected_snapshot", this.expectedSnapshot);
+
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<ChangeAnalyzeParams, String> {
+    jsonCheckObject(value, "ChangeAnalyzeParams", "base symbols sources target output_budget continuation expected_snapshot") |> try;
+    let mut base: Option<ChangeBase> = Option.None;
+
+    if (jsonOptional(value, "base") is .Some(found)) {
+      base = Option.Some(ChangeBase.fromJson(found) |> try);
+    }
+
+    let mut symbols: Option<Vec<SymbolRef>> = Option.None;
+
+    if (Option.isSome(jsonOptional(value, "symbols"))) {
+      symbols = Option.Some(jsonReadSymbols(value, "symbols") |> try);
+    }
+
+    return Result.Ok(ChangeAnalyzeParams {
+      base: base;
+      symbols: symbols;
+      sources: jsonReadOverlays(value, "sources") |> try;
+      target: jsonReadOptionalText(value, "target") |> try;
+      outputBudget: jsonReadBudget(value, "output_budget") |> try;
+      continuation: jsonReadOptionalText(value, "continuation") |> try;
+      expectedSnapshot: jsonReadOptionalText(value, "expected_snapshot") |> try;
+    });
+  }
+}
+
+impl ChangeBase = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPutText(mut fields, "root", this.root);
+    jsonPutOverlays(mut fields, "sources", this.sources);
+
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<ChangeBase, String> {
+    jsonCheckObject(value, "ChangeBase", "root sources") |> try;
+
+    return Result.Ok(ChangeBase {
+      root: jsonReadOptionalText(value, "root") |> try;
+      sources: jsonReadOverlays(value, "sources") |> try;
+    });
+  }
+}
+
+impl SymbolChange = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "symbol", this.symbol.toJson());
+    jsonPut(mut fields, "change", this.change.toJson());
+    jsonPut(mut fields, "before", copyJson(this.before));
+    jsonPut(mut fields, "after", copyJson(this.after));
+    jsonPut(mut fields, "breaking", jsonFlag(this.breaking));
+    jsonPut(mut fields, "rule", jsonText(this.rule));
+
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<SymbolChange, String> {
+    jsonCheckObject(value, "SymbolChange", "symbol change before after breaking rule") |> try;
+
+    let symbolJson = jsonRequired(value, "symbol") |> try;
+    let changeJson = jsonRequired(value, "change") |> try;
+
+    return Result.Ok(SymbolChange {
+      symbol: SymbolRef.fromJson(symbolJson) |> try;
+      change: ChangeKind.fromJson(changeJson) |> try;
+      before: jsonRequired(value, "before") |> try;
+      after: jsonRequired(value, "after") |> try;
+      breaking: jsonReadBool(value, "breaking") |> try;
+      rule: jsonReadText(value, "rule") |> try;
+    });
+  }
+}
+
+impl ChangeAnalyzeResult = {
+  let toJson(this): Json {
+    let mut changes: Vec<Json> = Vec.new();
+
+    for (let change in this.changes) {
+      Vec.push(mut changes, change.toJson());
+    }
+
+    let mut impact: Vec<Json> = Vec.new();
+
+    for (let found in this.impact) {
+      Vec.push(mut impact, found.toJson());
+    }
+
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "base_diagnostics", jsonDiagnostics(this.baseDiagnostics));
+    jsonPut(mut fields, "diagnostics", jsonDiagnostics(this.diagnostics));
+    jsonPut(mut fields, "api_compatible", jsonFlag(this.apiCompatible));
+    jsonPut(mut fields, "changes", jsonArray(move changes));
+    jsonPut(mut fields, "impact", jsonArray(move impact));
+    jsonPut(mut fields, "meta", this.meta.toJson());
+
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<ChangeAnalyzeResult, String> {
+    jsonCheckObject(value, "ChangeAnalyzeResult", "base_diagnostics diagnostics api_compatible changes impact meta") |> try;
+    let mut changes: Vec<SymbolChange> = Vec.new();
+
+    let changesItems = jsonReadItems(value, "changes") |> try;
+
+    for (let item in changesItems) {
+      Vec.push(mut changes, SymbolChange.fromJson(item) |> try);
+    }
+
+    let mut impact: Vec<SymbolImpact> = Vec.new();
+
+    let impactItems = jsonReadItems(value, "impact") |> try;
+
+    for (let item in impactItems) {
+      Vec.push(mut impact, SymbolImpact.fromJson(item) |> try);
+    }
+
+    let metaJson = jsonRequired(value, "meta") |> try;
+
+    return Result.Ok(ChangeAnalyzeResult {
+      baseDiagnostics: jsonReadDiagnostics(value, "base_diagnostics") |> try;
+      diagnostics: jsonReadDiagnostics(value, "diagnostics") |> try;
+      apiCompatible: jsonReadBool(value, "api_compatible") |> try;
+      changes: changes;
+      impact: impact;
+      meta: ResultMeta.fromJson(metaJson) |> try;
+    });
+  }
+}
+
+impl SymbolImpact = {
+  let toJson(this): Json {
+    let mut tests: Vec<Json> = Vec.new();
+
+    for (let reach in this.tests) {
+      Vec.push(mut tests, reach.toJson());
+    }
+
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "symbol", this.symbol.toJson());
+    jsonPut(mut fields, "call_sites", jsonRanges(this.callSites));
+    jsonPut(mut fields, "symbols", jsonSymbols(this.symbols));
+    jsonPut(mut fields, "tests", jsonArray(move tests));
+    jsonPut(mut fields, "modules", jsonTexts(this.modules));
+    jsonPut(mut fields, "interfaces", jsonSymbols(this.interfaces));
+    jsonPut(mut fields, "instantiations", jsonTexts(this.instantiations));
+
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<SymbolImpact, String> {
+    jsonCheckObject(value, "SymbolImpact", "symbol call_sites symbols tests modules interfaces instantiations") |> try;
+    let mut tests: Vec<TestRef> = Vec.new();
+
+    let testsItems = jsonReadItems(value, "tests") |> try;
+
+    for (let item in testsItems) {
+      Vec.push(mut tests, TestRef.fromJson(item) |> try);
+    }
+
+    let symbolJson = jsonRequired(value, "symbol") |> try;
+
+    return Result.Ok(SymbolImpact {
+      symbol: SymbolRef.fromJson(symbolJson) |> try;
+      callSites: jsonReadRanges(value, "call_sites") |> try;
+      symbols: jsonReadSymbols(value, "symbols") |> try;
+      tests: tests;
+      modules: jsonReadTexts(value, "modules") |> try;
+      interfaces: jsonReadSymbols(value, "interfaces") |> try;
+      instantiations: jsonReadTexts(value, "instantiations") |> try;
+    });
+  }
+}
+
+impl TestRef = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "module", jsonText(this.module));
+    jsonPut(mut fields, "name", jsonText(this.name));
+
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<TestRef, String> {
+    jsonCheckObject(value, "TestRef", "module name") |> try;
+
+    return Result.Ok(TestRef {
+      module: jsonReadText(value, "module") |> try;
+      name: jsonReadText(value, "name") |> try;
+    });
+  }
+}
+
+let changeKindName(kind: ChangeKind): str {
+  match (kind) {
+    | Added        => { return "added"; }
+    | Removed      => { return "removed"; }
+    | Visibility   => { return "visibility"; }
+    | Signature    => { return "signature"; }
+    | Ownership    => { return "ownership"; }
+    | Effects      => { return "effects"; }
+    | Allocations  => { return "allocations"; }
+    | Definition   => { return "definition"; }
+    | Fields       => { return "fields"; }
+    | Variants     => { return "variants"; }
+    | Traits       => { return "traits"; }
+    | DerivedImpls => { return "derived_impls"; }
+    | Layout       => { return "layout"; }
+  };
+}
+
+export let changeAnalyze(session: SaiSession, move params: ChangeAnalyzeParams): Result<ChangeAnalyzeResult, SaiCallError> {
+  let mut targetName = defaultTarget().triple;
+
+  if (params.target is .Some(named)) {
+    targetName = named.clone();
+  }
+
+  let .Some(chosen) = targetNamed(targetName) else {
+    let mut details: Vec<JsonField> = Vec.new();
+    jsonPut(mut details, "target", jsonText(targetName));
+    jsonPut(mut details, "supported_targets", jsonTexts(supportedTriples()));
+
+    return Result.Err(SaiCallError.Operation {
+      error: SaiError.new("abi.target", jsonObject(move details));
+    });
+  };
+
+  if (Option.isNone(params.base) && Option.isNone(params.symbols)) {
+    return Result.Err(SaiCallError.InvalidParams {
+      message: String.from("give `base`, `symbols` or both");
+    });
+  }
+
+  let mut project = session.loadProject() |> try;
+
+  if (params.sources is .Some(overlays)) {
+    applyOverlays(mut project, overlays.clone()) |> try;
+  }
+
+  let (current, snapshot) = session.checkUnrecorded(move project, params.expectedSnapshot.clone()) |> try;
+  let mut asked: Vec<SymbolRef> = Vec.new();
+
+  if (params.symbols is .Some(symbols)) {
+    asked = symbols.clone();
+  }
+
+  let mut wanted = wantedSymbols(current, asked) |> try;
+  let mut baseState: Option<Arc<CheckedProject>> = Option.None;
+
+  if (params.base is .Some(baseParams)) {
+    baseState = Option.Some(loadBase(session, baseParams) |> try);
+  }
+
+  let .Some(base) = baseState else {
+    let impact = impacts(current, Option.None, wanted);
+
+    return page(session, params, snapshot, Vec.new(), current, Vec.new(), move impact);
+  };
+
+  let before = stateFacts(base, chosen);
+  let after = stateFacts(current, chosen);
+  let changes = compare(before, after);
+
+  for (let change in changes) {
+    let _ = OrderedMap.insert(mut wanted, changesKey(change.symbol), change.symbol.clone());
+  }
+
+  let impact = impacts(current, Option.Some(base), wanted);
+
+  return page(session, params, snapshot, errors(base), current, move changes, move impact);
+}
+
+export let wantedSymbols(current: CheckedProject, symbols: Vec<SymbolRef>): Result<OrderedMap<ChangesKey, SymbolRef>, SaiCallError> {
+  let mut wanted: OrderedMap<ChangesKey, SymbolRef> = OrderedMap.new();
+
+  for (let symbol in symbols) {
+    if (!declared(current, symbol)) {
+      let mut details: Vec<JsonField> = Vec.new();
+      jsonPut(mut details, "module", jsonText(symbol.module));
+      jsonPut(mut details, "name", jsonText(symbol.name));
+
+      return Result.Err(SaiCallError.Operation {
+        error: SaiError.new("symbol.not_found", jsonObject(move details));
+      });
+    }
+
+    let _ = OrderedMap.insert(mut wanted, changesKey(symbol), symbol.clone());
+  }
+
+  return Result.Ok(wanted);
+}
+
+export let loadBase(session: SaiSession, base: ChangeBase): Result<Arc<CheckedProject>, SaiCallError> {
+  let mut project = if (base.root is .Some(root)) {
+    let folder = sessionRoot(root) |> try;
+
+    match (loadFromDisk(folder)) {
+      | Ok { value } => {
+          value
+        }
+      | Err { error } => {
+          return Result.Err(SaiCallError.Operation { error: projectError(error) });
+        }
+    }
+  }
+  else {
+    session.loadProject() |> try
+  };
+
+  if (base.sources is .Some(overlays)) {
+    applyOverlays(mut project, overlays.clone()) |> try;
+  }
+
+  let (checked, _) = session.checkUnrecorded(move project, Option.None) |> try;
+
+  return Result.Ok(checked);
+}
+
+export let changedSymbols(current: CheckedProject, base: CheckedProject): Vec<SymbolRef> {
+  let chosen = defaultTarget();
+  let mut found: OrderedMap<ChangesKey, SymbolRef> = OrderedMap.new();
+
+  let allChanges = compare(stateFacts(base, chosen), stateFacts(current, chosen));
+
+  for (let change in allChanges) {
+    if (change.change != ChangeKind.Removed) {
+      let _ = OrderedMap.insert(mut found, changesKey(change.symbol), change.symbol.clone());
+    }
+  }
+
+  let mut symbols: Vec<SymbolRef> = Vec.new();
+
+  for (let symbol in OrderedMap.values(found)) {
+    Vec.push(mut symbols, symbol.clone());
+  }
+
+  return symbols;
+}
+
+export let reachingTests(current: CheckedProject, base: Option<View<CheckedProject>>, move mut wanted: OrderedMap<ChangesKey, SymbolRef>): OrderedSet<(String, String)> {
+  if (base is .Some(state)) {
+    let chosen = defaultTarget();
+
+    let allChanges = compare(stateFacts(state, chosen), stateFacts(current, chosen));
+
+    for (let change in allChanges) {
+      let _ = OrderedMap.insert(mut wanted, changesKey(change.symbol), change.symbol.clone());
+    }
+  }
+
+  let mut tests: OrderedSet<(String, String)> = OrderedSet.new();
+
+  let allImpacts = impacts(current, base, wanted);
+
+  for (let impact in allImpacts) {
+    for (let reach in impact.tests) {
+      let _ = OrderedSet.insert(mut tests, (reach.module.clone(), reach.name.clone()));
+    }
+  }
+
+  return tests;
+}
+
+let page(session: SaiSession, params: ChangeAnalyzeParams, snapshot: str, move baseDiagnostics: Vec<Diagnostic>, current: CheckedProject, move changes: Vec<SymbolChange>, move impact: Vec<SymbolImpact>): Result<ChangeAnalyzeResult, SaiCallError> {
+  let original = params.toJson();
+  let mut compatible = true;
+  let mut changed: Vec<Json> = Vec.new();
+
+  for (let change in changes) {
+    if (change.breaking) {
+      compatible = false;
+    }
+
+    Vec.push(mut changed, change.toJson());
+  }
+
+  let mut impacted: Vec<Json> = Vec.new();
+
+  for (let found in impact) {
+    Vec.push(mut impacted, found.toJson());
+  }
+
+  let mut data: Vec<JsonField> = Vec.new();
+  jsonPut(mut data, "api_compatible", jsonFlag(compatible));
+  jsonPut(mut data, "base_diagnostics", jsonDiagnostics(baseDiagnostics));
+  jsonPut(mut data, "diagnostics", jsonDiagnostics(errors(current)));
+  jsonPut(mut data, "changes", jsonArray(move changed));
+  jsonPut(mut data, "impact", jsonArray(move impacted));
+  let options = session.query(params.outputBudget.clone(), params.continuation.clone(), Option.Some(String.from(snapshot)));
+  let paged = outputOptions("change.analyze", original, options, jsonObject(move data)) |> try;
+
+  return decodeResult(ChangeAnalyzeResult.fromJson(paged));
+}
+
+let declared(checked: CheckedProject, symbol: SymbolRef): bool {
+  for (let info in checked.model.symbols) {
+    if (info.symbol == symbol) {
+      return true;
+    }
+  }
+
+  if (symbol.kind == SemanticSymbolKind.Type || symbol.kind == SemanticSymbolKind.Trait) {
+    for (let info in checked.model.types) {
+      if (info.typeName.module == symbol.module && info.typeName.name == symbol.name) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+let impacts(current: CheckedProject, base: Option<View<CheckedProject>>, wanted: OrderedMap<ChangesKey, SymbolRef>): Vec<SymbolImpact> {
+  let currentSites = projectSites(current);
+  let mut baseSites: Option<Vec<Site>> = Option.None;
+  let mut found: Vec<SymbolImpact> = Vec.new();
+
+  for (let symbol in OrderedMap.values(wanted)) {
+    if (declared(current, symbol)) {
+      Vec.push(mut found, impactOf(current, currentSites, symbol));
+    }
+    else if (base is .Some(state)) {
+      if (Option.isNone(baseSites)) {
+        baseSites = Option.Some(projectSites(state));
+      }
+
+      if (baseSites is .Some(sites)) {
+        Vec.push(mut found, impactOf(state, sites, symbol));
+      }
+    }
+  }
+
+  return found;
+}
+
+let impactOf(checked: CheckedProject, sites: Vec<Site>, symbol: SymbolRef): SymbolImpact {
+  let targetNode = GraphNode.Symbol { symbol: symbol.clone() };
+  let targetKey = targetNode.key();
+  // The sites into each node, by index into `sites`.
+  let mut into: OrderedMap<String, Vec<usize>> = OrderedMap.new();
+  let mut index: usize = 0;
+
+  for (let site in sites) {
+    if (site.kind != EdgeKind.Import && site.kind != EdgeKind.Instantiation) {
+      let destination = site.destination.key();
+
+      if (!OrderedMap.contains(into, destination.clone())) {
+        let _ = OrderedMap.insert(mut into, destination.clone(), Vec.new());
+      }
+
+      if (OrderedMap.getMut(mut into, destination) is .Some(listed)) {
+        Vec.push(mut listed, index);
+      }
+    }
+
+    index = index + 1;
+  }
+
+  let mut callSites: Vec<SourceRange> = Vec.new();
+
+  if (OrderedMap.get(into, targetKey.clone()) is .Some(listed)) {
+    for (let at in listed) {
+      let site: View<Site> = sites[at];
+
+      if (site.kind != EdgeKind.Field && !declaresVariant(site)) {
+        if (site.range is .Some(range)) {
+          Vec.push(mut callSites, range.clone());
+        }
+      }
+    }
+  }
+
+  Vec.sortBy(mut callSites, (range) => (range.path.clone(), range.startByte));
+  Vec.dedup(mut callSites);
+  // Every node with a path of edges into the symbol, by the index of a site
+  // that starts at it.
+  let mut reached: OrderedMap<String, usize> = OrderedMap.new();
+  let mut queue: Vec<String> = Vec.from([targetKey.clone()]);
+
+  while (Vec.len(queue) > 0) {
+    let node = Vec.remove(mut queue, Vec.len(queue) - 1);
+
+    if (OrderedMap.get(into, node) is .Some(listed)) {
+      for (let at in listed) {
+        let origin = sites[at].source.key();
+
+        if (origin != targetKey && !OrderedMap.contains(reached, origin.clone())) {
+          let _ = OrderedMap.insert(mut reached, origin.clone(), at);
+          Vec.push(mut queue, move origin);
+        }
+      }
+    }
+  }
+
+  let mut symbols: Vec<SymbolRef> = Vec.new();
+  let mut tests: Vec<TestRef> = Vec.new();
+  let mut modules: OrderedSet<String> = OrderedSet.new();
+
+  for (let at in OrderedMap.values(reached)) {
+    let node: View<GraphNode> = sites[at].source;
+
+    if (node is .Symbol { symbol: dependent }) {
+      Vec.push(mut symbols, dependent.clone());
+      let _ = OrderedSet.insert(mut modules, String.from(node.module()));
+    }
+
+    if (node is .Test { module, name }) {
+      Vec.push(mut tests, TestRef { module: module.clone(); name: name.clone() });
+      let _ = OrderedSet.insert(mut modules, String.from(node.module()));
+    }
+  }
+
+  let mut mentioned: Vec<SymbolRef> = Vec.from([symbol.clone()]);
+
+  for (let dependent in symbols) {
+    if (dependent.kind == SemanticSymbolKind.Type || dependent.kind == SemanticSymbolKind.Trait) {
+      Vec.push(mut mentioned, dependent.clone());
+    }
+  }
+
+  let mut interfaces: Vec<SymbolRef> = Vec.new();
+
+  for (let dependent in symbols) {
+    if (exported(checked, dependent) && namesAny(interface(checked, dependent), mentioned)) {
+      Vec.push(mut interfaces, dependent.clone());
+    }
+  }
+
+  let mut instantiations: Vec<String> = Vec.new();
+
+  for (let site in sites) {
+    if (site.kind == EdgeKind.Instantiation && site.source.key() == targetKey) {
+      if (site.destination is .Instantiation { generic: _, written }) {
+        Vec.push(mut instantiations, written.clone());
+      }
+    }
+  }
+
+  Vec.sort(mut instantiations);
+  Vec.dedup(mut instantiations);
+  let mut moduleNames: Vec<String> = Vec.new();
+
+  for (let module in OrderedSet.items(modules)) {
+    Vec.push(mut moduleNames, module.clone());
+  }
+
+  return SymbolImpact {
+    symbol: symbol.clone();
+    callSites: callSites;
+    symbols: symbols;
+    tests: tests;
+    modules: moduleNames;
+    interfaces: interfaces;
+    instantiations: instantiations;
+  };
+}
+
+// Whether `site` is a type's edge to a variant it declares.
+let declaresVariant(site: Site): bool {
+  if (site.kind == EdgeKind.Variant) {
+    if (site.source is .Symbol { symbol }) {
+      return symbol.kind == SemanticSymbolKind.Type;
+    }
+  }
+
+  return false;
+}
+
+let exported(checked: CheckedProject, symbol: SymbolRef): bool {
+  for (let info in checked.model.symbols) {
+    if (info.symbol == symbol && info.exported) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+let interface(checked: CheckedProject, symbol: SymbolRef): Json {
+  let mut seen: Json = Json.Null;
+  let mut found = false;
+
+  for (let info in checked.model.symbols) {
+    if (!found && info.symbol == symbol) {
+      found = true;
+      let mut pair: Vec<Json> = Vec.new();
+      Vec.push(mut pair, typeOrNull(info.typeExpr));
+
+      if (info.signature is .Some(stated)) {
+        Vec.push(mut pair, stated.toJson());
+      }
+      else {
+        Vec.push(mut pair, Json.Null);
+      }
+
+      seen = jsonArray(move pair);
+    }
+  }
+
+  let mut shape: Json = Json.Null;
+  let mut typed = false;
+
+  for (let info in checked.model.types) {
+    if (!typed && info.typeName.module == symbol.module && info.typeName.name == symbol.name) {
+      typed = true;
+      let mut parts: Vec<Json> = Vec.new();
+      Vec.push(mut parts, fieldsJson(info.fields));
+      Vec.push(mut parts, variantsJson(info.variants));
+      Vec.push(mut parts, typeOrNull(info.base));
+      Vec.push(mut parts, typesJson(info.traits));
+      shape = jsonArray(move parts);
+    }
+  }
+
+  return jsonArray(Vec.from([seen, shape]));
+}
+
+let namesAny(value: Json, symbols: Vec<SymbolRef>): bool {
+  if (value is .Object { fields }) {
+    for (let symbol in symbols) {
+      if (textAt(value, "module") == Option.Some(symbol.module.clone()) && textAt(value, "name") == Option.Some(symbol.name.clone())) {
+        return true;
+      }
+    }
+
+    for (let field in fields) {
+      if (namesAny(field.value, symbols)) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  if (value is .Array { items }) {
+    for (let item in items) {
+      if (namesAny(item, symbols)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+let errors(checked: CheckedProject): Vec<Diagnostic> {
+  let mut found: Vec<Diagnostic> = Vec.new();
+
+  for (let diagnostic in checked.analysis.diagnostics) {
+    if (diagnostic.severity == Severity.Error) {
+      Vec.push(mut found, diagnostic.clone());
+    }
+  }
+
+  return found;
+}
+
+export let changesKey(symbol: SymbolRef): ChangesKey {
+  let rank: u8 = match (symbol.kind) {
+    | Type     => { 0 }
+    | Function => { 1 }
+    | Value    => { 2 }
+    | Method   => { 3 }
+    | Variant  => { 4 }
+    | Trait    => { 5 }
+  };
+
+  return (symbol.module.clone(), symbol.name.clone(), rank);
+}
+
+let emptyFacts(): ChangesFacts {
+  return ChangesFacts {
+    symbol: Option.None;
+    ty: Option.None;
+    allocations: 0;
+    layout: Option.None;
+    fields: Vec.new();
+    variants: Vec.new();
+    public: false;
+    defaultBody: Option.None;
+  };
+}
+
+// The facts of each project symbol of `checked`, the prelude's left out.
+let stateFacts(checked: CheckedProject, target: TargetEntry): OrderedMap<ChangesKey, (SymbolRef, ChangesFacts)> {
+  let model: View<SemanticModel> = checked.model;
+  let mut own: OrderedSet<String> = OrderedSet.new();
+
+  for (let module in model.modules) {
+    if (!module.sourcePath.startsWith("<")) {
+      let _ = OrderedSet.insert(mut own, module.module.clone());
+    }
+  }
+
+  // Each symbol as first found, and its facts, by key.
+  let mut symbols: OrderedMap<ChangesKey, SymbolRef> = OrderedMap.new();
+  let mut facts: OrderedMap<ChangesKey, ChangesFacts> = OrderedMap.new();
+
+  for (let info in model.symbols) {
+    if (OrderedSet.contains(own, info.symbol.module.clone())) {
+      let key = ensureFacts(mut symbols, mut facts, info.symbol);
+
+      if (OrderedMap.getMut(mut facts, key) is .Some(entry)) {
+        entry.symbol = Option.Some(info.clone());
+      }
+    }
+  }
+
+  let written = writtenOrder(checked);
+  let mut types = typeTable(checked.resolved, checked.analysis.types);
+  types.target = target.clone();
+
+  for (let info in model.types) {
+    if (OrderedSet.contains(own, info.typeName.module.clone())) {
+      let kind = if (info.kind == TypeDefinitionKind.Trait) {
+        SemanticSymbolKind.Trait
+      }
+      else {
+        SemanticSymbolKind.Type
+      };
+
+      let symbol = SymbolRef {
+        module: info.typeName.module.clone();
+        name: info.typeName.name.clone();
+        kind: kind;
+      };
+
+      let key = ensureFacts(mut symbols, mut facts, symbol);
+      let mut fieldNames: Vec<String> = Vec.new();
+      let mut variantNames: Vec<String> = Vec.new();
+
+      if (OrderedMap.get(written, (info.typeName.module.clone(), info.typeName.name.clone())) is .Some(order)) {
+        if (order is (fieldOrder, variantOrder)) {
+          fieldNames = fieldOrder.clone();
+          variantNames = variantOrder.clone();
+        }
+      }
+
+      let shape = layoutOf(checked, types, info);
+
+      if (OrderedMap.getMut(mut facts, key) is .Some(entry)) {
+        entry.ty = Option.Some(info.clone());
+        entry.layout = shape;
+        entry.fields = fieldsInOrder(info.fields, fieldNames);
+        entry.variants = variantsInOrder(info.variants, variantNames);
+      }
+    }
+  }
+
+  // A trait's methods are no symbols of the model, so the trait's
+  // declaration gives them.
+  let allMethods = traitMethods(checked);
+
+  for (let method in allMethods) {
+    if (method is (symbol, hasDefault)) {
+      if (OrderedSet.contains(own, symbol.module.clone())) {
+        let key = ensureFacts(mut symbols, mut facts, symbol);
+        let stated = hasDefault;
+
+        if (OrderedMap.getMut(mut facts, key) is .Some(entry)) {
+          entry.defaultBody = Option.Some(stated);
+        }
+      }
+    }
+  }
+
+  let counts = allocations(checked);
+
+  for (let entry in OrderedMap.entries(counts)) {
+    if (OrderedMap.getMut(mut facts, entry.key.clone()) is .Some(found)) {
+      found.allocations = entry.value;
+    }
+  }
+
+  let mut found: OrderedMap<ChangesKey, (SymbolRef, ChangesFacts)> = OrderedMap.new();
+  let mut keys: Vec<ChangesKey> = Vec.new();
+
+  for (let key in OrderedMap.keys(symbols)) {
+    Vec.push(mut keys, key.clone());
+  }
+
+  for (let key in Vec.drain(mut keys)) {
+    let symbol = OrderedMap.remove(mut symbols, key.clone()) |> Option.unwrap();
+    let mut stated = OrderedMap.remove(mut facts, key.clone()) |> Option.unwrapOr(emptyFacts());
+    let mut exportedSymbol = false;
+
+    if (stated.symbol is .Some(info)) {
+      exportedSymbol = info.exported;
+    }
+
+    let functionOrValue =
+      symbol.kind == SemanticSymbolKind.Function
+      || symbol.kind == SemanticSymbolKind.Value;
+
+    stated.public = !symbol.module.startsWith("test:") && (!functionOrValue || exportedSymbol);
+    let _ = OrderedMap.insert(mut found, move key, (symbol, stated));
+  }
+
+  return found;
+}
+
+// The key of `symbol`, with empty facts kept for it when it has none.
+let ensureFacts(mut symbols: OrderedMap<ChangesKey, SymbolRef>, mut facts: OrderedMap<ChangesKey, ChangesFacts>, symbol: SymbolRef): ChangesKey {
+  let key = changesKey(symbol);
+
+  if (!OrderedMap.contains(symbols, key.clone())) {
+    let _ = OrderedMap.insert(mut symbols, key.clone(), symbol.clone());
+    let _ = OrderedMap.insert(mut facts, key.clone(), emptyFacts());
+  }
+
+  return key;
+}
+
+let traitMethods(checked: CheckedProject): Vec<(SymbolRef, bool)> {
+  let mut found: Vec<(SymbolRef, bool)> = Vec.new();
+
+  for (let module in checked.resolved.modules) {
+    for (let item in module.ast.declarations) {
+      let kind: View<DeclarationKind> = item.kind;
+
+      if (kind is .Trait { declaration: traitDeclared }) {
+        let owner = SymbolKey {
+          module: module.modulePath.clone();
+          name: traitDeclared.name.clone();
+          kind: SymbolKind.Trait;
+        };
+
+        for (let method in traitDeclared.methods) {
+          let member = owner.member(method.name, SymbolKind.Method);
+
+          Vec.push(mut found, (SymbolRef {
+            module: joinTexts(member.module, ":");
+            name: member.name.clone();
+            kind: SemanticSymbolKind.Method;
+          }, Option.isSome(method.body)));
+        }
+      }
+    }
+  }
+
+  return found;
+}
+
+let writtenOrder(checked: CheckedProject): OrderedMap<(String, String), (Vec<String>, Vec<String>)> {
+  let mut found: OrderedMap<(String, String), (Vec<String>, Vec<String>)> = OrderedMap.new();
+
+  for (let module in checked.resolved.modules) {
+    for (let item in module.ast.declarations) {
+      let kind: View<DeclarationKind> = item.kind;
+
+      if (kind is .Type { declaration: typeDeclared }) {
+        let definition: View<TypeDefinition> = typeDeclared.definition;
+        let mut fieldNames: Vec<String> = Vec.new();
+        let mut variantNames: Vec<String> = Vec.new();
+        let mut ordered = true;
+
+        match (definition) {
+          | Record { fields } => {
+              for (let field in fields) {
+                Vec.push(mut fieldNames, field.name.clone());
+              }
+            }
+          | Schema { fields } => {
+              for (let field in fields) {
+                Vec.push(mut fieldNames, field.name.clone());
+              }
+            }
+          | Union { variants } => {
+              for (let variant in variants) {
+                Vec.push(mut variantNames, variant.name.clone());
+              }
+            }
+          | Nominal { ty: _ } => {
+              ordered = false;
+            }
+          | Alias { ty: _ } => {
+              ordered = false;
+            }
+        };
+
+        if (ordered) {
+          let _ = OrderedMap.insert(mut found, (joinTexts(module.modulePath, ":"), typeDeclared.name.clone()), (fieldNames, variantNames));
+        }
+      }
+    }
+  }
+
+  return found;
+}
+
+// Where `name` is in `names`; past the last when it isn't there.
+let writtenAt(names: Vec<String>, name: str): usize {
+  let mut index: usize = 0;
+
+  for (let written in names) {
+    if (written == name) {
+      return index;
+    }
+
+    index = index + 1;
+  }
+
+  return index;
+}
+
+let fieldsInOrder(items: Vec<FieldInfo>, names: Vec<String>): Vec<FieldInfo> {
+  let mut ordered = items.clone();
+  Vec.sortBy(mut ordered, (item) => writtenAt(names, item.name));
+
+  return ordered;
+}
+
+let variantsInOrder(items: Vec<VariantInfo>, names: Vec<String>): Vec<VariantInfo> {
+  let mut ordered = items.clone();
+  Vec.sortBy(mut ordered, (item) => writtenAt(names, item.name));
+
+  return ordered;
+}
+
+// The layout of a type with no parameters, as `layout.inspect` gives it.
+let layoutOf(checked: CheckedProject, types: TypeTable, info: TypeInfo): Option<Json> {
+  if (Vec.len(info.typeParameters) > 0 || !(info.kind == TypeDefinitionKind.Record || info.kind == TypeDefinitionKind.Union || info.kind == TypeDefinitionKind.Nominal)) {
+    return Option.None;
+  }
+
+  let expression = parseTypeText(info.typeName.name) |> try;
+  let ty = typeOfText(checked, info.typeName.module, expression) |> Result.ok() |> try;
+  let facts = typeLayout(ty, types) |> Result.ok() |> try;
+  let mut slots: Vec<Json> = Vec.new();
+
+  for (let field in facts.fields) {
+    Vec.push(mut slots, field.toJson());
+  }
+
+  let mut fields: Vec<JsonField> = Vec.new();
+  jsonPut(mut fields, "representation", facts.representation.toJson());
+  jsonPut(mut fields, "size", jsonNumber(facts.size));
+  jsonPut(mut fields, "alignment", jsonNumber(facts.alignment));
+  jsonPut(mut fields, "fields", jsonArray(move slots));
+  jsonPut(mut fields, "padding", jsonNumber(facts.padding));
+
+  return Option.Some(jsonObject(move fields));
+}
+
+let allocations(checked: CheckedProject): OrderedMap<ChangesKey, usize> {
+  let mut counts: OrderedMap<ChangesKey, usize> = OrderedMap.new();
+
+  for (let module in checked.resolved.modules) {
+    if (!module.sourcePath.startsWith("<")) {
+      let enclosing = enclosingDeclarations(checked, module);
+
+      for (let fact in checked.model.safetyFacts) {
+        if (fact.operation == SafetyOperation.Allocate && fact.range.path == module.sourcePath) {
+          countAllocation(mut counts, enclosing, usize.fromLossy(fact.range.startByte));
+        }
+      }
+    }
+  }
+
+  return counts;
+}
+
+// One allocation site at `offset`, counted for the function around it.
+let countAllocation(mut counts: OrderedMap<ChangesKey, usize>, enclosing: Vec<Enclosing>, offset: usize): unit {
+  if (innermost(enclosing, offset) is .Some(node)) {
+    if (node is .Symbol { symbol }) {
+      let key = changesKey(symbol);
+      let mut count: usize = 0;
+
+      if (OrderedMap.get(counts, key.clone()) is .Some(kept)) {
+        count = kept;
+      }
+
+      let _ = OrderedMap.insert(mut counts, move key, count + 1);
+    }
+  }
+}
+
+let compare(before: OrderedMap<ChangesKey, (SymbolRef, ChangesFacts)>, after: OrderedMap<ChangesKey, (SymbolRef, ChangesFacts)>): Vec<SymbolChange> {
+  let mut changes: Vec<SymbolChange> = Vec.new();
+  let mut keys: OrderedSet<ChangesKey> = OrderedSet.new();
+
+  for (let key in OrderedMap.keys(before)) {
+    let _ = OrderedSet.insert(mut keys, key.clone());
+  }
+
+  for (let key in OrderedMap.keys(after)) {
+    let _ = OrderedSet.insert(mut keys, key.clone());
+  }
+
+  for (let key in OrderedSet.items(keys)) {
+    let (oldPublic, oldDefault, oldKey, derivesOrder) = sideOf(before, key);
+    let (newPublic, newDefault, newKey, newDerives) = sideOf(after, key);
+    let mut found = changesAt(before, after, key);
+
+    for (let item in Vec.drain(mut found)) {
+      let (symbol, change, was, now) = item;
+      let (breaking, rule) = classify(symbol, change, oldPublic, newPublic, newDefault, oldKey, newKey, derivesOrder, was, now);
+
+      Vec.push(mut changes, SymbolChange {
+        symbol: symbol;
+        change: change;
+        before: was;
+        after: now;
+        breaking: breaking;
+        rule: rule;
+      });
+    }
+  }
+
+  return changes;
+}
+
+// What `classify` reads of one side: whether the symbol is public, a trait
+// method's default body, the symbol's signature key, and whether the type
+// derives `Ord` or `Show`.
+let sideOf(state: OrderedMap<ChangesKey, (SymbolRef, ChangesFacts)>, key: ChangesKey): (bool, Option<bool>, Option<Json>, bool) {
+  let .Some(entry) = OrderedMap.get(state, key.clone()) else {
+    return (false, Option.None, Option.None, false);
+  };
+
+  let mut public = false;
+  let mut defaultBody: Option<bool> = Option.None;
+  let mut signatureOf: Option<Json> = Option.None;
+  let mut derivesOrder = false;
+
+  if (entry is (symbol, facts)) {
+    public = facts.public;
+    defaultBody = facts.defaultBody;
+
+    if (facts.symbol is .Some(info)) {
+      signatureOf = Option.Some(signatureKey(info));
+    }
+
+    if (facts.ty is .Some(ty)) {
+      derivesOrder = derivesOrdered(ty);
+    }
+  }
+
+  return (public, defaultBody, signatureOf, derivesOrder);
+}
+
+// Whether a type derives `Ord` or `Show`, which follow the written order.
+let derivesOrdered(info: TypeInfo): bool {
+  let names = derived(info);
+
+  for (let name in names) {
+    if (name == "Ord" || name == "Show") {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The changes of the symbol at `key`, unclassified.
+let changesAt(before: OrderedMap<ChangesKey, (SymbolRef, ChangesFacts)>, after: OrderedMap<ChangesKey, (SymbolRef, ChangesFacts)>, key: ChangesKey): Vec<(SymbolRef, ChangeKind, Json, Json)> {
+  let mut found: Vec<(SymbolRef, ChangeKind, Json, Json)> = Vec.new();
+  let old = OrderedMap.get(before, key.clone());
+  let new = OrderedMap.get(after, key.clone());
+
+  if (old is .Some(oldEntry)) {
+    if (oldEntry is (symbol, oldFacts)) {
+      if (new is .Some(newEntry)) {
+        if (newEntry is (newSymbol, newFacts)) {
+          return withSymbol(symbol, differences(oldFacts, newFacts));
+        }
+      }
+
+      Vec.push(mut found, (symbol.clone(), ChangeKind.Removed, presence(oldFacts), Json.Null));
+    }
+  }
+  else if (new is .Some(newEntry)) {
+    if (newEntry is (symbol, newFacts)) {
+      Vec.push(mut found, (symbol.clone(), ChangeKind.Added, Json.Null, presence(newFacts)));
+    }
+  }
+
+  return found;
+}
+
+let withSymbol(symbol: SymbolRef, move mut differing: Vec<(ChangeKind, Json, Json)>): Vec<(SymbolRef, ChangeKind, Json, Json)> {
+  let mut found: Vec<(SymbolRef, ChangeKind, Json, Json)> = Vec.new();
+
+  for (let difference in Vec.drain(mut differing)) {
+    let (change, was, now) = difference;
+    Vec.push(mut found, (symbol.clone(), change, was, now));
+  }
+
+  return found;
+}
+
+// The text at `key` of an object.
+let textAt(value: Json, key: str): Option<String> {
+  if (value.get(key) is .Some(found)) {
+    if (found.asText() is .Some(text)) {
+      return Option.Some(String.from(text));
+    }
+  }
+
+  return Option.None;
+}
+
+// The items of an array, copied; none for any other value.
+// Whether two values differ as `serde_json` values do: an object's keys in
+// any order.
+let jsonDiffers(left: Json, right: Json): bool {
+  return left.writeCanonical() != right.writeCanonical();
+}
+
+let partsDiffer(left: Option<Json>, right: Option<Json>): bool {
+  if (left is .Some(was)) {
+    if (right is .Some(now)) {
+      return jsonDiffers(was, now);
+    }
+
+    return true;
+  }
+
+  return Option.isSome(right);
+}
+
+let itemsDiffer(left: Vec<Json>, right: Vec<Json>): bool {
+  if (Vec.len(left) != Vec.len(right)) {
+    return true;
+  }
+
+  for (let index in 0..Vec.len(left)) {
+    if (jsonDiffers(left[index], right[index])) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+let itemsOf(value: Json): Vec<Json> {
+  let mut copied: Vec<Json> = Vec.new();
+
+  if (value is .Array { items }) {
+    for (let item in items) {
+      Vec.push(mut copied, copyJson(item));
+    }
+  }
+
+  return copied;
+}
+
+// Each item that is a text, or an object with a text `name`, by that text.
+let itemNames(value: Json): Vec<String> {
+  let mut found: Vec<String> = Vec.new();
+
+  if (value is .Array { items }) {
+    for (let item in items) {
+      if (item.asText() is .Some(text)) {
+        Vec.push(mut found, String.from(text));
+      }
+      else if (textAt(item, "name") is .Some(name)) {
+        Vec.push(mut found, name.clone());
+      }
+    }
+  }
+
+  return found;
+}
+
+// `itemNames` of the list `list` of `value`, as a set.
+let listNames(value: Json, list: str): OrderedSet<String> {
+  let mut found: OrderedSet<String> = OrderedSet.new();
+
+  if (value.get(list) is .Some(inner)) {
+    let names = itemNames(inner);
+
+    for (let name in names) {
+      let _ = OrderedSet.insert(mut found, name.clone());
+    }
+  }
+
+  return found;
+}
+
+// `itemNames` as a set.
+let nameSet(value: Json): OrderedSet<String> {
+  let mut found: OrderedSet<String> = OrderedSet.new();
+  let names = itemNames(value);
+
+  for (let name in names) {
+    let _ = OrderedSet.insert(mut found, name.clone());
+  }
+
+  return found;
+}
+
+// `value[key]` as serde_json indexes it: `null` when it is missing.
+let indexed(value: Json, key: str): Json {
+  if (value.get(key) is .Some(found)) {
+    return copyJson(found);
+  }
+
+  return Json.Null;
+}
+
+// Whether every name of `part` is one of `whole`.
+let namesWithin(part: OrderedSet<String>, whole: OrderedSet<String>): bool {
+  for (let name in OrderedSet.items(part)) {
+    if (!OrderedSet.contains(whole, name.clone())) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+// A part of a signature key, `None` without the key.
+let keyPart(signatureOf: Option<Json>, part: str): Option<Json> {
+  if (signatureOf is .Some(stated)) {
+    return Option.Some(indexed(stated, part));
+  }
+
+  return Option.None;
+}
+
+// Whether `items` holds `item`.
+let holds(items: Vec<Json>, item: Json): bool {
+  for (let other in items) {
+    if (!jsonDiffers(other, item)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Whether `texts` holds `text`.
+let holdsText(texts: Vec<String>, text: str): bool {
+  for (let other in texts) {
+    if (other == text) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Whether a change breaks, and the rule of 05 §13.07 "Compatibility" that
+// says so.
+let classify(symbol: SymbolRef, change: ChangeKind, oldPublic: bool, newPublic: bool, newDefault: Option<bool>, oldKey: Option<Json>, newKey: Option<Json>, derivesOrder: bool, before: Json, after: Json): (bool, String) {
+  if (change == ChangeKind.Visibility) {
+    if (before.asBool() == Option.Some(true) && after.asBool() == Option.Some(false)) {
+      return (true, String.from("export_removed"));
+    }
+
+    if (after.asBool() == Option.Some(true)) {
+      return (false, String.from("export_added"));
+    }
+
+    return (false, String.from("private"));
+  }
+
+  if (!oldPublic && !newPublic) {
+    return (false, String.from("private"));
+  }
+
+  let rule: (bool, str) = match (change) {
+    | Visibility => {
+        (false, "private")
+      }
+    | Added => {
+        if (newDefault == Option.Some(false)) {
+          (true, "trait_method_added")
+        }
+        else if (symbol.kind == SemanticSymbolKind.Variant) {
+          (true, "variant_added")
+        }
+        else {
+          (false, "export_added")
+        }
+      }
+    | Removed => {
+        (true, "export_removed")
+      }
+    | Signature => {
+        if (partsDiffer(keyPart(oldKey, "parameters"), keyPart(newKey, "parameters"))) {
+          (true, "parameter_changed")
+        }
+        else if (partsDiffer(keyPart(oldKey, "result"), keyPart(newKey, "result"))) {
+          (true, "result_changed")
+        }
+        else {
+          (true, "signature_changed")
+        }
+      }
+    | Ownership => {
+        (true, "ownership_changed")
+      }
+    | Effects => {
+        let unknown = Option.Some(String.from("unknown"));
+
+        let added =
+        !namesWithin(listNames(after, "names"), listNames(before, "names"))
+        || (textAt(after, "status") == unknown && textAt(before, "status") != unknown);
+
+        if (added) {
+        (true, "effect_added")
+      }
+      else {
+        (false, "effect_removed")
+      }
+      }
+    | Allocations => {
+        (false, "body_changed")
+      }
+    | Definition => {
+        (true, "definition_changed")
+      }
+    | Fields => {
+        let mut oldFields = itemsOf(before);
+        let mut newFields = itemsOf(after);
+        Vec.sortBy(mut oldFields, (item) => nameKey(item));
+        Vec.sortBy(mut newFields, (item) => nameKey(item));
+
+        if (itemsDiffer(oldFields, newFields)) {
+        (true, "field_changed")
+      }
+      else if (derivesOrder) {
+        (true, "derived_order_changed")
+      }
+      else {
+        (false, "fields_reordered")
+      }
+      }
+    | Variants => {
+        if (!namesWithin(nameSet(after), nameSet(before))) {
+          (true, "variant_added")
+        }
+        else {
+          (true, "variant_changed")
+        }
+      }
+    | Traits => {
+        let kept = itemsOf(after);
+        let mut all = true;
+        let items = itemsOf(before);
+
+        for (let item in items) {
+        all = all && holds(kept, item);
+      }
+
+        if (all) {
+        (false, "impl_added")
+      }
+      else {
+        (true, "impl_removed")
+      }
+      }
+    | DerivedImpls => {
+        let kept = itemNames(after);
+        let mut all = true;
+        let names = itemNames(before);
+
+        for (let name in names) {
+        all = all && holdsText(kept, name);
+      }
+
+        if (all) {
+        (false, "derived_impl_added")
+      }
+      else {
+        (true, "derived_impl_lost")
+      }
+      }
+    | Layout => {
+        let c = Option.Some(String.from("c"));
+
+        if (textAt(before, "representation") == c || textAt(after, "representation") == c) {
+        (true, "repr_c_layout_changed")
+      }
+      else {
+        (false, "layout_changed")
+      }
+      }
+  };
+
+  let (breaking, written) = rule;
+
+  return (breaking, String.from(written));
+}
+
+// What a field sorts by: its `name`, a field without one first.
+let nameKey(item: Json): (bool, String) {
+  if (textAt(item, "name") is .Some(name)) {
+    return (true, name.clone());
+  }
+
+  return (false, String.new());
+}
+
+// A symbol's declaration and visibility, for `added` and `removed`.
+let presence(facts: ChangesFacts): Json {
+  let mut declaration: Json = Json.Null;
+  let mut exportedSymbol = false;
+
+  if (facts.symbol is .Some(info)) {
+    if (info.declaration is .Some(range)) {
+      declaration = range.toJson();
+    }
+
+    exportedSymbol = info.exported;
+  }
+
+  let mut fields: Vec<JsonField> = Vec.new();
+  jsonPut(mut fields, "declaration", move declaration);
+  jsonPut(mut fields, "exported", jsonFlag(exportedSymbol));
+
+  return jsonObject(move fields);
+}
+
+// The kind, parameters and base of a type, for `definition`.
+let definitionJson(info: TypeInfo): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+  jsonPut(mut fields, "kind", info.kind.toJson());
+  jsonPut(mut fields, "type_parameters", jsonTexts(info.typeParameters));
+  jsonPut(mut fields, "base", typeOrNull(info.base));
+
+  return jsonObject(move fields);
+}
+
+let differences(old: ChangesFacts, new: ChangesFacts): Vec<(ChangeKind, Json, Json)> {
+  let mut found: Vec<(ChangeKind, Json, Json)> = Vec.new();
+
+  if (old.symbol is .Some(was)) {
+    if (new.symbol is .Some(now)) {
+      if (was.exported != now.exported) {
+        Vec.push(mut found, (ChangeKind.Visibility, jsonFlag(was.exported), jsonFlag(now.exported)));
+      }
+
+      if (jsonDiffers(signatureKey(was), signatureKey(now))) {
+        Vec.push(mut found, (ChangeKind.Signature, signature(was), signature(now)));
+      }
+
+      if (jsonDiffers(ownershipKey(was), ownershipKey(now))) {
+        Vec.push(mut found, (ChangeKind.Ownership, ownership(was), ownership(now)));
+      }
+
+      if (jsonDiffers(effectsKey(was), effectsKey(now))) {
+        Vec.push(mut found, (ChangeKind.Effects, was.effects.toJson(), now.effects.toJson()));
+      }
+    }
+  }
+
+  if (old.allocations != new.allocations) {
+    Vec.push(mut found, (ChangeKind.Allocations, jsonNumber(u64.fromLossy(old.allocations)), jsonNumber(u64.fromLossy(new.allocations))));
+  }
+
+  if (old.ty is .Some(oldType)) {
+    if (new.ty is .Some(newType)) {
+      let oldDefinition = definitionJson(oldType);
+      let newDefinition = definitionJson(newType);
+
+      if (jsonDiffers(oldDefinition, newDefinition)) {
+        Vec.push(mut found, (ChangeKind.Definition, oldDefinition, newDefinition));
+      }
+
+      let oldFields = fieldsJson(old.fields);
+      let newFields = fieldsJson(new.fields);
+
+      if (jsonDiffers(oldFields, newFields)) {
+        Vec.push(mut found, (ChangeKind.Fields, oldFields, newFields));
+      }
+
+      let oldVariants = variantsJson(old.variants);
+      let newVariants = variantsJson(new.variants);
+
+      if (jsonDiffers(oldVariants, newVariants)) {
+        Vec.push(mut found, (ChangeKind.Variants, oldVariants, newVariants));
+      }
+
+      let oldTraits = typesJson(oldType.traits);
+      let newTraits = typesJson(newType.traits);
+
+      if (jsonDiffers(oldTraits, newTraits)) {
+        Vec.push(mut found, (ChangeKind.Traits, oldTraits, newTraits));
+      }
+
+      let oldDerived = derived(oldType);
+      let newDerived = derived(newType);
+
+      if (oldDerived != newDerived) {
+        Vec.push(mut found, (ChangeKind.DerivedImpls, jsonTexts(oldDerived), jsonTexts(newDerived)));
+      }
+
+      let oldLayout = layoutOrNull(old.layout);
+      let newLayout = layoutOrNull(new.layout);
+
+      if (jsonDiffers(oldLayout, newLayout)) {
+        Vec.push(mut found, (ChangeKind.Layout, oldLayout, newLayout));
+      }
+    }
+  }
+
+  return found;
+}
+
+let layoutOrNull(value: Option<Json>): Json {
+  if (value is .Some(shape)) {
+    return copyJson(shape);
+  }
+
+  return Json.Null;
+}
+
+let typeOrNull(value: Option<TypeExpr>): Json {
+  if (value is .Some(ty)) {
+    return ty.toJson();
+  }
+
+  return Json.Null;
+}
+
+let typesJson(values: Vec<TypeExpr>): Json {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let value in values) {
+    Vec.push(mut items, value.toJson());
+  }
+
+  return jsonArray(move items);
+}
+
+let fieldsJson(values: Vec<FieldInfo>): Json {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let value in values) {
+    Vec.push(mut items, value.toJson());
+  }
+
+  return jsonArray(move items);
+}
+
+let variantsJson(values: Vec<VariantInfo>): Json {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let value in values) {
+    Vec.push(mut items, value.toJson());
+  }
+
+  return jsonArray(move items);
+}
+
+let passingName(passing: PassingMode): str {
+  match (passing) {
+    | Value         => { return "value"; }
+    | SharedBorrow  => { return "shared_borrow"; }
+    | MutableBorrow => { return "mutable_borrow"; }
+  };
+}
+
+let resultModeName(mode: ResultMode): str {
+  match (mode) {
+    | Owned    => { return "owned"; }
+    | Borrowed => { return "borrowed"; }
+    | Unit     => { return "unit"; }
+    | Unknown  => { return "unknown"; }
+  };
+}
+
+let modeOrNull(mode: Option<ParameterModeName>): Json {
+  if (mode is .Some(stated)) {
+    return stated.toJson();
+  }
+
+  return Json.Null;
+}
+
+// A symbol's signature, as `symbol.inspect` gives it, with its type and
+// its bounds.
+let signature(info: SymbolInfo): Json {
+  let mut parameters: Json = Json.Null;
+  let mut result: Json = Json.Null;
+
+  if (info.signature is .Some(stated)) {
+    let mut items: Vec<Json> = Vec.new();
+
+    for (let parameter in stated.parameters) {
+      let mut fields: Vec<JsonField> = Vec.new();
+      jsonPut(mut fields, "name", jsonText(parameter.name));
+      jsonPut(mut fields, "type", parameter.typeName.toJson());
+      Vec.push(mut items, jsonObject(move fields));
+    }
+
+    parameters = jsonArray(move items);
+    result = stated.result.toJson();
+  }
+
+  let mut fields: Vec<JsonField> = Vec.new();
+  jsonPut(mut fields, "type", typeOrNull(info.typeExpr));
+  jsonPut(mut fields, "parameters", move parameters);
+  jsonPut(mut fields, "result", move result);
+  jsonPut(mut fields, "constraints", jsonTexts(info.constraints));
+
+  return jsonObject(move fields);
+}
+
+// What a caller sees of a signature: names are left out, so renaming a
+// parameter changes nothing, and so is how a parameter is passed, which
+// `ownership` compares.
+let signatureKey(info: SymbolInfo): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+  let signatureOf: View<Option<SemanticSignature>> = info.signature;
+
+  let .Some(stated) = signatureOf else {
+    jsonPut(mut fields, "type", typeOrNull(info.typeExpr));
+    jsonPut(mut fields, "constraints", jsonTexts(info.constraints));
+
+    return jsonObject(move fields);
+  };
+
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let parameter in stated.parameters) {
+    let ty: View<TypeExpr> = parameter.typeName;
+    let mut written = ty.toJson();
+
+    if (parameter.passing != PassingMode.Value) {
+      if (ty is .Reference { mutable: _, target }) {
+        let inner: View<TypeExpr> = target;
+        written = inner.toJson();
+      }
+    }
+
+    Vec.push(mut items, move written);
+  }
+
+  jsonPut(mut fields, "parameters", jsonArray(move items));
+  jsonPut(mut fields, "result", stated.result.toJson());
+  jsonPut(mut fields, "constraints", jsonTexts(info.constraints));
+
+  return jsonObject(move fields);
+}
+
+// How each parameter is passed, what the result is, and which parameters a
+// returned view views.
+let ownership(info: SymbolInfo): Json {
+  let mut parameters: Json = Json.Null;
+  let mut views: Json = Json.Null;
+
+  if (info.signature is .Some(stated)) {
+    let mut items: Vec<Json> = Vec.new();
+
+    for (let parameter in stated.parameters) {
+      let mut fields: Vec<JsonField> = Vec.new();
+      jsonPut(mut fields, "name", jsonText(parameter.name));
+      jsonPut(mut fields, "passing", jsonText(passingName(parameter.passing)));
+      jsonPut(mut fields, "mode", modeOrNull(parameter.mode));
+      Vec.push(mut items, jsonObject(move fields));
+    }
+
+    parameters = jsonArray(move items);
+    views = jsonTexts(stated.views);
+  }
+
+  let mut fields: Vec<JsonField> = Vec.new();
+  jsonPut(mut fields, "parameters", move parameters);
+  jsonPut(mut fields, "result_mode", jsonText(resultModeName(info.ownership.resultMode)));
+  jsonPut(mut fields, "views", move views);
+
+  return jsonObject(move fields);
+}
+
+// `ownership` with each name replaced by its parameter's position.
+let ownershipKey(info: SymbolInfo): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+  let signatureOf: View<Option<SemanticSignature>> = info.signature;
+
+  let .Some(stated) = signatureOf else {
+    jsonPut(mut fields, "result_mode", jsonText(resultModeName(info.ownership.resultMode)));
+
+    return jsonObject(move fields);
+  };
+
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let parameter in stated.parameters) {
+    Vec.push(mut items, jsonArray(Vec.from([
+      jsonText(passingName(parameter.passing)),
+      modeOrNull(parameter.mode),
+    ])));
+  }
+
+  let mut positions: Vec<Json> = Vec.new();
+
+  for (let name in stated.views) {
+    let mut position: Json = Json.Null;
+    let mut index: u64 = 0;
+
+    for (let parameter in stated.parameters) {
+      if (position.isNull() && parameter.name == name) {
+        position = jsonNumber(index);
+      }
+
+      index = index + 1;
+    }
+
+    Vec.push(mut positions, move position);
+  }
+
+  jsonPut(mut fields, "parameters", jsonArray(move items));
+  jsonPut(mut fields, "result_mode", jsonText(resultModeName(info.ownership.resultMode)));
+  jsonPut(mut fields, "views", jsonArray(move positions));
+
+  return jsonObject(move fields);
+}
+
+let effectsKey(info: SymbolInfo): Json {
+  let mut names: OrderedSet<String> = OrderedSet.new();
+
+  for (let name in info.effects.names) {
+    let _ = OrderedSet.insert(mut names, name.clone());
+  }
+
+  let mut sorted: Vec<String> = Vec.new();
+
+  for (let name in OrderedSet.items(names)) {
+    Vec.push(mut sorted, name.clone());
+  }
+
+  let status = if (info.effects.status == EffectStatus.Known) {
+    "known"
+  }
+  else {
+    "unknown"
+  };
+
+  return jsonArray(Vec.from([jsonText(status), jsonTexts(sorted)]));
+}
+
+// The traits a type derives.
+let derived(info: TypeInfo): Vec<String> {
+  let mut found: Vec<String> = Vec.new();
+
+  for (let candidate in info.derivedTraits) {
+    if (candidate.derived) {
+      Vec.push(mut found, candidate.traitName.clone());
+    }
+  }
+
+  return found;
+}

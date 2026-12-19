@@ -1,0 +1,96 @@
+import sai:test_helpers(assertAbout, at, call, hasField, initializeAt, lenAt, saiAt, saiProject, sameJson, textAt);
+
+
+let derivedTypes(): str {
+  return "type Offer = \{ market: u32; tonnes: f64; }type Ledger = \{ owner: Vec<u8>; first: Offer; }type Tagged = \{ name: String; } impl Tagged = \{ when Eq; }type Pair<T> = \{ left: T; right: T; }@dyn trait Area = \{ let area(this): f32; }type Opaque = \{ shape: Box<dyn Area>; }";
+}
+
+let derivedSource(): str {
+  return "let copyOf(l: Ledger): Ledger \{ return l.clone(); }let same(a: Offer, b: Offer): bool \{ return a == b; }let first(a: Offer, b: Offer): bool \{ return a < b; }let label(o: Offer): String \{ return \"\{o}\"; }let count(n: u32): String \{ return \"\{n}\"; }let offerCopy(a: Offer): Offer \{ return a.clone(); }impl Tagged = \{ when Eq \{ let eq(this, other) \{ return this.name == other.name; } } }let main(): i32 \{ return 0; }";
+}
+
+// The `derived_traits` of the type `name`, or `null` when there are none.
+let derivedTraits(sai: Sai, name: str): Json {
+  let inspected = call(sai, "type.inspect", "\{\"type\": \{\"module\": \"main\", \"name\": \"{name}\"}}");
+  return at(inspected, "derived_traits");
+}
+
+// Whether `value` is an array.
+let isArray(value: Json): bool {
+  if (value is .Array { items: _ }) {
+    return true;
+  }
+
+  return false;
+}
+
+// 01 §05.04.07: `type.inspect` lists a type's derived traits and names the
+// part that blocks a missing one; a written impl is not derived.
+test "acceptsInspectingDerivedTraitsAndTheirBlockers" {
+  let sai = saiAt(saiProject(derivedTypes(), derivedSource()));
+  let _ = initializeAt(sai, "1.24.0");
+  let all = "[\{ \"trait\": \"Clone\", \"derived\": true }, \{ \"trait\": \"Eq\", \"derived\": true }, \{ \"trait\": \"Hash\", \"derived\": true }, \{ \"trait\": \"Ord\", \"derived\": true }, \{ \"trait\": \"Show\", \"derived\": true }]";
+  let offer = derivedTraits(sai, "Offer");
+  // a float has no `Hash`
+  assertAbout(sameJson(offer, "", "[\{ \"trait\": \"Clone\", \"derived\": true }, \{ \"trait\": \"Eq\", \"derived\": true }, \{ \"trait\": \"Hash\", \"derived\": false, \"blocked_by\": \"its field `tonnes` (`f64`) has none\" }, \{ \"trait\": \"Ord\", \"derived\": true }, \{ \"trait\": \"Show\", \"derived\": true }]"), offer);
+  let pair = derivedTraits(sai, "Pair");
+  // a generic type, where its arguments have them
+  assertAbout(sameJson(pair, "", all), pair);
+  let ledger = derivedTraits(sai, "Ledger");
+  assertAbout(sameJson(ledger, "", "[\{ \"trait\": \"Clone\", \"derived\": true }, \{ \"trait\": \"Eq\", \"derived\": true }, \{ \"trait\": \"Hash\", \"derived\": false, \"blocked_by\": \"its field `owner` (`core:Vec<u8, core:Global>`) has none\" }, \{ \"trait\": \"Ord\", \"derived\": true }, \{ \"trait\": \"Show\", \"derived\": false, \"blocked_by\": \"its field `owner` (`core:Vec<u8, core:Global>`) has none\" }]"), ledger);
+  // a written `Eq` is not derived
+  let tagged = derivedTraits(sai, "Tagged");
+  assertAbout(isArray(tagged), tagged);
+  let mut index: usize = 0;
+
+  while (index < lenAt(tagged, "")) {
+    assertAbout(textAt(tagged, "{index}.trait") != "Eq", tagged);
+    index = index + 1;
+  }
+
+  // a `Box<dyn Area>` blocks every derived trait
+  let opaque = derivedTraits(sai, "Opaque");
+  assertAbout(isArray(opaque), opaque);
+  index = 0;
+
+  while (index < lenAt(opaque, "")) {
+    assertAbout(sameJson(opaque, "{index}.derived", "false"), opaque);
+    index = index + 1;
+  }
+}
+
+// Before 1.24.0, `type.inspect` gives no `derived_traits`.
+test "acceptsNoDerivedTraitsBeforeTheirVersion" {
+  let sai = saiAt(saiProject(derivedTypes(), derivedSource()));
+  let _ = initializeAt(sai, "1.23.0");
+  let offer = derivedTraits(sai, "Offer");
+  assertAbout(offer.isNull(), offer);
+}
+
+// 01 §05.04.07: a derived method has the effects of the parts' methods it
+// calls, and `show` has `alloc`: `label` has what a number's `show` in
+// text has.
+test "acceptsTheEffectsOfDerivedMethods" {
+  let sai = saiAt(saiProject(derivedTypes(), derivedSource()));
+
+  let cases: Array<(str, str), 6> = [
+    ("copyOf", "[\"alloc\"]"),
+    ("same", "[]"),
+    ("first", "[]"),
+    ("offerCopy", "[]"),
+    ("count", "[\"alloc\"]"),
+    ("label", "[\"alloc\"]"),
+  ];
+
+  for (let entry in cases) {
+    let (name, effects) = entry;
+    let inspected = call(sai, "symbol.inspect", "\{\"symbol\": \{\"module\": \"main\", \"name\": \"{name}\", \"kind\": \"function\"}}");
+
+    if (hasField(inspected, "effects", "names")) {
+      assertAbout(sameJson(inspected, "effects.names", effects), inspected);
+    }
+    else {
+      assertAbout(effects == "[]", inspected);
+    }
+  }
+}

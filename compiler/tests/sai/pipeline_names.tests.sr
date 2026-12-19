@@ -1,0 +1,78 @@
+import sai:test_helpers(at, call, jsonAt, lenAt, offsetOf, rangeText, saiAt, saiProject, sameJson, textAt);
+
+
+// 06 §15.08 "Pipeline-directed names": tools see the function a short
+// stage calls.
+
+let meterTypes(): str {
+  return "type Meter = \{ value: i32; }\nimpl Meter = \{\nlet make(value: i32): Meter;\nlet add(this, more: i32): Meter;\n}\n";
+}
+
+let meterSource(): str {
+  return "impl Meter = \{\nlet make(value: i32): Meter \{ return Meter \{ value: value }; }\nlet add(this, more: i32): Meter \{ return Meter \{ value: this.value + more }; }\n}\nlet main(): i32 \{\nlet m = Meter.make(1) |> add(2) |> Meter.add(3);\nlet mut numbers: Vec<i32> = Vec.new();\nnumbers |> push(mut $, m.value);\nreturn numbers |> sum;\n}\n";
+}
+
+// The target of `symbol.at` at the first `needle` of the source.
+let targetAt(sai: Sai, needle: str): Json {
+  let offset = offsetOf(meterSource(), needle, 0);
+  let found = call(sai, "symbol.at", "\{\"path\": \"src/main.sr\", \"offset\": {offset}}");
+  return at(found, "target");
+}
+
+test "acceptsHoverOnAShortStageAsTheFunctionItCalls" {
+  let root = saiProject(meterTypes(), meterSource());
+  let sai = saiAt(root);
+  let sum = targetAt(sai, "sum;");
+  assert(sameJson(sum, "symbol", "\{\"module\": \"core\", \"name\": \"Vec.sum\", \"kind\": \"method\"}"));
+  let add = targetAt(sai, "add(2)");
+  assert(sameJson(add, "symbol", "\{\"module\": \"main\", \"name\": \"Meter.add\", \"kind\": \"method\"}"));
+  assert(rangeText(meterTypes(), meterSource(), at(add, "range")) == "add");
+}
+
+test "acceptsReferencesThatFindTheShortStage" {
+  let root = saiProject(meterTypes(), meterSource());
+  let sai = saiAt(root);
+  let offset = offsetOf(meterSource(), "Meter.add(3)", 0) + String.len("Meter.");
+  let result = call(sai, "symbol.references", "\{\"path\": \"src/main.sr\", \"offset\": {offset}}");
+  let count = lenAt(result, "references");
+  let mut uses = String.new();
+  let mut index: usize = 0;
+
+  while (index < count) {
+    let reference = at(result, "references.{index}");
+
+    if (jsonAt(reference, "declaration") == "false") {
+      let range = at(reference, "range");
+      let path = textAt(range, "path");
+      let text = rangeText(meterTypes(), meterSource(), range);
+      uses = "{uses}{path}:{text};";
+    }
+
+    index = index + 1;
+  }
+
+  // The short stage and the qualified one.
+  assert(uses == "src/main.sr:add;src/main.sr:add;");
+}
+
+test "acceptsInspectingTheMethodCallOfAShortStage" {
+  let root = saiProject(meterTypes(), meterSource());
+  let sai = saiAt(root);
+  let inspected = call(sai, "symbol.inspect", "\{\"symbol\": \{\"module\": \"main\", \"name\": \"main\", \"kind\": \"function\"}}");
+  let count = lenAt(inspected, "method_calls");
+  let mut found = false;
+  let mut index: usize = 0;
+
+  while (index < count) {
+    let methodCall = at(inspected, "method_calls.{index}");
+
+    if (textAt(methodCall, "name") == "add" && rangeText(meterTypes(), meterSource(), at(methodCall, "range")) == "add") {
+      found = true;
+    }
+
+    index = index + 1;
+  }
+
+  // The short stage is a method call at its name.
+  assert(found);
+}

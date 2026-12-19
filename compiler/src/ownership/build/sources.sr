@@ -1,0 +1,1269 @@
+// The borrows a value holds: containers and callables that keep loans, and
+// the sources of a reference a call returns.
+import ownership(namedTypeKey);
+import ownership:borrow_ops(borrowOperand);
+import ownership:build(bothSides, boxArguments, branchValues, callParts, holdsArena, ownershipSide, partialArguments, typeHoldsReference, withoutTurbofish);
+import ownership:build:calls(isTemporary);
+import project:prelude(preludeModule);
+import typecheck(isPreludeType, unwrapReferenceType);
+import typecheck:generics(holdsBorrow);
+
+
+// Whether the key names something the prelude declares.
+let inPreludeModule(key: SymbolKey): bool {
+  return Vec.len(key.module) == 1 && key.module[0] == preludeModule();
+}
+
+// Whether the type is a scalar a view of its own type can view.
+let isScalar(ty: Type): bool {
+  return
+    ty is .Bool
+    || ty is .Char
+    || ty is Integer { signed: _, bits: _ }
+    || ty is Float { bits: _ }
+    || ty is .Isize
+    || ty is .Usize;
+}
+
+// Whether `expression` is a lambda.
+let isLambdaExpression(expression: Expression): bool {
+  let kind: View<ExpressionKind> = expression.kind;
+  return kind is Lambda { isMove: _, parameters: _, body: _, parameterSpans: _ };
+}
+
+// The value a record initializer gives: a field's, or the spread's.
+let initializerValue(field: RecordInitializer): View<Expression> {
+  if (field is Field { name: _, nameSpan: _, value: value }) {
+    return value;
+  }
+
+  let .Update { value: value } = field else {
+    panic("a record initializer is a field or a spread");
+  };
+
+  return value;
+}
+
+// The arguments after the first.
+let tailOf(arguments: Vec<View<Expression>>): Vec<View<Expression>> {
+  let mut rest: Vec<View<Expression>> = Vec.new();
+  let mut at: usize = 1;
+
+  while (at < Vec.len(arguments)) {
+    Vec.push(mut rest, arguments[at]);
+    at = at + 1;
+  }
+
+  return rest;
+}
+
+// The names, separated by commas.
+let joinNames(names: Vec<String>): String {
+  let mut joined = String.new();
+  let mut at: usize = 0;
+
+  while (at < Vec.len(names)) {
+    if (at > 0) {
+      String.push(mut joined, ", ");
+    }
+
+    String.push(mut joined, names[at]);
+    at = at + 1;
+  }
+
+  return joined;
+}
+
+// Whether the two sets have no element in common.
+// Whether the type argument at `at` holds a borrow (02 §06.01 rule 3).
+let argumentHoldsBorrow(arguments: Vec<(NodeKey, Type)>, at: usize): bool {
+  if (at >= Vec.len(arguments)) {
+    return false;
+  }
+
+  let (_, argumentType) = arguments[at].clone();
+  return holdsBorrow(argumentType);
+}
+
+// The indices the callbacks whose result views a `lending` position are
+// given.
+let callbackGiven(callbacks: Vec<(OrderedSet<usize>, OrderedSet<usize>)>, lending: OrderedSet<usize>): Vec<usize> {
+  let mut given: Vec<usize> = Vec.new();
+
+  for (let callback in callbacks) {
+    let (result, passed) = callback.clone();
+
+    if (!isDisjoint(result, lending.clone())) {
+      appendItems(mut given, passed);
+    }
+  }
+
+  return given;
+}
+
+// The result positions whose type argument holds a borrow.
+let lendingPositions(result: OrderedSet<usize>, arguments: Vec<(NodeKey, Type)>): OrderedSet<usize> {
+  let mut lending: OrderedSet<usize> = OrderedSet.new();
+
+  for (let position in OrderedSet.items(result)) {
+    let at = position.clone();
+
+    if (argumentHoldsBorrow(arguments, at)) {
+      OrderedSet.insert(mut lending, at);
+    }
+  }
+
+  return lending;
+}
+
+// The parameters whose type mentions a `lending` position.
+let viewingParameters(parameters: Vec<OrderedSet<usize>>, lending: OrderedSet<usize>): Vec<usize> {
+  let mut indices: Vec<usize> = Vec.new();
+  let mut index: usize = 0;
+
+  while (index < Vec.len(parameters)) {
+    if (!isDisjoint(parameters[index].clone(), lending.clone())) {
+      Vec.push(mut indices, index);
+    }
+
+    index = index + 1;
+  }
+
+  return indices;
+}
+
+// Adds each index of `items` to `target`.
+let appendItems(mut target: Vec<usize>, items: OrderedSet<usize>): unit {
+  for (let index in OrderedSet.items(items)) {
+    Vec.push(mut target, index.clone());
+  }
+}
+
+let isDisjoint(left: OrderedSet<usize>, right: OrderedSet<usize>): bool {
+  for (let item in OrderedSet.items(left)) {
+    if (OrderedSet.contains(right, item.clone())) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+impl CfgBuilder = {
+  // `o = Option.Some { value: &p }`: a container local holds what the value
+  // lends; one reached through a reference can't take a borrow (O0005), as
+  // `storeIntoContainer`.
+  let assignedContainer(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, target: Expression, value: Expression): unit {
+    if (!this.lends(context, project, types, module, value)) {
+      return;
+    }
+
+    let root = this.containerRoot(context, project, types, module, target);
+
+    if (root is .Some(owner)) {
+      if (this.outlivesThisBody(context, project, types, module, owner.clone(), value)) {
+        this.reportCapturedContainer(project, value);
+      }
+      else {
+        this.holdCallable(context, project, types, module, owner.clone(), value);
+      }
+    }
+    else {
+      let range = this.range(project, value);
+      this.report("O0005", "a view cannot be stored into a container reached through a view or a `mut` parameter: the container outlives the function's views", move range);
+    }
+  }
+
+  // Whether `owner`, a container local, is a closure's capture that `value`
+  // would hold a view into this body through: a view of the closure's
+  // parameter or local ends when the call returns, and the captured container
+  // outlives it (02 §06.01). A view of a place the closure captured too, or
+  // of nothing in reach, stays checked where it is stored.
+  let outlivesThisBody(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, owner: NodeKey, value: Expression): bool {
+    if (Vec.len(this.lambdas) == 0) {
+      return false;
+    }
+
+    let last = Vec.len(this.lambdas) - 1;
+
+    if (!OrderedMap.contains(this.lambdas[last].captures, owner)) {
+      return false;
+    }
+
+    let mut found = this.borrowPlace(context, project, types, value);
+
+    if (borrowOperand(value) is .Some(entry)) {
+      if (entry is (operand, _)) {
+        found = this.borrowPlace(context, project, types, operand);
+      }
+    }
+
+    if (found is .Some(target)) {
+      if (target is (place, _)) {
+        return !OrderedMap.contains(this.lambdas[last].captures, place.declaration);
+      }
+    }
+
+    // A call or other value that lends: what it lends isn't traced, so the
+    // closure may not keep it past the call.
+    return true;
+  }
+
+  let reportCapturedContainer(mut this, project: ResolvedProject, value: Expression): unit {
+    let range = this.range(project, value);
+    this.report("O0005", "a closure cannot store a view of its parameter or local into a container it captured: the view ends when the call returns", move range);
+  }
+
+  // The local that owns the place `target` writes without going through a
+  // reference: `o`, `v[i]` of a local `Vec`, `*b` of a local `Box`. `None` for
+  // a place reached through a reference.
+  let containerRoot(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, target: Expression): Option<NodeKey> {
+    let kind: View<ExpressionKind> = target.kind;
+
+    if (kind is Name { name: _ }) {
+      if (!this.isReference(context, target)) {
+        if (this.local(context, project, types, target) is .Some(place)) {
+          return Option.Some(place.declaration);
+        }
+      }
+
+      return Option.None;
+    }
+
+    if (kind is Index { value: value, index: _ }) {
+      return this.containerRoot(context, project, types, module, value);
+    }
+
+    if (kind is Field { value: value, name: _ }) {
+      if (!this.isReference(context, value)) {
+        return this.containerRoot(context, project, types, module, value);
+      }
+
+      return Option.None;
+    }
+
+    if (kind is Unary { operator: operator, operand: operand }) {
+      if (operator == UnaryOperator.Dereference && this.isBoxValue(context, project, types, operand)) {
+        return this.containerRoot(context, project, types, module, operand);
+      }
+    }
+
+    return Option.None;
+  }
+
+  // Whether `value` may lend a borrow: a borrow or reference, something built
+  // from one, a call or place holding one. `Option.None` and a string literal
+  // lend nothing.
+  let lends(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, value: Expression): bool {
+    if (this.isStaticText(types, value)) {
+      return false;
+    }
+
+    if (Option.isSome(borrowOperand(value)) || this.isReference(context, value)) {
+      return true;
+    }
+
+    if (branchValues(value) is .Some(branches)) {
+      let mut cursor196: usize = 0;
+
+      while (cursor196 < Vec.len(branches)) {
+        if (this.lends(context, project, types, module, branches[cursor196])) {
+          return true;
+        }
+
+        cursor196 = cursor196 + 1;
+      }
+
+      return false;
+    }
+
+    let kind: View<ExpressionKind> = value.kind;
+
+    if (kind is Tuple { elements: elements }) {
+      let mut cursor208: usize = 0;
+
+      while (cursor208 < Vec.len(elements)) {
+        if (this.lends(context, project, types, module, elements[cursor208])) {
+          return true;
+        }
+
+        cursor208 = cursor208 + 1;
+      }
+
+      return false;
+    }
+
+    if (kind is Record { typePath: _, fields: fields }) {
+      for (let field in fields) {
+        if (this.lends(context, project, types, module, initializerValue(field))) {
+          return true;
+        }
+      }
+
+      return false;
+    }
+
+    // `Option.None`: a unit variant named through its type.
+    if (kind is Field { value: owner, name: _ }) {
+      if (OrderedMap.get(project.referenceIndex, this.key(owner.id)) is .Some(reference)) {
+        if (reference is Global { key: key }) {
+          if (key.kind is .Type) {
+            return false;
+          }
+        }
+      }
+    }
+
+    return this.holdsReference(context, project, types, module, value);
+  }
+
+  // Whether the local `owner`'s type keeps loans, as `keepsLoans`.
+  let localKeepsLoans(this, types: TypeCheckOutput, owner: NodeKey): bool {
+    if (OrderedMap.get(types.localTypes, owner) is .Some(ty)) {
+      if (holdsBorrow(ty.clone()) || holdsArena(ty.clone())) {
+        return true;
+      }
+
+      if (boxArguments(ty.clone()) is .Some(arguments)) {
+        if (Vec.len(arguments) > 0) {
+          let first: Type = arguments[0].clone();
+
+          return
+            first is Closure { lambda: _, parameters: _, result: _, generics: _ }
+            || first is DynamicFunction { parameters: _, result: _, effects: _, capabilities: _ }
+            || first is Function { parameters: _, result: _ };
+        }
+      }
+    }
+
+    return false;
+  }
+
+  // `r = value` on a `let mut` reference local: `r` now holds what `value`
+  // lends, as `let r = value;` would, and the loans it held before end here
+  // unless `value` keeps them (`r = &r.inner`) or another live reference still
+  // holds them. What `r` may hold stays the union over every path, so a later
+  // alias or `return r` is checked against all of it.
+  let reassignReference(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, target: Expression, value: Expression): unit {
+    let kind: View<ExpressionKind> = target.kind;
+    let mut local: Option<Place> = Option.None;
+    let mut stored = kind is Index { value: _, index: _ };
+
+    if (kind is Name { name: _ }) {
+      local = this.local(context, project, types, target);
+    }
+
+    if (kind is Unary { operator: operator, operand: operand }) {
+      if (operator == UnaryOperator.Dereference) {
+        stored = true;
+
+        // Assigning through a `Box<View<P>>` local re-points it.
+        if (this.isBoxValue(context, project, types, operand)) {
+          local = this.local(context, project, types, operand);
+        }
+      }
+    }
+
+    let .Some { value: current } = local else {
+      if (stored) {
+        // `v[0] = &p`, `**b = &p`: a reference stored into a container
+        // element.
+        this.expression(context, project, types, module, value, true, bothSides());
+        this.oldValue(context, project, types, target);
+        this.write(context, project, types, target);
+        this.assignedContainer(context, project, types, module, target, value);
+        return;
+      }
+
+      let range = this.range(project, target);
+      this.report("O0004", "only a reference local can be pointed elsewhere", move range);
+      this.expression(context, project, types, module, value, true, bothSides());
+      return;
+    };
+
+    let owner = current.declaration;
+    let mut sameBody = false;
+
+    if (OrderedMap.get(this.declaredIn, owner) is .Some(declared)) {
+      let (declaredBody, _) = declared.clone();
+      sameBody = declaredBody == this.body;
+    }
+
+    if (!sameBody) {
+      let range = this.range(project, target);
+      this.report("O0004", "a closure cannot point a captured reference elsewhere", move range);
+      this.expression(context, project, types, module, value, true, bothSides());
+      return;
+    }
+
+    let mut borrowed: Option<(Place, bool, Option<NodeKey>)> = Option.None;
+
+    if (borrowOperand(value) is .Some(found)) {
+      if (found is (operand, mutable)) {
+        borrowed = this.borrowedAs(context, project, types, module, operand, mutable.clone());
+      }
+    }
+
+    let call = Option.isSome(callParts(value));
+
+    if (call) {
+      this.expression(context, project, types, module, value, true, bothSides());
+    }
+    else if (Option.isSome(borrowed)) {
+      this.expression(context, project, types, module, value, true, ownershipSide());
+    }
+    else {
+      this.expression(context, project, types, module, value, true, bothSides());
+    }
+
+    let body = this.body;
+    let block = this.block;
+    let at = Vec.len(this.graph.bodies[body].blocks[block].ops);
+    // The value is evaluated first (reading `r` if it uses it), then the old
+    // loans end and the write to `r` is checked: the check comes after
+    // `Rebind`, so it is not a use of the old value. Then the new loans are
+    // issued.
+    this.push(Op.Rebind { local: owner; keep: Vec.new() });
+    this.write(context, project, types, target);
+    let firstNew = Vec.len(this.graph.loans);
+    this.rebinding = Option.Some((owner, Vec.new()));
+
+    if (call) {
+      this.viewedTemporary = Option.None;
+      this.borrowFromCallResult(context, project, types, value, owner);
+      this.reportViewedTemporary(context, project, types, module, value);
+    }
+    else if (borrowed is .Some(entry)) {
+      let (place, mutable, via) = entry.clone();
+      let range = this.range(project, value);
+
+      if (Option.isSome(via)) {
+        this.reborrowFact(context, range.clone(), place.clone(), mutable, via);
+      }
+
+      this.bindLoan(owner, move place, mutable, move range, via);
+    }
+    else if (this.referenceLocal(context, project, types, value) is .Some(source)) {
+      this.alias(owner, source.clone());
+    }
+    else {
+      let range = this.range(project, value);
+      this.report("O0004", "only a borrow, a reference local or a call may be assigned to a reference local", move range);
+    }
+
+    // Keep only the older loans the new value inherits (`r = &mut *r`,
+    // `r = s`): a loan this statement issues is the same one on every loop
+    // iteration, and the previous iteration's must end here.
+    let taken = Mem.replace(mut this.rebinding, Option.None);
+    let mut keep: Vec<LoanId> = Vec.new();
+
+    if (taken is .Some(entry)) {
+      let (_, held) = entry.clone();
+
+      for (let loan in held) {
+        if (loan.clone() < firstNew) {
+          Vec.push(mut keep, loan.clone());
+        }
+      }
+    }
+
+    this.graph.bodies[body].blocks[block].ops[at] = Op.Rebind { local: owner; keep: keep };
+  }
+
+  // `owner` holds what the callable `value` borrows: a lambda's captures, a
+  // partial application's borrowed arguments, a closure or reference local's
+  // loans, a boxed callable's, and those a call returning a `Box<dyn Fn>`
+  // keeps from its `from` arguments.
+  let holdCallable(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, owner: NodeKey, value: Expression): unit {
+    if (this.boxNewArgument(context, project, types, value) is .Some(boxed)) {
+      this.holdCallable(context, project, types, module, owner, boxed);
+      return;
+    }
+
+    if (this.boxInArguments(context, project, types, value) is .Some(entry)) {
+      if (entry is (boxed, allocator)) {
+        // A box in an arena holds the arena's borrow (02 §06.03).
+        this.borrowFromArgument(context, project, types, module, owner, allocator);
+
+        if (boxed is .Some(inner)) {
+          this.holdCallable(context, project, types, module, owner, inner);
+        }
+
+        return;
+      }
+    }
+
+    if (Option.isSome(callParts(value)) && (this.isBorrowingBox(context, value) || this.holdsReference(context, project, types, module, value))) {
+      this.borrowFromCallResult(context, project, types, value, owner);
+      return;
+    }
+
+    if (Option.isSome(borrowOperand(value))) {
+      // `(&p, 1)`, `Option.Some { value: &p }`: an element lends.
+      this.borrowFromArgument(context, project, types, module, owner, value);
+      return;
+    }
+
+    let kind: View<ExpressionKind> = value.kind;
+
+    if (kind is Tuple { elements: elements }) {
+      let mut cursor426: usize = 0;
+
+      while (cursor426 < Vec.len(elements)) {
+        this.holdCallable(context, project, types, module, owner, elements[cursor426]);
+        cursor426 = cursor426 + 1;
+      }
+
+      return;
+    }
+
+    if (kind is Record { typePath: _, fields: fields }) {
+      if (this.keepsLoans(context, project, types, module, value)) {
+        for (let field in fields) {
+          this.holdCallable(context, project, types, module, owner, initializerValue(field));
+        }
+      }
+
+      return;
+    }
+
+    if (kind is Lambda { isMove: _, parameters: _, body: _, parameterSpans: _ }) {
+      this.holdCaptures(context, project, types, owner, value);
+      return;
+    }
+
+    if (kind is Unary { operator: operator, operand: operand }) {
+      if (operator == UnaryOperator.Try) {
+        // `o |> try` is the view `o` holds (03 §09.05).
+        this.holdCallable(context, project, types, module, owner, operand);
+        return;
+      }
+    }
+
+    if (branchValues(value) is .Some(branches)) {
+      // Either branch may be the value: it holds what each lends.
+      let mut cursor458: usize = 0;
+
+      while (cursor458 < Vec.len(branches)) {
+        this.holdCallable(context, project, types, module, owner, branches[cursor458]);
+        cursor458 = cursor458 + 1;
+      }
+
+      return;
+    }
+
+    if (partialArguments(value) is .Some(arguments)) {
+      // A partial application keeps its arguments and its receiver: it holds
+      // what each borrowed one lends.
+      if (this.borrowedReceiver(context, project, types, value) is .Some(found)) {
+        if (found is (receiver, mode)) {
+          this.borrowFromReceiver(context, project, types, module, owner, receiver, Option.Some(mode.clone()));
+        }
+      }
+
+      let mut cursor474: usize = 0;
+
+      while (cursor474 < Vec.len(arguments)) {
+        this.borrowFromArgument(context, project, types, module, owner, arguments[cursor474]);
+        cursor474 = cursor474 + 1;
+      }
+
+      return;
+    }
+
+    if (this.referenceLocal(context, project, types, value) is .Some(source)) {
+      this.alias(owner, source.clone());
+    }
+    else if (this.closureLocal(context, project, types, value) is .Some(source)) {
+      this.alias(owner, source.clone());
+    }
+    else if (this.containerLocal(context, project, types, module, value) is .Some(source)) {
+      this.alias(owner, source.clone());
+    }
+  }
+
+  // Whether `expression`'s value keeps loans: it holds a borrow, as `View<P>`,
+  // `Option<View<P>>` or a closure do, or it is a box that may keep borrows.
+  let keepsLoans(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, expression: Expression): bool {
+    if (this.ty(context, expression) is .Some(ty)) {
+      if (holdsBorrow(ty.clone())) {
+        return true;
+      }
+    }
+
+    return this.isBorrowingBox(context, expression);
+  }
+
+  // Whether `expression`'s value is or holds a view, as `View<P>`,
+  // `Option<View<P>>` or `(View<P>, i32)` do.
+  let holdsReference(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, expression: Expression): bool {
+    if (this.ty(context, expression) is .Some(ty)) {
+      return typeHoldsReference(ty.clone());
+    }
+
+    return false;
+  }
+
+  // The container local `expression` names: one holding a reference without
+  // being one, as an `Option<View<P>>` or a `Vec<View<P>>` local does.
+  let containerLocal(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, expression: Expression): Option<NodeKey> {
+    if (this.holdsReference(context, project, types, module, expression) && !this.isReference(context, expression)) {
+      if (this.local(context, project, types, expression) is .Some(place)) {
+        return Option.Some(place.declaration);
+      }
+    }
+
+    return Option.None;
+  }
+
+  // A standard container's operation storing a value that keeps loans
+  // (`Vec.push(mut v, p)` into a `Vec<View<P>>`): the container local holds
+  // them while it lives. A container reached through a reference can't take a
+  // borrow: it outlives this function's loans (O0005).
+  let storeIntoContainer(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, callee: Expression, arguments: Vec<View<Expression>>): unit {
+    let module = this.currentModule(project);
+    let kind: View<ExpressionKind> = callee.kind;
+    let .Field { value: value, name: name } = kind else { return; };
+    let mut global: Option<SymbolKey> = Option.None;
+
+    if (OrderedMap.get(project.referenceIndex, this.key(value.id)) is .Some(reference)) {
+      if (reference is Global { key: key }) {
+        global = Option.Some(key.clone());
+      }
+    }
+
+    if (global is .Some(key)) {
+      if (!inPreludeModule(key.clone()) || Vec.len(arguments) == 0) {
+        return;
+      }
+
+      if (borrowOperand(arguments[0]) is .Some(entry)) {
+        if (entry is (operand, mutable)) {
+          if (mutable.clone()) {
+            this.keepInContainer(context, project, types, module, operand, tailOf(arguments));
+            return;
+          }
+        }
+      }
+
+      if (this.isMutableReference(context, arguments[0])) {
+        this.keepInContainer(context, project, types, module, arguments[0], tailOf(arguments));
+      }
+
+      return;
+    }
+
+    let mut prelude = false;
+
+    if (this.ty(context, value) is .Some(ty)) {
+      if (namedTypeKey(Option.Some(ty)) is .Some(key)) {
+        prelude = inPreludeModule(key.clone());
+      }
+    }
+
+    if (prelude && this.receiverMode(context, project, types, value, name) == Option.Some(ReceiverMode.Mutable)) {
+      this.keepInContainer(context, project, types, module, value, arguments);
+    }
+  }
+
+  // The container `target` takes the `stored` values that lend.
+  let keepInContainer(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, target: Expression, stored: Vec<View<Expression>>): unit {
+    // Only a container of views (`Vec<View<P>>`) can keep one.
+    let mut holdsViews = false;
+
+    if (this.ty(context, target) is .Some(ty)) {
+      holdsViews = typeHoldsReference(unwrapReferenceType(ty.clone()));
+    }
+
+    if (!holdsViews) {
+      return;
+    }
+
+    let mut lending: Vec<View<Expression>> = Vec.new();
+
+    let mut cursor595: usize = 0;
+
+    while (cursor595 < Vec.len(stored)) {
+      if (this.lends(context, project, types, module, stored[cursor595])) {
+        Vec.push(mut lending, stored[cursor595]);
+      }
+
+      cursor595 = cursor595 + 1;
+    }
+
+    if (Vec.len(lending) == 0) {
+      return;
+    }
+
+    if (this.borrowPlace(context, project, types, target) is .Some(entry)) {
+      if (entry is (place, through)) {
+        if (Option.isNone(through) && !this.isReference(context, target)) {
+          let mut cursor610: usize = 0;
+
+          while (cursor610 < Vec.len(lending)) {
+            if (this.outlivesThisBody(context, project, types, module, place.declaration, lending[cursor610])) {
+              this.reportCapturedContainer(project, lending[cursor610]);
+            }
+            else {
+              this.holdCallable(context, project, types, module, place.declaration, lending[cursor610]);
+            }
+
+            cursor610 = cursor610 + 1;
+          }
+
+          return;
+        }
+      }
+    }
+
+    let range = this.range(project, lending[0]);
+    this.report("O0005", "a view cannot be stored into a container reached through a view or a `mut` parameter: the container outlives the function's views", move range);
+  }
+
+  // `s.spawn(f)` keeps `f` in the scope `s` (03 §10.01): `s` holds the
+  // closure's loans until the function that has `s` ends, when the scope joins
+  // the thread. So the closure may borrow only what outlives that function:
+  // what the lambda passed to `Thread.scope` captured. A local of that lambda
+  // ends lending[0] (O0005).
+  let storeIntoReceiver(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, callee: Expression, arguments: Vec<View<Expression>>): unit {
+    let module = this.currentModule(project);
+    let mut stores = false;
+
+    if (this.knownCallee(context, project, types, callee) is .Some(known)) {
+      stores = known.storesIntoReceiver;
+    }
+
+    if (!stores) {
+      return;
+    }
+
+    let kind: View<ExpressionKind> = callee.kind;
+    let .Field { value: value, name: _ } = kind else { return; };
+    let mut global = false;
+
+    if (OrderedMap.get(project.referenceIndex, this.key(value.id)) is .Some(reference)) {
+      if (reference is Global { key: _ }) {
+        global = true;
+      }
+    }
+
+    if (global) {
+      if (Vec.len(arguments) == 0) {
+        return;
+      }
+
+      this.keepInScope(context, project, types, module, arguments[0], tailOf(arguments));
+    }
+    else {
+      this.keepInScope(context, project, types, module, value, arguments);
+    }
+  }
+
+  // The scope `receiver` keeps the `stored` closures.
+  let keepInScope(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, receiver: Expression, stored: Vec<View<Expression>>): unit {
+    let .Some { value: place } = this.local(context, project, types, receiver) else { return; };
+    let owner = place.declaration;
+
+    let mut cursor676: usize = 0;
+
+    while (cursor676 < Vec.len(stored)) {
+      let ending = this.borrowsEndingInScope(context, project, types, module, stored[cursor676]);
+
+      if (Vec.len(ending) > 0) {
+        let range = this.range(project, stored[cursor676]);
+        let names = joinNames(ending);
+        this.error("O0005", "a scoped thread cannot borrow {names}: it ends before `Thread.scope` joins the thread", move range);
+      }
+      else {
+        this.holdCallable(context, project, types, module, owner, stored[cursor676]);
+      }
+
+      cursor676 = cursor676 + 1;
+    }
+
+    if (!Slice.contains(this.heldToEnd, owner)) {
+      Vec.push(mut this.heldToEnd, owner);
+    }
+  }
+
+  // What `value`, a closure kept in a scope, borrows that the lambda passed to
+  // `Thread.scope` didn't borrow, by name: a lambda's captures that borrow or
+  // hold a borrow, or any closure value that isn't a lambda written there. A
+  // value that lambda moved in is its own, and may go when it returns, before
+  // the join.
+  let borrowsEndingInScope(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, value: Expression): Vec<String> {
+    let mut names: Vec<String> = Vec.new();
+
+    if (!isLambdaExpression(value)) {
+      if (this.lends(context, project, types, module, value)) {
+        Vec.push(mut names, String.from("a closure made elsewhere; write the lambda at `spawn`"));
+      }
+
+      return names;
+    }
+
+    let captures = this.captures(context, project, types, this.key(value.id));
+
+    for (let capture in captures) {
+      let mut borrows = false;
+
+      if (capture.kind is .Borrow || capture.kind is .BorrowMutable) {
+        borrows = true;
+      }
+      else if (OrderedMap.get(types.localTypes, capture.declaration) is .Some(ty)) {
+        borrows = holdsBorrow(ty.clone());
+      }
+
+      let mut outlives = false;
+
+      if (Vec.len(this.lambdas) > 0) {
+        let last = Vec.len(this.lambdas) - 1;
+
+        if (OrderedMap.get(this.lambdas[last].captures, capture.declaration) is .Some(outer)) {
+          outlives = !(outer is .Move);
+        }
+      }
+
+      if (borrows && !outlives) {
+        Vec.push(mut names, "`{capture.name}`");
+      }
+    }
+
+    return names;
+  }
+
+  // A returned container may hold only borrows its result may return: each
+  // reference it is built from, or the borrows a container local holds, comes
+  // from a parameter the result is `from` (or the single borrowed parameter).
+  let returnedContainer(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, value: Expression): unit {
+    if (!this.holdsReference(context, project, types, module, value)) {
+      return;
+    }
+
+    if (this.isReference(context, value)) {
+      this.returnedReference(context, project, types, module, value);
+      return;
+    }
+
+    if (branchValues(value) is .Some(branches)) {
+      let mut cursor754: usize = 0;
+
+      while (cursor754 < Vec.len(branches)) {
+        this.returnedContainer(context, project, types, module, branches[cursor754]);
+        cursor754 = cursor754 + 1;
+      }
+
+      return;
+    }
+
+    let kind: View<ExpressionKind> = value.kind;
+
+    if (kind is Tuple { elements: elements }) {
+      let mut cursor764: usize = 0;
+
+      while (cursor764 < Vec.len(elements)) {
+        this.returnedContainer(context, project, types, module, elements[cursor764]);
+        cursor764 = cursor764 + 1;
+      }
+
+      return;
+    }
+
+    if (kind is Record { typePath: _, fields: fields }) {
+      for (let field in fields) {
+        this.returnedContainer(context, project, types, module, initializerValue(field));
+      }
+
+      return;
+    }
+
+    if (Option.isSome(callParts(value))) {
+      this.returnedReference(context, project, types, module, value);
+      return;
+    }
+
+    let .Some { value: local } = this.containerLocal(context, project, types, module, value) else {
+      return;
+    };
+
+    if (OrderedMap.contains(this.returnable, local)) {
+      return;
+    }
+
+    this.deferReturnedLocal(context, project, types, local, value, false);
+  }
+
+  // A local reference initialized from a call borrows from the arguments the
+  // callee's result comes from: those its `from` clause names, or its single
+  // borrowed parameter (02 §06.01, rules 1 and 2). A borrowed argument issues
+  // a loan the local holds; a reference name passed through shares its loans,
+  // as `let y = x;` does.
+  let borrowFromCallResult(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, call: Expression, owner: NodeKey): unit {
+    let module = this.currentModule(project);
+    let .Some { value: parts } = callParts(call) else { return; };
+    let (callee, arguments) = parts;
+
+    // `Keyword.toText(k)` borrows nothing (06 §15.05.01 "Text").
+    if (this.isStaticText(types, call)) {
+      return;
+    }
+
+    let (receiver, mode, sources) = this.callSources(context, project, types, module, callee);
+
+    let .Some { value: indices } = sources else {
+      // A callee with no body to read (a function value) views every argument
+      // that can be viewed (02 §06.01.01 rule 2).
+      let mut cursor816: usize = 0;
+
+      while (cursor816 < Vec.len(arguments)) {
+        if (this.isReference(context, arguments[cursor816])) {
+          this.borrowFromArgument(context, project, types, module, owner, arguments[cursor816]);
+        }
+
+        cursor816 = cursor816 + 1;
+      }
+
+      return;
+    };
+
+    // A method that declares a receiver counts it as parameter 0.
+    let mut offset: usize = 0;
+
+    if (Option.isSome(mode)) {
+      offset = 1;
+    }
+
+    for (let index in indices) {
+      let at = index.clone();
+
+      if (at < offset) {
+        if (receiver is .Some(found)) {
+          this.borrowFromReceiver(context, project, types, module, owner, found, mode);
+        }
+      }
+      else if (at - offset < Vec.len(arguments)) {
+        this.borrowFromArgument(context, project, types, module, owner, arguments[at - offset]);
+      }
+    }
+
+    // A sequence keeps each step's function until it is consumed, so it holds
+    // what the function borrows.
+    if (this.isSequence(context, project, types, module, call)) {
+      let mut cursor848: usize = 0;
+
+      while (cursor848 < Vec.len(arguments)) {
+        if (isLambdaExpression(arguments[cursor848])) {
+          this.holdCaptures(context, project, types, owner, arguments[cursor848]);
+        }
+        else if (this.closureLocal(context, project, types, arguments[cursor848]) is .Some(source)) {
+          this.alias(owner, source.clone());
+        }
+
+        cursor848 = cursor848 + 1;
+      }
+    }
+  }
+
+  // A returned sequence keeps its steps' functions, so each is checked as a
+  // returned closure: none may borrow a local.
+  let returnedSequenceFunctions(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, value: Expression): unit {
+    if (!this.isSequence(context, project, types, module, value)) {
+      return;
+    }
+
+    let .Some { value: parts } = callParts(value) else { return; };
+    let (_, arguments) = parts;
+
+    let mut cursor871: usize = 0;
+
+    while (cursor871 < Vec.len(arguments)) {
+      if (this.isSequence(context, project, types, module, arguments[cursor871])) {
+        this.returnedSequenceFunctions(context, project, types, module, arguments[cursor871]);
+      }
+      else {
+        this.returnedClosure(context, project, types, arguments[cursor871]);
+      }
+
+      cursor871 = cursor871 + 1;
+    }
+  }
+
+  // Whether `expression` is a `Sequence` value.
+  let isSequence(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, expression: Expression): bool {
+    if (this.ty(context, expression) is .Some(ty)) {
+      if (ty is Named { key: key, arguments: _ }) {
+        return isPreludeType(key.clone(), "Sequence");
+      }
+    }
+
+    return false;
+  }
+
+  // What a call's result borrows from: the receiver, if the callee is a
+  // method, its receiver mode, and the indices of the parameters the result
+  // comes from (a method's declared receiver is index 0). `None` sources for
+  // an unknown callee.
+  let callSources(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, callee: Expression): (Option<View<Expression>>, Option<ReceiverMode>, Option<Vec<usize>>) {
+    let kind: View<ExpressionKind> = callee.kind;
+    let mut receiver: Option<View<Expression>> = Option.None;
+    let mut mode: Option<ReceiverMode> = Option.None;
+    let mut declared: Option<Vec<usize>> = Option.None;
+
+    if (kind is Field { value: value, name: name }) {
+      receiver = Option.Some(value);
+      mode = this.receiverMode(context, project, types, value, name);
+
+      if (this.methodOwnerOf(context, project, types, value) is .Some(key)) {
+        if (OrderedMap.get(context.methodSources, (key.clone(), name.clone())) is .Some(found)) {
+          declared = Option.Some(found.clone());
+        }
+      }
+    }
+    else {
+      declared = this.functionSources(context, project, types, module, callee);
+    }
+
+    let generic = this.genericResultSources(context, project, types, module, callee);
+    let mut sources: Option<Vec<usize>> = Option.None;
+
+    if (declared is .Some(own)) {
+      if (generic is .Some(extra)) {
+        let mut all: OrderedSet<usize> = OrderedSet.new();
+
+        for (let index in own) {
+          OrderedSet.insert(mut all, index.clone());
+        }
+
+        for (let index in extra) {
+          OrderedSet.insert(mut all, index.clone());
+        }
+
+        let mut merged: Vec<usize> = Vec.new();
+
+        for (let index in OrderedSet.items(all)) {
+          Vec.push(mut merged, index.clone());
+        }
+
+        sources = Option.Some(merged);
+      }
+      else {
+        sources = Option.Some(own.clone());
+      }
+    }
+    else {
+      sources = generic;
+    }
+
+    return (receiver, mode, sources);
+  }
+
+  // 02 §06.01 rule 3: a call of a generic function whose result mentions a
+  // type parameter instantiated with a borrow (`T = ViewMut<P>`) returns a
+  // borrow of every parameter whose type mentions that type parameter. `None`
+  // for a callee that isn't a generic function.
+  let genericResultSources(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, callee: Expression): Option<Vec<usize>> {
+    let target = withoutTurbofish(callee);
+
+    let .Some { value: reference } = OrderedMap.get(project.referenceIndex, this.key(target.id)) else {
+      return Option.None;
+    };
+
+    let .Global { key: key } = reference else { return Option.None; };
+
+    let .Some { value: signature } = OrderedMap.get(context.genericSignatures, (key.module.clone(), key.name.clone())) else {
+      return Option.None;
+    };
+
+    let .Some { value: arguments } = OrderedMap.get(types.typeArguments, this.key(target.id)) else {
+      return Option.None;
+    };
+
+    let mut lending = lendingPositions(signature.result, arguments);
+
+    // A callback whose result gives such a view can view what it is given:
+    // `step(source, …)` returns a view of `source`.
+    let given = callbackGiven(signature.callbacks, lending.clone());
+
+    for (let index in given) {
+      OrderedSet.insert(mut lending, index.clone());
+    }
+
+    return Option.Some(viewingParameters(signature.parameters, lending));
+  }
+
+  // The result sources of the function `callee` names.
+  let functionSources(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, callee: Expression): Option<Vec<usize>> {
+    let target = withoutTurbofish(callee);
+
+    let .Some { value: reference } = OrderedMap.get(project.referenceIndex, this.key(target.id)) else {
+      return Option.None;
+    };
+
+    let .Global { key: key } = reference else { return Option.None; };
+
+    if (OrderedMap.get(context.functionSources, (key.module.clone(), key.name.clone())) is .Some(found)) {
+      return Option.Some(found.clone());
+    }
+
+    return Option.None;
+  }
+
+  // `owner` borrows what `argument` lends: `&x` or `&mut x` lends `x`; a
+  // `&mut` reference name is reborrowed, as `&mut *r` would be, so it stays
+  // borrowed while `owner` lives (02 §06.01, reborrowing); a shared reference
+  // name lends its own loans.
+  let borrowFromArgument(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, owner: NodeKey, argument: Expression): unit {
+    if (borrowOperand(argument) is .Some(found)) {
+      if (found is (operand, mutable)) {
+        let range = this.range(project, argument);
+
+        if (this.borrowPlace(context, project, types, operand) is .Some(target)) {
+          if (target is (place, through)) {
+            this.bindLoan(owner, place.clone(), mutable.clone(), move range, through.clone());
+          }
+        }
+        else if (isTemporary(operand) && !this.isGlobalValue(context, project, types, operand) && !this.isStaticTextThrough(types, operand)) {
+          // A scalar is viewed only by a view of its own type.
+          let mut scalar: Option<Type> = Option.None;
+
+          if (this.ty(context, operand) is .Some(ty)) {
+            if (isScalar(ty.clone())) {
+              scalar = Option.Some(ty.clone());
+            }
+          }
+
+          if (Option.isNone(this.viewedTemporary)) {
+            this.viewedTemporary = Option.Some((range, scalar));
+          }
+        }
+      }
+
+      return;
+    }
+
+    if (this.isMutableReference(context, argument)) {
+      if (this.targetPlace(context, project, types, argument) is .Some(found)) {
+        if (found is (place, through)) {
+          if (through is .Some(via)) {
+            let range = this.range(project, argument);
+            this.bindLoan(owner, place.clone(), true, move range, Option.Some(via.clone()));
+            return;
+          }
+        }
+      }
+    }
+
+    if (this.referenceLocal(context, project, types, argument) is .Some(source)) {
+      this.alias(owner, source.clone());
+      return;
+    }
+
+    // A named sequence passed to a step lends what it borrows.
+    if (this.viewLocal(context, project, types, argument) is .Some(source)) {
+      this.alias(owner, source.clone());
+      return;
+    }
+
+    // `pass(pass(p))`: what the inner result borrows; a view such as a
+    // sequence passes its source's borrow on.
+    if (Option.isSome(callParts(argument))) {
+      if (this.isReference(context, argument) || this.isRowView(context, argument)) {
+        this.borrowFromCallResult(context, project, types, argument, owner);
+      }
+    }
+  }
+
+  // `owner` borrows a method's receiver: a place is borrowed as the method
+  // takes it; a reference lends its own loans.
+  let borrowFromReceiver(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, owner: NodeKey, receiver: Expression, mode: Option<ReceiverMode>): unit {
+    if (this.referenceLocal(context, project, types, receiver) is .Some(source)) {
+      this.alias(owner, source.clone());
+    }
+    else if (this.borrowPlace(context, project, types, receiver) is .Some(found)) {
+      if (found is (place, through)) {
+        let mutable = mode == Option.Some(ReceiverMode.Mutable);
+        let range = this.range(project, receiver);
+        this.bindLoan(owner, place.clone(), mutable, move range, through.clone());
+      }
+    }
+  }
+
+  // Reports a value made for a call that a kept result views, and forgets one
+  // a temporary result views (02 §06.05 rule 3).
+  let reportViewedTemporary(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, call: Expression): unit {
+    let taken = Mem.replace(mut this.viewedTemporary, Option.None);
+    let .Some { value: entry } = taken else { return; };
+    let (range, scalar) = entry;
+    let mut views = Option.isNone(scalar);
+
+    if (!views) {
+      if (this.ty(context, call) is .Some(ty)) {
+        views = Option.Some(unwrapReferenceType(ty.clone())) == scalar;
+      }
+    }
+
+    if (views) {
+      this.report("O0004", "this value is made for the call and destroyed at the end of the statement, while the result kept here still views it: give it a name first", move range);
+    }
+  }
+
+  // Whether `expression` is static text: a string literal, a string literal
+  // union's `toText` (06 §15.05.01 "Text"), or an `if` or `match` whose every
+  // value is static text; a `str` that borrows nothing a function owns
+  // (02 §07.03).
+  let isStaticText(this, types: TypeCheckOutput, expression: Expression): bool {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is Literal { literal: literal }) {
+      if (literal is String { text: _ }) {
+        return true;
+      }
+    }
+
+    if (kind is Call { callee: _, arguments: _ }) {
+      return OrderedSet.contains(types.textCalls, this.key(expression.id));
+    }
+
+    if (kind is Binary { operator: operator, left: _, right: right }) {
+      if (operator == BinaryOperator.Pipeline) {
+        let rightKind: View<ExpressionKind> = right.kind;
+
+        if (rightKind is Call { callee: _, arguments: _ }) {
+          return OrderedSet.contains(types.textCalls, this.key(right.id));
+        }
+      }
+    }
+
+    // A choice is static text when each of its values is.
+    if (branchValues(expression) is .Some(values)) {
+      if (Vec.len(values) == 0) {
+        return false;
+      }
+
+      let mut cursor1165: usize = 0;
+
+      while (cursor1165 < Vec.len(values)) {
+        if (!this.isStaticTextThrough(types, values[cursor1165])) {
+          return false;
+        }
+
+        cursor1165 = cursor1165 + 1;
+      }
+
+      return true;
+    }
+
+    return false;
+  }
+
+  // Static text, under any marks the checker added around it.
+  let isStaticTextThrough(this, types: TypeCheckOutput, expression: Expression): bool {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is Unary { operator: _, operand: operand }) {
+      return this.isStaticTextThrough(types, operand);
+    }
+
+    return this.isStaticText(types, expression);
+  }
+}

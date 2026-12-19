@@ -1,0 +1,106 @@
+import command_line:test_helpers(cliProject, ensureRun, exitedWith, graphSource, graphTypes, struck, struckIn);
+import sai:test_helpers(call, canonicalAt, parsed, saiAt, textAt);
+
+
+// `struck explain` (05 §14.01.04).
+
+test "acceptsExplainPrintingTheCatalogEntry" {
+  let run = struck("explain O0008");
+  ensureRun(exitedWith(run, 0), "a catalogued code", run);
+
+  let expected: Array<str, 3> = [
+    "O0008: Destructor effect not permitted",
+    "rule: ownership.destructor_effect",
+    "A destructor may not allocate or block",
+  ];
+
+  for (let needle in expected) {
+    ensureRun(run.stdout.contains(needle), "the entry shows {needle}", run);
+  }
+}
+
+test "acceptsExplainJsonEqualToTheSaiResult" {
+  let run = struck("explain --json O0008");
+  let printed = parsed(run.stdout);
+  let folder = Result.expect(Directory.current(), "the working directory");
+  let answered = call(saiAt(folder.text), "code.explain", "\{\"diagnostic_code\": \"O0008\"}");
+  ensureRun(canonicalAt(printed, "") == canonicalAt(answered, ""), "--json is the SAI result", run);
+}
+
+test "rejectsExplainingAnUnknownCodeWithExit1" {
+  let run = struck("explain X9999");
+  ensureRun(exitedWith(run, 1), "an unknown code", run);
+  ensureRun(run.stderr.contains("`X9999` isn't a diagnostic code"), "a clear message", run);
+  ensureRun(String.len(run.stdout) == 0, "nothing on stdout", run);
+}
+
+test "acceptsExplainSymbolWithACheckedExample" {
+  let root = cliProject("explain-symbol", graphTypes(), graphSource());
+  let run = struckIn(root, "explain symbol sum --examples");
+  ensureRun(exitedWith(run, 0), "explain symbol", run);
+
+  let expected: Array<str, 4> = [
+    "main:sum(p: main:Pair): i32\neffects: none",
+    "example:\n  let p = Pair \{ a: 0; b: 0; };\n  let result: i32 = sum(p);",
+    "common mistakes:\n  T0005 type.call_arity",
+    "related:\n  main:Pair\n  main:main",
+  ];
+
+  for (let needle in expected) {
+    ensureRun(run.stdout.contains(needle), "{needle} is shown", run);
+  }
+
+  let plain = struckIn(root, "explain symbol sum");
+  ensureRun(!plain.stdout.contains("example"), "no example without the flag", plain);
+  let _ = Directory.remove(root);
+}
+
+test "acceptsExplainSymbolOfThePreludeAsJson" {
+  let root = cliProject("explain-prelude", graphTypes(), graphSource());
+  let run = struckIn(root, "explain symbol Vec.push --examples --json");
+  ensureRun(exitedWith(run, 0), "explain symbol --json", run);
+  let result = parsed(run.stdout);
+  ensureRun(textAt(result, "symbol.module") == "core", "a prelude symbol", run);
+  ensureRun(textAt(result, "usage.example").contains("Vec.push(mut v, x);"), "an example", run);
+  let _ = Directory.remove(root);
+}
+
+// 05 §14.01.04 rule 3: `--json` is the `symbol.inspect` result, with the
+// facts of the newest schema: the parameters a returned view views.
+test "acceptsExplainSymbolJsonNamingWhatAResultViews" {
+  let root = cliProject("explain-views", "type Book = \{ title: String; pages: i32; }", "let titleOf(book: Book): str \{ return book.title; }\nlet main() \{}");
+  let run = struckIn(root, "explain symbol titleOf --json");
+  ensureRun(exitedWith(run, 0), "explain symbol --json", run);
+  let result = parsed(run.stdout);
+  ensureRun(canonicalAt(result, "signature.views") == "[\"book\"]", "the view of the result", run);
+  ensureRun(textAt(result, "signature.parameters.0.mode") == "read", "the parameter's mode", run);
+  let _ = Directory.remove(root);
+}
+
+test "rejectsExplainSymbolWithoutAKnownNameWithExit2" {
+  let root = cliProject("explain-unknown", graphTypes(), graphSource());
+  let unknown = struckIn(root, "explain symbol nowhere");
+  ensureRun(exitedWith(unknown, 2), "an unknown name", unknown);
+  let missing = struckIn(root, "explain symbol");
+  ensureRun(exitedWith(missing, 2), "no name", missing);
+  let _ = Directory.remove(root);
+}
+
+test "acceptsARelativeRootForTheSaiCommands" {
+  let root = cliProject("relative-root", graphTypes(), graphSource());
+  let parent = Option.unwrap(Path.of(root).parent());
+  let name = Option.unwrap(Path.of(root).fileName());
+
+  let lines: Array<str, 3> = [
+    "explain symbol sum --root",
+    "inspect graph sum --root",
+    "context --symbol sum --root",
+  ];
+
+  for (let line in lines) {
+    let run = struckIn(parent.text, "{line} {name}");
+    ensureRun(exitedWith(run, 0), "{line}", run);
+  }
+
+  let _ = Directory.remove(root);
+}

@@ -1,0 +1,132 @@
+impl Lowerer = {
+  // The IR record of a row view, `Row<T>` or `RowMut<T>`: the table's
+  // memory, its capacity and the row's index. `None` for another type.
+  let rowViewType(mut this, checked: CheckedProject, key: SymbolKey, arguments: Vec<Type>): Option<Result<IrType, String>>;
+  // `RawHandles<T>`'s IR type. A `@handles` table's is the prelude's
+  // `HandleBook`, the same record for every row type; another table's
+  // is a record of nothing. `None` for another type.
+  let rawHandlesType(mut this, checked: CheckedProject, key: SymbolKey, arguments: Vec<Type>): Option<Result<u32, String>>;
+  // The collection a prelude record is in IR: a table (with its row
+  // record) or a handle. `None` for another.
+  let tableCollection(mut this, checked: CheckedProject, key: SymbolKey, arguments: Vec<Type>): Result<Option<Collection>, String>;
+  // The row record of a sub-table of a table of a union: the fields of
+  // `variant`, flattened as its declaration says (02 §07.01). A value of
+  // the variant is its union's, so a row goes in and out of the
+  // columns through the union's variant.
+  let variantRow(mut this, checked: CheckedProject, variant: SymbolKey): Result<u32, String>;
+  // `Table<Shape>` of the union `Shape`: a record of one sub-table per
+  // variant, `Table<Shape.Circle>` and so on, in declaration order (02
+  // §07.01). `None` for a table of anything else.
+  let unionTableType(mut this, checked: CheckedProject, key: SymbolKey, arguments: Vec<Type>): Result<Option<u32>, String>;
+  // The variant names of `row` when it is a union a table keeps one
+  // sub-table per variant of (02 §07.01).
+  let unionRowVariants(this, checked: CheckedProject, row: Option<View<Type>>): Option<Vec<String>>;
+  // The row record of a table type, if it is one.
+  let tableRow(this, ty: IrType): Option<u32>;
+  // The columns of a table of `row`: its fields, a flattened one as
+  // one column per subfield (02 §07.01).
+  let tableColumns(this, row: u32): Vec<TableColumn>;
+  // The field types of a row record, in order.
+  let rowFields(this, row: u32): Vec<(String, IrType)>;
+  // The record of a row view of `source`, made once.
+  let makeRowView(mut this, checked: CheckedProject, arguments: Vec<Type>, source: Type, mutable: bool): Result<IrType, String>;
+  // The layout the declared facts give `ty` is the one its IR record `index`
+  // has.
+  let checkUnionLayout(this, ty: Type, index: u32, name: String): Result<unit, String>;
+}
+
+impl FnLowerer = {
+  // Each argument's value, in order; `None` when one diverged.
+  let values(mut this, checked: CheckedProject, mut cx: Lowerer, arguments: Vec<Expression>): Lowered<Option<Vec<Operand>>>;
+  // The table `pointer` (of type `&Table` or `&mut Table`) points to,
+  // as a place, and its row record.
+  let tablePlace(mut this, checked: CheckedProject, mut cx: Lowerer, move pointer: Operand, move pointerType: IrType, span: Span): Lowered<(IrPlace, u32)>;
+  // A field of a place.
+  let fieldOf(place: IrPlace, index: u32): IrPlace;
+  // Column `column` of the table at `table`: a buffer of its elements.
+  let column(mut this, cx: Lowerer, tableArgument: IrPlace, row: u32, column: u32, loc: Loc): IrPlace;
+  // `base[_i]`.
+  let slotAt(base: IrPlace, index: u32): IrPlace;
+  // `RawTable.name(t, …)`: whole rows moved in and out of every column,
+  // the memory laid out again, rows destroyed. None checks an index.
+  let rawTable(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, op: TableOp, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue>;
+  // The key columns of the table `table` (an expression whose type is
+  // a table or a reference to one), in order; none when it is not
+  // sorted (02 §07.02.06).
+  let sortKeyOf(this, checked: CheckedProject, cx: Lowerer, tableArgument: Expression): Vec<String>;
+  // The row type of the table `table` names, in this instantiation.
+  let tableRowType(this, checked: CheckedProject, cx: Lowerer, tableArgument: Expression): Option<Type>;
+  // `RawTable.compareKey(t, i, prefix)` or `RawTable.compareRow(t, i,
+  // row)`: row `i`'s key columns, where they are, against the first
+  // columns of a key (a tuple, or one column's value alone) or against
+  // another row's (02 §07.02.06).
+  let compareKey(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, tableArgument: IrPlace, row: u32, index: u32, move other: Operand, op: TableOp, arguments: Vec<Expression>, loc: Loc): Lowered<Operand>;
+  // `Table.new`, `push`, `tryPush`, `len` and `clear` on a table of a
+  // union (02 §07.01): `new` makes each sub-table, a push switches on the
+  // row's variant and pushes to its sub-table, `len` adds the
+  // sub-tables' counts and `clear` clears each. `None` for a table of
+  // anything else.
+  let unionTableCall(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, tableArgument: SymbolKey, name: str, typeArguments: Vec<Type>, arguments: Vec<Expression>, loc: Loc): Lowered<Option<LowerValue>>;
+  // `RawHandles.name(h, …)`: a call of the prelude's bookkeeping for a
+  // `@handles` table, whose `RawHandles` is a `HandleBook`
+  // (04 §11.02.18); nothing for another.
+  let rawHandles(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, op: HandlesOp, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue>;
+  // `Table.row(t, i)` and `Table.rowMut(t, i)`: a view of row `i`,
+  // after the interpreter's check (`i >= len` aborts at the call).
+  let tableRow(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, name: str, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue>;
+  // The row view of `values` (a table and an index) after its check:
+  // the core of a call and of the operation named as a value (04
+  // §11.02.11).
+  let rowOf(mut this, checked: CheckedProject, mut cx: Lowerer, span: Span, name: str, move values: Vec<(Operand, IrType)>, move ty: IrType, loc: Loc): Lowered<LowerValue>;
+  // A view (`Row`/`RowMut` record `view`) of row `_index` of the table
+  // at `table`.
+  let tableView(mut this, cx: Lowerer, tableArgument: IrPlace, view: u32, index: u32, loc: Loc): Rvalue;
+  // A table's memory as a plain buffer: an arena's without its arena.
+  let memoryOf(mut this, cx: Lowerer, tableArgument: IrPlace): Operand;
+  // `t.f` on a table (a column: an unsized slice place over its rows)
+  // or `r.f` on a row view (the field's slot in its column). `None`
+  // for any other field.
+  let tableFieldPlace(mut this, checked: CheckedProject, mut cx: Lowerer, place: IrPlace, ty: IrType, name: str, column: bool, span: Span): Lowered<Option<(IrPlace, IrType)>>;
+  // The slot of column `column` in the row a row view at `view` sees,
+  // and its element type.
+  let viewSlot(mut this, cx: Lowerer, view: IrPlace, row: u32, column: u32, loc: Loc): (IrPlace, IrType);
+  // The columns of field `field` of the row record `row`, in order.
+  let fieldColumns(this, cx: Lowerer, row: u32, field: u32): Vec<u32>;
+  // Adds the value of field `field` of the row record `row` to `operands`,
+  // from `parts`, the value of each of its columns: a flattened field's
+  // record is put together from its subfields' columns.
+  let gatherField(mut this, cx: Lowerer, row: u32, field: u32, move parts: Vec<Operand>, mut operands: Vec<Operand>, loc: Loc): unit;
+  // The next of a `RawTable` operation's values, or an error with `message`.
+  let takeValue(this, checked: CheckedProject, cx: Lowerer, mut values: Vec<Operand>, span: Span, move message: String): Lowered<Operand>;
+  let rawRead(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, tableArgument: IrPlace, row: u32, mut values: Vec<Operand>, loc: Loc): Lowered<LowerValue>;
+  let rawWrite(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, tableArgument: IrPlace, row: u32, mut values: Vec<Operand>, loc: Loc): Lowered<LowerValue>;
+  let rawShift(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, tableArgument: IrPlace, row: u32, mut values: Vec<Operand>, loc: Loc): Lowered<LowerValue>;
+  let rawResize(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, tableArgument: IrPlace, row: u32, op: TableOp, mut values: Vec<Operand>, loc: Loc): Lowered<LowerValue>;
+  let rawDestroy(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, tableArgument: IrPlace, row: u32, mut values: Vec<Operand>, loc: Loc): Lowered<LowerValue>;
+  // Drops the first `count` slots of column `column`, last first.
+  let destroyColumn(mut this, checked: CheckedProject, mut cx: Lowerer, tableArgument: IrPlace, row: u32, column: u32, count: Operand, span: Span, loc: Loc): unit;
+  // The place of the other side of a key comparison: a reference is read
+  // through a local that holds it.
+  let comparedPlace(mut this, move other: Operand, move ty: IrType, loc: Loc): IrPlace;
+  // The two sides of key column `position` with the column's type; `None`
+  // when the key's prefix has no such column.
+  let keyPair(mut this, checked: CheckedProject, mut cx: Lowerer, span: Span, tableArgument: IrPlace, row: u32, index: u32, otherPlace: IrPlace, op: TableOp, parts: Vec<(String, u32, Type)>, key: Vec<String>, prefix: Option<Type>, position: usize, loc: Loc): Lowered<Option<(IrPlace, IrPlace, Type)>>;
+  // `Table.new` of a table of a union: each sub-table made, in a record.
+  let unionTableNew(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, tableArgument: SymbolKey, typeArguments: Vec<Type>, rowKey: SymbolKey, variants: Vec<String>, result: IrType, loc: Loc): Lowered<Option<LowerValue>>;
+  // A pointer to sub-table `at` of the table of a union at `whole`.
+  let subTable(mut this, cx: Lowerer, whole: IrPlace, mutable: bool, at: usize, loc: Loc): Operand;
+  // `push` and `tryPush` of a table of a union: a switch on the row's
+  // variant, each case calling the sub-table's method.
+  let unionPush(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, tableArgument: SymbolKey, name: str, typeArguments: Vec<Type>, rowKey: SymbolKey, variants: Vec<String>, whole: IrPlace, mutable: bool, move value: Operand, move valueType: IrType, result: IrType, loc: Loc): Lowered<Option<LowerValue>>;
+  // `len` of a table of a union: the sub-tables' counts added.
+  let unionLen(mut this, cx: Lowerer, count: usize, whole: IrPlace, loc: Loc): Operand;
+  // `clear` of a table of a union: each sub-table cleared.
+  let unionClear(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, tableArgument: SymbolKey, name: str, typeArguments: Vec<Type>, rowKey: SymbolKey, variants: Vec<String>, whole: IrPlace, mutable: bool, loc: Loc): Lowered<Option<LowerValue>>;
+  // `RawHandles.empty`: the book's `handlesEmpty`, or a record of nothing.
+  let rawHandlesEmpty(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, loc: Loc): Lowered<LowerValue>;
+  // `handlesIssue` gives the slot in the low half, the generation in the
+  // high one.
+  let rawHandlesIssue(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, name: str, move args: Vec<Operand>, loc: Loc): Lowered<LowerValue>;
+  // The row record of the row view type `ty`, if it is one.
+  let rowOfView(this, cx: Lowerer, ty: IrType): Option<u32>;
+}

@@ -1,0 +1,151 @@
+// The LSP's base protocol over standard input and output: each message is
+// `Content-Length: N\r\n\r\n` and N bytes of JSON-RPC. Rust takes it from the
+// `lsp-server` crate, whose reader and writer threads pass messages through
+// channels; here one thread reads and writes in turn.
+
+// A request's id: a number or a string.
+type LspRequestId =
+  | Number { value: i32 }
+  | Text { value: String }
+
+type LspRequest = {
+  pub id: LspRequestId;
+  pub method: String;
+  // `null` when the message has none, and then not written.
+  pub params: Json;
+}
+
+type LspResponseError = {
+  pub code: i32;
+  pub message: String;
+  pub data: Option<Json>;
+}
+
+// `result` or `error`.
+type LspResponse = {
+  pub id: LspRequestId;
+  pub outcome: Result<Json, LspResponseError>;
+}
+
+type LspNotification = {
+  pub method: String;
+  // `null` when the message has none, and then not written.
+  pub params: Json;
+}
+
+// One message, told apart by its fields as `lsp-server`'s untagged
+// `Message` is: a request has an `id` and a `method`, a response an `id`,
+// a notification a `method`.
+type LspMessage =
+  | Request { request: LspRequest }
+  | Response { response: LspResponse }
+  | Notification { notification: LspNotification }
+
+// The JSON-RPC error codes the server sends.
+type LspErrorCode =
+  | MethodNotFound
+  | InvalidParams
+  | ServerNotInitialized;
+
+impl LspErrorCode = {
+  when Copy;
+}
+
+// The connection over standard input and output, or in memory. Standard
+// input is read a byte at a time through `Console.input()`, which can't say
+// whether a byte waits, so `tryReceive` finds nothing queued; standard
+// output is `Console.output()`. A memory connection, Rust's
+// `Connection::memory()` with every message the client sends already
+// queued, reads a prepared list and keeps what it sends.
+type LspConnection = {
+  // Set once `exit` was read: Rust's reader thread stops there.
+  pub exited: bool;
+  // Whether the connection is in memory.
+  pub inMemory: bool;
+  // A memory connection's messages still to read, in order.
+  pub queued: Vec<LspMessage>;
+  // Each message a memory connection sent, as written, in order.
+  pub sent: Vec<Json>;
+  // Held while a message is written to standard output, so a worker thread
+  // can write between the server's messages.
+  pub output: Arc<Mutex<unit>>;
+  // When the connection began, which standard input's times count from.
+  pub started: Instant;
+  // A memory connection's time in milliseconds: it moves to a due time when
+  // the wait for a message gets to it with none queued.
+  pub clock: u64;
+}
+
+// What waiting for a message until a time gives.
+type LspArrival =
+  | Message { message: LspMessage }
+  | Ended
+  | TimedOut;
+
+impl LspRequestId = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<LspRequestId, String>;
+}
+
+impl LspRequest = {
+  let new(move id: LspRequestId, move method: String, move params: Json): LspRequest;
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<LspRequest, String>;
+}
+
+impl LspResponseError = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<LspResponseError, String>;
+}
+
+impl LspResponse = {
+  let ok(move id: LspRequestId, move result: Json): LspResponse;
+  let err(move id: LspRequestId, code: i32, move message: String): LspResponse;
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<LspResponse, String>;
+}
+
+impl LspNotification = {
+  let new(move method: String, move params: Json): LspNotification;
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<LspNotification, String>;
+}
+
+impl LspMessage = {
+  // The message as written: `{"jsonrpc":"2.0", …}` then its own fields.
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<LspMessage, String>;
+}
+
+impl LspErrorCode = {
+  let code(this): i32;
+}
+
+impl LspConnection = {
+  let stdio(): LspConnection;
+  // A connection that reads `messages`, then finds the input ended.
+  let memory(move messages: Vec<LspMessage>): LspConnection;
+  // The next message; `None` when the input has ended (or after `exit`).
+  // Rust's `receiver.recv()`.
+  let receive(mut this): Result<Option<LspMessage>, String>;
+  // Rust's `receiver.try_recv()`: on standard input `None` at once when no
+  // byte waits (`Console.waitInput(0)`); in memory the next message, since
+  // all are queued.
+  let tryReceive(mut this): Result<Option<LspMessage>, String>;
+  // The time in milliseconds since the connection began; a memory
+  // connection's own clock.
+  let now(this): u64;
+  // The next message, waiting no later than `due` (a time as `now` gives):
+  // `TimedOut` when none came by then, `Ended` when the input ended first.
+  // A memory connection with nothing queued moves its clock to `due` and
+  // times out, where `receive` finds the input ended.
+  let receiveBefore(mut this, due: u64): Result<LspArrival, String>;
+  let send(mut this, message: LspMessage): Result<unit, String>;
+  // Waits for `initialize`, answering other requests with
+  // `ServerNotInitialized`; gives its id and parameters.
+  let initializeStart(mut this): Result<(LspRequestId, Json), String>;
+  // Answers `initialize` with `result` and waits for `initialized`.
+  let initializeFinish(mut this, move id: LspRequestId, move result: Json): Result<unit, String>;
+  // For a `shutdown` request: answers it, waits for `exit` and gives `true`.
+  let handleShutdown(mut this, request: LspRequest): Result<bool, String>;
+}

@@ -1,0 +1,141 @@
+import driver:test_helpers(analyzeSource, checkCodes, checkSource);
+import ownership:test_helpers(checked, countCode);
+
+
+// Ownership across generic records and results.
+
+// The names of the field projections of a fact's place.
+let fieldNames(fact: SafetyFact): Vec<String> {
+  let mut names: Vec<String> = Vec.new();
+
+  if (fact.place is Some { value: place }) {
+    for (let projection in place.projections) {
+      if (projection is Field { name: name }) {
+        Vec.push(mut names, name.clone());
+      }
+      else {
+        Vec.push(mut names, String.from("other"));
+      }
+    }
+  }
+
+  return names;
+}
+
+// Whether a fact's place is the local `held`.
+let isHeld(fact: SafetyFact): bool {
+  if (fact.place is Some { value: place }) {
+    if (place.root is Local { name: name, declaration: declaration }) {
+      return name == "held";
+    }
+  }
+
+  return false;
+}
+
+test "rejectsUsingAGenericRecordAfterMovingIt" {
+  let source = "let consume(move pair: Pair<i32>) \{ }let main(move pair: Pair<i32>) \{ consume(move pair); consume(move pair); }";
+  assert(checkCodes("type Pair<T> = \{ first: T; second: T; }", source) == "O0001");
+}
+
+// A generic record's fields are torn down as the types its arguments give
+// them, destructors included.
+test "acceptsDestroyingTheFieldsOfAGenericRecordAsTheirArgumentTypes" {
+  let types = "type Bin = \{ value: i32; }type Holder<T> = \{ item: T; }impl Bin = \{ let drop(mut this): unit; }";
+  let source = "impl Bin = \{ let drop(mut this) \{ } }let main() \{let held: Holder<Bin> = Holder \{ item: Bin \{ value: 1; }; };}";
+  let analysis = analyzeSource(types, source);
+  assert(Vec.len(analysis.diagnostics) == 0);
+  let mut runsDrop = false;
+  let mut destroysValue = false;
+
+  for (let fact in analysis.safetyFacts) {
+    if (fact.operation is Destroy && isHeld(fact)) {
+      let names = fieldNames(fact);
+
+      if (Vec.len(names) == 1 && names[0] == "item" && Vec.len(fact.related) > 0) {
+        runsDrop = true;
+      }
+
+      if (Vec.len(names) == 2 && names[0] == "item" && names[1] == "value") {
+        destroysValue = true;
+      }
+    }
+  }
+
+  // `held.item` must run `Bin.drop`.
+  assert(runsDrop);
+  // `held.item.value` must be destroyed.
+  assert(destroysValue);
+}
+
+// 02 §06.01 rule 3: a generic result whose type parameter is instantiated
+// with a reference comes from the parameters that mention it.
+test "rejectsUsingAMutableReferenceWhileAGenericResultHoldsIt" {
+  let generic = "let id<T>(move x: T): T \{ return x; }";
+  let diagnostics = checked("{generic} let main(mut p: Bin) \{ let q = id(p); touch(p); touch(q); }");
+  assert(countCode(diagnostics, "O0004") == 1);
+  let second = checked("{generic} let main() \{ let mut b = Bin \{ value: 1; }; let q = id(mut b); b.value = 2; touch(q); }");
+  assert(countCode(second, "O0004") == 1);
+}
+
+// 02 §06.01.01 "3. Generic results": a callback whose result is a view gives
+// a view of what it is given, so the generic result views that argument.
+test "rejectsWritingWhatACallbackResultViews" {
+  let drive = "let drive<C, T, F: Fn(C, mut usize) -> Option<T>>(source: C, move step: F): Option<T> \{let mut at: usize = 0; return step(source, mut at); }";
+
+  let callbacks: Array<str, 2> = [
+    "(w: Vec<i32>, mut i: usize) => \{ let got = Vec.get(w, i); return got; }",
+    "(w: Vec<i32>, mut i: usize) => \{ return Vec.get(w, i); }",
+  ];
+
+  for (let callback in callbacks) {
+    let firstAt = "let firstAt(v: Vec<i32>): Option<View<i32>> \{ return drive(v, {callback}); }";
+    let kept = checkSource("", "{drive} {firstAt} let main(): i32 \{ let mut v: Vec<i32> = Vec.from([1, 2]);let x = firstAt(v); Vec.push(mut v, 8);return match (x) \{ | Option.Some \{ value } => \{ value } | Option.None => \{ 0 } }; }");
+    assert(countCode(kept, "O0004") == 1);
+    let done = checkSource("", "{drive} {firstAt} let main(): i32 \{ let mut v: Vec<i32> = Vec.from([1, 2]);let x = firstAt(v);let got = match (x) \{ | Option.Some \{ value } => \{ value } | Option.None => \{ 0 } };Vec.push(mut v, 8); return got; }");
+    assert(Vec.len(done) == 0);
+  }
+}
+
+test "acceptsAGenericResultAfterItsLastUseOrWithoutReferences" {
+  let generic = "let id<T>(move x: T): T \{ return x; }let first<T, U>(move x: T, move y: U): T \{ return x; }";
+
+  let bodies: Array<str, 3> = [
+    // The borrow ends at the result's last use.
+    "let main(mut p: Bin) \{ let q = id(p); touch(q); touch(p); }",
+    // Only parameters that mention the result's type parameter lend.
+    "let main(mut p: Bin) \{ let q = first(1, p); touch(p); let r = q; }",
+    // A type parameter instantiated without a reference lends nothing.
+    "let main() \{ let mut b = Bin \{ value: 1; }; let v = id(b.value); b.value = 2; let w = v; }",
+  ];
+
+  for (let body in bodies) {
+    assert(Vec.len(checked("{generic} {body}")) == 0);
+  }
+}
+
+test "acceptsReusingAGenericValueAWherePredicateMakesCopy" {
+  let types = "type Pair<T> = \{ a: T; b: T; } impl<T: Copy> Pair<T> = \{ when Copy; }";
+  let source = "let twice<T>(p: Pair<T>): Pair<T> where Pair<T>: Copy \{ let q = p; let r = p; return q; }";
+  assert(checkCodes(types, source) == "");
+}
+
+test "rejectsReusingAGenericValueWithoutACopyPredicate" {
+  let types = "type Pair<T> = \{ a: T; b: T; } impl<T: Copy> Pair<T> = \{ when Copy; }";
+  let source = "let twice<T>(move p: Pair<T>): Pair<T> \{ let q = p; let r = p; return q; }";
+  assert(checkCodes(types, source) == "O0001");
+}
+
+// `impl<T: Copy> Copy for Wrap<T>` copies `Wrap<i32>` and moves
+// `Wrap<Ticket>`.
+test "acceptsReusingAGenericCopyTypeAtACopyArgument" {
+  let types = "type Wrap<T> = \{ v: T; }impl<T: Copy> Wrap<T> = \{ when Copy; }";
+  let source = "let take<T>(move w: Wrap<T>): unit \{ }let main(a: Wrap<i32>) \{ take(a); take(a); }";
+  assert(checkCodes(types, source) == "");
+}
+
+test "rejectsReusingAGenericCopyTypeAtANonCopyArgument" {
+  let types = "type Wrap<T> = \{ v: T; }impl<T: Copy> Wrap<T> = \{ when Copy; }type Ticket = \{ id: i32; }";
+  let source = "let take<T>(move w: Wrap<T>): unit \{ }let main(move h: Wrap<Ticket>) \{ take(move h); take(move h); }";
+  assert(checkCodes(types, source) == "O0001");
+}

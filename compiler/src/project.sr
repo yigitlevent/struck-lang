@@ -1,0 +1,110 @@
+import project:path(affixed, modulePathForSource, normalizeSourcePath);
+
+
+impl Project = {
+  // The sources as a map by path. Each file is rebuilt from its path and text.
+  let sourceMap(this): Result<SourceMap, DuplicateSourcePath> {
+    let mut sources: Vec<SourceFile> = Vec.new();
+
+    for (let module in this.modules) {
+      let made = SourceFile.new(String.from(module.source.path()), String.from(module.source.text()));
+      Vec.push(mut sources, Result.expect(move made, "a loaded source is below 4 GiB"));
+    }
+
+    return SourceMap.fromSources(move sources);
+  }
+}
+
+// The first segment of a test file's module path: `tests/geo/point.tests.sr`
+// is the module `test:geo:point`. `test` is a keyword, so no `src/` module
+// and no import can name it (05 §13.08).
+export let testModule(): str { return "test"; }
+
+// The module a test module mirrors, by path: `geo:point` for
+// `test:geo:point`. `None` for a module that is not a test module.
+export let mirroredModule(modulePath: Vec<String>): Option<Vec<String>> {
+  if (Vec.len(modulePath) == 0 || modulePath[0] != testModule()) {
+    return Option.None;
+  }
+
+  let mut rest: Vec<String> = Vec.new();
+  let mut index: usize = 1;
+
+  while (index < Vec.len(modulePath)) {
+    Vec.push(mut rest, modulePath[index].clone());
+    index = index + 1;
+  }
+
+  return Option.Some { value: rest };
+}
+
+// The largest source file the compiler reads, in bytes.
+export let maxSourceBytes(): usize { return 2000000; }
+
+impl ModuleSource = {
+  let new(sourcePath: str, move text: String): Result<ModuleSource, ProjectError> {
+    let path = normalizeSourcePath(sourcePath) |> try;
+    let code = affixed(path, "src/", ".sr");
+    let declared = affixed(path, "types/", ".srd");
+    let tests = affixed(path, "tests/", ".tests.sr");
+    let mut kind: ModuleKind = ModuleKind.Code;
+    let mut relative = String.new();
+
+    if (Option.isSome(code)) {
+      relative = Option.unwrap(move code);
+    }
+    else if (Option.isSome(declared)) {
+      kind = ModuleKind.Schema;
+      relative = Option.unwrap(move declared);
+    }
+    else if (Option.isSome(tests)) {
+      relative = Option.unwrap(move tests);
+    }
+    else {
+      return Result.Err {
+        error: ProjectError.InvalidSourcePath {
+          path: path;
+          reason: String.from("code modules are `src/**/*.sr`, schemas are `types/**/*.srd` and tests are `tests/**/*.tests.sr`");
+        };
+      };
+    }
+
+    let mut modulePath = modulePathForSource(relative) |> try;
+
+    if (path.startsWith("tests/")) {
+      Vec.insert(mut modulePath, 0, String.from(testModule()));
+    }
+
+    if (String.len(text) > maxSourceBytes()) {
+      return Result.Err { error: ProjectError.SourceTooLarge { path: path } };
+    }
+
+    let .Ok { value: source } = SourceFile.new(path.clone(), move text) else {
+      return Result.Err { error: ProjectError.SourceTooLarge { path: path } };
+    };
+
+    return Result.Ok {
+      value: ModuleSource { sourcePath: path; modulePath: modulePath; source: source; kind: kind };
+    };
+  }
+}
+
+impl ProjectError = {
+  let code(this): str {
+    return match (this) {
+      | Io { operation: _, path: _, message: _ } => { "io.failure" }
+      | NotDirectory { path: _ }                 => { "project.not_directory" }
+      | InvalidSourcePath { path: _, reason: _ } => { "project.invalid_source_path" }
+      | SourceTooLarge { path: _ }               => { "project.source_too_large" }
+    };
+  }
+
+  let message(this): String {
+    return match (this) {
+      | Io { operation, path, message }    => { "failed to {operation} `{path}`: {message}" }
+      | NotDirectory { path }              => { "project root `{path}` is not a directory" }
+      | InvalidSourcePath { path, reason } => { "invalid source path `{path}`: {reason}" }
+      | SourceTooLarge { path }            => { "source file `{path}` exceeds the supported size" }
+    };
+  }
+}

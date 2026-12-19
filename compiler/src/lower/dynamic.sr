@@ -1,0 +1,618 @@
+// Lowering `dyn` types (04 §11.02). A `&dyn Trait` or `&dyn Fn(...)` is a
+// pointer with a vtable next to it. A coercion makes one from a pointer to a
+// type that has the methods; its vtable holds that type's methods in the
+// trait's order, or, for a `dyn Fn`, the closure's function. A function value
+// is called through a small function that reads the pointer it is given and
+// calls it. A call through `dyn` calls the slot.
+
+import lower:common(mangle);
+import lower:memory(lowerValue);
+import typecheck(isBox, methodOwner);
+
+
+// `ty` with its effects and capabilities left out, as a `dyn` type's key.
+let dynKey(ty: Type): Option<Type> {
+  if (ty is .DynamicTrait { traitKey, arguments, associated, effects: _, capabilities: _ }) {
+    return Option.Some {
+      value: Type.DynamicTrait {
+        traitKey: traitKey.clone();
+        arguments: arguments.clone();
+        associated: associated.clone();
+        effects: EffectSet.empty();
+        capabilities: Capabilities { send: false; sync: false };
+      };
+    };
+  }
+
+  if (ty is .DynamicFunction { parameters, result, effects: _, capabilities: _ }) {
+    return Option.Some {
+      value: Type.DynamicFunction {
+        parameters: parameters.clone();
+        result: result.clone();
+        effects: EffectSet.empty();
+        capabilities: Capabilities { send: false; sync: false };
+      };
+    };
+  }
+
+  return Option.None;
+}
+
+// What a box with these type arguments holds.
+let boxedType(arguments: Vec<Type>): Option<Type> {
+  if (Vec.len(arguments) == 0) {
+    return Option.None;
+  }
+
+  return Option.Some { value: arguments[0].clone() };
+}
+
+// The `dyn` value a method is called on: `ty` through references and boxes.
+let dynTargetOf(start: Option<Type>): Option<Type> {
+  let mut current: Option<Type> = start.clone();
+  let mut more = true;
+  let mut found: Option<Type> = Option.None;
+
+  while (more) {
+    more = false;
+
+    if (current is .Some(held)) {
+      if (held is .Reference { mutable: _, target }) {
+        current = Option.Some { value: target.clone() };
+        more = true;
+      }
+      else if (held is .Named { key, arguments }) {
+        if (isBox(key)) {
+          current = boxedType(arguments);
+          more = true;
+        }
+      }
+      else if (held is .DynamicTrait { traitKey: _, arguments: _, associated: _, effects: _, capabilities: _ }) {
+        found = Option.Some { value: held.clone() };
+      }
+    }
+  }
+
+  return found;
+}
+
+// The type `associated` gives the associated type `name`.
+let pinnedType(associated: Vec<(String, Type)>, name: str): Option<Type> {
+  for (let entry in associated) {
+    if (entry is (pinnedName, ty)) {
+      if (pinnedName == name) {
+        return Option.Some { value: ty.clone() };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// The place of the method `name` among the trait's.
+let slotOf(checked: CheckedProject, traitKey: SymbolKey, name: str): Option<usize> {
+  let held = OrderedMap.get(checked.analysis.types.dynamicTraits, traitKey.clone()) |> try;
+
+  for (let at in 0..Vec.len(held.methods)) {
+    if (held.methods[at] is (method, _)) {
+      if (method == name) {
+        return Option.Some { value: at };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+impl Lowerer = {
+  let dynIndex(mut this, checked: CheckedProject, ty: Type): Result<u32, String> {
+    let normal = dynKey(ty);
+
+    let .Some(key) = normal else {
+      return Result.Err { error: String.from("a `dyn` type that is neither a trait nor `Fn`") };
+    };
+
+    if (OrderedMap.get(this.dyns, key.clone()) is .Some(index)) {
+      return Result.Ok { value: index };
+    }
+
+    let mut methods: Vec<IrSignature> = Vec.new();
+
+    if (key is .DynamicFunction { parameters, result, effects: _, capabilities: _ }) {
+      let mut params: Vec<IrType> = Vec.new();
+
+      for (let parameter in parameters) {
+        let lowered = this.irType(checked, parameter) |> try;
+        Vec.push(mut params, move lowered);
+      }
+
+      let lowered = this.irType(checked, result) |> try;
+      Vec.push(mut methods, IrSignature { params: params; result: lowered });
+    }
+
+    if (key is .DynamicTrait { traitKey, arguments, associated, effects: _, capabilities: _ }) {
+      methods = this.traitSignatures(checked, traitKey, arguments, associated) |> try;
+    }
+
+    let index = u32.fromLossy(Vec.len(this.module.dyns));
+
+    Vec.push(mut this.module.dyns, DynDef {
+      name: this.typeLabel(checked, key.clone());
+      methods: methods;
+    });
+
+    OrderedMap.insert(mut this.dyns, move key, index);
+
+    return Result.Ok { value: index };
+  }
+
+  // The signatures of a `dyn` trait's methods, without the receiver.
+  let traitSignatures(mut this, checked: CheckedProject, traitKey: SymbolKey, arguments: Vec<Type>, associated: Vec<(String, Type)>): Result<Vec<IrSignature>, String> {
+    let types: View<TypeCheckOutput> = checked.analysis.types;
+
+    let .Some(held) = OrderedMap.get(types.dynamicTraits, traitKey.clone()) else {
+      return Result.Err { error: "`dyn {traitKey.name}`, which no value is coerced to" };
+    };
+
+    let mut map: Subst = UnorderedMap.new();
+
+    for (let at in 0..Vec.len(held.parameters)) {
+      if (at < Vec.len(arguments)) {
+        UnorderedMap.insert(mut map, held.parameters[at].clone(), arguments[at].clone());
+      }
+    }
+
+    for (let entry in held.associated) {
+      if (entry is (name, node)) {
+        if (pinnedType(associated, name) is .Some(pinned)) {
+          UnorderedMap.insert(mut map, node.clone(), pinned.clone());
+        }
+      }
+    }
+
+    let mut signatures: Vec<IrSignature> = Vec.new();
+
+    for (let entry in held.methods) {
+      if (entry is (_, method)) {
+        let instantiated = types.instantiate(method, map);
+
+        let .Function { parameters, result } = instantiated else {
+          return Result.Err { error: String.from("a `dyn` method that isn't a function") };
+        };
+
+        let mut params: Vec<IrType> = Vec.new();
+
+        for (let parameter in parameters) {
+          let lowered = this.irType(checked, parameter) |> try;
+          Vec.push(mut params, move lowered);
+        }
+
+        let lowered = this.irType(checked, result) |> try;
+        Vec.push(mut signatures, IrSignature { params: params; result: lowered });
+      }
+    }
+
+    return Result.Ok { value: signatures };
+  }
+
+  let vtable(mut this, checked: CheckedProject, target: Type, source: Type): Result<u32, String> {
+    let dynType = this.dynIndex(checked, target.clone()) |> try;
+    let label = this.typeLabel(checked, source.clone());
+    let cached: (u32, String) = (dynType, label.clone());
+
+    if (OrderedMap.get(this.vtables, cached) is .Some(found)) {
+      return Result.Ok { value: found };
+    }
+
+    let ty = this.irType(checked, source.clone()) |> try;
+    let mut owner: Option<(SymbolKey, Vec<Type>)> = Option.None;
+
+    if (source is .Named { key, arguments }) {
+      owner = Option.Some { value: (Lowerer.unionOf(key), arguments.clone()) };
+    }
+    else if (!(source is .Function { parameters: _, result: _ }) && !(source is .Closure { lambda: _, parameters: _, result: _, generics: _ })) {
+      if (methodOwner(source.clone()) is .Some(key)) {
+        owner = Option.Some { value: (key.clone(), Vec.new()) };
+      }
+    }
+
+    let mut methods: Vec<String> = Vec.new();
+    let mut made = false;
+
+    if (target is .DynamicTrait { traitKey, arguments: traitArguments, associated: _, effects: _, capabilities: _ }) {
+      if (owner is .Some(held)) {
+        let (key, arguments) = held.clone();
+        let mut names: Vec<String> = Vec.new();
+
+        let .Some(known) = OrderedMap.get(checked.analysis.types.dynamicTraits, traitKey.clone()) else {
+          panic("a `dyn` trait with no methods recorded");
+        };
+
+        for (let entry in known.methods) {
+          if (entry is (name, _)) {
+            Vec.push(mut names, name.clone());
+          }
+        }
+
+        for (let name in names) {
+          let wanted: Option<View<Vec<Type>>> = Option.Some { value: traitArguments };
+          let symbol = this.implMethodSymbol(checked, key.clone(), name, arguments.clone(), wanted);
+
+          if (symbol is .Err { error }) {
+            return Result.Err { error: error.message.clone() };
+          }
+
+          Vec.push(mut methods, Result.unwrap(move symbol));
+        }
+
+        made = true;
+      }
+    }
+
+    if (!made) {
+      if (target is .DynamicFunction { parameters: _, result: _, effects: _, capabilities: _ }) {
+        if (source is .Closure { lambda: _, parameters: _, result: _, generics: _ }) {
+          let .Some(info) = OrderedMap.get(this.closures, source.clone()) else {
+            return Result.Err { error: String.from("a closure's type before its lambda is made") };
+          };
+
+          // A `dyn Fn` may be called again: a partial that is called once
+          // can't be one.
+          if (info.once) {
+            return Result.Err {
+              error: String.from("a partial application holding an owned value as a `dyn Fn`");
+            };
+          }
+
+          Vec.push(mut methods, info.symbol.clone());
+          made = true;
+        }
+        else if (source is .Function { parameters: _, result: _ }) {
+          let .Fn { signature } = ty.clone() else {
+            return Result.Err {
+              error: String.from("a function value whose type isn't a function");
+            };
+          };
+
+          let signatureValue: IrSignature = signature.clone();
+          Vec.push(mut methods, this.functionThunk(label, move signatureValue));
+          made = true;
+        }
+      }
+    }
+
+    if (!made) {
+      return Result.Err { error: "a coercion of `{label}` to `dyn`" };
+    }
+
+    // A `Box<dyn>` destroys its value through this slot.
+    let mut drop: Option<String> = Option.None;
+
+    if (this.module.needsDrop(ty.clone())) {
+      drop = Option.Some { value: this.dropThrough(label, ty.clone()) };
+    }
+
+    let index = u32.fromLossy(Vec.len(this.module.vtables));
+
+    Vec.push(mut this.module.vtables, Vtable {
+      dynType: dynType;
+      ty: ty;
+      methods: methods;
+      drop: drop;
+    });
+
+    OrderedMap.insert(mut this.vtables, (dynType, label), index);
+
+    return Result.Ok { value: index };
+  }
+
+  let dropThrough(mut this, label: str, ty: IrType): String {
+    let symbol = mangle(Vec.from([String.from("core")]), "drop<{label}>");
+
+    if (!UnorderedSet.insert(mut this.queued, symbol.clone())) {
+      return symbol;
+    }
+
+    let mut value = IrPlace.ofLocal(0u32);
+    Vec.push(mut value.projections, IrProjection.Deref);
+
+    let mut blocks: Vec<IrBlock> = Vec.new();
+
+    Vec.push(mut blocks, IrBlock {
+      statements: Vec.from([
+        IrStatement { kind: StatementKind.Drop { place: value }; loc: Option.None },
+      ]);
+      terminator: IrTerminator {
+        kind: TerminatorKind.Return { value: Operand.Const { value: Constant.Unit } };
+        loc: Option.None;
+      };
+      inlinedAt: Option.None;
+    });
+
+    Vec.push(mut this.module.functions, IrFunction {
+      symbol: symbol.clone();
+      linkage: Linkage.Internal;
+      abi: Abi.Struck;
+      params: 1u32;
+      locals: Vec.from([Local { ty: IrType.pointer(true, ty.clone()); name: Option.None }]);
+      result: IrType.Unit;
+      blocks: blocks;
+      loc: Option.None;
+      instance: Option.None;
+    });
+
+    return symbol;
+  }
+
+  let functionThunk(mut this, label: str, move signature: IrSignature): String {
+    let symbol = mangle(Vec.from([String.from("core")]), "call<{label}>");
+
+    if (!UnorderedSet.insert(mut this.queued, symbol.clone())) {
+      return symbol;
+    }
+
+    let pointer = IrType.Fn { signature: Box.new(signature.clone()) };
+    let mut locals: Vec<Local> = Vec.new();
+    Vec.push(mut locals, Local { ty: IrType.pointer(false, pointer.clone()); name: Option.None });
+
+    for (let parameter in signature.params) {
+      Vec.push(mut locals, Local { ty: parameter.clone(); name: Option.None });
+    }
+
+    let params = u32.fromLossy(Vec.len(locals));
+    let callee = u32.fromLossy(Vec.len(locals));
+    Vec.push(mut locals, Local { ty: pointer; name: Option.None });
+    let result = u32.fromLossy(Vec.len(locals));
+    let returnsValue = !(signature.result is .Unit) && !(signature.result is .Never);
+
+    if (returnsValue) {
+      Vec.push(mut locals, Local { ty: signature.result.clone(); name: Option.None });
+    }
+
+    let mut target = IrPlace.ofLocal(0u32);
+    Vec.push(mut target.projections, IrProjection.Deref);
+
+    let mut args: Vec<Operand> = Vec.new();
+
+    for (let at in 1..usize.fromLossy(params)) {
+      let held: View<Local> = locals[at];
+      let local = u32.fromLossy(at);
+
+      if (this.module.needsDrop(held.ty.clone()) || !this.isCopy(held.ty.clone())) {
+        Vec.push(mut args, Operand.Move { place: IrPlace.ofLocal(local) });
+      }
+      else {
+        Vec.push(mut args, Operand.Copy { place: IrPlace.ofLocal(local) });
+      }
+    }
+
+    let mut destination: Option<IrPlace> = Option.None;
+
+    if (returnsValue) {
+      destination = Option.Some { value: IrPlace.ofLocal(result) };
+    }
+
+    let first = IrBlock {
+      statements: Vec.from([
+        IrStatement {
+          kind: StatementKind.Assign {
+            place: IrPlace.ofLocal(callee);
+            value: Rvalue.Use { operand: Operand.Copy { place: target } };
+          };
+          loc: Option.None;
+        },
+      ]);
+      terminator: IrTerminator {
+        kind: TerminatorKind.Call {
+          callee: Callee.Indirect { pointer: Operand.Copy { place: IrPlace.ofLocal(callee) } };
+          args: args;
+          destination: destination;
+          next: Option.Some { value: 1u32 };
+        };
+        loc: Option.None;
+      };
+      inlinedAt: Option.None;
+    };
+
+    let mut value: Operand = Operand.Const { value: Constant.Unit };
+
+    if (returnsValue) {
+      if (this.isCopy(signature.result.clone())) {
+        value = Operand.Copy { place: IrPlace.ofLocal(result) };
+      }
+      else {
+        value = Operand.Move { place: IrPlace.ofLocal(result) };
+      }
+    }
+
+    let second = IrBlock {
+      statements: Vec.new();
+      terminator: IrTerminator { kind: TerminatorKind.Return { value: value }; loc: Option.None };
+      inlinedAt: Option.None;
+    };
+
+    Vec.push(mut this.module.functions, IrFunction {
+      symbol: symbol.clone();
+      linkage: Linkage.Internal;
+      abi: Abi.Struck;
+      params: params;
+      locals: locals;
+      result: signature.result.clone();
+      blocks: Vec.from([first, second]);
+      loc: Option.None;
+      instance: Option.None;
+    });
+
+    return symbol;
+  }
+}
+
+impl FnLowerer = {
+  let coerce(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, move value: LowerValue): Lowered<LowerValue> {
+    let .Some(operand) = value else { return Result.Ok { value: Option.None }; };
+
+    let view = this.viewCoercion(checked, mut cx, expression, operand.clone()) |> try;
+
+    if (view is .Some(made)) {
+      return lowerValue(made.clone());
+    }
+
+    let key = this.key(checked, expression.id);
+
+    let .Some(coercion) = UnorderedMap.get(cx.coercions, key) else {
+      return lowerValue(operand.clone());
+    };
+
+    let (source, target) = coercion.clone();
+    let ty = this.typeOf(checked, mut cx, expression) |> try;
+
+    return this.makeDyn(checked, mut cx, expression, operand.clone(), move ty, move source, move target);
+  }
+
+  let makeDyn(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, move value: Operand, move ty: IrType, move source: Type, move target: Type): Lowered<LowerValue> {
+    let types: View<TypeCheckOutput> = checked.analysis.types;
+    let sourceType = types.instantiate(source, this.subst);
+    let targetType = types.instantiate(target, this.subst);
+    let made = cx.vtable(checked, targetType, sourceType);
+
+    if (made is .Err { error }) {
+      return Result.Err { error: this.error(checked, cx, expression.span, error.clone()) };
+    }
+
+    let vtable = Result.unwrap(move made);
+    let dynView: View<Vtable> = cx.module.vtables[usize.fromLossy(vtable)];
+    let dynType = IrType.Dyn { index: dynView.dynType };
+
+    // A box becomes a box of the `dyn` value, a reference a `&dyn`.
+    let mut shaped: IrType = IrType.Unit;
+
+    if (ty is .Ptr { mutable, target: _ }) {
+      shaped = IrType.pointer(mutable, move dynType);
+    }
+    else if (ty is .Box { value: _ }) {
+      shaped = IrType.Box { value: Box.new(move dynType) };
+    }
+    else if (ty is .ArenaBox { value: _ }) {
+      shaped = IrType.ArenaBox { value: Box.new(move dynType) };
+    }
+    else {
+      return Result.Err {
+        error: this.unsupported(checked, cx, expression.span, "a `dyn` value by value");
+      };
+    }
+
+    let loc = this.loc(checked, mut cx, expression.span);
+
+    return lowerValue(this.temp(cx, move shaped, Rvalue.MakeDyn {
+      pointer: value;
+      vtable: vtable;
+    }, loc));
+  }
+
+  let dynamicMethodCall(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, receiver: Expression, name: str, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue> {
+    let receiverKey = this.key(checked, receiver.id);
+    let start = this.checkedType(checked, cx, receiverKey);
+
+    // Through references and boxes to the `dyn` value.
+    let reached = dynTargetOf(start);
+
+    let .Some(target) = reached else {
+      return Result.Err {
+        error: this.unsupported(checked, cx, call.span, "a method called through `dyn` by value");
+      };
+    };
+
+    let .DynamicTrait { traitKey, arguments: _, associated: _, effects: _, capabilities: _ } = target.clone() else {
+      return Result.Err {
+        error: this.unsupported(checked, cx, call.span, "a method called through `dyn`");
+      };
+    };
+
+    let .Some(position) = slotOf(checked, traitKey, name) else {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, "no slot for `{name}` in `dyn`");
+      };
+    };
+
+    let found = this.dynPointer(checked, mut cx, receiver, loc) |> try;
+
+    let .Some(pointer) = found else { return Result.Ok { value: Option.None }; };
+
+    return this.callCallee(checked, mut cx, call, Callee.Dynamic {
+      slot: u32.fromLossy(position);
+    }, Vec.from([pointer.clone()]), arguments, loc);
+  }
+
+  let dynamicFunctionCall(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, callee: Expression, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue> {
+    let found = this.dynPointer(checked, mut cx, callee, loc) |> try;
+
+    let .Some(pointer) = found else { return Result.Ok { value: Option.None }; };
+
+    return this.callCallee(checked, mut cx, call, Callee.Dynamic { slot: 0u32 }, Vec.from([
+      pointer.clone(),
+    ]), arguments, loc);
+  }
+
+  let dynPointer(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, loc: Loc): Lowered<LowerValue> {
+    let located = this.placeOrTemporary(checked, mut cx, expression, loc) |> try;
+
+    let .Some(start) = located else { return Result.Ok { value: Option.None }; };
+
+    let (first, firstType) = start.clone();
+    let mut place = first;
+    let mut ty = firstType;
+    let mut more = true;
+
+    while (more) {
+      more = false;
+      let step = descent(ty.clone());
+
+      if (step is .Some(found)) {
+        let (inner, boxed, atDyn) = found.clone();
+
+        if (boxed && atDyn) {
+          Vec.push(mut place.projections, IrProjection.Deref);
+
+          let pointer = this.temp(cx, IrType.pointer(false, move inner), Rvalue.Ref {
+            mutable: false;
+            place: place;
+          }, loc);
+
+          return lowerValue(pointer);
+        }
+
+        if (!atDyn) {
+          Vec.push(mut place.projections, IrProjection.Deref);
+          ty = inner;
+          more = true;
+        }
+      }
+    }
+
+    return lowerValue(Operand.Copy { place: place });
+  }
+}
+
+// What a pointer or box type points to, whether it is a box, and whether that
+// is a `dyn` value.
+let descent(ty: IrType): Option<(IrType, bool, bool)> {
+  if (ty is .Ptr { mutable: _, target }) {
+    let inner: IrType = target.clone();
+
+    return Option.Some { value: (inner.clone(), false, inner is .Dyn { index: _ }) };
+  }
+
+  if (ty is .Box { value }) {
+    let inner: IrType = value.clone();
+
+    return Option.Some { value: (inner.clone(), true, inner is .Dyn { index: _ }) };
+  }
+
+  if (ty is .ArenaBox { value }) {
+    let inner: IrType = value.clone();
+
+    return Option.Some { value: (inner.clone(), true, inner is .Dyn { index: _ }) };
+  }
+
+  return Option.None;
+}
