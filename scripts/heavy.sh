@@ -5,7 +5,7 @@
 # few minutes at most, so a second one waits about that long.
 #
 #   scripts/heavy.sh scripts/test-all.sh
-#   scripts/heavy.sh timeout 300 cargo test --test all conformance::
+#   scripts/heavy.sh timeout 300 struck test --native --root compiler tests/docs.tests.sr
 #   scripts/heavy.sh --status      # who holds the lock, if anyone
 #
 # The run gets every core but 4 (`STRUCK_CORES=<n>` for another count), at a

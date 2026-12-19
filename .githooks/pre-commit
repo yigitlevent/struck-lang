@@ -1,22 +1,25 @@
 #!/bin/sh
-# Runs CI's checks on the staged files before a commit: format and lints
-# for Rust, JSON and the type check for the VS Code extension. Unstaged
-# changes are left out. Skip with --no-verify.
+# Runs CI's checks on the staged files before a commit: the format of the
+# Struck projects (`struck fmt --check`), JSON and the type check for the VS
+# Code extension. Unstaged changes are left out. Skip with --no-verify. The
+# compiler is $STRUCK, else target/fixed/stage2, else `struck` on PATH.
 set -e
 root="$(git rev-parse --show-toplevel)"
 cd "$root"
 
 staged="$(git diff --cached --name-only --diff-filter=ACMRD)"
-rust=no
+projects=""
 extension=no
-if echo "$staged" | grep -qE '\.rs$|^Cargo\.(toml|lock)$|^rust-toolchain\.toml$'; then
-    rust=yes
-fi
+for project in compiler packages/color packages/cli examples/swatch; do
+    if echo "$staged" | grep -qE "^$project/.*\.srd?\$"; then
+        projects="$projects $project"
+    fi
+done
 if echo "$staged" | grep -q '^editors/vscode/'; then
     extension=yes
 fi
 # A commit that stages none of these can't break the checks.
-if [ "$rust" = no ] && [ "$extension" = no ]; then
+if [ -z "$projects" ] && [ "$extension" = no ]; then
     exit 0
 fi
 
@@ -27,13 +30,15 @@ rm -rf "$dir/src"
 mkdir -p "$dir"
 git checkout-index --all --prefix="$dir/src/"
 
-if [ "$rust" = yes ]; then
-    cd "$dir/src"
-    export CARGO_TARGET_DIR="$dir/build"
-    echo "pre-commit: cargo fmt --check (staged files)"
-    cargo fmt --all -- --check
-    echo "pre-commit: cargo clippy (staged files)"
-    cargo clippy --all-targets --locked -- -D warnings
+if [ -n "$projects" ]; then
+    struck="${STRUCK:-}"
+    if [ -z "$struck" ]; then
+        if [ -x "$root/target/fixed/stage2" ]; then struck="$root/target/fixed/stage2"; else struck=struck; fi
+    fi
+    for project in $projects; do
+        echo "pre-commit: struck fmt --check $project (staged files)"
+        "$struck" fmt --check --root "$dir/src/$project"
+    done
 fi
 
 if [ "$extension" = yes ]; then

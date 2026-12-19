@@ -13,22 +13,16 @@ permissions:
 
 jobs:
   quality:
-    # One job per supported host and target: the target table
-    # (`layout::TARGETS`, 04 §12.1) has one entry, x86-64 Linux. A new
-    # target adds a row here and its ABI fixtures.
-    name: Format, lint, build and test (${{ matrix.target }})
-    runs-on: ${{ matrix.host }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - host: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+    # The compiler builds itself (04 §11.01.01): the pinned release
+    # (scripts/bootstrap.json) builds stage 1 from compiler/, stage 1 builds
+    # stage 2, stage 2 builds stage 3, and stages 2 and 3 must be the same
+    # bytes. Stage 2 then checks the format and runs every test of compiler/
+    # natively. The target table (04 §12.01) has a row per target: Linux
+    # here, macOS and Windows in `other-targets`.
+    name: Build, format, test (x86_64-unknown-linux-gnu)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      # rust-toolchain.toml names the version and its components.
-      - name: Install the pinned Rust
-        run: rustup toolchain install
       # The native backend builds with clang: without it the native,
       # differential and C-checked ABI tests would skip. The vectorizer
       # tests pin what LLVM 23 vectorizes, so this installs that version
@@ -39,21 +33,16 @@ jobs:
           sudo bash /tmp/llvm.sh 23
           echo "/usr/lib/llvm-23/bin" >> "$GITHUB_PATH"
           /usr/lib/llvm-23/bin/clang --version
+      - name: Build the three stages
+        run: scripts/fixed-point.sh
       - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Run Clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
-      - name: Clean build
-        run: cargo build --all-targets --locked
-      # The lib tests hold the differential suite (`native::tests`, native
-      # against the interpreter) and the C-checked layouts; the conformance
-      # test holds the ABI fixtures (`layout`, `ffi`).
-      - name: Run tests
-        run: cargo test --all-targets --locked
+        run: target/fixed/stage2 fmt --check --root compiler
+      - name: Test compiler/ with stage 2
+        run: target/fixed/stage2 test --native --root compiler
       - name: Smoke-test the CLI and SAI
         run: |
           set -euo pipefail
-          ./target/debug/struck --version | grep -q '^struck '
+          "$GITHUB_WORKSPACE/target/fixed/stage2" --version | grep -q '^struck '
           project="$RUNNER_TEMP/smoke"
           mkdir -p "$project/src"
           echo 'let main(): i32 { return 0; }' > "$project/src/main.sr"
@@ -61,62 +50,22 @@ jobs:
           printf '%s\n' \
             '{"jsonrpc":"2.0","id":1,"method":"sai.initialize","params":{"supported_schema_versions":["1.0.0"]}}' \
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"code.check\",\"params\":{\"project_root\":\"$project\"}}" \
-            | timeout 60 "$GITHUB_WORKSPACE/target/debug/struck" --stdio > responses.jsonl
+            | timeout 60 "$GITHUB_WORKSPACE/target/fixed/stage2" --stdio > responses.jsonl
           grep -q '"id":1,"result"' responses.jsonl
           grep -q '"id":2,"result":{"diagnostics":\[\]' responses.jsonl
       # Each package of `packages/` and the example that uses them, with
       # the compiler just built (05 §14.01.09). `struck package install`
-      # may fetch a dependency's repository; `cargo test` never does.
+      # may fetch a dependency's repository.
       - name: Check and test the packages
         run: |
           set -euo pipefail
-          struck="$GITHUB_WORKSPACE/target/debug/struck"
+          struck="$GITHUB_WORKSPACE/target/fixed/stage2"
           for project in packages/color packages/cli examples/swatch; do
             echo "== $project"
             (cd "$project" && "$struck" package install && "$struck" fmt --check && "$struck" check && "$struck" test)
           done
-
-  fixed-point:
-    # The compiler builds itself (04 §11.01.01): the Rust compiler builds
-    # stage 1 from compiler/, stage 1 builds stage 2, stage 2 builds stage
-    # 3, and stages 2 and 3 must be the same bytes. Stage 2 then runs every
-    # test of compiler/ natively.
-    name: The compiler builds itself
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install the pinned Rust
-        run: rustup toolchain install
-      - name: Install clang
-        run: |
-          wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
-          sudo bash /tmp/llvm.sh 23
-          echo "/usr/lib/llvm-23/bin" >> "$GITHUB_PATH"
-      - name: Build the three stages
-        run: scripts/fixed-point.sh
-      - name: Test compiler/ with stage 2
-        run: target/fixed/stage2 test --native --root compiler
-      # The command-line tests of tests/all/ run the binary that
-      # STRUCK_CLI_BINARY names: here the one the Linux release ships.
-      - name: Run the command-line tests with stage 2
-        run: STRUCK_CLI_BINARY="$GITHUB_WORKSPACE/target/fixed/stage2" cargo test --locked --test all
-
-  # The LLVM text of compiler/ for macOS and Windows, written by stage 2 on
-  # Linux: those machines start from it (04 §11.01.01).
-  llvm-text:
-    name: The compiler's LLVM text for macOS and Windows
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install the pinned Rust
-        run: rustup toolchain install
-      - name: Install clang
-        run: |
-          wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
-          sudo bash /tmp/llvm.sh 23
-          echo "/usr/lib/llvm-23/bin" >> "$GITHUB_PATH"
-      - name: Build the three stages
-        run: scripts/fixed-point.sh
+      # The LLVM text of compiler/ for macOS and Windows, written by stage 2
+      # on Linux: those machines start from it (04 §11.01.01).
       - name: Write the LLVM text
         run: |
           for triple in aarch64-apple-darwin x86_64-pc-windows-msvc; do
@@ -132,7 +81,7 @@ jobs:
     # LLVM text, then stages 2 and 3, then every test of compiler/ with
     # stage 2.
     name: The compiler builds itself (${{ matrix.target }})
-    needs: llvm-text
+    needs: quality
     runs-on: ${{ matrix.host }}
     strategy:
       fail-fast: false
@@ -184,15 +133,3 @@ jobs:
         run: npm run typecheck
       - name: Build
         run: npm run build
-
-  msrv:
-    name: Minimum supported Rust version (1.85)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install Rust 1.85
-        uses: dtolnay/rust-toolchain@1.85.0
-      # `+1.85.0` overrides rust-toolchain.toml, which would otherwise
-      # build this job with the pinned version.
-      - name: Check the build
-        run: cargo +1.85.0 check --all-targets --locked

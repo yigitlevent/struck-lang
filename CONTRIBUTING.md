@@ -13,16 +13,16 @@ Thanks for wanting to help. This page says how to set up, what a change must inc
 
 You need:
 
-- rustup. `rust-toolchain.toml` picks the version (the crate still builds on 1.85, its minimum).
+- A `struck` to build the compiler with: the release that `scripts/bootstrap.json` pins is downloaded for you, or set `STRUCK` to one you have.
 - `clang`. CI uses clang 23, and the vectorizer tests pin what that version vectorizes. Without `clang`, the native tests are skipped.
 - Node.js, only if you change the VS Code extension in [`editors/vscode/`](./editors/vscode/).
 
 ```sh
-cargo build
-cargo run -- --help        # the commands, from source
+scripts/fixed-point.sh                 # builds stages 1–3 of compiler/ into target/fixed/
+target/fixed/stage2 --help             # the commands, from source
 ```
 
-Turn on the pre-commit hook once per clone. It runs CI's checks on the staged files: format and Clippy when the commit stages Rust files, and JSON and the type check when it stages files of the VS Code extension:
+Turn on the pre-commit hook once per clone. It runs CI's checks on the staged files: `struck fmt --check` when the commit stages Struck files, and JSON and the type check when it stages files of the VS Code extension:
 
 ```sh
 git config core.hooksPath .githooks
@@ -34,7 +34,7 @@ git config core.hooksPath .githooks
 
 1. **The design documents are the source of truth.** [`docs/design/`](./docs/design/00-intro.md) is the language reference, and the code follows it. A change to a rule changes its page in the same pull request. The table "Docs to update with code" in AGENTS.md says which folder.
 2. **Tests come first.** Every new rule starts as a failing test. Language rules are pinned as conformance fixtures in `tests/fixtures/conformance/<concern>/{valid,invalid}/`.
-3. **Every diagnostic has a code.** Register a new code in `src/diagnostic/catalog.rs`. A code has one rule.
+3. **Every diagnostic has a code.** Register a new code in `compiler/src/diagnostic/catalog.sr`. A code has one rule.
 4. **No golden may break by accident.** If your change is meant to move a pinned output, re-pin it with `scripts/bless.sh` (`scripts/bless.sh all` for the conformance pins too) and review every file that changed.
 5. **Never bump a version or edit a `CHANGELOG.md`.** The release tooling writes both from the commit messages.
 
@@ -43,14 +43,13 @@ git config core.hooksPath .githooks
 CI runs these, and a pull request must pass all of them:
 
 ```sh
-cargo fmt --all -- --check
-cargo clippy --all-targets --locked -- -D warnings
-cargo test --all-targets --locked
+target/fixed/stage2 fmt --check --root compiler
+target/fixed/stage2 test --native --root compiler
 ```
 
 For the VS Code extension, run `npm run typecheck` and `npm run build` in `editors/vscode/`.
 
-A change to markdown alone needs no test run, except the design pages and the site's table of contents (`docs/design/`, `docs/learn/`, `docs/SUMMARY.md`), which `cargo test --test all docs::` checks.
+A change to markdown alone needs no test run, except the design pages and the site's table of contents (`docs/design/`, `docs/learn/`, `docs/SUMMARY.md`), which `struck test --native --root compiler tests/docs.tests.sr` checks.
 
 ## Commit messages
 

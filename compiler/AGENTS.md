@@ -127,7 +127,7 @@ test "the example adds up" {
 
 ## Writing Struck
 
-The mistakes that cost the most when porting Rust to this project. Check with `target/debug/struck check --root compiler` from the repository root, not the `struck` on PATH. The editor reformats a file when it is saved, so read it again before an edit. A `continuation.stale` result means a file changed while the check ran: run it again. Add each new pitfall here as one line.
+The mistakes that cost the most when porting Rust to this project. Check with `target/fixed/stage2 check --root compiler` from the repository root (build it with `scripts/fixed-point.sh`), not the `struck` on PATH. The editor reformats a file when it is saved, so read it again before an edit. A `continuation.stale` result means a file changed while the check ran: run it again. Add each new pitfall here as one line.
 
 - **Early exits.** There is no `break`, `continue`, `loop`, `?` or prefix `*`.
   - A `let … else` block must leave, with `return` or a `panic`.

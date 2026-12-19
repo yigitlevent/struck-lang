@@ -4,7 +4,7 @@
 // SAI can't answer is added to SAI first.
 
 import driver(analysisStackBytes, onLargeStack);
-import lsp:cache(cachedAnswer, loadCache, savedDiagnostics, saveCache, answerKey, wordStarts);
+import lsp:cache(answerKey, cachedAnswer, loadCache, saveCache, savedDiagnostics, wordStarts);
 import lsp:diagnostics(convert, fileOf, isPreludeFolder, preludeParts, preludePlace, projectRoot);
 import lsp:inlay_hints(encode as encodeHints);
 import lsp:navigate(definition, hover);
@@ -159,8 +159,8 @@ let navigateJson(answer: NavigateAnswer, target: SymbolAt, mut texts: Texts, enc
       }
     | Definition => {
         if (definition(target, mut texts, encoding) is .Some(locations)) {
-          return locationsJson(locations);
-        }
+        return locationsJson(locations);
+      }
 
         return Json.Null;
       }
@@ -193,6 +193,7 @@ let checkOpen(session: SaiSession, root: str, open: Open, encoding: Encoding, pr
 
   let (checked, snapshot) = found;
   let diagnostics: View<Vec<Diagnostic>> = checked.model.diagnostics;
+
   // One check shows this many diagnostics, as `code.check` pages them.
   let shown: usize = if (Vec.len(diagnostics) > 2000) {
     2000
@@ -360,7 +361,10 @@ let lastOf(shared: Arc<CheckShared>, root: str): Option<LastCheck> {
 // Whether a check of the project at `root` is waiting or running.
 let checkWaiting(shared: Arc<CheckShared>, root: str): bool {
   let held = shared.state.lock();
-  return OrderedMap.contains(held.jobs, String.from(root)) || OrderedSet.contains(held.running, String.from(root));
+
+  return
+    OrderedMap.contains(held.jobs, String.from(root))
+    || OrderedSet.contains(held.running, String.from(root));
 }
 
 let stampOf(shared: Arc<CheckShared>): u64 {
@@ -496,7 +500,10 @@ let watchProgress(output: Arc<Mutex<unit>>, progress: Arc<CheckProgress>, token:
   while (!progress.isFinished()) {
     Thread.sleep(Duration.fromMillis(50));
     waited = waited + 50;
-    let due = waited >= progressDelayMillis() && (waited - progressDelayMillis()) % progressEveryMillis() == 0;
+
+    let due =
+      waited >= progressDelayMillis()
+      && (waited - progressDelayMillis()) % progressEveryMillis() == 0;
 
     if (due && !progress.isFinished()) {
       let message = progress.message();
@@ -531,7 +538,12 @@ let startWatch(shared: Arc<CheckShared>, progress: Arc<CheckProgress>): Option<J
   let token = "struck-check-{number}";
   let output = shared.output.clone();
   let watched = progress.clone();
-  return Option.Some { value: Thread.spawn(move () => { watchProgress(output.clone(), watched.clone(), token.clone()); }) };
+
+  return Option.Some {
+    value: Thread.spawn(move () => {
+      watchProgress(output.clone(), watched.clone(), token.clone());
+    });
+  };
 }
 
 // Whether a check of any project waits for its quiet period.
@@ -571,7 +583,10 @@ let savedAnswer(shared: Arc<CheckShared>, cursor: Cursor): Option<(Option<Symbol
 
   let text = OrderedMap.get(cursor.open, cursor.path.clone()) |> try;
   let found = cachedAnswer(cache, cursor.path, text, cursor.offset) |> try;
-  return Option.Some { value: (found.clone(), Texts.new(cursor.root.clone(), cache.texts.clone(), Parts.empty())) };
+
+  return Option.Some {
+    value: (found.clone(), Texts.new(cursor.root.clone(), cache.texts.clone(), Parts.empty()));
+  };
 }
 
 // Notes the URIs a project's diagnostics were published to.
@@ -594,7 +609,10 @@ let loadSaved(shared: Arc<CheckShared>, job: CheckJob): unit {
     return;
   }
 
-  let .Ok(snapshot) = snapshotWithOverlays(job.session.clone(), overlays(job.open.texts)) else { return; };
+  let .Ok(snapshot) = snapshotWithOverlays(job.session.clone(), overlays(job.open.texts)) else {
+    return;
+  };
+
   let .Some(cache) = loadCache(job.root, snapshot, job.open.texts) else { return; };
 
   let mut sent: Vec<LspNotification> = Vec.new();
@@ -663,12 +681,8 @@ let lookUpFile(shared: Arc<CheckShared>, job: CheckJob, last: LastCheck, path: s
 // be read.
 let lookUpWords(session: SaiSession, checked: Arc<CheckedProject>, path: str, chunk: Vec<u32>): Vec<Option<SymbolAt>> {
   match (targetsIn(session, checked, path, chunk)) {
-    | Ok { value } => {
-        return value;
-      }
-    | Err { error } => {
-        return Vec.new();
-      }
+    | Ok { value }  => { return value; }
+    | Err { error } => { return Vec.new(); }
   };
 }
 
@@ -1481,7 +1495,13 @@ impl Server = {
     };
 
     this.shared = Option.Some {
-      value: Arc.new(CheckShared { state: Mutex.new(move state); output: output.clone(); encoding: this.encoding; workDone: this.workDone; tokens: AtomicUsize.new(0) });
+      value: Arc.new(CheckShared {
+        state: Mutex.new(move state);
+        output: output.clone();
+        encoding: this.encoding;
+        workDone: this.workDone;
+        tokens: AtomicUsize.new(0);
+      });
     };
   }
 
@@ -1500,7 +1520,10 @@ impl Server = {
 
     if (queued && claimWorker(shared)) {
       let worker = shared.clone();
-      let _ = Thread.spawnWithStack(move () => { runWorker(worker.clone()); }, analysisStackBytes());
+
+      let _ = Thread.spawnWithStack(move () => {
+        runWorker(worker.clone());
+      }, analysisStackBytes());
     }
 
     return sent;
@@ -1551,7 +1574,9 @@ impl Server = {
         let target = targetIn(session.clone(), found.checked.clone(), cursor.path, u32.fromLossy(offset));
 
         if (target is .Ok { value }) {
-          answer = Option.Some { value: (value.clone(), Texts.new(cursor.root.clone(), found.texts.clone(), Parts.empty())) };
+          answer = Option.Some {
+            value: (value.clone(), Texts.new(cursor.root.clone(), found.texts.clone(), Parts.empty()));
+          };
         }
       }
       else if (savedAnswer(shared, cursor) is .Some(saved)) {
@@ -1953,12 +1978,13 @@ export let serve(mut connection: LspConnection): Result<unit, String> {
           let (next, failed) = drainQueued(mut connection, mut server);
           pending = next;
           failure = failed;
+
           let sent = if (Option.isSome(server.shared)) {
-            server.schedule()
-          }
-          else {
-            server.flush()
-          };
+          server.schedule()
+        }
+        else {
+          server.flush()
+        };
 
           sendAll(mut connection, move sent) |> try;
           let changed = Mem.replace(mut server.hintsChanged, false);

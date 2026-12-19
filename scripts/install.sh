@@ -7,7 +7,8 @@
 # The compiler builds itself in two stages: an existing `struck` builds
 # stage 1 from this checkout, then stage 1 builds stage 2, which carries this
 # checkout's stl and runtime. The first compiler is $STRUCK, else the one
-# installed before, else target/fixed/stage2, else `struck` on PATH.
+# installed before, else target/fixed/stage2, else `struck` on PATH, else the
+# release scripts/bootstrap.json pins (downloaded by scripts/fetch-pinned.sh).
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -32,8 +33,7 @@ else
 fi
 
 if [ -z "$candidates" ]; then
-  echo "install.sh: no \`struck\` to build with; set STRUCK to one" >&2
-  exit 1
+  candidates=$("$root/scripts/fetch-pinned.sh")
 fi
 
 mkdir -p "$work" "$dest"
@@ -78,5 +78,5 @@ esac
 if command -v struck >/dev/null 2>&1 && [ "$(command -v struck)" != "$dest/struck" ]; then
   echo
   echo "note: \`struck\` on your PATH is $(command -v struck), not this one;"
-  echo "remove it (e.g. \`cargo uninstall struck-lang\`) or put $dest first."
+  echo "remove it or put $dest first."
 fi
