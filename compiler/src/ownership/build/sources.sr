@@ -14,10 +14,12 @@ let inPreludeModule(key: SymbolKey): bool {
   return Vec.len(key.module) == 1 && key.module[0] == preludeModule();
 }
 
-// Whether the type is a scalar a view of its own type can view.
+// Whether the type is a scalar (or `unit`, which holds no memory) that only a
+// view of its own type can view.
 let isScalar(ty: Type): bool {
   return
-    ty is .Bool
+    ty is .Unit
+    || ty is .Bool
     || ty is .Char
     || ty is Integer { signed: _, bits: _ }
     || ty is Float { bits: _ }
@@ -48,11 +50,19 @@ let startsChain(expression: Expression, node: NodeId): bool {
   let kind: View<ExpressionKind> = callee.kind;
 
   if (kind is Field { value: receiver, name: _ }) {
-    if (receiver.id == node) {
-      return true;
-    }
+    return receiver.id == node || startsChain(receiver, node) || startsFields(receiver, node);
+  }
 
-    return startsChain(receiver, node);
+  return false;
+}
+
+// Whether the field path `expression` (`make().name`) starts with the node
+// `node`.
+let startsFields(expression: Expression, node: NodeId): bool {
+  let kind: View<ExpressionKind> = expression.kind;
+
+  if (kind is Field { value: inner, name: _ }) {
+    return inner.id == node || startsFields(inner, node);
   }
 
   return false;
@@ -255,7 +265,7 @@ impl CfgBuilder = {
   // `o = Option.Some { value: &p }`: a container local holds what the value
   // lends; one reached through a reference can't take a borrow (O0005), as
   // `storeIntoContainer`.
-  let assignedContainer(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, target: Expression, value: Expression): unit {
+  let assignedContainer(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, target: Expression, value: Expression, statement: Span): unit {
     if (!this.lends(context, project, types, module, value)) {
       return;
     }
@@ -267,7 +277,13 @@ impl CfgBuilder = {
         this.reportCapturedContainer(project, value);
       }
       else {
-        this.holdCallable(context, project, types, module, owner.clone(), value);
+        let mut keeper = String.from("the container keeps the borrow");
+
+        if (module.source.slice(target.span) is .Some(written)) {
+          keeper = "`{written}` keeps the borrow";
+        }
+
+        this.holdKeptViews(context, project, types, module, owner.clone(), value, keeper, Option.Some(statement));
       }
     }
     else {
@@ -473,7 +489,7 @@ impl CfgBuilder = {
         this.expression(context, project, types, module, value, true, bothSides());
         this.oldValue(context, project, types, target);
         this.write(context, project, types, target);
-        this.assignedContainer(context, project, types, module, target, value);
+        this.assignedContainer(context, project, types, module, target, value, statement);
         return;
       }
 
@@ -539,7 +555,7 @@ impl CfgBuilder = {
         keeper = "`{written}` keeps the borrow";
       }
 
-      this.reportViewedTemporary(context, project, types, module, value, keeper, statement);
+      this.reportViewedTemporary(context, project, types, module, value, keeper, Option.Some(statement));
     }
     else if (borrowed is .Some(entry)) {
       let (place, mutable, via) = entry.clone();
@@ -813,7 +829,7 @@ impl CfgBuilder = {
               this.reportCapturedContainer(project, lending[cursor610]);
             }
             else {
-              this.holdCallable(context, project, types, module, place.declaration, lending[cursor610]);
+              this.holdStored(context, project, types, module, place.declaration, target, stored, lending[cursor610]);
             }
 
             cursor610 = cursor610 + 1;
@@ -826,6 +842,25 @@ impl CfgBuilder = {
 
     let range = this.range(project, lending[0]);
     this.report("O0005", "a view cannot be stored into a container reached through a view or a `mut` parameter: the container outlives the function's views", move range);
+  }
+
+  // `owner`, the container `target`, keeps `value`, one of the `stored`
+  // values. A repair binds a temporary first only when `value` is the first
+  // one stored: nothing else the statement evaluates comes before it.
+  let holdStored(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, owner: NodeKey, target: Expression, stored: Vec<View<Expression>>, value: Expression): unit {
+    let mut keeper = String.from("the container keeps the borrow");
+
+    if (module.source.slice(target.span) is .Some(written)) {
+      keeper = "`{written}` keeps the borrow";
+    }
+
+    let mut statement: Option<Span> = Option.None;
+
+    if (value.id == stored[0].id) {
+      statement = this.statementSpan;
+    }
+
+    this.holdKeptViews(context, project, types, module, owner, value, keeper, statement);
   }
 
   // `s.spawn(f)` keeps `f` in the scope `s` (03 §10.01): `s` holds the
@@ -1290,6 +1325,50 @@ impl CfgBuilder = {
       // `make().trim().trim()`: the inner result's own sources.
       this.borrowFromCallResult(context, project, types, receiver, owner);
     }
+    else {
+      // `make().name.trim()`: the record `make()` made.
+      this.noteTemporaryRoot(context, project, types, receiver);
+    }
+  }
+
+  // `owner` keeps the borrows `value` holds, a container or tuple built from
+  // views (`Option.Some(make().trim())`): a view of a temporary in it ends
+  // with the statement (02 §06.05 rule 3), so `keeper` can't keep it.
+  let holdKeptViews(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, owner: NodeKey, value: Expression, keeper: str, statement: Option<Span>): unit {
+    this.viewedTemporary = Option.None;
+    this.holdCallable(context, project, types, module, owner, value);
+    this.reportViewedTemporary(context, project, types, module, value, keeper, statement);
+  }
+
+  // The type name of `expression` when it is a value made for a call or a
+  // field of one (`make().name`): destroyed with its statement.
+  let temporaryNamed(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, expression: Expression): Option<String> {
+    if (this.isOwnedTemporary(context, project, types, expression)) {
+      if (this.ty(context, expression) is .Some(ty)) {
+        return Option.Some(temporaryTypeName(ty.clone()));
+      }
+
+      return Option.Some(String.from("value"));
+    }
+
+    let kind: View<ExpressionKind> = expression.kind;
+    let .Field { value: inner, name: _ } = kind else { return Option.None; };
+    return this.temporaryNamed(context, project, types, inner);
+  }
+
+  // Notes the value made for a call that the field path `expression` reaches
+  // into (`make()` in `make().name`): destroyed with its fields at the end of
+  // the statement.
+  let noteTemporaryRoot(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, expression: Expression): unit {
+    let kind: View<ExpressionKind> = expression.kind;
+    let .Field { value: inner, name: _ } = kind else { return; };
+
+    if (this.isOwnedTemporary(context, project, types, inner)) {
+      this.noteViewedTemporary(context, inner, inner, true);
+    }
+    else {
+      this.noteTemporaryRoot(context, project, types, inner);
+    }
   }
 
   // Whether `expression` is a value made by the expression itself that
@@ -1334,7 +1413,7 @@ impl CfgBuilder = {
   // Reports a value made for a call that a kept result views, and forgets one
   // a temporary result views (02 §06.05 rule 3). `keeper` says what keeps the
   // result; `statement` is the statement that does.
-  let reportViewedTemporary(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, call: Expression, keeper: str, statement: Span): unit {
+  let reportViewedTemporary(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, call: Expression, keeper: str, statement: Option<Span>): unit {
     let taken = Mem.replace(mut this.viewedTemporary, Option.None);
     let .Some { value: entry } = taken else { return; };
     let mut views = Option.isNone(entry.scalar);
@@ -1353,8 +1432,10 @@ impl CfgBuilder = {
     let mut diagnostic = Diagnostic.error("O0025", move message, module.source.range(entry.span));
 
     if (entry.receiver && startsChain(call, entry.node)) {
-      if (nameTheTemporary(module, entry.span, statement) is .Some(repair)) {
-        Vec.push(mut diagnostic.repairs, repair.clone());
+      if (statement is .Some(at)) {
+        if (nameTheTemporary(module, entry.span, at.clone()) is .Some(repair)) {
+          Vec.push(mut diagnostic.repairs, repair.clone());
+        }
       }
     }
 

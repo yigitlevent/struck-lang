@@ -394,6 +394,8 @@ src/main.sr:2:15: error[O0025]: the `String` this borrows is destroyed at the en
 
 `String.from("  Ada  ")` has no name, so it is destroyed at the end of the line, and `plain` would point at freed memory. Give the `String` a name: `let text = String.from("  Ada  "); let plain = text.trim();`. `struck fix` writes that.
 
+A value that holds the view keeps it just as well: `let found = Option.Some(String.from("  Ada  ").trim());` and `Vec.push(mut views, String.from("  Ada  ").trim())` are O0025 too, and so is a view through a field of a temporary, `make().name.trim()`. Bind the temporary first in each.
+
 ### O0010: moving out of a list
 
 ```struck

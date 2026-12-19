@@ -787,6 +787,79 @@ test "rejectsKeepingAViewOfATemporaryReceiver" {
   }
 }
 
+// A value that holds the view keeps it past the statement as a name does
+// (02 §06.05 "A view of a temporary").
+test "rejectsStoringAViewOfATemporaryInAValueThatOutlivesTheStatement" {
+  let cases: Array<str, 9> = [
+    "let main(): i32 \{ let o = Option.Some(String.from(\" x \").trim()); print(Option.unwrap(o)); return 0; }",
+    "let main(): i32 \{ let t = (String.from(\" x \").trim(), 1); let (head, tail) = t; print(head); return tail; }",
+    "let main(): i32 \{ let mut v: Vec<str> = Vec.new(); Vec.push(mut v, String.from(\" x \").trim()); print(v[0]); return 0; }",
+    "let make(): String \{ return String.from(\" a \"); } let main(): i32 \{ let mut v: Vec<str> = Vec.new(); Vec.push(mut v, make().trim().trim()); print(v[0]); return 0; }",
+    "let main(): i32 \{ let mut o: Option<str> = Option.None; o = Option.Some(String.from(\" x \").trim()); print(Option.unwrap(o)); return 0; }",
+    "let first(): Option<str> \{ return Option.Some(String.from(\" x \").trim()); }",
+    "let first(): (str, i32) \{ return (String.from(\" x \").trim(), 1); }",
+    "let main(): i32 \{ let s = String.from(\"a\"); let mut v: Vec<str> = Vec.new(); Vec.push(mut v, s.trim()); Vec.push(mut v, String.from(\" x \").trim()); print(v[0]); return 0; }",
+    "let main(): i32 \{ let o: Option<str> = Option.Some(String.from(\" x \").trimStart()); print(Option.unwrap(o)); return 0; }",
+  ];
+
+  for (let source in cases) {
+    assert(checkCodes("", source) == "O0025");
+  }
+}
+
+test "acceptsAContainerThatHoldsNoViewOfATemporary" {
+  let source = "let make(): String \{ return String.from(\" a \"); } let main(): i32 \{ let mut v: Vec<String> = Vec.new(); Vec.push(mut v, String.from(\"x\")); Vec.push(mut v, String.from(make().trim())); let o = Option.Some(String.from(\" x \")); let t = (String.len(make().trim()), 1); let (first, rest) = t; let kept = make(); let w = Option.Some(kept.trim()); let mut views: Vec<str> = Vec.new(); Vec.push(mut views, kept.trim()); print(String.from(\"\{Vec.len(v)} \{first} \{rest} \{Option.unwrap(w)} \{views[0]}\")); let owned = Option.unwrap(move o); print(owned); print(Option.unwrap(Option.Some(make().trim()))); return 0; }";
+  assert(checkCodes("", source) == "");
+}
+
+// The record temporary a field belongs to ends with the statement.
+test "rejectsKeepingAViewOfAFieldOfATemporary" {
+  let types = "type Named = \{ name: String; }";
+  let make = "let make(): Named \{ return Named \{ name: String.from(\" x \") }; } ";
+
+  let cases: Array<str, 4> = [
+    "let main(): i32 \{ let n = make().name.trim(); print(n); return 0; }",
+    "let main(): i32 \{ let mut w = \"a\"; w = make().name.trim(); print(w); return 0; }",
+    "let first(): str \{ return make().name.trim(); }",
+    "let main(): i32 \{ let o = Option.Some(make().name.trim()); print(Option.unwrap(o)); return 0; }",
+  ];
+
+  for (let source in cases) {
+    let full = "{make}{source}";
+    assert(checkCodes(types, full) == "O0025");
+  }
+}
+
+test "acceptsAViewOfAFieldOfATemporaryUsedInItsStatement" {
+  let types = "type Named = \{ name: String; }";
+  let make = "let make(): Named \{ return Named \{ name: String.from(\" x \") }; } ";
+  let source = "let main(): i32 \{ print(make().name.trim()); if (make().name.trim() == \"x\") \{ print(\"y\"); } let n = String.len(make().name.trim()); let owned = String.from(make().name.trim()); let kept = make(); let plain = kept.name.trim(); print(\"\{n} \{owned} \{plain}\"); return 0; }";
+  let full = "{make}{source}";
+  assert(checkCodes(types, full) == "");
+}
+
+test "namesTheTemporaryOfAKeptViewThroughAField" {
+  let types = "type Named = \{ name: String; }";
+  let source = "let make(): Named \{ return Named \{ name: String.from(\" x \") }; }\nlet main(): i32 \{\n  let n = make().name.trim();\n  print(n);\n  return 0;\n}";
+  let diagnostics = checkSource(types, source);
+  assert(Vec.len(diagnostics) == 1);
+
+  assert(diagnostics[0].message
+    == "the `Named` this borrows is destroyed at the end of the statement, but `n` keeps the borrow");
+
+  assert(Vec.len(diagnostics[0].repairs) == 1);
+  assert(diagnostics[0].repairs[0].edits[0].replacement == "let text = make();\n  ");
+  assert(diagnostics[0].repairs[0].edits[1].replacement == "text");
+}
+
+test "namesTheContainerThatKeepsTheViewOfATemporary" {
+  let diagnostics = checkSource("", "let main(): i32 \{ let mut v: Vec<str> = Vec.new(); Vec.push(mut v, String.from(\" x \").trim()); print(v[0]); return 0; }");
+  assert(Vec.len(diagnostics) == 1);
+
+  assert(diagnostics[0].message
+    == "the `String` this borrows is destroyed at the end of the statement, but `v` keeps the borrow");
+}
+
 test "namesTheTemporaryAndTheNameThatKeepsItsView" {
   let diagnostics = checkSource("", "let main(): i32 \{ let plain = String.from(\"  x  \").trim(); print(plain); return 0; }");
   assert(Vec.len(diagnostics) == 1);
