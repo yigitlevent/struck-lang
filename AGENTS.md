@@ -7,7 +7,9 @@
 | When | Command |
 | --- | --- |
 | Between steps (~5 min) | `scripts/quick.sh [<conformance id prefix>,…]`: every test of `compiler/` but the sweeps, plus the conformance fixtures named |
-| Once per finished item, before a commit | `scripts/full.sh [--staged]` in the background: builds the snapshot's compiler, then suite + 60 s fuzz, in `target/full-run/`; `--status` prints its progress |
+| Once per finished item, before a commit | `quick.sh` with the touched fixtures, plus the touched area's sweep files in one run (`struck test --native --root compiler tests/native` or a file; lowering: `scripts/bless.sh --verify`); `scripts/fuzz.sh 60` after a change to the parser, resolver, type checker, ownership or SAI. The PR's CI runs the rest: the fixed point, format, every test, the packages, macOS and Windows, the extension |
+| A change that reaches every test (stl, runtime, `lower/`, `llvm/`, `native/`) | `scripts/full.sh [--staged]` in the background: builds the snapshot's compiler, then suite + 60 s fuzz, in `target/full-run/`; `--status` prints its progress |
+| Before `dev` merges into `main` | `scripts/fuzz.sh 600` and `scripts/heavy.sh timeout 1800 scripts/test-all.sh --slow`: CI runs no fuzz cases and no 20 s check |
 | Whole suite | `scripts/heavy.sh timeout 1800 scripts/test-all.sh [--slow]`; `--slow` also fails a test outside a sweep over 20 s |
 | Some tests | `struck test --native --root compiler [path] [--skip <text>]…` (`STRUCK_TEST_THREADS=<n>`, `STRUCK_TEST_TRACE=1`); the compiler is `target/fixed/stage2` |
 | Format | `struck fmt --check --root compiler` (`struck fmt` writes it; the pre-commit hook checks the staged projects) |

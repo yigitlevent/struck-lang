@@ -154,7 +154,7 @@ The mistakes that cost the most when porting Rust to this project. Check with `t
   - A `for` over an array literal needs the literal bound first: `let prefixes: Array<str, 3> = […];`. So does a `for` over a call's result (T0015): `let names = privateTypes(); for (let name in names)`.
   - A nominal type is built with `.from` (`NodeId.from(n)`).
   - A `dyn Fn` states its effects: `dyn Fn(mut Parser) -> Option<T> @effects(alloc)`.
-  - A free function passed to a `dyn Fn` parameter is bound to a local first (`let classify = orOperator; f(classify)`): a bare name gives O0004 (issue #23). A method path (`Parser.parseUnary`) passes as it is.
+  - A free function passed to a `dyn Fn` parameter is bound to a local first (`let classify = orOperator; f(classify)`): the pinned first compiler gives O0004 for a bare name (fixed in #23, until a release past 0.5.1 is pinned). A method path (`Parser.parseUnary`) passes as it is.
   - A `Box<T>` reads as its `T`, and there is no way to take the `T` out.
   - An `Rc<T>` reads as its `T` too, but a field of one that a call or `|> try` gives as a temporary doesn't build natively: bind it to a local first (`let sized = this.layout(module, ty) |> try; let size = sized.size;`, issue #80).
   - To pass a `Box<T>` field where a `T` is asked for, bind it to a view first, then clone that: `let inner: View<Type> = result; f(inner.clone())`. `result.clone()` is still a `Box<T>` (T0002).

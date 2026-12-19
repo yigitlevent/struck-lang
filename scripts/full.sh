@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# The full run before a commit, on a snapshot of the tree, so work can go on
-# while it runs: the snapshot's compiler is built, then it runs the suite
-# (`scripts/test-all.sh`) and the 60 s fuzz.
+# The full run, on a snapshot of the tree, so work can go on while it runs:
+# the snapshot's compiler is built, then it runs the suite
+# (`scripts/test-all.sh`) and the 60 s fuzz. A pull request's CI runs the
+# same suite, so this is for a change that reaches every test (the stl, the
+# runtime, the backend), where a failure is cheaper to find here.
 #
 #   scripts/full.sh            # the working tree (tracked and new files)
 #   scripts/full.sh --staged   # the staged files alone

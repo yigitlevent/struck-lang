@@ -7,7 +7,7 @@
 #   scripts/quick.sh pipelines-valid-try,views-   # and these conformance fixtures
 #
 # The arguments are STRUCK_CONFORMANCE_ONLY's id prefixes. The full suite
-# (`scripts/test-all.sh`) runs once, when the work is done. The compiler that
+# (`scripts/test-all.sh`) runs in the pull request's CI. The compiler that
 # builds the tests is $STRUCK, else target/fixed/stage2, else `struck` on
 # PATH. Takes no lock: it is short.
 set -euo pipefail
