@@ -1,9 +1,11 @@
 import driver(checkProjectWith);
 import driver:test_helpers(mainRoot);
 import lsp(cancelTarget, finishRun, putJob, sameRequestId, takeJobs);
+import lsp:position(positionOf);
 import lsp:protocol(lspNumber, lspObject, lspPut, lspText);
-import lsp:test_helpers(ask, documentParams, itemsOf, lspProject, mainUri, merged, noteMessage, notify, openText, resultOf, succeeded);
+import lsp:test_helpers(ask, changeText, documentParams, field, itemsOf, lspProject, mainUri, merged, noteMessage, notify, openText, positionParams, resultOf, succeeded);
 import project:scan(loadProject);
+import sai:handlers(checkWithOverlays);
 import sai:test_helpers(parsed);
 
 
@@ -148,4 +150,131 @@ test "acceptsNoQuickFixesWhileTheTextIsUnchecked" {
   assert(succeeded(response));
   assert(Vec.len(itemsOf(resultOf(response))) == 0);
   assert(client.checks == 0);
+}
+
+// Completion answers from the last check, without a check of the newest
+// text, when the `match` it completes is newer than that check (05 §14.01.06
+// "Completion"). The schema is gone from the disk afterward, so a check of
+// the newest text would know no `Kind`.
+test "acceptsCompletionOfAMatchArmFromTheLastCheck" {
+  let types = "type Kind =\n  | Field \{ name: i32 }\n  | Index \{ at: i32 }\n  | Unary;\n";
+  let before = "let f(kind: Kind): i32 \{\n  let k: View<Kind> = kind;\n\n  return 0;\n}\n\nlet main(): i32 \{ return f(Kind.Unary); }\n";
+  let root = lspProject("lsp-quick-completion", types, before);
+  let (server, session, shared) = attached(root);
+  let mut client = server;
+  let uri = mainUri(root);
+  openText(mut client, uri, before);
+
+  let .Ok(found) = checkWithOverlays(session, Vec.new()) else { panic("the project checks"); };
+
+  let (checked, snapshot) = found;
+
+  let last = LastCheck {
+    checked: checked;
+    snapshot: snapshot;
+    texts: client.openIn(root).texts.clone();
+    folders: Vec.new();
+  };
+
+  finishRun(shared, root, session.cache.progress.clone(), Option.Some((OrderedSet.new(), last)), false);
+  let typesFile = Path.of(root).join("types/main.srd");
+  Result.expect(File.remove(typesFile.text), "the schema is removed");
+  let typings: Array<str, 2> = ["| .", "| .In"];
+  let mut version: u32 = 2;
+
+  for (let typed in typings) {
+    let text = "let f(kind: Kind): i32 \{\n  let k: View<Kind> = kind;\n\n  match (k) \{\n    | .Field \{ name } => \{ return name; }\n    {typed}\n  }\n\n  return 0;\n}\n\nlet main(): i32 \{ return f(Kind.Unary); }\n";
+    changeText(mut client, uri, version, text);
+    version = version + 1;
+    let line = "{typed}\n";
+    let offset = Option.unwrap(text.find(line)) + String.len(typed);
+    let response = ask(mut client, 3, "textDocument/completion", positionParams(uri, positionOf(text, offset, Encoding.Utf16)));
+    assert(succeeded(response));
+    let mut labels: Vec<String> = Vec.new();
+
+    let items = itemsOf(resultOf(response));
+
+    for (let item in items) {
+      if (field(item, "label").asText() is .Some(label)) {
+        Vec.push(mut labels, String.from(label));
+      }
+    }
+
+    // The variants no arm lists, by name.
+    assert(Vec.len(labels) == 2);
+    assert(labels[0] == "Index" && labels[1] == "Unary");
+  }
+}
+
+// The labels completion gives at `typed`'s end, after a change puts `text`
+// in `main.sr`.
+let labelsAt(mut client: Server, uri: str, version: u32, text: str, typed: str): Vec<String> {
+  changeText(mut client, uri, version, text);
+  let line = "{typed}\n";
+  let offset = Option.unwrap(text.find(line)) + String.len(typed);
+  let response = ask(mut client, 4, "textDocument/completion", positionParams(uri, positionOf(text, offset, Encoding.Utf16)));
+  assert(succeeded(response));
+  let items = itemsOf(resultOf(response));
+  let mut labels: Vec<String> = Vec.new();
+
+  for (let item in items) {
+    if (field(item, "label").asText() is .Some(label)) {
+      Vec.push(mut labels, String.from(label));
+    }
+  }
+
+  return labels;
+}
+
+let hasLabel(labels: Vec<String>, wanted: str): bool {
+  for (let label in labels) {
+    if (label == wanted) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Names in scope and a local's members come from the last check too,
+// after statements typed since it (05 §14.01.06 "Completion"); the schema
+// is gone from the disk, as above.
+test "acceptsCompletionOfNamesFromTheLastCheckAfterAnEdit" {
+  let types = "type Point = \{\n  x: i32;\n  y: i32;\n}\n\nimpl Point = \{\n  let sum(this): i32;\n}\n";
+  let before = "impl Point = \{\n  let sum(this): i32 \{ return this.x + this.y; }\n}\n\nlet f(p: Point): i32 \{\n  let total = 1;\n\n  return total;\n}\n\nlet main(): i32 \{ return f(Point \{ x: 1; y: 2 }); }\n";
+  let root = lspProject("lsp-quick-names", types, before);
+  let (server, session, shared) = attached(root);
+  let mut client = server;
+  let uri = mainUri(root);
+  openText(mut client, uri, before);
+
+  let .Ok(found) = checkWithOverlays(session, Vec.new()) else { panic("the project checks"); };
+
+  let (checked, snapshot) = found;
+
+  let last = LastCheck {
+    checked: checked;
+    snapshot: snapshot;
+    texts: client.openIn(root).texts.clone();
+    folders: Vec.new();
+  };
+
+  finishRun(shared, root, session.cache.progress.clone(), Option.Some((OrderedSet.new(), last)), false);
+  let typesFile = Path.of(root).join("types/main.srd");
+  Result.expect(File.remove(typesFile.text), "the schema is removed");
+  let start = "impl Point = \{\n  let sum(this): i32 \{ return this.x + this.y; }\n}\n\nlet f(p: Point): i32 \{\n  let total = 1;\n  let a = 2;\n";
+  let end = "\n\n  return total;\n}\n\nlet main(): i32 \{ return f(Point \{ x: 1; y: 2 }); }\n";
+
+  // After `p.`: its fields and methods.
+  let members = labelsAt(mut client, uri, 2, "{start}  let b = p.{end}", "p.");
+  assert(Vec.len(members) == 3);
+  assert(hasLabel(members, "x") && hasLabel(members, "y") && hasLabel(members, "sum"));
+
+  // A word: the locals, the module's names and the prelude's.
+  let names = labelsAt(mut client, uri, 3, "{start}  let b = to{end}", "to");
+
+  assert(hasLabel(names, "total")
+    && hasLabel(names, "p")
+    && hasLabel(names, "f")
+    && hasLabel(names, "Vec"));
 }

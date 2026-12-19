@@ -19,6 +19,7 @@ import sai(saiError);
 import sai:at(targetIn, targetsIn);
 import sai:handlers(checkWithOverlays, snapshotWithOverlays);
 import sai:rename(invalidName);
+import sai:scope(quickScopeNames);
 import workers(checkThreads, inParallel);
 
 
@@ -1158,6 +1159,14 @@ impl Server = {
 
     let .Some(cursor) = this.cursor(position) else { return Result.Ok(Json.Null); };
 
+    // From the last check when the text before the word is as it read it,
+    // without waiting for a check (05 §14.01.06 "Completion").
+    let quick = this.quickCompletion(cursor);
+
+    if (Option.isSome(quick)) {
+      return Result.Ok(Option.unwrap(move quick));
+    }
+
     let request = SaiRequest.ScopeNames {
       params: ScopeNamesParams {
         path: cursor.path.clone();
@@ -1172,31 +1181,23 @@ impl Server = {
 
     let .ScopeNames { result } = response else { return Result.Ok(Json.Null); };
 
-    let mut items: Vec<Json> = Vec.new();
+    return Result.Ok(completionItems(result.names));
+  }
 
-    for (let name in result.names) {
-      let kind: LspCompletionItemKind = match (name.kind) {
-        | Local    => { LspCompletionItemKind.Variable }
-        | Field    => { LspCompletionItemKind.Field }
-        | Method   => { LspCompletionItemKind.Method }
-        | Function => { LspCompletionItemKind.Function }
-        | Type     => { LspCompletionItemKind.Struct }
-        | Trait    => { LspCompletionItemKind.Interface }
-        | Value    => { LspCompletionItemKind.Constant }
-        | Variant  => { LspCompletionItemKind.EnumMember }
-        | Test     => { LspCompletionItemKind.Function }
-      };
+  let quickCompletion(mut this, cursor: Cursor): Option<Json> {
+    let shared = this.shared.clone() |> try;
 
-      let item = LspCompletionItem {
-        label: name.name.clone();
-        kind: Option.Some { value: kind };
-        detail: name.detail.clone();
-      };
-
-      Vec.push(mut items, item.toJson());
+    // A layer file of the compiler's prelude is read in the joined text.
+    if (Vec.len(cursor.parts.files()) > 0) {
+      return Option.None;
     }
 
-    return Result.Ok(lspArray(move items));
+    let last = lastOf(shared, cursor.root) |> try;
+    let text = OrderedMap.get(cursor.open, cursor.path.clone()) |> try;
+    let found = quickScopeNames(last.checked, cursor.path, text, cursor.offset) |> try;
+    let (context, names) = found;
+
+    return Option.Some(completionItems(names));
   }
 
   let signatureHelp(mut this, move params: Json): Result<Json, String> {
@@ -2673,4 +2674,33 @@ let publish(uri: str, move diagnostics: Vec<LspDiagnostic>): LspNotification {
 let log(typ: LspMessageType, move message: String): LspNotification {
   let params = LspLogMessageParams { typ: typ; message: message };
   return LspNotification.new(String.from("window/logMessage"), params.toJson());
+}
+
+// The completion items of `scope.names`' names.
+let completionItems(names: Vec<ScopeName>): Json {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let name in names) {
+    let kind: LspCompletionItemKind = match (name.kind) {
+      | Local    => { LspCompletionItemKind.Variable }
+      | Field    => { LspCompletionItemKind.Field }
+      | Method   => { LspCompletionItemKind.Method }
+      | Function => { LspCompletionItemKind.Function }
+      | Type     => { LspCompletionItemKind.Struct }
+      | Trait    => { LspCompletionItemKind.Interface }
+      | Value    => { LspCompletionItemKind.Constant }
+      | Variant  => { LspCompletionItemKind.EnumMember }
+      | Test     => { LspCompletionItemKind.Function }
+    };
+
+    let item = LspCompletionItem {
+      label: name.name.clone();
+      kind: Option.Some { value: kind };
+      detail: name.detail.clone();
+    };
+
+    Vec.push(mut items, item.toJson());
+  }
+
+  return lspArray(move items);
 }

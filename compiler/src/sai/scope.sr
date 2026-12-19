@@ -332,17 +332,8 @@ impl ScopeLookup = {
     }
 
     let (module, name) = Option.unwrap(move owner);
-    let mut names = this.fields(checked, module, name);
-    let none: Vec<String> = Vec.new();
-    let mut owned = this.owned(checked, module, name, none);
 
-    for (let member in Vec.drain(mut owned)) {
-      if (member.kind == SymbolAtKind.Method) {
-        Vec.push(mut names, move member);
-      }
-    }
-
-    return names;
+    return this.valueMembers(checked, module, name);
   }
 
   // After `S.` with `S` a type parameter: the associated types its bounds'
@@ -385,14 +376,69 @@ impl ScopeLookup = {
     return Option.Some(names);
   }
 
+  let namesAt(this, checked: CheckedProject, tree: Module, source: SourceFile, word: TypedWord): (ScopeContext, Vec<ScopeName>) {
+    let fromAt = wordFrom(word);
+
+    // Past the agreed text, the check's offsets hold only up to it, and
+    // only for the function being edited.
+    if (fromAt > this.agreed && !this.editedWithin(tree, fromAt)) {
+      return (ScopeContext.Scope, Vec.new());
+    }
+
+    if (word.dot is .Some(dotAt)) {
+      // A `.` with no receiver before it, between a `match`'s arms, starts
+      // a variant pattern (06 §15.05).
+      let ahead: str = this.text[0..dotAt];
+      let before = String.from(ahead.trimEnd());
+
+      let leading =
+        before.endsWith("\{")
+        || before.endsWith("}")
+        || before.endsWith(",")
+        || Option.isSome(word.bar);
+
+      let variants: Option<Vec<ScopeName>> = if (leading) {
+        this.missingVariants(checked, tree, source, dotAt)
+      }
+      else {
+        Option.None
+      };
+
+      if (Option.isSome(variants)) {
+        let mut listed = Option.unwrap(move variants);
+        let mut names: Vec<ScopeName> = Vec.new();
+
+        for (let variant in Vec.drain(mut listed)) {
+          let mut renamed = variant;
+          renamed.name = afterLastDot(renamed.name);
+          Vec.push(mut names, move renamed);
+        }
+
+        return (ScopeContext.MatchArm, names);
+      }
+
+      if (dotAt > this.agreed) {
+        return (ScopeContext.Member, this.membersOfName(checked, dotAt));
+      }
+
+      return (ScopeContext.Member, this.members(checked, dotAt));
+    }
+
+    let variants = this.missingVariants(checked, tree, source, fromAt);
+
+    if (Option.isSome(variants)) {
+      return (ScopeContext.MatchArm, Option.unwrap(move variants));
+    }
+
+    return (ScopeContext.Scope, this.inScope(checked, Math.min(fromAt, this.agreed)));
+  }
+
   // At `offset` between the arms of a `match` on a union: its variants that
   // no arm lists, as `Union.Variant`. `None` elsewhere.
-  let missingVariants(this, checked: CheckedProject, offset: usize): Option<Vec<ScopeName>> {
-    let index = this.module(checked) |> try;
-    let module: View<ResolvedModule> = checked.resolved.modules[index];
+  let missingVariants(this, checked: CheckedProject, tree: Module, source: SourceFile, offset: usize): Option<Vec<ScopeName>> {
     let mut finder = MatchAt { offset: u32.fromLossy(offset); found: Option.None };
 
-    for (let declaration in module.ast.declarations) {
+    for (let declaration in tree.declarations) {
       let kind: View<DeclarationKind> = declaration.kind;
 
       if (kind is Function { function }) {
@@ -409,26 +455,8 @@ impl ScopeLookup = {
     let .Some(found) = finder.found else { return Option.None; };
 
     let (scrutineeSpan, listed) = found;
-    let scrutinee = module.source.range(scrutineeSpan);
-    let mut best: Option<usize> = Option.None;
-    let mut bestSize: u32 = 0;
-    let mut at: usize = 0;
-
-    // The widest expression of the scrutinee: the last of the widest.
-    for (let expression in checked.model.expressions) {
-      if (expression.range.path == this.path && scrutinee.startByte <= expression.range.startByte && expression.range.endByte <= scrutinee.endByte && Option.isSome(expression.typeName)) {
-        let size = expression.range.endByte - expression.range.startByte;
-
-        if (Option.isNone(best) || size >= bestSize) {
-          best = Option.Some(at);
-          bestSize = size;
-        }
-      }
-
-      at = at + 1;
-    }
-
-    let (unionModule, owner) = expressionOwner(checked, best) |> try;
+    let scrutinee = source.range(scrutineeSpan);
+    let (unionModule, owner) = this.scrutineeType(checked, scrutinee) |> try;
     let short = afterLastDot(owner);
     let mut owned = this.owned(checked, unionModule, owner, listed);
     let mut names: Vec<ScopeName> = Vec.new();
@@ -442,6 +470,128 @@ impl ScopeLookup = {
     }
 
     return Option.Some(names);
+  }
+
+  let scrutineeType(this, checked: CheckedProject, scrutinee: SourceRange): Option<(String, String)> {
+    let mut best: Option<usize> = Option.None;
+    let mut bestSize: u32 = 0;
+    let mut at: usize = 0;
+
+    // The widest expression of the scrutinee: the last of the widest, when
+    // the check read it where it is now.
+    let checkedHere = usize.fromLossy(scrutinee.endByte) <= this.agreed;
+
+    for (let expression in checked.model.expressions) {
+      if (checkedHere && expression.range.path == this.path && scrutinee.startByte <= expression.range.startByte && expression.range.endByte <= scrutinee.endByte && Option.isSome(expression.typeName)) {
+        let size = expression.range.endByte - expression.range.startByte;
+
+        if (Option.isNone(best) || size >= bestSize) {
+          best = Option.Some(at);
+          bestSize = size;
+        }
+      }
+
+      at = at + 1;
+    }
+
+    if (Option.isSome(best)) {
+      return expressionOwner(checked, best);
+    }
+
+    // A `match` newer than the check: its scrutinee, when a name, is a
+    // local the check saw.
+    let start = usize.fromLossy(scrutinee.startByte);
+    let end = usize.fromLossy(scrutinee.endByte);
+    let slice = this.text.slice(start, end) |> try;
+
+    return this.localType(checked, slice, start);
+  }
+
+  let localType(this, checked: CheckedProject, name: str, at: usize): Option<(String, String)> {
+    // The innermost local of that name in scope where the texts last
+    // agree before `at`.
+    let visibleAt = u32.fromLossy(Math.min(at, this.agreed));
+    let mut found: Option<NodeKey> = Option.None;
+    let mut foundStart: u32 = 0;
+
+    for (let local in checked.resolved.locals) {
+      let declaration: View<SourceRange> = local.declaration;
+
+      if (local.name == name && declaration.path == this.path && declaration.endByte <= visibleAt && visibleAt <= local.scopeEnd) {
+        if (Option.isNone(found) || declaration.startByte >= foundStart) {
+          found = Option.Some(local.node);
+          foundStart = declaration.startByte;
+        }
+      }
+    }
+
+    let node = found |> try;
+    let ty = OrderedMap.get(checked.analysis.types.localTypes, node) |> try;
+    let typed = typeExprFromType(checked.analysis.types, ty) |> try;
+
+    return named(move typed);
+  }
+
+  let membersOfName(this, checked: CheckedProject, dot: usize): Vec<ScopeName> {
+    let .Some(found) = wordAt(this.text, dot) else { return Vec.new(); };
+
+    let (start, end) = found;
+
+    // A plain name: `p.`, `this.`, `Vec.`; a longer receiver needs a check.
+    if (end != dot || (start > 0 && String.byteAt(this.text, start - 1) == b'.')) {
+      return Vec.new();
+    }
+
+    let name = String.from(this.text[start..end]);
+
+    if (this.localType(checked, name, start) is .Some(owner) && owner is (module, typeName)) {
+      return this.valueMembers(checked, module, typeName);
+    }
+
+    if (this.typeNamedBefore(checked, dot) is .Some(owner) && owner is (module, typeName)) {
+      let none: Vec<String> = Vec.new();
+
+      return this.owned(checked, module, typeName, none);
+    }
+
+    return Vec.new();
+  }
+
+  let valueMembers(this, checked: CheckedProject, module: str, name: str): Vec<ScopeName> {
+    let mut names = this.fields(checked, module, name);
+    let none: Vec<String> = Vec.new();
+    let mut owned = this.owned(checked, module, name, none);
+
+    for (let member in Vec.drain(mut owned)) {
+      if (member.kind == SymbolAtKind.Method) {
+        Vec.push(mut names, move member);
+      }
+    }
+
+    return names;
+  }
+
+  let editedWithin(this, tree: Module, offset: usize): bool {
+    let at = u32.fromLossy(offset);
+    let mut start: Option<u32> = Option.None;
+
+    for (let declaration in tree.declarations) {
+      let kind: View<DeclarationKind> = declaration.kind;
+
+      if (kind is Function { function } && function.span.start <= at && at <= function.span.end) {
+        start = Option.Some(function.span.start);
+      }
+
+      if (kind is Impl { declaration: implementation }) {
+        for (let method in implementation.methods) {
+          if (method.span.start <= at && at <= method.span.end) {
+            start = Option.Some(method.span.start);
+          }
+        }
+      }
+    }
+
+    return start is .Some(found) && usize.fromLossy(found) <= this.agreed;
   }
 
   // The variants and methods of `owner` in `module`, by their last segment,
@@ -706,34 +856,11 @@ export let scopeNames(session: SaiSession, move params: ScopeNamesParams): Resul
   };
 
   let text = String.from(project.modules[found].source.text());
-  let length = String.len(text);
-  let mut offset = Math.min(usize.fromLossy(params.offset), length);
-
-  // An offset inside a character means the character's start.
-  while (Option.isNone(text.slice(0, offset))) {
-    offset = offset - 1;
-  }
-
-  // The word being typed, and whether a `.` comes before it. A word that
-  // starts at the cursor isn't being typed.
-  let mut start = offset;
-  let mut end = offset;
-
-  if (wordAt(text, offset) is .Some(word) && word is (wordStart, wordEnd) && wordStart < offset) {
-    start = wordStart;
-    end = wordEnd;
-  }
-
-  let mut dot: Option<usize> = Option.None;
-
-  if (start > 0 && String.byteAt(text, start - 1) == b'.') {
-    dot = Option.Some(start - 1);
-  }
-
-  let fromAt = Option.unwrapOr(dot, start);
+  let word = typedWordAt(text, usize.fromLossy(params.offset));
+  let fromAt = wordFrom(word);
 
   // After a `.`, a `0` would join the receiver's name (`p0`).
-  let stops: Vec<String> = if (Option.isSome(dot)) {
+  let stops: Vec<String> = if (Option.isSome(word.dot)) {
     Vec.from([String.from(" "), String.from(";")])
   }
   else {
@@ -749,11 +876,7 @@ export let scopeNames(session: SaiSession, move params: ScopeNamesParams): Resul
 
   for (let stop in stops) {
     if (!done) {
-      let mut edited = String.from(text[0..fromAt]);
-      String.push(mut edited, blankFor(end > fromAt, stop, end - fromAt));
-      String.push(mut edited, text[end..length]);
-
-      let module = ModuleSource.new(path, move edited)
+      let module = ModuleSource.new(path, blanked(text, word, stop))
         |> Result.mapErr((error) => SaiCallError.Operation { error: projectError(error) }) |> try;
 
       let errors = errorCount(module);
@@ -773,54 +896,121 @@ export let scopeNames(session: SaiSession, move params: ScopeNamesParams): Resul
   Vec.push(mut attempt.modules, move module);
   Vec.sortBy(mut attempt.modules, (candidate) => candidate.sourcePath.clone());
   let (checked, snapshot) = session.checkUnrecorded(move attempt, Option.None) |> try;
-  let lookup = ScopeLookup { path: path.clone(); text: text.clone() };
-  let mut context: ScopeContext = ScopeContext.Scope;
-  let mut names: Vec<ScopeName> = Vec.new();
+  // The checked text is `text` with the word blanked, as long.
+  let lookup = ScopeLookup { path: path.clone(); text: text.clone(); agreed: String.len(text) };
 
-  if (dot is .Some(dotAt)) {
-    // A `.` with no receiver before it, between a `match`'s arms, starts a
-    // variant pattern (06 §15.05).
-    let ahead: str = text[0..dotAt];
-    let before = String.from(ahead.trimEnd());
-    let leading = before.endsWith("\{") || before.endsWith("}") || before.endsWith(",");
-    let mut variants: Option<Vec<ScopeName>> = Option.None;
+  let .Some(checkedIndex) = lookup.module(checked) else {
+    return Result.Err(SaiCallError.Operation {
+      error: SaiError.notFound("file.not_found", "path", jsonText(params.path));
+    });
+  };
 
-    if (leading) {
-      variants = lookup.missingVariants(checked, dotAt);
-    }
+  let checkedModule: View<ResolvedModule> = checked.resolved.modules[checkedIndex];
+  let (context, names) = lookup.namesAt(checked, checkedModule.ast, checkedModule.source, word);
 
-    if (Option.isSome(variants)) {
-      context = ScopeContext.MatchArm;
+  return Result.Ok(ScopeNamesResult {
+    context: context;
+    names: sortedUnique(move names);
+    meta: ResultMeta {
+      truncated: false;
+      continuation: Option.None;
+      snapshot: session.metaSnapshot(snapshot);
+    };
+  });
+}
 
-      let mut listed = Option.unwrap(move variants);
+// What the cursor at `offset` in `text`, a file of the project `checked`
+// read, can complete, from that check alone: the language server's answer
+// without a check of the newest text (05 §14.01.06 "Completion"). `None`
+// when the check can't tell, as when the edits since it reach outside the
+// function being edited, or it gives no names.
+export let quickScopeNames(checked: CheckedProject, path: str, text: str, offset: usize): Option<(ScopeContext, Vec<ScopeName>)> {
+  let normal = normalizeSourcePath(path) |> Result.unwrapOr(String.from(path));
+  let mut lookup = ScopeLookup { path: normal.clone(); text: String.from(text); agreed: 0 };
+  let index = lookup.module(checked) |> try;
+  lookup.agreed = commonPrefix(checked.resolved.modules[index].source.text(), text);
+  let word = typedWordAt(text, offset);
 
-      for (let variant in Vec.drain(mut listed)) {
-        let mut renamed = variant;
-        renamed.name = afterLastDot(renamed.name);
-        Vec.push(mut names, move renamed);
-      }
-    }
-    else {
-      context = ScopeContext.Member;
-      names = lookup.members(checked, dotAt);
-    }
+  // The file as it is now, parsed alone, finds a `match` the check didn't
+  // read; its names come from the check.
+  let module = ModuleSource.new(normal, blanked(text, word, " ")) |> Result.ok() |> try;
+  let parsed = parse(module.source, lex(module.source));
+  let (context, names) = lookup.namesAt(checked, parsed.tree, module.source, word);
+
+  if (Vec.len(names) == 0) {
+    return Option.None;
   }
-  else {
-    let variants = lookup.missingVariants(checked, fromAt);
 
-    if (Option.isSome(variants)) {
-      context = ScopeContext.MatchArm;
-      names = Option.unwrap(move variants);
-    }
-    else {
-      names = lookup.inScope(checked, fromAt);
-    }
+  return Option.Some((context, sortedUnique(move names)));
+}
+
+// The word being typed at `offset` (a character's start), the `.` before
+// it, and an arm's `|` before that. A word that starts at the cursor isn't
+// being typed.
+let typedWordAt(text: str, at: usize): TypedWord {
+  let length = String.len(text);
+  let mut offset = Math.min(at, length);
+
+  // An offset inside a character means the character's start.
+  while (Option.isNone(text.slice(0, offset))) {
+    offset = offset - 1;
   }
 
-  Vec.sortBy(mut names, (name) => name.name.clone());
+  let mut start = offset;
+  let mut end = offset;
+
+  if (wordAt(text, offset) is .Some(found) && found is (wordStart, wordEnd) && wordStart < offset) {
+    start = wordStart;
+    end = wordEnd;
+  }
+
+  let mut dot: Option<usize> = Option.None;
+
+  if (start > 0 && String.byteAt(text, start - 1) == b'.') {
+    dot = Option.Some(start - 1);
+  }
+
+  // A `|` before it starts a match arm (06 §15.05): the edit blanks it too,
+  // so the `match` parses with the cursor between its arms.
+  let bar = armBarBefore(text, Option.unwrapOr(dot, start));
+
+  return TypedWord { start: start; end: end; dot: dot; bar: bar };
+}
+
+// Where the edit that blanks the word starts: its `|`, its `.` or itself.
+let wordFrom(word: TypedWord): usize {
+  return Option.unwrapOr(word.bar, Option.unwrapOr(word.dot, word.start));
+}
+
+// `text` with the word being typed, its `.` and its `|` replaced by `stop`.
+let blanked(text: str, word: TypedWord, stop: str): String {
+  let fromAt = wordFrom(word);
+  let mut edited = String.from(text[0..fromAt]);
+  String.push(mut edited, blankFor(word.end > fromAt, stop, word.end - fromAt));
+  String.push(mut edited, text[word.end..String.len(text)]);
+
+  return edited;
+}
+
+// How many bytes the two texts begin with in common.
+let commonPrefix(left: str, right: str): usize {
+  let limit = Math.min(String.len(left), String.len(right));
+  let mut at: usize = 0;
+
+  while (at < limit && String.byteAt(left, at) == String.byteAt(right, at)) {
+    at = at + 1;
+  }
+
+  return at;
+}
+
+// Sorted by name, each name of one kind once.
+let sortedUnique(move names: Vec<ScopeName>): Vec<ScopeName> {
+  let mut sorted = names;
+  Vec.sortBy(mut sorted, (name) => name.name.clone());
   let mut unique: Vec<ScopeName> = Vec.new();
 
-  for (let name in Vec.drain(mut names)) {
+  for (let name in Vec.drain(mut sorted)) {
     let count = Vec.len(unique);
 
     if (count == 0 || unique[count - 1].name != name.name || unique[count - 1].kind != name.kind) {
@@ -828,15 +1018,7 @@ export let scopeNames(session: SaiSession, move params: ScopeNamesParams): Resul
     }
   }
 
-  return Result.Ok(ScopeNamesResult {
-    context: context;
-    names: unique;
-    meta: ResultMeta {
-      truncated: false;
-      continuation: Option.None;
-      snapshot: session.metaSnapshot(snapshot);
-    };
-  });
+  return unique;
 }
 
 // What replaces the word being typed and its `.`: the stop, padded with
@@ -855,6 +1037,25 @@ let blankFor(typed: bool, stop: str, length: usize): String {
 
   // Nothing typed yet: `let x = ` still needs a value.
   return String.from(stop);
+}
+
+// The `|` that ends the text before `at`, spaces aside, when it is no `||`.
+let armBarBefore(text: str, at: usize): Option<usize> {
+  let mut index = at;
+
+  while (index > 0 && (String.byteAt(text, index - 1) == b' ' || String.byteAt(text, index - 1) == b'\t')) {
+    index = index - 1;
+  }
+
+  if (index == 0 || String.byteAt(text, index - 1) != b'|') {
+    return Option.None;
+  }
+
+  if (index > 1 && String.byteAt(text, index - 2) == b'|') {
+    return Option.None;
+  }
+
+  return Option.Some(index - 1);
 }
 
 // The syntax errors of a module's text.
