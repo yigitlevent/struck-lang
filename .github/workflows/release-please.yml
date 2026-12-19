@@ -2,13 +2,14 @@ name: Release Please
 
 # On a push to `main`, release-please reads the Conventional Commits since the
 # last release and opens or updates one release pull request. That pull
-# request bumps the versions (compiler/struck.json, its `compilerVersion` and the packages' `struck` fields for the compiler,
-# editors/vscode/package.json and package-lock.json for the extension) and
-# writes CHANGELOG.md and editors/vscode/CHANGELOG.md. Merging it tags each
-# component that changed (`struck-v<version>`, `vscode-v<version>`), makes a
-# GitHub release with the notes (a draft for the compiler, which release.yml
-# publishes once its archives are up), and runs the jobs below for that
-# component.
+# request bumps the versions (compiler/struck.json, its `compilerVersion`,
+# the book's `struck --version` and the packages' `struck` fields for the
+# compiler, editors/vscode/package.json and package-lock.json for the
+# extension) and writes CHANGELOG.md and editors/vscode/CHANGELOG.md.
+# Merging it tags each component that changed (`struck-v<version>`,
+# `vscode-v<version>`), makes a GitHub release with the notes (a draft for the
+# compiler, which release.yml publishes once its archives are up), and runs
+# the jobs below for that component.
 # release-please-config.json and .release-please-manifest.json configure it.
 #
 # It acts with RELEASE_TOKEN, a fine-grained token of the repository owner
@@ -97,11 +98,13 @@ jobs:
           git push origin dev
 
   # The release just built is the first compiler from now on (04 §11.01.01):
-  # its Linux archive is stage 2 of the fixed point at its tag, so it builds
-  # that tree. The pin goes to `dev` after `sync-dev`, so the two pushes
+  # release.yml checked that its Linux x86-64 binary starts the fixed point
+  # at its tag. The pin goes to `dev` after `sync-dev`, so the two pushes
   # don't race, and also when `sync-dev` failed on a conflict: the pin
   # touches only scripts/bootstrap.json. `main` keeps the pin that built it
-  # until `dev` merges in.
+  # until `dev` merges in. A pin built from a commit the release's tag
+  # doesn't hold, such as a bootstrap pre-release cut from `dev` after `dev`
+  # last merged into `main`, stays: the release may not build `dev`.
   pin:
     name: Pin the release as the first compiler
     needs: [release-please, struck, sync-dev]
@@ -113,12 +116,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: dev
+          fetch-depth: 0
           token: ${{ secrets.RELEASE_TOKEN }}
       - name: Pin, commit and push
         env:
           TAG: ${{ needs.release-please.outputs.struck_tag }}
         run: |
           set -euo pipefail
+          pinned=$(jq -r .version scripts/bootstrap.json)
+          if git rev-parse --verify --quiet "refs/tags/struck-v$pinned" > /dev/null \
+            && ! git merge-base --is-ancestor "struck-v$pinned" "$TAG"; then
+            echo "::warning::struck $pinned stays the pin: $TAG doesn't hold the commit it was built from"
+            exit 0
+          fi
           scripts/pin-release.sh "$TAG"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -128,4 +138,7 @@ jobs:
           fi
           git add scripts/bootstrap.json
           git commit -m "build: pin struck ${TAG#struck-v} as the first compiler"
+          # A bootstrap pin or another push may have landed on `dev` since
+          # the checkout.
+          git pull --rebase origin dev
           git push origin dev

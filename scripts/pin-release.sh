@@ -6,9 +6,9 @@
 #   scripts/pin-release.sh 0.6.0
 #
 # A compiler release pins itself: release-please.yml runs this after the
-# release's archives are up and commits the pin to `dev`. Run it by hand for
-# a release that isn't one, such as a bootstrap pre-release cut when the last
-# release can't build compiler/ (04 §11.01.01).
+# release's archives are up and commits the pin to `dev`, and bootstrap.yml
+# after it publishes a bootstrap pre-release (04 §11.01.01). By hand, it pins
+# any release, such as an earlier one again.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -32,9 +32,11 @@ grep -qx "struck-v$version-x86_64-unknown-linux-gnu/struck" <<<"$listing" || {
 sha256=$(sha256sum "$work/$archive" | cut -d' ' -f1)
 
 # The release's SHA256SUMS, written when its archives were built, must give
-# the same hash as the download. A release made before it had one says so.
+# the same hash as the download. A release made before it had one (a 404)
+# says so; any other failure stops.
 sums_url=https://github.com/$repository/releases/download/struck-v$version/SHA256SUMS
-if curl --fail --location --silent --show-error --output "$work/SHA256SUMS" "$sums_url" 2>/dev/null; then
+status=$(curl --location --silent --show-error --output "$work/SHA256SUMS" --write-out '%{http_code}' "$sums_url")
+if [[ $status == 200 ]]; then
   published=$(awk -v name="$archive" '$2 == name || $2 == "*" name { print $1 }' "$work/SHA256SUMS")
   if [[ -z $published ]]; then
     echo "pin-release.sh: the release's SHA256SUMS has no line for $archive" >&2
@@ -44,8 +46,11 @@ if curl --fail --location --silent --show-error --output "$work/SHA256SUMS" "$su
     echo "pin-release.sh: $archive hashes to $sha256, but the release's SHA256SUMS says $published" >&2
     exit 1
   fi
-else
+elif [[ $status == 404 ]]; then
   echo "pin-release.sh: struck $version has no SHA256SUMS; pinning the hash of the download" >&2
+else
+  echo "pin-release.sh: fetching the release's SHA256SUMS gave HTTP $status" >&2
+  exit 1
 fi
 
 cat > scripts/bootstrap.json <<JSON

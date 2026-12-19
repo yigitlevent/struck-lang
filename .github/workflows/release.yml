@@ -5,9 +5,9 @@ name: Release
 # and attaches the archives to the draft GitHub release that release-please
 # made, then publishes it.
 # Every binary is built by the compiler in `compiler/` (04 §11.01.01):
-# - Linux x86-64: stage 2 of `scripts/fixed-point.sh`, started from the pinned
-#   release (scripts/bootstrap.json);
-# - Linux ARM64: stage 2 building `compiler/` for that target;
+# - Linux x86-64 and ARM64: the LLVM text stage 2 of `scripts/fixed-point.sh`
+#   (started from the pinned release, scripts/bootstrap.json) writes for that
+#   target, linked statically;
 # - macOS ARM64 and Windows x86-64: stage 2 of the fixed point on that
 #   machine, started from the LLVM text the Linux stage 2 writes.
 # The binary holds the standard library and the C runtime; `struck build` and
@@ -38,18 +38,34 @@ jobs:
           sudo bash /tmp/llvm.sh 23
           sudo apt-get install -y lld-23 gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
           echo "/usr/lib/llvm-23/bin" >> "$GITHUB_PATH"
-      # Stages 2 and 3 must be the same bytes; stage 2 is the release.
+      # Stages 2 and 3 must be the same bytes; stage 2 writes the release.
       - name: Build the three stages
         run: scripts/fixed-point.sh
-      - name: Build for ARM64 Linux, and write the LLVM text for the others
+      # Stage 2 writes the LLVM text of compiler/ for each target. The Linux
+      # ones are linked statically with the runtime, as
+      # `fixed-point.sh --from-ll` links, so they run on any Linux of their
+      # architecture, whatever its C library's version.
+      - name: Write the LLVM text, and link the Linux binaries statically
         run: |
           set -euo pipefail
           mkdir -p out llvm
-          cp target/fixed/stage2 out/struck-x86_64-unknown-linux-gnu
-          target/fixed/stage2 build --mode release --root compiler --target aarch64-unknown-linux-gnu --out out/struck-aarch64-unknown-linux-gnu
-          for triple in aarch64-apple-darwin x86_64-pc-windows-msvc; do
+          for triple in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc; do
             target/fixed/stage2 build --mode release --root compiler --target "$triple" --emit ll --out "llvm/$triple.ll"
           done
+          clang -O2 -w -static -DSTRUCK_STANDALONE llvm/x86_64-unknown-linux-gnu.ll compiler/assets/runtime/struck_rt.c \
+            -o out/struck-x86_64-unknown-linux-gnu -pthread -lm
+          clang -O2 -w -static -DSTRUCK_STANDALONE --target=aarch64-unknown-linux-gnu --sysroot=/usr/aarch64-linux-gnu -fuse-ld=lld \
+            llvm/aarch64-unknown-linux-gnu.ll compiler/assets/runtime/struck_rt.c \
+            -o out/struck-aarch64-unknown-linux-gnu -pthread -lm
+          version="struck ${TAG#struck-v}"
+          [ "$(out/struck-x86_64-unknown-linux-gnu --version)" = "$version" ]
+          [ "$(qemu-aarch64 out/struck-aarch64-unknown-linux-gnu --version)" = "$version" ]
+        env:
+          TAG: ${{ inputs.tag }}
+      # The x86-64 binary is the next pin (04 §11.01.01): it must build
+      # compiler/ itself.
+      - name: Check that the x86-64 binary starts the fixed point
+        run: scripts/fixed-point.sh out/struck-x86_64-unknown-linux-gnu
       - name: Package
         env:
           TAG: ${{ inputs.tag }}
