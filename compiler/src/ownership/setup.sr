@@ -1,5 +1,8 @@
 // What the ownership pass reads from the project before it checks a body.
 
+import typecheck(isPreludeType);
+
+
 // The receiver mode each method declares, by its type and name.
 export let declaredReceiverModes(project: ResolvedProject): OrderedMap<(SymbolKey, String), ReceiverMode> {
   let mut modes: OrderedMap<(SymbolKey, String), ReceiverMode> = OrderedMap.new();
@@ -355,16 +358,80 @@ let isViewPath(path: Vec<String>): bool {
 }
 
 // Whether `function` returns a borrow: a reference, or a value that holds
-// one (02 §07.03).
-export let returnsBorrow(function: Function): bool {
+// one (02 §07.03). An alias reads as the type it names (01 §05.08), which
+// the checker recorded in `aliases`.
+export let returnsBorrow(function: Function, module: ResolvedModule, aliases: OrderedMap<NodeKey, Type>): bool {
   if (function.result is .Some { value: written }) {
-    if (holdsReference(written)) {
+    if (holdsReferenceThrough(written, module, aliases)) {
       return true;
     }
   }
 
   // A `Box<dyn Fn>` may keep borrows of parameters (02 §06.01 rule 5).
   return returnsBoxedCallable(function);
+}
+
+// Whether a written type holds a reference, as `holdsReference`, reading
+// each alias as the type the checker expanded it to.
+let holdsReferenceThrough(ty: TypeExpression, module: ResolvedModule, aliases: OrderedMap<NodeKey, Type>): bool {
+  if (Vec.len(ty.references) != 0) {
+    return true;
+  }
+
+  if (OrderedMap.get(aliases, module.key(ty.id)) is .Some { value: expanded }) {
+    return typeHoldsReference(expanded);
+  }
+
+  if (Option.isSome(ty.callable)) {
+    return false;
+  }
+
+  if (isViewPath(ty.path)) {
+    return true;
+  }
+
+  for (let argument in ty.arguments) {
+    if (holdsReferenceThrough(argument, module, aliases)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Whether a checked type holds a reference: is one or a prelude view type,
+// or has one among its type arguments or tuple elements. A callable's
+// parameters are not values it holds.
+let typeHoldsReference(ty: Type): bool {
+  if (ty is .Reference { mutable: _, target: _ }) {
+    return true;
+  }
+
+  if (ty is .Named { key: key, arguments: arguments }) {
+    let names = viewTypes();
+
+    for (let name in names) {
+      if (isPreludeType(key, name)) {
+        return true;
+      }
+    }
+
+    for (let argument in arguments) {
+      if (typeHoldsReference(argument)) {
+        return true;
+      }
+    }
+  }
+
+  if (ty is .Tuple { elements: elements }) {
+    for (let element in elements) {
+      if (typeHoldsReference(element)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
 }
 
 // Whether the function returns a box that may keep borrows: a
@@ -394,10 +461,10 @@ export let returnsBoxedCallable(function: Function): bool {
 // The parameters a function's returned view may view, by index: every
 // borrowed parameter. The ownership pass narrows them to those the body's
 // returns use (02 §06.01.01 rule 1). Empty when the result isn't a view.
-export let resultSources(function: Function): Vec<usize> {
+export let resultSources(function: Function, module: ResolvedModule, aliases: OrderedMap<NodeKey, Type>): Vec<usize> {
   let mut sources: Vec<usize> = Vec.new();
 
-  if (!returnsBorrow(function)) {
+  if (!returnsBorrow(function, module, aliases)) {
     return sources;
   }
 
@@ -418,7 +485,7 @@ export let resultSources(function: Function): Vec<usize> {
 // every method, keyed by its type and name. A method's index 0 is its
 // receiver when it declares one. A schema signature and its implementation
 // share a key; one with a `from` clause wins.
-export let declaredResultSources(project: ResolvedProject): (OrderedMap<(Vec<String>, String), Vec<usize>>, OrderedMap<(SymbolKey, String), Vec<usize>>) {
+export let declaredResultSources(project: ResolvedProject, aliases: OrderedMap<NodeKey, Type>): (OrderedMap<(Vec<String>, String), Vec<usize>>, OrderedMap<(SymbolKey, String), Vec<usize>>) {
   let mut functions: OrderedMap<(Vec<String>, String), Vec<usize>> = OrderedMap.new();
   let mut methods: OrderedMap<(SymbolKey, String), Vec<usize>> = OrderedMap.new();
 
@@ -430,11 +497,11 @@ export let declaredResultSources(project: ResolvedProject): (OrderedMap<(Vec<Str
         let key = (module.modulePath.clone(), function.name.clone());
 
         if (!OrderedMap.contains(functions, key.clone())) {
-          let _ = OrderedMap.insert(mut functions, move key, resultSources(function));
+          let _ = OrderedMap.insert(mut functions, move key, resultSources(function, module, aliases));
         }
       }
       else if (kind is .Impl { declaration: implementation }) {
-        addMethodSources(project, module, implementation, mut methods);
+        addMethodSources(project, module, implementation, aliases, mut methods);
       }
     }
   }
@@ -443,7 +510,7 @@ export let declaredResultSources(project: ResolvedProject): (OrderedMap<(Vec<Str
 }
 
 // The result sources of each method of `implementation`.
-let addMethodSources(project: ResolvedProject, module: ResolvedModule, implementation: ImplDeclaration, mut methods: OrderedMap<(SymbolKey, String), Vec<usize>>): unit {
+let addMethodSources(project: ResolvedProject, module: ResolvedModule, implementation: ImplDeclaration, aliases: OrderedMap<NodeKey, Type>, mut methods: OrderedMap<(SymbolKey, String), Vec<usize>>): unit {
   let target = implTarget(project, module, implementation);
   let .Some { value: owner } = target else { return; };
 
@@ -451,7 +518,7 @@ let addMethodSources(project: ResolvedProject, module: ResolvedModule, implement
     let key = (owner.clone(), method.name.clone());
 
     if (!OrderedMap.contains(methods, key.clone())) {
-      let _ = OrderedMap.insert(mut methods, move key, resultSources(method));
+      let _ = OrderedMap.insert(mut methods, move key, resultSources(method, module, aliases));
     }
   }
 }
@@ -472,8 +539,8 @@ export let implTarget(project: ResolvedProject, module: ResolvedModule, implemen
 // §06.01.01 rule 1): it has a body, returns a view and has a parameter it
 // could view, or returns a `Box<dyn Fn>`, which may keep none. A body whose
 // returns are all static text views no parameter.
-let wantsInferredSources(function: Function): bool {
-  if (Option.isNone(function.body) || !returnsBorrow(function)) {
+let wantsInferredSources(function: Function, module: ResolvedModule, aliases: OrderedMap<NodeKey, Type>): bool {
+  if (Option.isNone(function.body) || !returnsBorrow(function, module, aliases)) {
     return false;
   }
 
@@ -500,13 +567,13 @@ export let hasReceiverParameter(function: Function): bool {
 }
 
 // The methods of `implementation` whose result sources are inferred.
-let addMethodCandidates(project: ResolvedProject, module: ResolvedModule, implementation: ImplDeclaration, moduleIndex: usize, declarationIndex: usize, mut candidates: Vec<SourceCandidate>): unit {
+let addMethodCandidates(project: ResolvedProject, module: ResolvedModule, implementation: ImplDeclaration, aliases: OrderedMap<NodeKey, Type>, moduleIndex: usize, declarationIndex: usize, mut candidates: Vec<SourceCandidate>): unit {
   let target = implTarget(project, module, implementation);
   let .Some { value: owner } = target else { return; };
   let mut methodIndex: usize = 0;
 
   for (let method in implementation.methods) {
-    if (wantsInferredSources(method)) {
+    if (wantsInferredSources(method, module, aliases)) {
       let key = SourcesKey.Method { key: (owner.clone(), method.name.clone()) };
 
       Vec.push(mut candidates, SourceCandidate {
@@ -526,7 +593,7 @@ let addMethodCandidates(project: ResolvedProject, module: ResolvedModule, implem
 // §06.01.01 rule 1). Rust holds each as borrows of its module and function;
 // here each is named by its place in the project, which the caller finds in
 // `project`.
-export let inferredSourceCandidates(project: ResolvedProject): Vec<SourceCandidate> {
+export let inferredSourceCandidates(project: ResolvedProject, aliases: OrderedMap<NodeKey, Type>): Vec<SourceCandidate> {
   let mut candidates: Vec<SourceCandidate> = Vec.new();
   let mut moduleIndex: usize = 0;
 
@@ -537,7 +604,7 @@ export let inferredSourceCandidates(project: ResolvedProject): Vec<SourceCandida
       let kind: View<DeclarationKind> = declaration.kind;
 
       if (kind is .Function { function: function }) {
-        if (wantsInferredSources(function)) {
+        if (wantsInferredSources(function, module, aliases)) {
           let key = SourcesKey.Function { key: (module.modulePath.clone(), function.name.clone()) };
 
           Vec.push(mut candidates, SourceCandidate {
@@ -550,7 +617,7 @@ export let inferredSourceCandidates(project: ResolvedProject): Vec<SourceCandida
         }
       }
       else if (kind is .Impl { declaration: implementation }) {
-        addMethodCandidates(project, module, implementation, moduleIndex, declarationIndex, mut candidates);
+        addMethodCandidates(project, module, implementation, aliases, moduleIndex, declarationIndex, mut candidates);
       }
 
       declarationIndex = declarationIndex + 1;
