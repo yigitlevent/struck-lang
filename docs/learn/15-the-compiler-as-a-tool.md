@@ -329,7 +329,7 @@ The first reply names the schema and the operations (shortened here):
 
 ```json
 { "jsonrpc": "2.0", "id": 1,
-  "result": { "schema_version": "1.45.0", "compiler_version": "0.4.0",
+  "result": { "schema_version": "1.45.0", "compiler_version": "…",
               "methods": ["sai.initialize", "symbol.resolve", "symbol.inspect", "code.check", "…"],
               "limits": { "default_output_budget": { "max_bytes": 262144, "max_items": 200 } } } }
 ```

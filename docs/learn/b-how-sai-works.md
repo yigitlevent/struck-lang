@@ -118,7 +118,7 @@ The compiler answers with the version it picked, its own version, the operations
 ```json
 {"jsonrpc":"2.0","id":1,"result":{
   "schema_version":"1.45.0",
-  "compiler_version":"0.4.0",
+  "compiler_version":"…",
   "methods":["sai.initialize","symbol.resolve","symbol.inspect","type.inspect","layout.inspect",
              "code.check","code.explain","code.fix","code.format","refactor.rename", … ,"signature.change"],
   "limits":{"default_output_budget":{"max_bytes":262144,"max_items":200},
