@@ -15,7 +15,8 @@ name: Release Please
 # the owner's, which the `dev` ruleset lets through. No workflow starts on a
 # release, so this one calls the build and publish workflows itself. After any
 # release it merges `main` into `dev`, so `dev` has the new versions and
-# changelogs.
+# changelogs, and after a compiler release it pins that release in
+# scripts/bootstrap.json on `dev`.
 
 on:
   push:
@@ -91,4 +92,36 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git merge --no-edit origin/main
+          git push origin dev
+
+  # The release just built is the first compiler from now on (04 §11.01.01):
+  # its Linux archive is stage 2 of the fixed point at its tag, so it builds
+  # that tree. The pin goes to `dev` after `sync-dev`, so the two pushes
+  # don't race; `main` keeps the pin that built it until `dev` merges in.
+  pin:
+    name: Pin the release as the first compiler
+    needs: [release-please, struck, sync-dev]
+    if: needs.release-please.outputs.struck_released == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: dev
+          token: ${{ secrets.RELEASE_TOKEN }}
+      - name: Pin, commit and push
+        env:
+          TAG: ${{ needs.release-please.outputs.struck_tag }}
+        run: |
+          set -euo pipefail
+          scripts/pin-release.sh "$TAG"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # Already pinned, as by hand or on a re-run: nothing to commit.
+          if git diff --quiet -- scripts/bootstrap.json; then
+            exit 0
+          fi
+          git add scripts/bootstrap.json
+          git commit -m "build: pin struck ${TAG#struck-v} as the first compiler"
           git push origin dev

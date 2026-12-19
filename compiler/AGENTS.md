@@ -149,14 +149,14 @@ The mistakes that cost the most when porting Rust to this project. Check with `t
 - **Types.**
   - A string literal is `str`: a `String` parameter takes `String.from("…")`.
   - A local that holds a `str` from a call is a view (O0004): make it a `String`.
-  - A function that returns a view writes its return type out: behind a type alias the pinned first compiler gives O0005 (fixed in #24, until a release past 0.5.1 is pinned).
+  - A function that returns a view writes its return type out: behind a type alias the pinned first compiler gives O0005.
   - A variant value types as its own variant, so give the type when a local is assigned another variant later, or when a literal lists several variants: `let mut form: VariantForm = VariantForm.Named;`, `let operators: Vec<(Symbol, BinaryOperator)> = Vec.from([…]);`.
   - A `for` over an array literal needs the literal bound first: `let prefixes: Array<str, 3> = […];`. So does a `for` over a call's result (T0015): `let names = privateTypes(); for (let name in names)`.
   - A nominal type is built with `.from` (`NodeId.from(n)`).
   - A `dyn Fn` states its effects: `dyn Fn(mut Parser) -> Option<T> @effects(alloc)`.
-  - A free function passed to a `dyn Fn` parameter is bound to a local first (`let classify = orOperator; f(classify)`): the pinned first compiler gives O0004 for a bare name (fixed in #23, until a release past 0.5.1 is pinned). A method path (`Parser.parseUnary`) passes as it is.
+  - A free function passed to a `dyn Fn` parameter is bound to a local first (`let classify = orOperator; f(classify)`): the pinned first compiler gives O0004 for a bare name. A method path (`Parser.parseUnary`) passes as it is.
   - A `Box<T>` reads as its `T`, and there is no way to take the `T` out.
-  - An `Rc<T>` reads as its `T` too, but a field of one that a call or `|> try` gives as a temporary doesn't build natively with the pinned first compiler: bind it to a local first (`let sized = this.layout(module, ty) |> try; let size = sized.size;`; fixed in #80, until a release past 0.5.1 is pinned).
+  - An `Rc<T>` reads as its `T` too, but a field of one that a call or `|> try` gives as a temporary doesn't build natively with the pinned first compiler: bind it to a local first (`let sized = this.layout(module, ty) |> try; let size = sized.size;`).
   - To pass a `Box<T>` field where a `T` is asked for, bind it to a view first, then clone that: `let inner: View<Type> = result; f(inner.clone())`. `result.clone()` is still a `Box<T>` (T0002).
 - **Library gaps.** There is no `usize.max()`. `usize.from` takes no `u32` (T0059): a byte offset becomes a `usize` with `usize.fromLossy`. There is no `Vec.truncate`, `Vec.pop` or `Option.take`: use `Vec.remove`. Consume a `Vec` with `for (let x in Vec.drain(mut v))`. There is no `Result.unwrapErr`: `match` on the result.
 - **Native builds.** `struck check` accepts some forms the native backend can't build yet. `==` on a recursive type such as `Json` is one: compare `writeCanonical()` texts, which also ignores key order as `serde_json` does. A static method called through a type alias (`TestListParams.fromJson` for an alias of `TestRunParams`) is another: name the aliased type. `Sequence.collect` is a third: push into a `Vec` in a loop.

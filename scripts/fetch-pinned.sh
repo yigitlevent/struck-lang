@@ -2,7 +2,9 @@
 # Prints the path of the pinned compiler (04 §11.01.01): the `struck` of the
 # Linux archive that scripts/bootstrap.json names, downloaded into
 # target/bootstrap/<version>/ when it isn't there, and checked against the
-# pinned SHA-256 every time.
+# pinned SHA-256 every time. The pin is the Linux x86-64 binary: another
+# machine starts the fixed point from its own first compiler or from LLVM
+# text (scripts/fixed-point.sh FIRST, or --from-ll).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

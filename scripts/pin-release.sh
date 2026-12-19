@@ -5,8 +5,10 @@
 #
 #   scripts/pin-release.sh 0.6.0
 #
-# Run it after each release whose `struck` should start the builds from
-# then on; the first release built from compiler/ is the first one that can.
+# A compiler release pins itself: release-please.yml runs this after the
+# release's archives are up and commits the pin to `dev`. Run it by hand for
+# a release that isn't one, such as a bootstrap pre-release cut when the last
+# release can't build compiler/ (04 §11.01.01).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
