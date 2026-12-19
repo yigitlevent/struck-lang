@@ -1,10 +1,11 @@
 import driver(checkProject);
 import driver:test_helpers(mainRoot);
 import interp:inputs(RunInputs);
-import native(foreign);
+import native(clangArguments, clangAvailable, foreign, linkBuiltins);
 import native:test_helpers(arm64Linux, compareCheckedOn);
 import project:scan(loadProject);
-import target(defaultTarget);
+import runtime(runtimeSource);
+import target(defaultTarget, target);
 
 
 // Programs built for a target other than this machine's (04 §12.01): each
@@ -54,4 +55,42 @@ test "rejectsAForeignBuildWithoutItsCLibraryNamingIt" {
   }
 
   assert(false);
+}
+
+// A Windows link names clang's builtins, which hold the helpers of 128-bit
+// arithmetic that the MSVC link leaves out (04 §12.04).
+test "acceptsTheBuiltinsLibraryInAWindowsLink" {
+  let mut options = BuildOptions.standard();
+  options.target = Option.expect(target("x86_64-pc-windows-msvc"), "Windows is a target");
+  let builtins = String.from("C:/llvm/clang_rt.builtins.lib");
+
+  let arguments = clangArguments(options, Option.None, "runtime.o", "/here", "out.exe", Vec.from([
+    String.from("program.o"),
+  ]), Option.Some { value: builtins.clone() });
+
+  let mut named = false;
+
+  for (let argument in arguments) {
+    if (argument == builtins) {
+      named = true;
+    }
+  }
+
+  assert(named);
+}
+
+test "acceptsTheBuiltinsLibraryClangNamesForWindowsOnly" {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  let windows = Option.expect(target("x86_64-pc-windows-msvc"), "Windows is a target");
+  let found = linkBuiltins(windows);
+  assert(found is .Some(path) && path.contains("clang_rt.builtins"));
+  assert(Option.isNone(linkBuiltins(defaultTarget())));
+}
+
+// macOS names a file's modification time `st_mtimespec`, Linux `st_mtim`.
+test "acceptsTheModifiedTimeOfAFileOnMacos" {
+  assert(runtimeSource().contains("st_mtimespec"));
 }

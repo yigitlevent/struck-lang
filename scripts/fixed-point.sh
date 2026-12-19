@@ -24,7 +24,9 @@ libraries=(-pthread -lm)
 case "$(uname -s)" in
   MINGW* | MSYS* | CYGWIN*)
     exe=".exe"
-    libraries=(-fuse-ld=lld -lws2_32 -lbcrypt -lsynchronization)
+    # Clang's builtins hold the helpers of 128-bit arithmetic, which the
+    # MSVC link leaves out (04 §12.04).
+    libraries=(-fuse-ld=lld -lws2_32 -lbcrypt -lsynchronization "$(clang -rtlib=compiler-rt -print-libgcc-file-name)")
     ;;
 esac
 

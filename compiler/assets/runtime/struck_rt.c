@@ -1973,7 +1973,11 @@ int64_t struck_file_modified(const char *text, int64_t length)
     file_fail();
     return INT64_MIN;
   }
+#if defined(__APPLE__)
+  return (int64_t)facts.st_mtimespec.tv_sec * 1000000000 + (int64_t)facts.st_mtimespec.tv_nsec;
+#else
   return (int64_t)facts.st_mtim.tv_sec * 1000000000 + (int64_t)facts.st_mtim.tv_nsec;
+#endif
 }
 
 int32_t struck_file_make_folder(const char *text, int64_t length)

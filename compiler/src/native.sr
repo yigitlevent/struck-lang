@@ -612,6 +612,30 @@ let unreachedSectionsFlag(triple: str): String {
 // The target is Windows, which has no `-pthread`, `libm` or `--strip-debug`.
 let windowsTarget(target: TargetEntry): bool { return target.triple.contains("-windows-"); }
 
+// Clang's builtins library for a Windows target, which holds the helpers of
+// 128-bit arithmetic (`__divti3` and the like): the MSVC link doesn't add it
+// as Linux's and macOS's do (04 §12.04). `None` for the other targets.
+export let linkBuiltins(target: TargetEntry): Option<String> {
+  if (!windowsTarget(target)) {
+    return Option.None;
+  }
+
+  let result = Command.new("clang").arg("--target={target.triple}").arg("-rtlib=compiler-rt").arg("-print-libgcc-file-name").output();
+
+  if (result is .Ok(found)) {
+    if (found.status.success()) {
+      let text = String.fromUtf8Lossy(found.stdout);
+      let path = text.trim();
+
+      if (path != "") {
+        return Option.Some { value: String.from(path) };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
 // The system libraries a Windows program links: sockets, entropy, and wait
 // and wake.
 let windowsLibraries(): Vec<String> {
@@ -660,8 +684,9 @@ let runtimeFlags(options: BuildOptions): Vec<String> {
 
 // The arguments `clang` gets to compile `program.ll` and link it with the
 // runtime object `runtime` into `exe`; `here` is the folder the link files
-// are named from.
-let clangArguments(options: BuildOptions, known: Option<Foreign>, runtime: str, here: str, exe: str, inputs: Vec<String>): Vec<String> {
+// are named from, and `builtins` clang's builtins library when the target's
+// link needs it named (`linkBuiltins`).
+export let clangArguments(options: BuildOptions, known: Option<Foreign>, runtime: str, here: str, exe: str, inputs: Vec<String>, builtins: Option<String>): Vec<String> {
   let parts = Vec.len(inputs);
   let mut arguments: Vec<String> = Vec.new();
   Vec.push(mut arguments, options.optimize.clone());
@@ -742,6 +767,10 @@ let clangArguments(options: BuildOptions, known: Option<Foreign>, runtime: str, 
 
       for (let library in libraries) {
         Vec.push(mut arguments, "-l{library}");
+      }
+
+      if (builtins is .Some(path)) {
+        Vec.push(mut arguments, path.clone());
       }
     }
     else {
@@ -841,7 +870,8 @@ let compileIn(dir: Scratch, ir: str, parts: Vec<String>, imports: OrderedMap<Str
     inputs = splitAndCompile(dir.path, ir, options, known) |> try;
   }
 
-  let arguments = clangArguments(options, known, runtime, here, out, inputs);
+  let builtins = linkBuiltins(options.target);
+  let arguments = clangArguments(options, known, runtime, here, out, inputs, builtins);
   let mut command = Command.new("clang").folder(dir.path);
 
   for (let argument in arguments) {
