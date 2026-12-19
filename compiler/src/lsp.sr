@@ -11,7 +11,7 @@ import lsp:navigate(definition, hover);
 import lsp:position(offsetOf, positionOf);
 import lsp:protocol(copyDiagnostic, copyJson, lspArray, lspFlag, lspNumber, lspObject, lspPut, lspText);
 import lsp:semantic_tokens(encode as encodeTokens, legend);
-import lsp:transport(copyRequestId, sendTo);
+import lsp:transport(copyRequestId, readMessage, sendTo);
 import lsp:uri(filePath, fileUri);
 import progress(phaseLoading);
 import project:packages(compilerVersion);
@@ -369,7 +369,9 @@ impl Waiting = {
 
 // Checks the project at `root` with the open files' text and converts what
 // it finds to LSP messages: one `publishDiagnostics` per checked file, and
-// one clearing each URI of `previous` that no longer has any.
+// one clearing each URI of `previous` that no longer has any. A stopped
+// check sends nothing; one that fails clears each URI of `previous`
+// (05 §14.01.06 "Stopping a check").
 let checkOpen(session: SaiSession, root: str, open: Open, encoding: Encoding, previous: OrderedSet<String>): CheckOutcome {
   let mut sent: Vec<LspNotification> = Vec.new();
 
@@ -380,8 +382,17 @@ let checkOpen(session: SaiSession, root: str, open: Open, encoding: Encoding, pr
         value
       }
     | Err { error } => {
+        if (error is .Cancelled) {
+        return CheckOutcome { sent: sent; done: Option.None; cleared: false };
+      }
+
         Vec.push(mut sent, log(LspMessageType.Error, "checking {root} failed: {saiError(error)}"));
-        return CheckOutcome { sent: sent; done: Option.None };
+
+        for (let uri in OrderedSet.items(previous)) {
+        Vec.push(mut sent, publish(uri, Vec.new()));
+      }
+
+        return CheckOutcome { sent: sent; done: Option.None; cleared: true };
       }
   };
 
@@ -412,7 +423,7 @@ let checkOpen(session: SaiSession, root: str, open: Open, encoding: Encoding, pr
     folders: folders;
   };
 
-  return CheckOutcome { sent: sent; done: Option.Some { value: (now, last) } };
+  return CheckOutcome { sent: sent; done: Option.Some { value: (now, last) }; cleared: false };
 }
 
 // The project's files, sorted: the modules and the manifest.
@@ -574,10 +585,17 @@ let stampOf(shared: Arc<CheckShared>): u64 {
   return held.stamp;
 }
 
-// Puts `job` in, in place of any older one of its project.
-let putJob(shared: Arc<CheckShared>, move job: CheckJob): unit {
+// Puts `job` in, in place of any older one of its project, and stops a
+// check of the project that is running: its text is out of date (05
+// §14.01.06 "Stopping a check").
+export let putJob(shared: Arc<CheckShared>, move job: CheckJob): unit {
   let mut held = shared.state.lock();
   held.stamp = held.stamp + 1;
+
+  if (OrderedSet.contains(held.running, job.root.clone())) {
+    job.session.cache.progress.cancel();
+  }
+
   let _ = OrderedMap.remove(mut held.jobs, job.root.clone());
   OrderedMap.insert(mut held.jobs, job.root.clone(), move job);
 }
@@ -607,7 +625,7 @@ let finishWorker(shared: Arc<CheckShared>): bool {
 }
 
 // Every job waiting, each marked running.
-let takeJobs(shared: Arc<CheckShared>): Vec<CheckJob> {
+export let takeJobs(shared: Arc<CheckShared>): Vec<CheckJob> {
   let mut held = shared.state.lock();
   let mut waiting = Mem.replace(mut held.jobs, OrderedMap.new());
   let mut taken: Vec<CheckJob> = Vec.new();
@@ -615,6 +633,8 @@ let takeJobs(shared: Arc<CheckShared>): Vec<CheckJob> {
   while (OrderedMap.len(waiting) > 0) {
     let root = Option.unwrap(OrderedMap.first(waiting)).key.clone();
     let job = Option.unwrap(OrderedMap.remove(mut waiting, root.clone()));
+    // Under the lock `putJob` takes, so a newer job stops this check.
+    job.session.cache.progress.resetCancel();
     OrderedSet.insert(mut held.running, move root);
     Vec.push(mut taken, move job);
   }
@@ -632,9 +652,17 @@ let previousOf(shared: Arc<CheckShared>, root: str): OrderedSet<String> {
   return OrderedSet.new();
 }
 
-// Keeps what a check of `root` found and marks it no longer running.
-let finishRun(shared: Arc<CheckShared>, root: str, done: Option<(OrderedSet<String>, LastCheck)>): unit {
+// Keeps what a check of `root` found and marks it no longer running; a
+// check that `cleared` leaves nothing published. Under the lock `putJob`
+// takes, `progress` is wanted again: a request's own check isn't stopped by
+// a stop meant for this one.
+export let finishRun(shared: Arc<CheckShared>, root: str, progress: Arc<CheckProgress>, done: Option<(OrderedSet<String>, LastCheck)>, cleared: bool): unit {
   let mut held = shared.state.lock();
+  progress.resetCancel();
+
+  if (cleared) {
+    let _ = OrderedMap.remove(mut held.published, String.from(root));
+  }
 
   if (done is .Some(found)) {
     if (found is (now, last)) {
@@ -670,7 +698,7 @@ export let progressNotification(token: str, kind: str, message: str, percent: u3
 
   if (kind == "begin") {
     lspPut(mut value, "title", lspText("Struck"));
-    lspPut(mut value, "cancellable", lspFlag(false));
+    lspPut(mut value, "cancellable", lspFlag(true));
   }
 
   if (kind != "end") {
@@ -953,7 +981,7 @@ let runJob(shared: Arc<CheckShared>, job: CheckJob): unit {
   loadSaved(shared, job);
   let previous = previousOf(shared, job.root);
   let outcome = checkOpen(job.session, job.root, job.open, shared.encoding, previous);
-  finishRun(shared, job.root, outcome.done);
+  finishRun(shared, job.root, progress.clone(), outcome.done, outcome.cleared);
   progress.finish();
   let times = progress.timesReport();
 
@@ -1020,6 +1048,9 @@ impl Server = {
       folders: OrderedMap.new();
       waiting: Waiting.new();
       clock: 0;
+      answering: Option.None;
+      cancelled: false;
+      inbox: Vec.new();
     };
   }
 
@@ -1037,6 +1068,8 @@ impl Server = {
     let id = copyRequestId(request.id);
     let method = request.method.clone();
     let params = copyJson(request.params);
+    this.answering = Option.Some(copyRequestId(request.id));
+    this.cancelled = false;
 
     let answer: Result<Json, String> = if (method == "textDocument/hover") {
       this.navigate(move params, NavigateAnswer.Hover)
@@ -1080,6 +1113,13 @@ impl Server = {
     else {
       return LspResponse.err(move id, LspErrorCode.MethodNotFound.code(), "`{method}` isn't supported");
     };
+
+    this.answering = Option.None;
+
+    // 05 §14.01.06 "Stopping a check".
+    if (Mem.replace(mut this.cancelled, false)) {
+      return LspResponse.err(move id, LspErrorCode.RequestCancelled.code(), String.from("the request was cancelled"));
+    }
 
     match (answer) {
       | Ok { value } => {
@@ -1676,8 +1716,13 @@ impl Server = {
 
   let callSai(mut this, root: str, move request: SaiRequest): Result<SaiResponse, SaiCallError> {
     // A check of the same text is under way: the request waits for it and
-    // then finds it kept, instead of checking again beside it.
+    // then finds it kept, instead of checking again beside it. A request
+    // the client cancelled meanwhile checks nothing.
     this.settle(root);
+
+    if (this.cancelled) {
+      return Result.Err { error: SaiCallError.Cancelled };
+    }
 
     if (!OrderedMap.contains(this.sessions, String.from(root))) {
       OrderedMap.insert(mut this.sessions, String.from(root), Sai.newest(String.from(root)));
@@ -1743,11 +1788,48 @@ impl Server = {
     return sai.session();
   }
 
-  let settle(this, root: str): unit {
+  let settle(mut this, root: str): unit {
     let .Some(shared) = this.shared.clone() else { return; };
 
-    while (checkWaiting(shared, root)) {
+    while (!this.cancelled && checkWaiting(shared, root)) {
       Thread.sleep(Duration.fromMillis(pollMillis()));
+      this.cancelled = this.cancelledWhileWaiting();
+    }
+  }
+
+  let cancelledWhileWaiting(mut this): bool {
+    if (Option.isNone(this.shared)) {
+      return false;
+    }
+
+    let .Some(answering) = this.answering.clone() else { return false; };
+
+    while (Console.waitInput(0) is .Ok(true)) {
+      let .Ok(read) = readMessage() else { return false; };
+      let .Some(message) = read else { return false; };
+
+      if (cancelTarget(message) is .Some(target)) {
+        if (sameRequestId(target, answering)) {
+          return true;
+        }
+      }
+
+      Vec.push(mut this.inbox, move message);
+    }
+
+    return false;
+  }
+
+  let cancelChecks(mut this): unit {
+    let .Some(shared) = this.shared.clone() else { return; };
+    // Under the lock `finishRun` takes, so a stop never outlives its check.
+    let held = shared.state.lock();
+
+    for (let root in OrderedSet.items(held.running)) {
+      if (OrderedMap.get(this.sessions, root.clone()) is .Some(sai)) {
+        let session = sai.session();
+        session.cache.progress.cancel();
+      }
     }
   }
 
@@ -1788,8 +1870,9 @@ impl Server = {
         waiting = false;
         answer = Option.Some { value: saved.clone() };
       }
-      else if (checkWaiting(shared, cursor.root)) {
+      else if (!this.cancelled && checkWaiting(shared, cursor.root)) {
         Thread.sleep(Duration.fromMillis(pollMillis()));
+        this.cancelled = this.cancelledWhileWaiting();
       }
       else {
         waiting = false;
@@ -1919,6 +2002,9 @@ impl Server = {
     else if (method == "workspace/didChangeWatchedFiles") {
       this.watched(params, this.clock);
     }
+    else if (method == "window/workDoneProgress/cancel") {
+      this.cancelChecks();
+    }
     else if (method == "workspace/didChangeConfiguration") {
       let before = this.hintSettings;
       let mut struck: Json = Json.Null;
@@ -1961,6 +2047,12 @@ impl Server = {
 
   let diagnosticsOf(mut this, root: str, open: OrderedMap<String, String>): Result<Vec<Diagnostic>, String> {
     this.settle(root);
+
+    // A request the client cancelled meanwhile checks nothing.
+    if (this.cancelled) {
+      return Result.Ok(Vec.new());
+    }
+
     let mut diagnostics: Vec<Diagnostic> = Vec.new();
     let mut kept: Option<LastCheck> = Option.None;
 
@@ -2065,6 +2157,10 @@ impl Server = {
 
     if (this.workDone) {
       Vec.push(mut sent, progressNotification(token, "end", "done", 100));
+    }
+
+    if (outcome.cleared) {
+      let _ = OrderedMap.remove(mut this.published, String.from(root));
     }
 
     if (outcome.done is .Some(found)) {
@@ -2208,6 +2304,11 @@ export let serve(mut connection: LspConnection): Result<unit, String> {
   let mut failure: Option<String> = Option.None;
 
   while (true) {
+    // What a request read while it waited comes first.
+    if (Option.isNone(pending) && Vec.len(server.inbox) > 0) {
+      pending = Option.Some(Vec.remove(mut server.inbox, 0));
+    }
+
     if (Option.isNone(pending)) {
       if (failure is .Some(error)) {
         return Result.Err(error.clone());
@@ -2308,6 +2409,19 @@ let dispatch(mut server: Server): Vec<LspNotification> {
 // Hands every notification already queued to `server`; gives the first
 // other message, and a read that failed.
 let drainQueued(mut connection: LspConnection, mut server: Server): (Option<LspMessage>, Option<String>) {
+  // What a request read while it waited comes first.
+  while (Vec.len(server.inbox) > 0) {
+    let message = Vec.remove(mut server.inbox, 0);
+
+    if (!isQueuedNotification(message)) {
+      return (Option.Some { value: message }, Option.None);
+    }
+
+    if (message is .Notification { notification: note }) {
+      server.notification(note);
+    }
+  }
+
   while (true) {
     let next: Option<LspMessage> = match (connection.tryReceive()) {
       | Ok { value }  => { value }
@@ -2342,6 +2456,36 @@ let sendAll(mut connection: LspConnection, move sent: Vec<LspNotification>): Res
 let isQueuedNotification(message: LspMessage): bool {
   if (message is .Notification { notification: note }) {
     return note.method != "exit";
+  }
+
+  return false;
+}
+
+// The request a `$/cancelRequest` names.
+export let cancelTarget(message: LspMessage): Option<LspRequestId> {
+  let .Notification { notification: note } = message else { return Option.None; };
+
+  if (note.method != "$/cancelRequest") {
+    return Option.None;
+  }
+
+  let .Some(id) = note.params.get("id") else { return Option.None; };
+
+  return Result.ok(LspRequestId.fromJson(copyJson(id)));
+}
+
+// Whether two request ids are the same id.
+export let sameRequestId(left: LspRequestId, right: LspRequestId): bool {
+  if (left is .Number { value: a }) {
+    if (right is .Number { value: b }) {
+      return a == b;
+    }
+  }
+
+  if (left is .Text { value: a }) {
+    if (right is .Text { value: b }) {
+      return a == b;
+    }
   }
 
   return false;

@@ -1,0 +1,120 @@
+import driver(checkProjectWith);
+import driver:test_helpers(mainRoot);
+import lsp(cancelTarget, finishRun, putJob, sameRequestId, takeJobs);
+import lsp:protocol(lspNumber, lspObject, lspPut, lspText);
+import lsp:test_helpers(lspProject, mainUri, noteMessage, notify, openText);
+import project:scan(loadProject);
+
+
+// A check whose result is no longer wanted stops before its next pass
+// (05 §14.01.06 "Stopping a check").
+
+let attached(root: str): (Server, SaiSession, Arc<CheckShared>) {
+  let mut server = Server.new(Encoding.Utf16);
+  server.attach(Arc.new(Mutex.new(())));
+  openText(mut server, mainUri(root), "let main(): i32 \{ return 1; }");
+  let session = server.sessionOf(root);
+  let shared = Option.unwrap(server.shared.clone());
+  return (server, session, shared);
+}
+
+// Marks a check of `root` running, as `takeJobs` does.
+let markRunning(shared: Arc<CheckShared>, root: str): unit {
+  let mut held = shared.state.lock();
+  OrderedSet.insert(mut held.running, String.from(root));
+}
+
+let tokenParams(): Json {
+  let mut token: Vec<JsonField> = Vec.new();
+  lspPut(mut token, "token", lspText("struck-check-0"));
+  return lspObject(move token);
+}
+
+test "acceptsACheckStoppedBeforeItsNextPass" {
+  let root = mainRoot("", "let main(): i32 \{ return 1; }");
+  let progress = Arc.new(CheckProgress.new());
+  progress.cancel();
+  assert(Option.isNone(checkProjectWith(Result.unwrap(loadProject(root)), Option.None, progress.clone())));
+
+  progress.resetCancel();
+  assert(Option.isSome(checkProjectWith(Result.unwrap(loadProject(root)), Option.None, progress.clone())));
+}
+
+test "rejectsKeepingAStoppedCheck" {
+  let root = mainRoot("", "let main(): i32 \{ return 1; }");
+  let cache = CheckCache.new();
+
+  let work = (move given: Project) => {
+    let none: Option<CheckedProject> = Option.None;
+    return none;
+  };
+
+  assert(Option.isNone(cache.check(Result.unwrap(loadProject(root)), String.from("s"), work)));
+  assert(Option.isNone(cache.kept(Result.unwrap(loadProject(root)))));
+}
+
+test "acceptsANewerEditStoppingTheRunningCheck" {
+  let root = lspProject("lsp-stop-edit", "", "let main(): i32 \{ return 1; }");
+  let (server, session, shared) = attached(root);
+  let progress = session.cache.progress.clone();
+
+  // A job put in while no check of the project runs stops nothing.
+  putJob(shared, CheckJob {
+    root: root.clone();
+    open: server.openIn(root);
+    session: session.clone();
+  });
+
+  assert(!progress.isCancelled());
+
+  // Taken, it runs; a newer job stops it.
+  let taken = takeJobs(shared);
+  assert(Vec.len(taken) == 1);
+
+  putJob(shared, CheckJob {
+    root: root.clone();
+    open: server.openIn(root);
+    session: session.clone();
+  });
+
+  assert(progress.isCancelled());
+
+  // The newer job starts wanted, and a finished check leaves none stopped.
+  let _ = takeJobs(shared);
+  assert(!progress.isCancelled());
+  progress.cancel();
+  finishRun(shared, root, progress.clone(), Option.None, false);
+  assert(!progress.isCancelled());
+}
+
+test "acceptsAProgressCancelStoppingTheRunningCheck" {
+  let root = lspProject("lsp-stop-progress", "", "let main(): i32 \{ return 1; }");
+  let (server, session, shared) = attached(root);
+  let mut client = server;
+  // No check runs: nothing to stop.
+  notify(mut client, "window/workDoneProgress/cancel", tokenParams());
+  assert(!session.cache.progress.isCancelled());
+
+  markRunning(shared, root);
+  notify(mut client, "window/workDoneProgress/cancel", tokenParams());
+  assert(session.cache.progress.isCancelled());
+}
+
+test "acceptsACancelRequestNamingItsRequest" {
+  let mut byNumber: Vec<JsonField> = Vec.new();
+  lspPut(mut byNumber, "id", lspNumber(7));
+  let cancel = noteMessage("$/cancelRequest", lspObject(move byNumber));
+  let target = Option.expect(cancelTarget(cancel), "a cancel names its request");
+  assert(sameRequestId(target, LspRequestId.Number { value: 7 }));
+  assert(!sameRequestId(target, LspRequestId.Number { value: 8 }));
+  assert(!sameRequestId(target, LspRequestId.Text { value: String.from("7") }));
+
+  let mut byText: Vec<JsonField> = Vec.new();
+  lspPut(mut byText, "id", lspText("a"));
+  let named = Option.unwrap(cancelTarget(noteMessage("$/cancelRequest", lspObject(move byText))));
+  assert(sameRequestId(named, LspRequestId.Text { value: String.from("a") }));
+
+  let mut other: Vec<JsonField> = Vec.new();
+  lspPut(mut other, "id", lspNumber(7));
+  assert(Option.isNone(cancelTarget(noteMessage("$/progress", lspObject(move other)))));
+}

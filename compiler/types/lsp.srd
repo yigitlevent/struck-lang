@@ -64,6 +64,13 @@ type Server = {
   pub waiting: Waiting;
   // The time of the message being handled, in milliseconds.
   pub clock: u64;
+  // The request being answered, and whether the client cancelled it while
+  // it waited for a check (05 §14.01.06 "Stopping a check").
+  pub answering: Option<LspRequestId>;
+  pub cancelled: bool;
+  // The messages read from standard input while a request waited, in
+  // order: the serve loop handles them before reading more.
+  pub inbox: Vec<LspMessage>;
 }
 
 // The projects whose files changed outside the editor and wait to be
@@ -110,6 +117,8 @@ type CheckOutcome = {
   pub sent: Vec<LspNotification>;
   // The URIs the check published to, and what it saw, when it finished.
   pub done: Option<(OrderedSet<String>, LastCheck)>;
+  // The check failed and cleared every URI the last one published to.
+  pub cleared: bool;
 }
 
 // What the server thread and the worker share.
@@ -212,11 +221,19 @@ impl Server = {
   let schedule(mut this): Vec<LspNotification>;
   // A session of the project at `root`, made on first use.
   let sessionOf(mut this, root: str): SaiSession;
-  // Waits until no check of the project at `root` is waiting or running.
-  let settle(this, root: str): unit;
+  // Waits until no check of the project at `root` is waiting or running,
+  // or the client cancels the request.
+  let settle(mut this, root: str): unit;
+  // Whether the client cancelled the request being answered: reads what
+  // standard input holds now, a `$/cancelRequest` for it or a message for
+  // `inbox`. Always false for a server with no worker thread.
+  let cancelledWhileWaiting(mut this): bool;
+  // Stops every check that runs (`window/workDoneProgress/cancel`).
+  let cancelChecks(mut this): unit;
   // The symbol at the cursor from the last finished check, with the texts
   // its ranges are placed by, when that check can answer for the cursor's
-  // text; waits for a newer check when it can't.
+  // text; waits for a newer check when it can't, unless the client cancels
+  // the request.
   let fastTarget(mut this, cursor: Cursor): Option<(Option<SymbolAt>, Texts)>;
   // The diagnostics of the project at `root` with `open` in place of its
   // files, as one `code.check` page holds them.

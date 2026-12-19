@@ -3,6 +3,7 @@ import lsp:diagnostics(projectRoot);
 import lsp:position(offsetOf, positionOf);
 import lsp:test_helpers(ask, canonical, capabilitiesParams, changeText, closeText, documentJson, emptyFolder, ensure, field, initializeReply, itemsOf, lspProject, mainUri, openText, published, resultOf, serveMessages, startMessages, succeeded);
 import lsp:uri(filePath, fileUri);
+import project(maxSourceBytes);
 import project:packages(compilerVersion);
 import sai:test_helpers(at, jsonAt, parsed, textAt);
 
@@ -144,6 +145,30 @@ test "acceptsFixedFileClearsDiagnostics" {
 
   ensure(Option.isSome(cleared)
     && Vec.len(Option.unwrap(move cleared)) == 0, "an empty list clears the old error");
+}
+
+// A check that fails leaves no diagnostics of the text before it
+// (05 §14.01.06 "Stopping a check"): a file past the size limit fails it.
+test "acceptsAFailedCheckClearingTheDiagnosticsBeforeIt" {
+  let root = lspProject("lsp-failed", "", broken());
+  let uri = mainUri(root);
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, broken());
+  let _ = server.flush();
+  let filler = "x".repeat(maxSourceBytes());
+  let huge = "// {filler}\n{broken()}";
+  changeText(mut server, uri, 2, huge);
+  let sent = server.flush();
+  let cleared = published(sent, uri);
+
+  ensure(Option.isSome(cleared)
+    && Vec.len(Option.unwrap(move cleared)) == 0, "the failed check clears the old error");
+
+  // Nothing is left to clear when the file is fixed.
+  changeText(mut server, uri, 3, fixed());
+  let again = server.flush();
+  let fresh = Option.expect(published(again, uri), "the next check publishes main.sr");
+  ensure(Vec.len(fresh) == 0, "no error");
 }
 
 test "acceptsUnsavedTextCheckedInsteadOfDisk" {

@@ -46,19 +46,37 @@ export let analyze(mut resolved: ResolvedProject): DriverAnalysis {
 // default; the manifest check has already rejected a triple that isn't in
 // the table.
 export let analyzeFor(mut resolved: ResolvedProject, entry: Option<TargetEntry>): DriverAnalysis {
-  return analyzeWith(mut resolved, entry, Arc.new(CheckProgress.new()));
+  // A fresh progress is never cancelled.
+  return Option.unwrap(analyzeWith(mut resolved, entry, Arc.new(CheckProgress.new())));
 }
 
-// `analyzeFor`, advancing `progress` through the passes.
-export let analyzeWith(mut resolved: ResolvedProject, entry: Option<TargetEntry>, progress: Arc<CheckProgress>): DriverAnalysis {
+// `analyzeFor`, advancing `progress` through the passes; `None` when
+// `progress` is cancelled, checked before each pass (05 §14.01.06
+// "Stopping a check").
+export let analyzeWith(mut resolved: ResolvedProject, entry: Option<TargetEntry>, progress: Arc<CheckProgress>): Option<DriverAnalysis> {
   progress.begin(phaseTypes(), 0);
   let mut types = checkTypesWith(resolved, progress.clone());
+
+  if (progress.isCancelled()) {
+    return Option.None;
+  }
+
   progress.mark("elaborate");
   elaborate(mut resolved, mut types);
+
+  if (progress.isCancelled()) {
+    return Option.None;
+  }
+
   progress.mark("ownership");
   // Ownership, then effects: the effects pass reads the values each function
   // drops, which the ownership pass finds.
   let safety = analyzeSafetyWith(resolved, types, progress.clone());
+
+  if (progress.isCancelled()) {
+    return Option.None;
+  }
+
   progress.begin(phaseEffects(), 0);
   progress.mark("effects");
   let effects = checkEffects(safety.lookups, resolved, types, safety.drops);
@@ -93,7 +111,7 @@ export let analyzeWith(mut resolved: ResolvedProject, entry: Option<TargetEntry>
 
   sortDiagnostics(mut shown);
 
-  return DriverAnalysis {
+  return Option.Some(DriverAnalysis {
     types: types;
     safetyFacts: safety.facts;
     effects: effects.known;
@@ -108,7 +126,7 @@ export let analyzeWith(mut resolved: ResolvedProject, entry: Option<TargetEntry>
     indexDisjointness: safety.indexDisjointness;
     methodFields: safety.methodFields;
     diagnostics: shown;
-  };
+  });
 }
 
 let chosenTarget(resolved: ResolvedProject, entry: Option<TargetEntry>): TargetEntry {
@@ -135,25 +153,37 @@ export let checkProject(move project: Project): CheckedProject {
 // `checkProject` for `entry` (`struck build --target`), or the manifest's
 // target when `None`.
 export let checkProjectFor(move project: Project, entry: Option<TargetEntry>): CheckedProject {
-  return checkProjectWith(move project, entry, Arc.new(CheckProgress.new()));
+  // A fresh progress is never cancelled.
+  return Option.unwrap(checkProjectWith(move project, entry, Arc.new(CheckProgress.new())));
 }
 
-// `checkProjectFor`, advancing `progress` as the passes run.
-export let checkProjectWith(move project: Project, entry: Option<TargetEntry>, progress: Arc<CheckProgress>): CheckedProject {
+// `checkProjectFor`, advancing `progress` as the passes run; `None` when
+// `progress` is cancelled before a pass (05 §14.01.06 "Stopping a check").
+export let checkProjectWith(move project: Project, entry: Option<TargetEntry>, progress: Arc<CheckProgress>): Option<CheckedProject> {
   progress.resetTimes();
   let mut resolved = resolveProjectWith(project, progress.clone());
-  let analysis = analyzeWith(mut resolved, entry, progress.clone());
+
+  if (progress.isCancelled()) {
+    return Option.None;
+  }
+
+  let analysis = analyzeWith(mut resolved, entry, progress.clone()) |> try;
+
+  if (progress.isCancelled()) {
+    return Option.None;
+  }
+
   progress.begin(phaseModel(), 0);
   progress.mark("semantic model");
   let model = buildSemanticModel(resolved, analysis);
 
-  return CheckedProject {
+  return Option.Some(CheckedProject {
     project: project;
     resolved: resolved;
     analysis: analysis;
     model: model;
     testsLeft: 0;
-  };
+  });
 }
 
 impl CheckedProject = {
@@ -180,18 +210,18 @@ impl CheckCache = {
     return keptFor(this.recent, project);
   }
 
-  let check(this, move project: Project, snapshot: String, work: dyn Fn(move Project) -> CheckedProject @effects(alloc, io, panic, block)): Arc<CheckedProject> {
+  let check(this, move project: Project, snapshot: String, work: dyn Fn(move Project) -> Option<CheckedProject> @effects(alloc, io, panic, block)): Option<Arc<CheckedProject>> {
     if (keptFor(this.recent, project) is .Some(found)) {
       if (found is (checked, seen)) {
-        return checked.clone();
+        return Option.Some(checked.clone());
       }
     }
 
     // The check runs with no lock held, so a request for a project that is
-    // already kept never waits for it.
-    let checked = Arc.new(work(move project));
+    // already kept never waits for it. A stopped check is not kept.
+    let checked = Arc.new(work(move project) |> try);
     keep(this.recent, checked.clone(), snapshot);
-    return checked;
+    return Option.Some(checked);
   }
 }
 
