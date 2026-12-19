@@ -417,6 +417,8 @@ impl FnLowerer = {
     }
 
     let once = OrderedSet.contains(checked.analysis.calledOnce, key.clone());
+    // A closure called once moves its environment out.
+    let writing = once || OrderedSet.contains(types.writingLambdas, key.clone());
     let mut fields: Vec<Field> = Vec.new();
     let mut values: Vec<Operand> = Vec.new();
     let mut kept: Vec<(NodeKey, bool)> = Vec.new();
@@ -458,7 +460,9 @@ impl FnLowerer = {
         fieldType = pointer;
       }
       else {
-        if (capture.kind == CaptureKind.Move) {
+        // A moved capture is written through the environment only when
+        // the body writes it (03 §09.02).
+        if (capture.kind == CaptureKind.Move && writing) {
           mutable = true;
         }
 
@@ -537,6 +541,9 @@ impl FnLowerer = {
 
     let mut fields: Vec<Field> = Vec.new();
     let mut mutable = false;
+    let once = OrderedSet.contains(checked.analysis.calledOnce, lambda.clone());
+    // A closure called once moves its environment out.
+    let writing = once || OrderedSet.contains(types.writingLambdas, lambda.clone());
 
     for (let capture in captures) {
       let checkedOf = this.checkedType(checked, cx, capture.reference.clone());
@@ -553,7 +560,7 @@ impl FnLowerer = {
         capture.kind == CaptureKind.Borrow
         || capture.kind == CaptureKind.BorrowMutable;
 
-      if (capture.kind == CaptureKind.BorrowMutable || capture.kind == CaptureKind.Move) {
+      if (capture.kind == CaptureKind.BorrowMutable || (capture.kind == CaptureKind.Move && writing)) {
         mutable = true;
       }
 
@@ -566,7 +573,6 @@ impl FnLowerer = {
       Vec.push(mut fields, Field { name: capture.name.clone(); ty: fieldType });
     }
 
-    let once = OrderedSet.contains(checked.analysis.calledOnce, lambda.clone());
     cx.closureInfo(checked, result.clone(), move fields, mutable, once);
 
     let inner: View<Type> = innerResult;
