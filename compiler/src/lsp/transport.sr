@@ -449,6 +449,8 @@ impl LspConnection = {
       queued: Vec.new();
       sent: Vec.new();
       output: Arc.new(Mutex.new(()));
+      started: Instant.now();
+      clock: 0;
     };
   }
 
@@ -459,6 +461,8 @@ impl LspConnection = {
       queued: messages;
       sent: Vec.new();
       output: Arc.new(Mutex.new(()));
+      started: Instant.now();
+      clock: 0;
     };
   }
 
@@ -490,9 +494,55 @@ impl LspConnection = {
       return this.receive();
     }
 
-    // The stl has no way to ask whether standard input holds a byte
-    // without waiting for one, so nothing counts as queued.
-    return Result.Ok(Option.None);
+    let ready = Console.waitInput(0);
+
+    if (ready is .Ok(false)) {
+      return Result.Ok(Option.None);
+    }
+
+    return this.receive();
+  }
+
+  let now(this): u64 {
+    if (this.inMemory) {
+      return this.clock;
+    }
+
+    return u64.fromLossy(this.started.elapsed().asMillis());
+  }
+
+  let receiveBefore(mut this, due: u64): Result<LspArrival, String> {
+    if (this.inMemory) {
+      if (Vec.len(this.queued) == 0 && !this.exited) {
+        if (due > this.clock) {
+          this.clock = due;
+        }
+
+        return Result.Ok(LspArrival.TimedOut);
+      }
+    }
+    else {
+      let now = this.now();
+
+      let limit: i64 = if (due > now) {
+        i64.fromLossy(due - now)
+      }
+      else {
+        0
+      };
+
+      let ready = Console.waitInput(limit);
+
+      if (ready is .Ok(false)) {
+        return Result.Ok(LspArrival.TimedOut);
+      }
+    }
+
+    let read = this.receive() |> try;
+
+    let .Some(message) = read else { return Result.Ok(LspArrival.Ended); };
+
+    return Result.Ok(LspArrival.Message { message: message });
   }
 
   let send(mut this, message: LspMessage): Result<unit, String> {

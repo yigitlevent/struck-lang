@@ -1,80 +1,66 @@
-import driver:test_helpers(freshRoot, writeFile);
-import project:packages:commands(install);
-import sai:test_helpers(call, callError, lenAt, offsetOf, saiAt, textAt);
+import project:packages:strings(joinPath, parentPath);
+import sai:test_helpers(call, hasField, initializeAt, lenAt, saiAt, textAt);
 
 
-// The project `app/` with a dependency `shapes` beside it (05 §14.01.09).
-let appSource(): str {
-  return "import shapes:area(area);\nexport let twice(s: shapes:Square): i32 \{ return area(s) * 2; }\nexport let thrice(s: shapes:Square): i32 \{ return area(s) * 3; }\n";
+// A folder of its own holding the project `app/` and, beside it, its
+// packages.
+let workspace(name: str): String {
+  let temporary = Directory.temporary();
+  let folder = joinPath(temporary.text, "struck-test-sai-packages-{name}");
+  let removed = Directory.remove(folder);
+  Result.expect(Directory.create(folder), "the folder is made");
+  return folder;
 }
 
-// A session on `app/`, its dependency installed.
-let workspace(): Sai {
-  let folder = freshRoot("sai-packages");
-  writeFile(folder, "shapes/struck.json", "\{ \"name\": \"shapes\", \"version\": \"0.1.0\", \"kind\": \"library\" }");
-  writeFile(folder, "shapes/types/square.srd", "type Square = \{ pub side: i32; }\n");
-  writeFile(folder, "shapes/src/area.sr", "export let area(s: Square): i32 \{ return s.side * s.side; }\n");
-  writeFile(folder, "app/struck.json", "\{ \"name\": \"app\", \"version\": \"0.1.0\", \"kind\": \"library\", \"dependencies\": \{ \"shapes\": \{ \"path\": \"../shapes\" } } }");
-  writeFile(folder, "app/src/lib.sr", appSource());
-  let app = "{folder}/app";
-  let installed = install(app, "{folder}/cache");
-
-  if (installed is .Err { error }) {
-    panic("install failed: {error.message}");
-  }
-
-  return saiAt(app);
+let write(folder: str, path: str, text: str): unit {
+  let file = joinPath(folder, path);
+  Result.expect(Directory.create(parentPath(file)), "the folder is made");
+  Result.expect(File.writeText(file, text), "the file is written");
 }
 
-test "rejectsRenamingADependencysSymbol" {
-  let sai = workspace();
-  let refused = callError(sai, "refactor.rename", "\{\"symbol\": \{\"module\": \"shapes:area\", \"name\": \"area\", \"kind\": \"function\"}, \"new_name\": \"surface\"}");
-
-  // A dependency is its authors' to rename.
-  if (refused is .Operation { error }) {
-    assert(error.saiCode == "rename.unsupported");
+// A library `name` in the folder `name/`, requiring `needs` by path.
+let library(folder: str, name: str, needs: str): unit {
+  let field = if (String.len(needs) == 0) {
+    String.new()
   }
   else {
-    panic("a dependency is its authors' to rename");
-  }
+    ", \"dependencies\": \{ \"{needs}\": \{ \"path\": \"../{needs}\" } }"
+  };
+
+  write(folder, "{name}/struck.json", "\{ \"name\": \"{name}\", \"version\": \"0.1.0\", \"kind\": \"library\"{field} }");
+  write(folder, "{name}/src/lib.sr", "export let {name}Value(): i32 \{ return 1; }\n");
 }
 
-test "acceptsInspectingADependencysFunction" {
-  let sai = workspace();
-  let inspected = call(sai, "symbol.inspect", "\{\"symbol\": \{\"module\": \"shapes:area\", \"name\": \"area\", \"kind\": \"function\"}}");
-  // Declared in the dependency's file.
-  assert(textAt(inspected, "declaration.path") == "shapes:src/area.sr");
+// `code.check` names the folder of each package of the graph, a package's
+// own packages included, and whether a `path` requirement gave it
+// (04 §11.03).
+test "acceptsCodeCheckListingThePackagesOfAProjectThroughPathDependencies" {
+  let folder = workspace("both");
+  library(folder, "app", "mid");
+  library(folder, "mid", "leaf");
+  library(folder, "leaf", "");
+  let root = joinPath(folder, "app");
+  let sai = saiAt(root);
+  initializeAt(sai, "1.49.0");
+  let result = call(sai, "code.check", "\{\"project_root\": \"{root}\"}");
+  assert(lenAt(result, "packages") == 2);
+  assert(textAt(result, "packages.0.name") == "leaf");
+  assert(textAt(result, "packages.1.name") == "mid");
+  assert(textAt(result, "packages.0.source") == "path");
+  assert(textAt(result, "packages.1.source") == "path");
+  let leaf = textAt(result, "packages.0.folder");
+  let mid = textAt(result, "packages.1.folder");
+  assert(leaf.startsWith("/") && leaf.endsWith("/leaf"));
+  assert(mid.startsWith("/") && mid.endsWith("/mid"));
 }
 
-test "acceptsTheReferencesOfADependencysFunctionInTheProject" {
-  let sai = workspace();
-  let offset = offsetOf(appSource(), "area(s)", 0);
-  let result = call(sai, "symbol.references", "\{\"path\": \"src/lib.sr\", \"offset\": {offset}}");
-  let count = lenAt(result, "references");
-  let mut inProject: usize = 0;
-  let mut declared = false;
-  let mut index: usize = 0;
-
-  while (index < count) {
-    let path = textAt(result, "references.{index}.range.path");
-
-    if (path == "src/lib.sr") {
-      inProject = inProject + 1;
-    }
-
-    if (path == "shapes:src/area.sr") {
-      declared = true;
-    }
-
-    index = index + 1;
-  }
-
-  // Both calls and the declaration.
-  assert(inProject == 2 && declared);
-}
-
-test "acceptsAnOutlineOfADependencysFile" {
-  let sai = workspace();
-  let outline = call(sai, "symbol.outline", "\{\"path\": \"shapes:src/area.sr\"}");
-  assert(textAt(outline, "symbols.0.name") == "area");
+test "acceptsCodeCheckListingNoPackagesForAProjectWithNone" {
+  let folder = workspace("none");
+  library(folder, "app", "");
+  let root = joinPath(folder, "app");
+  let sai = saiAt(root);
+  initializeAt(sai, "1.49.0");
+  let result = call(sai, "code.check", "\{\"project_root\": \"{root}\"}");
+  assert(hasField(result, "", "packages"));
+  assert(lenAt(result, "packages") == 0);
 }

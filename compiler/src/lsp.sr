@@ -5,7 +5,7 @@
 
 import driver(analysisStackBytes, onLargeStack);
 import lsp:cache(answerKey, cachedAnswer, loadCache, saveCache, savedDiagnostics, wordStarts);
-import lsp:diagnostics(convert, fileOf, isPreludeFolder, preludeParts, preludePlace, projectRoot);
+import lsp:diagnostics(convert, fileOf, isPreludeFolder, preludeParts, preludePlace, projectRoot, watchArea);
 import lsp:inlay_hints(encode as encodeHints);
 import lsp:navigate(definition, hover);
 import lsp:position(offsetOf, positionOf);
@@ -173,6 +173,200 @@ let quietMillis(): i64 { return 300; }
 // How often a request waiting for a check looks again.
 let pollMillis(): i64 { return 25; }
 
+// How long the files changed outside the editor must be quiet before their
+// projects are checked (05 §14.01.06).
+let watchQuietMillis(): u64 { return 200; }
+
+// How long after the first change the check is due at the latest.
+let watchLimitMillis(): u64 { return 2000; }
+
+// Whether `path` is `folder` or a path under it.
+let holdsPath(folder: str, path: str): bool {
+  if (path == folder) {
+    return true;
+  }
+
+  if (folder.endsWith("/")) {
+    return path.startsWith(folder);
+  }
+
+  let prefix = "{folder}/";
+  return path.startsWith(prefix);
+}
+
+// Whether a change of `kind` (1 created, 2 changed, 3 deleted) to `path` is
+// one the server asks the client to report.
+let watchedPath(path: str, kind: i64): bool {
+  if (path.endsWith(".sr") || path.endsWith(".srd") || path.endsWith("/struck.json") || path.endsWith("/struck-lock.json")) {
+    return true;
+  }
+
+  if (kind == 3) {
+    for (let part in String.split(path, "/")) {
+      if (part == "src" || part == "types" || part == "tests") {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+// Whether the file at `path` is open in the editor as part of the project at
+// `root`.
+let isOpenIn(server: Server, root: str, path: str): bool {
+  for (let entry in OrderedMap.entries(server.documents)) {
+    if (copyPlace(entry.value.place) is .Some(place)) {
+      if (place is (documentRoot, relative)) {
+        if (documentRoot == root && fileOf(documentRoot, relative) == path) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+// The path of one change of `didChangeWatchedFiles`, when it is one the
+// server asks for.
+let changeOf(item: Json): Option<String> {
+  let uriJson = item.get("uri") |> try;
+  let uri = uriJson.asText() |> try;
+  let path = filePath(uri) |> try;
+  let mut kind: i64 = 2;
+
+  if (item.get("type") is .Some(typeJson)) {
+    if (typeJson.asI64() is .Some(number)) {
+      kind = number;
+    }
+  }
+
+  if (!watchedPath(path, kind)) {
+    return Option.None;
+  }
+
+  return Option.Some { value: path };
+}
+
+// Notes the projects a change to the file at `path` reaches (05 §14.01.06):
+// its owner, the session whose area is the longest that holds it, unless the
+// file is open there, and each session whose packages' folders hold it.
+// `areas` holds each session's root and area.
+let noteChange(mut server: Server, areas: Vec<(String, String)>, path: str, now: u64): unit {
+  let mut owner = String.new();
+  let mut found = false;
+  let mut best: usize = 0;
+
+  for (let entry in areas) {
+    if (entry is (root, area)) {
+      if (holdsPath(area, path) && (!found || String.len(area) > best)) {
+        owner = root.clone();
+        best = String.len(area);
+        found = true;
+      }
+    }
+  }
+
+  if (found && !isOpenIn(server, owner, path)) {
+    server.waiting.add(owner, now);
+  }
+
+  for (let entry in areas) {
+    if (entry is (root, area)) {
+      if (!(found && root == owner)) {
+        let folders = server.foldersOf(root);
+        let mut reached = false;
+
+        for (let folder in folders) {
+          if (holdsPath(folder, path)) {
+            reached = true;
+          }
+        }
+
+        if (reached) {
+          server.waiting.add(root, now);
+        }
+      }
+    }
+  }
+}
+
+// The `client/registerCapability` request that has the client report changes
+// to the files a check reads (05 §14.01.06).
+let watchRegistration(): LspRequest {
+  let patterns: Array<str, 3> = ["**/*.\{sr,srd}", "**/struck.json", "**/struck-lock.json"];
+  let mut watchers: Vec<Json> = Vec.new();
+
+  for (let pattern in patterns) {
+    let mut watcher: Vec<JsonField> = Vec.new();
+    lspPut(mut watcher, "globPattern", lspText(pattern));
+    Vec.push(mut watchers, lspObject(move watcher));
+  }
+
+  // A deleted folder may be reported as itself, with no file in it.
+  let mut folders: Vec<JsonField> = Vec.new();
+  lspPut(mut folders, "globPattern", lspText("**/\{src,types,tests}/**"));
+  lspPut(mut folders, "kind", lspNumber(4));
+  Vec.push(mut watchers, lspObject(move folders));
+
+  let mut options: Vec<JsonField> = Vec.new();
+  lspPut(mut options, "watchers", lspArray(move watchers));
+
+  let mut registration: Vec<JsonField> = Vec.new();
+  lspPut(mut registration, "id", lspText("struck-watched-files"));
+  lspPut(mut registration, "method", lspText("workspace/didChangeWatchedFiles"));
+  lspPut(mut registration, "registerOptions", lspObject(move options));
+
+  let mut registrations: Vec<Json> = Vec.new();
+  Vec.push(mut registrations, lspObject(move registration));
+  let mut fields: Vec<JsonField> = Vec.new();
+  lspPut(mut fields, "registrations", lspArray(move registrations));
+  let id = LspRequestId.Text { value: String.from("struck-watched-files-register") };
+  return LspRequest.new(move id, String.from("client/registerCapability"), lspObject(move fields));
+}
+
+// The folders of the packages a check read.
+let packageFolders(checked: CheckedProject): Vec<String> {
+  let mut folders: Vec<String> = Vec.new();
+
+  for (let package in checked.project.packages.packages) {
+    Vec.push(mut folders, package.folder.clone());
+  }
+
+  return folders;
+}
+
+impl Waiting = {
+  let new(): Waiting { return Waiting { roots: OrderedSet.new(); first: 0; last: 0 }; }
+
+  let add(mut this, root: str, now: u64): unit {
+    if (OrderedSet.len(this.roots) == 0) {
+      this.first = now;
+    }
+
+    this.last = now;
+    OrderedSet.insert(mut this.roots, String.from(root));
+  }
+
+  let due(this): Option<u64> {
+    if (OrderedSet.len(this.roots) == 0) {
+      return Option.None;
+    }
+
+    let quiet = this.last + watchQuietMillis();
+    let limit = this.first + watchLimitMillis();
+
+    if (quiet < limit) {
+      return Option.Some { value: quiet };
+    }
+
+    return Option.Some { value: limit };
+  }
+
+  let take(mut this): OrderedSet<String> { return Mem.replace(mut this.roots, OrderedSet.new()); }
+}
+
 // Checks the project at `root` with the open files' text and converts what
 // it finds to LSP messages: one `publishDiagnostics` per checked file, and
 // one clearing each URI of `previous` that no longer has any.
@@ -209,7 +403,15 @@ let checkOpen(session: SaiSession, root: str, open: Open, encoding: Encoding, pr
   let files = checkedFiles(checked);
   let now = publishFiles(root, open, encoding, previous, files, checked.model.diagnostics, shown, mut sent);
 
-  let last = LastCheck { checked: checked; snapshot: snapshot; texts: open.texts.clone() };
+  let folders = packageFolders(checked);
+
+  let last = LastCheck {
+    checked: checked;
+    snapshot: snapshot;
+    texts: open.texts.clone();
+    folders: folders;
+  };
+
   return CheckOutcome { sent: sent; done: Option.Some { value: (now, last) } };
 }
 
@@ -815,6 +1017,9 @@ impl Server = {
       hintsChanged: false;
       shared: Option.None;
       workDone: false;
+      folders: OrderedMap.new();
+      waiting: Waiting.new();
+      clock: 0;
     };
   }
 
@@ -1711,6 +1916,9 @@ impl Server = {
         }
       }
     }
+    else if (method == "workspace/didChangeWatchedFiles") {
+      this.watched(params, this.clock);
+    }
     else if (method == "workspace/didChangeConfiguration") {
       let before = this.hintSettings;
       let mut struck: Json = Json.Null;
@@ -1862,8 +2070,59 @@ impl Server = {
     if (outcome.done is .Some(found)) {
       if (found is (now, last)) {
         OrderedMap.insert(mut this.published, String.from(root), now.clone());
+        let _ = OrderedMap.remove(mut this.folders, String.from(root));
+        OrderedMap.insert(mut this.folders, String.from(root), last.folders.clone());
       }
     }
+  }
+
+  let watched(mut this, params: Json, now: u64): unit {
+    let mut areas: Vec<(String, String)> = Vec.new();
+
+    for (let entry in OrderedMap.entries(this.sessions)) {
+      Vec.push(mut areas, (entry.key.clone(), watchArea(entry.key)));
+    }
+
+    let .Some(changes) = params.get("changes") else { return; };
+    let .Array { items } = changes else { return; };
+
+    for (let item in items) {
+      if (changeOf(item) is .Some(path)) {
+        noteChange(mut this, areas, path, now);
+      }
+    }
+  }
+
+  let dueAt(this): Option<u64> { return this.waiting.due(); }
+
+  let release(mut this, now: u64): bool {
+    let .Some(due) = this.waiting.due() else { return false; };
+
+    if (due > now) {
+      return false;
+    }
+
+    let roots = this.waiting.take();
+
+    for (let root in OrderedSet.items(roots)) {
+      OrderedSet.insert(mut this.dirty, root.clone());
+    }
+
+    return true;
+  }
+
+  let foldersOf(this, root: str): Vec<String> {
+    if (OrderedMap.get(this.folders, String.from(root)) is .Some(found)) {
+      return found.clone();
+    }
+
+    if (this.shared is .Some(shared)) {
+      if (lastOf(shared, root) is .Some(last)) {
+        return last.folders.clone();
+      }
+    }
+
+    return Vec.new();
   }
 }
 
@@ -1934,6 +2193,12 @@ export let serve(mut connection: LspConnection): Result<unit, String> {
     server.attach(connection.output.clone());
   }
 
+  // A client that can be asked to watch files reports the changes made
+  // outside the editor (05 §14.01.06).
+  if (Option.unwrapOr(params.dynamicWatching, false)) {
+    connection.send(LspMessage.Request { request: watchRegistration() }) |> try;
+  }
+
   server.hintSettings.update(options);
   let mut refreshesSent: u32 = 0;
   // A request found while taking queued notifications, answered next.
@@ -1948,58 +2213,96 @@ export let serve(mut connection: LspConnection): Result<unit, String> {
         return Result.Err(error.clone());
       }
 
-      let read = connection.receive() |> try;
+      // Files changed outside the editor wait for their quiet period: the
+      // next message is waited for no longer than that (05 §14.01.06).
+      if (server.dueAt() is .Some(limit)) {
+        let arrival = connection.receiveBefore(limit) |> try;
 
-      let .Some(next) = read else { return Result.Ok(()); };
+        match (arrival) {
+          | Message { message } => {
+              pending = Option.Some { value: message };
+            }
+          | Ended => {
+              return Result.Ok(());
+            }
+          | TimedOut => {
+              let at = connection.now();
 
-      pending = Option.Some { value: next };
+              let upto = if (at > limit) {
+              at
+            }
+            else {
+              limit
+            };
+
+              if (server.release(upto)) {
+              sendAll(mut connection, dispatch(mut server)) |> try;
+            }
+            }
+        };
+      }
+      else {
+        let read = connection.receive() |> try;
+
+        let .Some(next) = read else { return Result.Ok(()); };
+
+        pending = Option.Some { value: next };
+      }
     }
 
-    let message = Option.unwrap(Mem.replace(mut pending, Option.None));
+    if (Option.isSome(pending)) {
+      server.clock = connection.now();
+      let message = Option.unwrap(Mem.replace(mut pending, Option.None));
 
-    match (message) {
-      | Request { request } => {
-          if (connection.handleShutdown(request) |> try) {
-          return Result.Ok(());
-        }
+      match (message) {
+        | Request { request } => {
+            if (connection.handleShutdown(request) |> try) {
+            return Result.Ok(());
+          }
 
-          let response = server.request(move request);
-          connection.send(LspMessage.Response { response: response }) |> try;
-        }
-      | Response { response } => {}
-      | Notification { notification: note } => {
-          if (note.method == "exit") {
-          return Result.Ok(());
-        }
+            let response = server.request(move request);
+            connection.send(LspMessage.Response { response: response }) |> try;
+          }
+        | Response { response } => {}
+        | Notification { notification: note } => {
+            if (note.method == "exit") {
+            return Result.Ok(());
+          }
 
-          server.notification(note);
-          // Take every notification already queued, so a burst of
-          // keystrokes is checked once.
-          let (next, failed) = drainQueued(mut connection, mut server);
-          pending = next;
-          failure = failed;
+            server.notification(note);
+            // Take every notification already queued, so a burst of
+            // keystrokes is checked once.
+            let (next, failed) = drainQueued(mut connection, mut server);
+            pending = next;
+            failure = failed;
+            sendAll(mut connection, dispatch(mut server)) |> try;
+            let changed = Mem.replace(mut server.hintsChanged, false);
 
-          let sent = if (Option.isSome(server.shared)) {
-          server.schedule()
-        }
-        else {
-          server.flush()
-        };
+            if (changed && refreshes) {
+            refreshesSent = refreshesSent + 1;
 
-          sendAll(mut connection, move sent) |> try;
-          let changed = Mem.replace(mut server.hintsChanged, false);
+            let refreshId = LspRequestId.Text {
+              value: "struck-inlay-hint-refresh-{refreshesSent}";
+            };
 
-          if (changed && refreshes) {
-          refreshesSent = refreshesSent + 1;
-          let refreshId = LspRequestId.Text { value: "struck-inlay-hint-refresh-{refreshesSent}" };
-          let refresh = LspRequest.new(move refreshId, String.from("workspace/inlayHint/refresh"), Json.Null);
-          connection.send(LspMessage.Request { request: refresh }) |> try;
-        }
-        }
-    };
+            let refresh = LspRequest.new(move refreshId, String.from("workspace/inlayHint/refresh"), Json.Null);
+            connection.send(LspMessage.Request { request: refresh }) |> try;
+          }
+          }
+      };
+    }
   }
 
   return Result.Ok(());
+}
+
+// `flush` or `schedule`, whichever the server's checks run by.
+let dispatch(mut server: Server): Vec<LspNotification> {
+  if (Option.isSome(server.shared)) {
+    return server.schedule();
+  }
+
+  return server.flush();
 }
 
 // Hands every notification already queued to `server`; gives the first

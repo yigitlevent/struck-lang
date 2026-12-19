@@ -58,6 +58,7 @@ typedef intptr_t ssize_t;
 #include <inttypes.h>
 #include <limits.h>
 #include <math.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -1008,6 +1009,73 @@ int32_t struck_console_read_byte(void)
 }
 
 uint64_t struck_console_buffered(void) { return (uint64_t)(console_filled - console_at); }
+
+/* Waits up to `milliseconds` (a negative limit has none) until a byte of
+ * standard input can be read without waiting: 1 when one can, or the input
+ * has ended or failed, so the next read says so; 0 when the time ran out;
+ * minus one less the error number when the wait failed. A byte the buffer
+ * holds counts. */
+int32_t struck_console_wait_input(int64_t milliseconds)
+{
+  if (console_at != console_filled)
+  {
+    return 1;
+  }
+  fflush(stdout);
+#if defined(_WIN32)
+  HANDLE handle = GetStdHandle(STD_INPUT_HANDLE);
+  if (handle == INVALID_HANDLE_VALUE || handle == NULL)
+  {
+    return 1;
+  }
+  if (GetFileType(handle) != FILE_TYPE_PIPE)
+  {
+    /* A file is always ready; a console wakes on any event, so a read may
+     * still wait for the line. */
+    if (GetFileType(handle) == FILE_TYPE_CHAR)
+    {
+      DWORD waited = WaitForSingleObject(handle, milliseconds < 0 ? INFINITE : (DWORD)milliseconds);
+      return waited == WAIT_OBJECT_0 ? 1 : (waited == WAIT_TIMEOUT ? 0 : -1 - EIO);
+    }
+    return 1;
+  }
+  ULONGLONG deadline = GetTickCount64() + (ULONGLONG)(milliseconds < 0 ? 0 : milliseconds);
+  for (;;)
+  {
+    DWORD available = 0;
+    if (!PeekNamedPipe(handle, NULL, 0, NULL, &available, NULL))
+    {
+      /* A closed pipe: the read gives the end. */
+      return 1;
+    }
+    if (available > 0)
+    {
+      return 1;
+    }
+    if (milliseconds >= 0 && GetTickCount64() >= deadline)
+    {
+      return 0;
+    }
+    Sleep(1);
+  }
+#else
+  struct pollfd watched;
+  watched.fd = 0;
+  watched.events = POLLIN;
+  watched.revents = 0;
+  int limit = milliseconds < 0 ? -1 : (milliseconds > 2147483647 ? 2147483647 : (int)milliseconds);
+  int ready;
+  do
+  {
+    ready = poll(&watched, 1, limit);
+  } while (ready < 0 && errno == EINTR);
+  if (ready < 0)
+  {
+    return -1 - errno;
+  }
+  return ready == 0 ? 0 : 1;
+#endif
+}
 
 void struck_console_write_byte(uint8_t byte)
 {

@@ -1,0 +1,314 @@
+import driver:test_helpers(writeFile);
+import lsp(serve);
+import lsp:protocol(copyJson, lspNumber, lspObject, lspPut, lspText);
+import lsp:test_helpers(capabilitiesParams, compilerCrate, documentParams, ensure, layerUri, lspProject, mainUri, noteMessage, openText, published, replyTo, requestMessage, startMessages, uriIn);
+import sai:test_helpers(jsonAt, parsed, textAt);
+
+
+// Files changed outside the editor: the registration, the projects that
+// wait, and the check that follows (05 §14.01.06).
+
+let valid(): str { return "let main(): i32 \{ return 1; }"; }
+
+let broken(): str { return "let other(): i32 \{ return true; }"; }
+
+// `didChangeWatchedFiles` parameters with one change of `kind`.
+let oneChange(uri: str, kind: u32): Json {
+  return parsed("\{\"changes\": [\{\"uri\": \"{uri}\", \"type\": {kind}}]}");
+}
+
+// A server that has checked `uri`'s project once, as an editor opening it
+// does.
+let openedServer(uri: str, text: str): Server {
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, text);
+  let _ = server.flush();
+  return server;
+}
+
+// Takes the check that is due at `now`, as the serving loop does: what the
+// check sends.
+let checkAfter(mut server: Server, now: u64): Vec<LspNotification> {
+  ensure(server.release(now), "the change is due by {now}");
+  return server.flush();
+}
+
+test "acceptsACreatedFileWithAnErrorAndItsDeletion" {
+  let root = lspProject("lsp-watch-created", "", valid());
+  let mut server = openedServer(mainUri(root), valid());
+  let extra = uriIn(root, "src/extra.sr");
+  writeFile(root, "src/extra.sr", broken());
+  server.watched(oneChange(extra, 1), 0);
+  let sent = checkAfter(mut server, 200);
+  let found = Option.expect(published(sent, extra), "the new file's diagnostics");
+  ensure(Vec.len(found) == 1 && textAt(found[0], "code") == "T0002", "its error is published");
+
+  let file = Path.of(root).join("src/extra.sr").text;
+  Result.expect(File.remove(file), "the file is removed");
+  server.watched(oneChange(extra, 3), 1000);
+  let later = checkAfter(mut server, 1200);
+  let cleared = Option.expect(published(later, extra), "the deleted file's diagnostics");
+  ensure(Vec.len(cleared) == 0, "its diagnostics are cleared");
+}
+
+test "acceptsADeletedFolderReportedAsOneEvent" {
+  let root = lspProject("lsp-watch-folder", "", valid());
+  writeFile(root, "src/util/more.sr", "let more(): i32 \{ return true; }");
+  let mut server = openedServer(mainUri(root), valid());
+  let more = uriIn(root, "src/util/more.sr");
+  let folder = Path.of(root).join("src/util").text;
+  Result.expect(Directory.remove(folder), "the folder is removed");
+  server.watched(oneChange(uriIn(root, "src/util"), 3), 0);
+  let sent = checkAfter(mut server, 200);
+  let cleared = Option.expect(published(sent, more), "the removed file's diagnostics");
+  ensure(Vec.len(cleared) == 0, "the files of the folder are cleared");
+}
+
+test "acceptsADeletedManifestRecheckingItsProject" {
+  let root = lspProject("lsp-watch-manifest", "", valid());
+  writeFile(root, "struck.json", "\{}");
+  let mut server = openedServer(mainUri(root), valid());
+  let before = server.checks();
+  let manifest = Path.of(root).join("struck.json").text;
+  Result.expect(File.remove(manifest), "the manifest is removed");
+  server.watched(oneChange(uriIn(root, "struck.json"), 3), 0);
+  let _ = checkAfter(mut server, 200);
+  ensure(server.checks() == before + 1, "one check of the project");
+}
+
+test "acceptsAChangedManifestAndLockFile" {
+  let root = lspProject("lsp-watch-lock", "", valid());
+  writeFile(root, "struck.json", "\{}");
+  let mut server = openedServer(mainUri(root), valid());
+  let before = server.checks();
+  server.watched(oneChange(uriIn(root, "struck.json"), 2), 0);
+  let _ = checkAfter(mut server, 200);
+  ensure(server.checks() == before + 1, "a changed manifest is checked");
+  server.watched(oneChange(uriIn(root, "struck-lock.json"), 1), 500);
+  let _ = checkAfter(mut server, 700);
+  ensure(server.checks() == before + 2, "a lock file is checked");
+}
+
+test "acceptsTwentyChangedFilesGivingOneCheck" {
+  let root = lspProject("lsp-watch-twenty", "", valid());
+  let mut server = openedServer(mainUri(root), valid());
+  let before = server.checks();
+  let mut time: u64 = 0;
+
+  for (let number in 0..20) {
+    writeFile(root, "src/file{number}.sr", "let value{number}(): i32 \{ return {number}; }");
+    server.watched(oneChange(uriIn(root, "src/file{number}.sr"), 1), time);
+    time = time + 10;
+  }
+
+  ensure(!server.release(time + 100), "nothing is due before the quiet period ends");
+  let _ = checkAfter(mut server, time + 200);
+  ensure(server.checks() == before + 1, "one check for the twenty files");
+}
+
+test "acceptsAnOpenFileChangeGivingNoCheckInItsOwnProject" {
+  let root = lspProject("lsp-watch-open", "", valid());
+  let uri = mainUri(root);
+  let mut server = openedServer(uri, valid());
+  server.watched(oneChange(uri, 2), 0);
+  ensure(Option.isNone(server.dueAt()), "the editor's text stands for the file");
+  writeFile(root, "src/other.sr", valid());
+  server.watched(oneChange(uriIn(root, "src/other.sr"), 1), 0);
+  ensure(Option.unwrap(server.dueAt()) == 200, "a file that isn't open is rechecked");
+}
+
+// A library `name` in `folder/name/`, requiring `needs` by path.
+let library(folder: str, name: str, needs: str): unit {
+  let field = if (String.len(needs) == 0) {
+    String.new()
+  }
+  else {
+    ", \"dependencies\": \{ \"{needs}\": \{ \"path\": \"../{needs}\" } }"
+  };
+
+  writeFile(folder, "{name}/struck.json", "\{ \"name\": \"{name}\", \"version\": \"0.1.0\", \"kind\": \"library\"{field} }");
+  writeFile(folder, "{name}/src/lib.sr", "export let {name}Value(): i32 \{ return 1; }\n");
+}
+
+let chain(label: str): String {
+  let folder = lspProject(label, "", valid());
+  library(folder, "app", "mid");
+  library(folder, "mid", "leaf");
+  library(folder, "leaf", "");
+  return folder;
+}
+
+let libUri(folder: str, name: str): String { return uriIn(folder, "{name}/src/lib.sr"); }
+
+let libText(name: str): String { return "export let {name}Value(): i32 \{ return 1; }\n"; }
+
+test "acceptsADependencyChangeRecheckingItsDependentsThroughAnother" {
+  let folder = chain("lsp-watch-chain");
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, libUri(folder, "app"), libText("app"));
+  openText(mut server, libUri(folder, "mid"), libText("mid"));
+  let _ = server.flush();
+
+  // `leaf` has no session; `app` reaches it through `mid`.
+  writeFile(folder, "leaf/src/lib.sr", "export let leafValue(): i32 \{ return 2; }\n");
+  server.watched(oneChange(libUri(folder, "leaf"), 2), 0);
+  ensure(OrderedSet.len(server.waiting.roots) == 2, "both projects that read it wait");
+  let _ = checkAfter(mut server, 200);
+
+  // An open file of `mid` is rechecked in `app` alone.
+  server.watched(oneChange(libUri(folder, "mid"), 2), 1000);
+  ensure(OrderedSet.len(server.waiting.roots) == 1, "one project waits");
+  let sent = checkAfter(mut server, 1200);
+  ensure(Option.isSome(published(sent, libUri(folder, "app"))), "the dependent is checked");
+  ensure(Option.isNone(published(sent, libUri(folder, "mid"))), "the project of the open file is not");
+}
+
+test "acceptsAProjectWithNoSessionUnchecked" {
+  let root = lspProject("lsp-watch-nosession", "", valid());
+  let other = lspProject("lsp-watch-nosession-other", "", valid());
+  let mut server = openedServer(mainUri(root), valid());
+  writeFile(other, "src/new.sr", valid());
+  server.watched(oneChange(uriIn(other, "src/new.sr"), 1), 0);
+  ensure(Option.isNone(server.dueAt()), "no project waits for a file no session reads");
+}
+
+test "acceptsAPreludeLayerFileChangedOnDisk" {
+  let (folder, schemaText, code) = compilerCrate("lsp-watch-prelude", "", "");
+  let uri = layerUri(folder, "src/core/alloc.sr");
+  let mut server = openedServer(uri, code);
+  let before = server.checks();
+  server.watched(oneChange(layerUri(folder, "src/core/core.sr"), 2), 0);
+  let sent = checkAfter(mut server, 200);
+  ensure(server.checks() == before + 1, "the prelude is checked again");
+  ensure(Option.isSome(published(sent, uri)), "its layer files are published");
+}
+
+test "acceptsADueTimeThatMovesWithEachChangeUpToTheLimit" {
+  let mut waiting = Waiting.new();
+  ensure(Option.isNone(waiting.due()), "nothing waits");
+  waiting.add("/one", 0);
+  ensure(Option.unwrap(waiting.due()) == 200, "a quiet period after the change");
+  waiting.add("/two", 150);
+  ensure(Option.unwrap(waiting.due()) == 350, "later with the next change");
+  let mut time: u64 = 300;
+
+  while (time <= 1800) {
+    waiting.add("/one", time);
+    time = time + 150;
+  }
+
+  ensure(Option.unwrap(waiting.due()) == 2000, "never later than the limit after the first");
+  let roots = waiting.take();
+  ensure(OrderedSet.len(roots) == 2 && Option.isNone(waiting.due()), "taking empties the set");
+  waiting.add("/one", 5000);
+  ensure(Option.unwrap(waiting.due()) == 5200, "the limit counts from the new first change");
+}
+
+// What `serve` sends over a memory connection that reads `messages` and
+// then finds the input ended, with no `shutdown` after them.
+let serveUntilEnd(move messages: Vec<LspMessage>): Vec<Json> {
+  let mut connection = LspConnection.memory(move messages);
+  let result = serve(mut connection);
+
+  if (result is .Err(error)) {
+    panic("serve returns cleanly {error}");
+  }
+
+  let empty: Vec<Json> = Vec.new();
+  return Mem.replace(mut connection.sent, move empty);
+}
+
+let openMessage(uri: str, text: str): LspMessage {
+  let mut document: Vec<JsonField> = Vec.new();
+  lspPut(mut document, "uri", lspText(uri));
+  lspPut(mut document, "languageId", lspText("struck"));
+  lspPut(mut document, "version", lspNumber(1));
+  lspPut(mut document, "text", lspText(text));
+  let mut fields: Vec<JsonField> = Vec.new();
+  lspPut(mut fields, "textDocument", lspObject(move document));
+  return noteMessage("textDocument/didOpen", lspObject(move fields));
+}
+
+// Whether `message` is the request or notification `name`.
+let isMethod(message: Json, name: str): bool {
+  if (message.get("method") is .Some(method)) {
+    if (method.asText() is .Some(text)) {
+      return text == name;
+    }
+  }
+
+  return false;
+}
+
+let registrations(sent: Vec<Json>): usize {
+  let mut count: usize = 0;
+
+  for (let message in sent) {
+    if (isMethod(message, "client/registerCapability")) {
+      count = count + 1;
+    }
+  }
+
+  return count;
+}
+
+test "acceptsTheRegistrationOnlyForAClientThatOffersIt" {
+  let offered = "\{\"workspace\": \{\"didChangeWatchedFiles\": \{\"dynamicRegistration\": true}}}";
+  let sent = serveUntilEnd(startMessages(capabilitiesParams(offered)));
+  ensure(registrations(sent) == 1, "one registration");
+  let mut registration: Json = Json.Null;
+
+  for (let message in sent) {
+    if (isMethod(message, "client/registerCapability")) {
+      registration = copyJson(message);
+    }
+  }
+
+  ensure(textAt(registration, "params.registrations.0.method")
+    == "workspace/didChangeWatchedFiles", "it asks for the watched files");
+
+  ensure(jsonAt(registration, "params.registrations.0.registerOptions.watchers.3.kind")
+    == "4", "deleted folders are asked for with the delete kind");
+
+  let refused = "\{\"workspace\": \{\"didChangeWatchedFiles\": \{\"dynamicRegistration\": false}}}";
+
+  ensure(registrations(serveUntilEnd(startMessages(capabilitiesParams(refused))))
+    == 0, "not to a client that declines");
+
+  ensure(registrations(serveUntilEnd(startMessages(capabilitiesParams("\{}"))))
+    == 0, "not to a client that says nothing");
+}
+
+test "acceptsARequestAnsweredWhileAChangeWaitsAndTheCheckThatFollows" {
+  let root = lspProject("lsp-watch-serve", "", valid());
+  let uri = mainUri(root);
+  writeFile(root, "src/other.sr", valid());
+  let mut messages = startMessages(parsed("\{\"capabilities\": \{}}"));
+  Vec.push(mut messages, openMessage(uri, valid()));
+  Vec.push(mut messages, requestMessage(4, "textDocument/documentSymbol", documentParams(uri)));
+  Vec.push(mut messages, noteMessage("workspace/didChangeWatchedFiles", oneChange(uriIn(root, "src/other.sr"), 1)));
+  Vec.push(mut messages, requestMessage(5, "textDocument/documentSymbol", documentParams(uri)));
+  let sent = serveUntilEnd(move messages);
+  let mut publishes: Vec<usize> = Vec.new();
+  let mut answered: usize = 0;
+
+  for (let index in 0..Vec.len(sent)) {
+    let message: View<Json> = sent[index];
+
+    if (isMethod(message, "textDocument/publishDiagnostics")) {
+      if (textAt(message, "params.uri") == uri) {
+        Vec.push(mut publishes, index);
+      }
+    }
+    else if (!isMethod(message, "window/logMessage") && jsonAt(message, "id") == "5") {
+      answered = index;
+    }
+  }
+
+  ensure(!(replyTo(sent, 5) is .Null), "the request is answered");
+
+  ensure(Vec.len(publishes)
+    == 2, "the project is checked again with no further message: {Vec.len(publishes)} publishes, {Vec.len(sent)} sent");
+
+  ensure(answered > 0 && publishes[1] > answered, "the answer comes first, the check after it");
+}

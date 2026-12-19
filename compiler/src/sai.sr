@@ -1627,6 +1627,47 @@ impl LayoutFieldInfo = {
   }
 }
 
+export let jsonCheckedPackages(packages: Vec<CheckedPackage>): Json {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let package in packages) {
+    Vec.push(mut items, package.toJson());
+  }
+
+  return Json.Array { items: items };
+}
+
+impl CheckedPackage = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "name", jsonText(this.name));
+    jsonPut(mut fields, "folder", jsonText(this.folder));
+
+    let source = if (this.fromPath) {
+      "path"
+    }
+    else {
+      "git"
+    };
+
+    jsonPut(mut fields, "source", jsonText(source));
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<CheckedPackage, String> {
+    jsonCheck(value, "struct CheckedPackage", "name folder source") |> try;
+    let source = jsonReadText(value, "source") |> try;
+
+    return Result.Ok {
+      value: CheckedPackage {
+        name: jsonReadText(value, "name") |> try;
+        folder: jsonReadText(value, "folder") |> try;
+        fromPath: source == "path";
+      };
+    };
+  }
+}
+
 impl CodeCheckResult = {
   let toJson(this): Json {
     let mut fields: Vec<JsonField> = Vec.new();
@@ -1647,6 +1688,10 @@ impl CodeCheckResult = {
     jsonPut(mut fields, "extern_items", Json.Array { items: externs });
     jsonPut(mut fields, "checked_files", jsonTexts(this.checkedFiles));
 
+    if (this.packages is .Some(listed)) {
+      jsonPut(mut fields, "packages", jsonCheckedPackages(listed.clone()));
+    }
+
     if (!isZero(this.testsLeft)) {
       jsonPut(mut fields, "tests_left", jsonU64(u64.fromLossy(this.testsLeft)));
     }
@@ -1660,7 +1705,7 @@ impl CodeCheckResult = {
   }
 
   let fromJson(value: Json): Result<CodeCheckResult, String> {
-    jsonCheck(value, "struct CodeCheckResult", "diagnostics safety_facts extern_items checked_files tests_left fixed meta") |> try;
+    jsonCheck(value, "struct CodeCheckResult", "diagnostics safety_facts extern_items checked_files packages tests_left fixed meta") |> try;
     let diagnostics = jsonReadDiagnostics(value, "diagnostics", true) |> try;
     let mut safetyFacts: Vec<SafetyFact> = Vec.new();
     let mut items = jsonReadItems(value, "safety_facts", false) |> try;
@@ -1677,6 +1722,19 @@ impl CodeCheckResult = {
     }
 
     let checkedFiles = jsonReadTexts(value, "checked_files", true) |> try;
+    let mut packages: Option<Vec<CheckedPackage>> = Option.None;
+
+    if (Option.isSome(jsonOptional(value, "packages"))) {
+      let mut listed: Vec<CheckedPackage> = Vec.new();
+      let mut entries = jsonReadItems(value, "packages", true) |> try;
+
+      for (let entry in Vec.drain(mut entries)) {
+        Vec.push(mut listed, CheckedPackage.fromJson(entry) |> try);
+      }
+
+      packages = Option.Some { value: listed };
+    }
+
     let mut testsLeft: usize = 0;
 
     if (value.get("tests_left") is .Some(found)) {
@@ -1697,6 +1755,7 @@ impl CodeCheckResult = {
         safetyFacts: safetyFacts;
         externItems: externItems;
         checkedFiles: checkedFiles;
+        packages: packages;
         testsLeft: testsLeft;
         fixed: fixed;
         meta: meta;

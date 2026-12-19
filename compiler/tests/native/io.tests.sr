@@ -117,3 +117,53 @@ test "acceptsStandardErrorApartFromStandardOutputOfAStandaloneProgram" {
   assert(String.fromUtf8Lossy(stdout) == "hi ada\n");
   assert(String.fromUtf8Lossy(stderr) == "bad input\n");
 }
+
+// Builds `source` as a standalone program in a project of its own and
+// gives the path of the program.
+let buildProgram(source: str): String {
+  let root = mainRoot("", source);
+  let exe = "{root}/program";
+  let path = root.clone();
+  let target = exe.clone();
+  let built = onLargeStack(move () => buildStandalone(path.clone(), target.clone()));
+
+  if (built is .Err(why)) {
+    panic("{why}");
+  }
+
+  return exe;
+}
+
+// What the program at `exe` prints when it is started with a pipe on
+// standard input that holds `sent` and stays open: nobody writes more.
+let printedWithInput(exe: str, sent: str): String {
+  let mut child = Result.expect(Command.new(exe).spawn(), "the program starts");
+  let mut input = Option.unwrap(child.takeInput());
+  let mut output = Option.unwrap(child.takeOutput());
+  let bytes: Vec<u8> = Sequence.collect(String.bytes(sent));
+  let written = input.writeAll(bytes);
+  let mut stdout: Vec<u8> = Vec.new();
+  let readOutput = output.readAll(mut stdout);
+  let waited = child.wait();
+  return String.fromUtf8Lossy(stdout);
+}
+
+// `Console.waitInput` (02 §07.06.09): the time runs out on a pipe nobody
+// writes to, a byte that has come is ready, and a byte the runtime holds
+// counts, though the pipe has nothing more.
+test "acceptsATimedWaitOnStandardInputNothingWritesTo" {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  let flag = "let flag(waited: Result<bool, IoError>): i32 \{ if (waited is .Ok(found)) \{ return if (found) \{ 1 } else \{ 0 }; } return 9; }\n";
+
+  let idle = buildProgram("{flag}let main(): i32 \{ let first = flag(Console.waitInput(50)); let line: String = \"\{first}\"; print(line); return 0; }");
+  assert(printedWithInput(idle, "") == "0\n");
+
+  let ready = buildProgram("{flag}let main(): i32 \{ let first = flag(Console.waitInput(-1)); let line = Result.unwrapOr(Console.readLine(), String.new()); let shown: String = \"\{first}\{line}\"; print(shown); return 0; }");
+  assert(printedWithInput(ready, "x\n") == "1x\n");
+
+  let held = buildProgram("{flag}let main(): i32 \{ let a = Result.unwrapOr(Console.readLine(), String.new()); let held = flag(Console.waitInput(0)); let b = Result.unwrapOr(Console.readLine(), String.new()); let after = flag(Console.waitInput(0)); let shown: String = \"\{a}\{b}\{held}\{after}\"; print(shown); return 0; }");
+  assert(printedWithInput(held, "a\nb\n") == "ab10\n");
+}
