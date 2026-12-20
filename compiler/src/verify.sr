@@ -5,6 +5,7 @@
 // both stop short of running a test.
 import diagnostic(sortDiagnostics);
 import driver(checkProjectAfter as checkDriverAfter, checkProjectFor as checkDriverFor, checkProjectWith as checkDriverWith);
+import ir:reach(reachedFiles);
 import progress(phaseTests);
 import project(testModule);
 
@@ -65,49 +66,15 @@ let checkAfter(move project: Project, progress: Arc<CheckProgress>, kept: Option
   progress.begin(phaseTests(), 0);
   progress.mark("tests");
 
-  if (!reusePureTests(mut checked, previous)) {
-    runPureTests(mut checked);
+  let mut keptTests: Option<Arc<TestResults>> = Option.None;
+
+  if (previous is .Some(before) && before.tests is .Some(results)) {
+    keptTests = Option.Some(results.clone());
   }
+
+  runPureTestsAfter(mut checked, keptTests);
 
   return Option.Some(checked);
-}
-
-// Takes the kept check's pure test results when a body edit changed no file
-// the code they ran was lowered from; whether it did (04 §11.01.03
-// "Incremental checking").
-let reusePureTests(mut checked: CheckedProject, previous: Option<Arc<CheckedProject>>): bool {
-  let .Some(edited) = checked.editedPaths.clone() else { return false; };
-  let .Some(before) = previous else { return false; };
-  let .Some(results) = before.tests.clone() else { return false; };
-
-  for (let path in OrderedSet.items(edited)) {
-    if (OrderedSet.contains(results.reached, path.clone())) {
-      return false;
-    }
-  }
-
-  for (let diagnostic in checked.analysis.diagnostics) {
-    if (diagnostic.severity == Severity.Error) {
-      return false;
-    }
-  }
-
-  let mut keys: Vec<SymbolKey> = Vec.new();
-
-  let pure = pureTests(checked);
-
-  for (let testCase in pure) {
-    Vec.push(mut keys, testCase.key.clone());
-  }
-
-  if (keys != results.keys) {
-    return false;
-  }
-
-  checked.testsLeft = results.left;
-  checked.tests = Option.Some(results.clone());
-  addFailures(mut checked, results.failures);
-  return true;
 }
 
 // The tests of the project with no effect but `panic` (05 §13.08).
@@ -220,16 +187,18 @@ let testWith(checked: CheckedProject, module: ResolvedModule, declaration: Decla
 // check's limits, and adds a V diagnostic for each that failed. A test past
 // a limit is left to `struck test`: it is counted, not reported.
 export let runPureTests(mut checked: CheckedProject): unit {
-  let mut hasErrors = false;
+  runPureTestsAfter(mut checked, Option.None);
+}
 
+// `runPureTests` after a body edit: a test whose code reaches no edited file
+// takes its result from `kept` when its run would be given the same steps,
+// or as many as it took; only the others are lowered and run (04 §11.01.03
+// "Incremental checking").
+let runPureTestsAfter(mut checked: CheckedProject, kept: Option<Arc<TestResults>>): unit {
   for (let diagnostic in checked.analysis.diagnostics) {
     if (diagnostic.severity == Severity.Error) {
-      hasErrors = true;
+      return;
     }
-  }
-
-  if (hasErrors) {
-    return;
   }
 
   let pure = pureTests(checked);
@@ -245,74 +214,210 @@ export let runPureTests(mut checked: CheckedProject): unit {
     Vec.push(mut keys, testCase.key.clone());
   }
 
-  let program = InterpTestProgram.new(checked, keys.clone());
-  let mut reached: Option<OrderedSet<String>> = Option.None;
+  let mut held: Vec<Option<Arc<TestRecord>>> = Vec.new();
 
-  if (program.program is .Ok(lowered)) {
-    let mut files: OrderedSet<String> = OrderedSet.new();
-
-    for (let file in lowered.module.files) {
-      OrderedSet.insert(mut files, file.clone());
-    }
-
-    reached = Option.Some(files);
+  for (let at in 0..Vec.len(keys)) {
+    Vec.push(mut held, Option.None);
   }
 
-  let mut stepsLeft = stepsPerProject();
-  let mut left: usize = 0;
-  let mut failures: Vec<Diagnostic> = Vec.new();
-  let mut runner = Runner.new(move program);
+  if (kept is .Some(results) && checked.editedPaths is .Some(edited) && results.keys == keys) {
+    for (let at in 0..Vec.len(keys)) {
+      let record: View<TestRecord> = results.tests[at];
 
-  for (let testCase in pure) {
-    if (stepsLeft == 0) {
-      left = left + 1;
+      if (!reachesAny(record.reached, edited)) {
+        held[at] = Option.Some(results.tests[at].clone());
+      }
+    }
+  }
+
+  let mut stale: Vec<SymbolKey> = Vec.new();
+
+  for (let at in 0..Vec.len(keys)) {
+    if (Option.isNone(held[at])) {
+      Vec.push(mut stale, keys[at].clone());
+    }
+  }
+
+  let mut tests = TestRuns.new(checked, stale);
+  let mut stepsLeft = stepsPerProject();
+  let mut records: Vec<Arc<TestRecord>> = Vec.new();
+  let mut complete = true;
+
+  for (let at in 0..Vec.len(keys)) {
+    let granted = if (stepsLeft < stepsPerTest()) {
+      stepsLeft
     }
     else {
-      let steps = if (stepsLeft < stepsPerTest()) {
-        stepsLeft
-      }
-      else {
-        stepsPerTest()
-      };
+      stepsPerTest()
+    };
 
-      let mut limits = Limits.none();
-      limits.steps = Option.Some { value: steps };
-      limits.depth = Option.Some { value: depth() };
-      let run = runner.run(checked, testCase.key, limits);
-      let mut remaining: u64 = 0;
+    let mut record: Option<Arc<TestRecord>> = Option.None;
 
-      if (run.stepsLeft is .Some(stepsAfter)) {
-        remaining = stepsAfter;
-      }
+    if (held[at] is .Some(before) && sameRun(before, granted)) {
+      record = Option.Some(before.clone());
+    }
 
-      stepsLeft = stepsLeft - (steps - remaining);
-      let outcome: View<InterpOutcome> = run.outcome;
+    if (Option.isNone(record)) {
+      record = tests.run(checked, keys[at], granted);
+    }
 
-      match (outcome) {
-        | Returned { value: _ }   => {}
-        | Aborted { abort }       => { Vec.push(mut failures, failure(abort)); }
-        // A limit, something the interpreter can't run, or an exit, which a
-        // pure test can't reach: `struck test` decides.
-        | Limit { limit: _ }      => { left = left + 1; }
-        | Unsupported { what: _ } => { left = left + 1; }
-        | Fault { what: _ }       => { left = left + 1; }
-        | Exited { code: _ }      => { left = left + 1; }
-      };
+    match (record) {
+      | Some { value: found } => {
+          stepsLeft = stepsLeft - found.used;
+          Vec.push(mut records, move found);
+        }
+      | None => {
+          complete = false;
+        }
+    };
+  }
+
+  let mut left: usize = 0;
+  let mut failures: Vec<Diagnostic> = Vec.new();
+
+  for (let record in records) {
+    if (record.left) {
+      left = left + 1;
+    }
+
+    if (record.failure is .Some(found)) {
+      Vec.push(mut failures, found.clone());
     }
   }
 
   checked.testsLeft = left;
 
-  if (reached is .Some(files)) {
-    checked.tests = Option.Some(Arc.new(TestResults {
-      keys: keys;
-      reached: files.clone();
-      failures: failures.clone();
-      left: left;
-    }));
+  // A program lowering refused has no reach to keep.
+  if (complete) {
+    checked.tests = Option.Some(Arc.new(TestResults { keys: keys; tests: records }));
   }
 
   addFailures(mut checked, failures);
+}
+
+// Whether `reached` holds one of `edited`.
+let reachesAny(reached: OrderedSet<String>, edited: OrderedSet<String>): bool {
+  for (let path in OrderedSet.items(edited)) {
+    if (OrderedSet.contains(reached, path.clone())) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Whether a run given `granted` steps does what `record`'s did: given the
+// same, or as many as it took without stopping at the limit.
+let sameRun(record: TestRecord, granted: u64): bool {
+  return record.granted == granted || (!record.limited && granted >= record.used);
+}
+
+impl TestRuns = {
+  let new(checked: CheckedProject, keys: Vec<SymbolKey>): TestRuns {
+    let mut runs = TestRuns {
+      runners: Vec.new();
+      which: OrderedMap.new();
+      reached: OrderedMap.new();
+    };
+
+    runs.lower(checked, keys);
+    return runs;
+  }
+
+  // Lowers `keys`, with the files each reaches.
+  let lower(mut this, checked: CheckedProject, keys: Vec<SymbolKey>): unit {
+    if (Vec.len(keys) == 0) {
+      return;
+    }
+
+    let program = InterpTestProgram.new(checked, keys.clone());
+
+    if (program.program is .Ok(lowered)) {
+      let mut symbols: Vec<String> = Vec.new();
+
+      for (let entry in program.tests) {
+        if (entry is (_, symbol)) {
+          Vec.push(mut symbols, symbol.clone());
+        }
+      }
+
+      let mut files = reachedFiles(lowered.module, symbols);
+      let mut at: usize = 0;
+
+      for (let reached in Vec.drain(mut files)) {
+        if (at < Vec.len(program.tests) && program.tests[at] is (key, _)) {
+          OrderedMap.insert(mut this.reached, key.clone(), move reached);
+        }
+
+        at = at + 1;
+      }
+    }
+
+    for (let key in keys) {
+      OrderedMap.insert(mut this.which, key.clone(), Vec.len(this.runners));
+    }
+
+    Vec.push(mut this.runners, Runner.new(move program));
+  }
+
+  // Runs `key` with `granted` steps, lowering it first when it isn't;
+  // `None` when its program has no reach, as one lowering refused.
+  let run(mut this, checked: CheckedProject, key: SymbolKey, granted: u64): Option<Arc<TestRecord>> {
+    if (!OrderedMap.contains(this.which, key.clone())) {
+      this.lower(checked, Vec.from([key.clone()]));
+    }
+
+    let index = OrderedMap.get(this.which, key.clone()) |> try;
+
+    let reached = OrderedMap.get(this.reached, key.clone()) |> try;
+
+    let mut record = TestRecord {
+      reached: reached.clone();
+      granted: granted;
+      used: 0;
+      limited: false;
+      left: true;
+      failure: Option.None;
+    };
+
+    // No step is left for it: `struck test` decides.
+    if (granted == 0) {
+      return Option.Some(Arc.new(move record));
+    }
+
+    let mut limits = Limits.none();
+    limits.steps = Option.Some { value: granted };
+    limits.depth = Option.Some { value: depth() };
+    let run = this.runners[index].run(checked, key, limits);
+    let mut remaining: u64 = 0;
+
+    if (run.stepsLeft is .Some(stepsAfter)) {
+      remaining = stepsAfter;
+    }
+
+    record.used = granted - remaining;
+    let outcome: View<InterpOutcome> = run.outcome;
+
+    match (outcome) {
+      | Returned { value: _ } => {
+          record.left = false;
+        }
+      | Aborted { abort } => {
+          record.left = false;
+          record.failure = Option.Some(failure(abort));
+        }
+      // A limit, something the interpreter can't run, or an exit, which a
+      // pure test can't reach: `struck test` decides.
+      | Limit { limit } => {
+          record.limited = limit == Limit.Steps;
+        }
+      | Unsupported { what: _ } => {}
+      | Fault { what: _ } => {}
+      | Exited { code: _ } => {}
+    };
+
+    return Option.Some(Arc.new(move record));
+  }
 }
 
 // The V diagnostic of a test's abort.

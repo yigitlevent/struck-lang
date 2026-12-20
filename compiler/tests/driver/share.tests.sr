@@ -323,14 +323,16 @@ test "acceptsABodyEditOutsideWhatTheTestsRunKeepingTheirResults" {
   let mut kept = false;
 
   if (second.tests is .Some(before) && third.tests is .Some(now)) {
+    let record: View<TestRecord> = before.tests[0];
+
     kept =
-      Arc.strongCount(now) >= 2
-      && OrderedSet.contains(before.reached, String.from("src/other.sr"));
+      Arc.strongCount(now.tests[0]) >= 2
+      && OrderedSet.contains(record.reached, String.from("src/other.sr"));
 
     if (!kept) {
-      print("held {Arc.strongCount(now)}, reached {OrderedSet.len(before.reached)}");
+      print("held {Arc.strongCount(now.tests[0])}, reached {OrderedSet.len(record.reached)}");
 
-      for (let path in OrderedSet.items(before.reached)) {
+      for (let path in OrderedSet.items(record.reached)) {
         print("  {path}");
       }
     }
@@ -393,5 +395,40 @@ test "acceptsTriedOutTextCheckedFromTheKeptCheckKeepingNothing" {
   assert(Option.isSome(aside.editedPaths));
   assert(Option.isNone(aside.analysis.types.runs) && Option.isNone(aside.front));
   assert(Option.isSome(cache.kept(warmed)));
+  let _ = Directory.remove(root);
+}
+
+// Of two tests, a body edit runs again only the one whose code reaches the
+// edited file (04 §11.01.03 "Incremental checking").
+test "acceptsABodyEditRunningAgainOnlyTheTestsThatReachIt" {
+  let root = freshRoot("tests that reach an edit");
+  writeFile(root, "src/main.sr", "import other(helper);\nimport third(triple);\n\nlet main(): i32 \{ return helper(1) + triple(1); }\n");
+  writeFile(root, "src/other.sr", "export let helper(n: i32): i32 \{ let m = n * 2; return m; }\n");
+  writeFile(root, "src/third.sr", "export let triple(n: i32): i32 \{ let m = n * 3; return m; }\n");
+  writeFile(root, "tests/other.tests.sr", "import other(helper);\n\ntest \"helperDoubles\" \{\n  assert(helper(2) == 4);\n}\n");
+  writeFile(root, "tests/third.tests.sr", "import third(triple);\n\ntest \"tripleTriples\" \{\n  assert(triple(2) == 6);\n}\n");
+  let loaded = Result.unwrap(loadProject(root));
+  let cache = CheckCache.new();
+  let _ = sessionCheck(cache, loaded.clone());
+  let warmed = replaced(loaded, "src/main.sr", "return helper(1) + triple(1);", "let a = helper(1); return a + triple(1);");
+  let second = sessionCheck(cache, warmed.clone());
+  let edited = replaced(warmed, "src/third.sr", "return m;", "return m + 0;");
+  let third = sessionCheck(cache, edited.clone());
+  assert(Option.isNone(checkDifference(third, checkProject(edited.clone()))));
+  let broken = replaced(edited, "src/third.sr", "return m + 0;", "return m + 1;");
+  let fourth = sessionCheck(cache, broken.clone());
+  assert(Option.isNone(checkDifference(fourth, checkProject(broken.clone()))));
+  let mut shared: Vec<bool> = Vec.new();
+
+  if (second.tests is .Some(before) && third.tests is .Some(now)) {
+    assert(before.keys == now.keys && Vec.len(now.keys) == 2);
+
+    for (let at in 0..2) {
+      Vec.push(mut shared, Arc.strongCount(now.tests[at]) >= 2);
+    }
+  }
+
+  // The keys sort by module: `other.tests` first.
+  assert(shared == Vec.from([true, false]));
   let _ = Directory.remove(root);
 }

@@ -1,0 +1,261 @@
+// What code each function of a module can run: the functions it calls or
+// names as a value, those a `dyn` it makes can call, and every destructor,
+// which a drop reaches through a type and not a name. A test's result can
+// change only when a file of the code it reaches does (04 §11.01.03
+// "Incremental checking").
+
+// The source files of the code each of `roots` can reach in `module`, in
+// the order of `roots`; a root the module lacks reaches nothing.
+export let reachedFiles(module: IrModule, roots: Vec<String>): Vec<OrderedSet<String>> {
+  let mut index: UnorderedMap<String, usize> = UnorderedMap.new();
+
+  for (let at in 0..Vec.len(module.functions)) {
+    UnorderedMap.insert(mut index, module.functions[at].symbol.clone(), at);
+  }
+
+  let mut walks: Vec<Option<FunctionReach>> = Vec.new();
+
+  for (let at in 0..Vec.len(module.functions)) {
+    Vec.push(mut walks, Option.None);
+  }
+
+  // Reached from every root: a drop runs a destructor through its type, a
+  // global's value may name a function, and a vtable's destructor runs where
+  // a `dyn` is dropped.
+  let mut always: Vec<String> = Vec.new();
+
+  for (let definition in module.types) {
+    if (definition.drop is .Some(symbol)) {
+      Vec.push(mut always, symbol.clone());
+    }
+  }
+
+  for (let vtable in module.vtables) {
+    if (vtable.drop is .Some(symbol)) {
+      Vec.push(mut always, symbol.clone());
+    }
+  }
+
+  for (let global in module.globals) {
+    if (global.init is .Some(.Function { symbol })) {
+      Vec.push(mut always, symbol.clone());
+    }
+  }
+
+  let mut out: Vec<OrderedSet<String>> = Vec.new();
+
+  for (let root in roots) {
+    let mut seen: OrderedSet<usize> = OrderedSet.new();
+    let mut pending: Vec<usize> = Vec.new();
+    let mut files: OrderedSet<u32> = OrderedSet.new();
+
+    for (let symbol in always) {
+      queue(index, symbol, mut seen, mut pending);
+    }
+
+    queue(index, root, mut seen, mut pending);
+
+    while (Vec.len(pending) > 0) {
+      let at = Vec.swapRemove(mut pending, Vec.len(pending) - 1);
+
+      if (Option.isNone(walks[at])) {
+        walks[at] = Option.Some(functionReach(module, module.functions[at]));
+      }
+
+      if (walks[at] is .Some(walked)) {
+        for (let file in OrderedSet.items(walked.files)) {
+          OrderedSet.insert(mut files, file);
+        }
+
+        for (let symbol in walked.names) {
+          queue(index, symbol, mut seen, mut pending);
+        }
+      }
+    }
+
+    let mut paths: OrderedSet<String> = OrderedSet.new();
+
+    for (let file in OrderedSet.items(files)) {
+      let at = usize.fromLossy(file);
+
+      if (at < Vec.len(module.files)) {
+        OrderedSet.insert(mut paths, module.files[at].clone());
+      }
+    }
+
+    Vec.push(mut out, move paths);
+  }
+
+  return out;
+}
+
+// Adds the function `symbol` to `pending` the first time it is seen.
+let queue(index: UnorderedMap<String, usize>, symbol: str, mut seen: OrderedSet<usize>, mut pending: Vec<usize>): unit {
+  if (UnorderedMap.get(index, String.from(symbol)) is .Some(at)) {
+    if (OrderedSet.insert(mut seen, at)) {
+      Vec.push(mut pending, at);
+    }
+  }
+}
+
+// The files `function`'s code was lowered from and the functions it names.
+let functionReach(module: IrModule, function: IrFunction): FunctionReach {
+  let mut reach = FunctionReach { files: OrderedSet.new(); names: Vec.new() };
+  addLoc(mut reach, function.loc);
+
+  for (let block in function.blocks) {
+    addLoc(mut reach, block.inlinedAt);
+
+    for (let statement in block.statements) {
+      addLoc(mut reach, statement.loc);
+      statementNames(module, mut reach, statement.kind);
+    }
+
+    addLoc(mut reach, block.terminator.loc);
+    terminatorNames(mut reach, block.terminator.kind);
+  }
+
+  return reach;
+}
+
+let addLoc(mut reach: FunctionReach, loc: Option<Loc>): unit {
+  if (loc is .Some(at)) {
+    OrderedSet.insert(mut reach.files, at.file);
+  }
+}
+
+let statementNames(module: IrModule, mut reach: FunctionReach, kind: StatementKind): unit {
+  match (kind) {
+    | Assign { place: _, value } => {
+        rvalueNames(module, mut reach, value);
+      }
+    | Drop { place: _ } => {}
+    | Free { place: _ } => {}
+    | Resize { buffer: _, old, new, ok: _ } => {
+        operandName(mut reach, old);
+        operandName(mut reach, new);
+      }
+    | MoveSlots { source: _, target: _, count } => {
+        operandName(mut reach, count);
+      }
+    | AtomicStore { place: _, value } => {
+        operandName(mut reach, value);
+      }
+    | TableResize { row: _, columns: _, count, old, new, ok: _ } => {
+        operandName(mut reach, count);
+        operandName(mut reach, old);
+        operandName(mut reach, new);
+      }
+  };
+}
+
+let terminatorNames(mut reach: FunctionReach, kind: TerminatorKind): unit {
+  match (kind) {
+    | Goto { target: _ } => {}
+    | Branch { condition, then: _, otherwise: _ } => {
+        operandName(mut reach, condition);
+      }
+    | Switch { value, cases: _, default: _ } => {
+        operandName(mut reach, value);
+      }
+    | Call { callee, args, destination: _, next: _ } => {
+        match (callee) {
+        | Direct { symbol }    => { Vec.push(mut reach.names, symbol.clone()); }
+        | Indirect { pointer } => { operandName(mut reach, pointer); }
+        | Dynamic { slot: _ }  => {}
+      };
+
+        for (let argument in args) {
+        operandName(mut reach, argument);
+      }
+      }
+    | Return { value } => {
+        operandName(mut reach, value);
+      }
+    | Abort { kind: _ } => {}
+  };
+}
+
+let rvalueNames(module: IrModule, mut reach: FunctionReach, value: Rvalue): unit {
+  match (value) {
+    | Use { operand } => {
+        operandName(mut reach, operand);
+      }
+    | Binary { op: _, left, right } => {
+        operandName(mut reach, left);
+        operandName(mut reach, right);
+      }
+    | Checked { op: _, left, right } => {
+        operandName(mut reach, left);
+        operandName(mut reach, right);
+      }
+    | Unary { op: _, operand } => {
+        operandName(mut reach, operand);
+      }
+    | Compare { op: _, left, right } => {
+        operandName(mut reach, left);
+        operandName(mut reach, right);
+      }
+    | Cast { kind: _, operand, target: _ } => {
+        operandName(mut reach, operand);
+      }
+    | Ref { mutable: _, place: _ } => {}
+    | Aggregate { kind: _, operands } => {
+        for (let operand in operands) {
+          operandName(mut reach, operand);
+        }
+      }
+    | Repeat { operand, count: _ } => {
+        operandName(mut reach, operand);
+      }
+    | Discriminant { place: _ } => {}
+    // A `dyn` made here can call every method of its vtable.
+    | MakeDyn { pointer, vtable } => {
+        operandName(mut reach, pointer);
+        let at = usize.fromLossy(vtable);
+
+        if (at < Vec.len(module.vtables)) {
+        for (let method in module.vtables[at].methods) {
+          Vec.push(mut reach.names, method.clone());
+        }
+      }
+      }
+    | Length { operand } => {
+        operandName(mut reach, operand);
+      }
+    | EmptyBuffer { element: _, arena } => {
+        optionalName(mut reach, arena);
+      }
+    | Reserve { ty: _, arena } => {
+        optionalName(mut reach, arena);
+      }
+    | MakeSlice { kind: _, start: _, length } => {
+        operandName(mut reach, length);
+      }
+    | AtomicLoad { place: _ } => {}
+    | AtomicRmw { op: _, place: _, operand } => {
+        operandName(mut reach, operand);
+      }
+    | CompareExchange { place: _, expected, new } => {
+        operandName(mut reach, expected);
+        operandName(mut reach, new);
+      }
+    | Column { row: _, column: _, columns, capacity } => {
+        operandName(mut reach, columns);
+        operandName(mut reach, capacity);
+      }
+  };
+}
+
+let optionalName(mut reach: FunctionReach, operand: Option<Operand>): unit {
+  if (operand is .Some(given)) {
+    operandName(mut reach, given);
+  }
+}
+
+// A function named as a value.
+let operandName(mut reach: FunctionReach, operand: Operand): unit {
+  if (operand is .Const { value: .Function { symbol } }) {
+    Vec.push(mut reach.names, symbol.clone());
+  }
+}
