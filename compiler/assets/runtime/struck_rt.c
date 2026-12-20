@@ -1587,6 +1587,19 @@ int32_t struck_file_system(void)
 #endif
 }
 
+/* The architecture the program runs on: 0 x86-64, 1 ARM64 (02 §07.06.10),
+ * the two of the target table (04 §12.01). */
+int32_t struck_file_architecture(void)
+{
+#if defined(__x86_64__) || defined(_M_X64)
+  return 0;
+#elif defined(__aarch64__) || defined(_M_ARM64)
+  return 1;
+#else
+#error "struck_rt: an architecture the target table doesn't name"
+#endif
+}
+
 /* Paths and folders (02 §07.06.23). Each call gives -1 when it failed, with
  * its kind kept for `struck_file_last_error`. `struck_file_list`,
  * `struck_file_current` and `struck_file_canonical` keep a list of names
