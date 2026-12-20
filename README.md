@@ -56,7 +56,7 @@ let record(mut entries: Vec<Entry>, move entry: Entry) {
 
 ## Try it
 
-You need `clang`. Each [release](https://github.com/yigitlevent/struck-lang/releases) has an archive with the `struck` binary for Linux, Windows and macOS: put `struck` on your `PATH`. Every binary is built by the compiler in [`compiler/`](./compiler/), which is written in Struck.
+You need `clang`. Each [release](https://github.com/yigitlevent/struck-lang/releases) has an archive with the `struck` binary for Linux and Windows: put `struck` on your `PATH`. Every binary is built by the compiler in [`compiler/`](./compiler/), which is written in Struck.
 To build from the repository instead, you need `clang` and `curl`: the script builds with `$STRUCK`, a `struck` on your `PATH` or `target/fixed/stage2`, else with the release that `scripts/bootstrap.json` pins, which it downloads:
 
 ```sh
