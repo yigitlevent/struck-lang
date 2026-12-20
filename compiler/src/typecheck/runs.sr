@@ -18,9 +18,49 @@ let reservedVariables(): u32 { return 16777216; }
 let mostWorkerBodies(): usize { return 100000; }
 
 impl TypeChecker = {
+  let joinAdded(mut this) {
+    let functions = Mem.replace(mut this.addedGenerics, OrderedMap.new());
+    let nodes = Mem.replace(mut this.addedGenericNodes, OrderedMap.new());
+    let traitMethods = Mem.replace(mut this.addedTraitMethodTypes, UnorderedMap.new());
+    let written = Mem.replace(mut this.addedDeclaredTypes, UnorderedMap.new());
+    let empty = OrderedMap.len(functions) == 0 && OrderedMap.len(nodes) == 0;
+
+    if (empty && UnorderedMap.len(traitMethods) == 0 && UnorderedMap.len(written) == 0) {
+      return;
+    }
+
+    let declared = this.declared();
+
+    for (let entry in OrderedMap.entries(functions)) {
+      let _ = OrderedMap.insert(mut declared.genericFunctions, entry.key.clone(), entry.value.clone());
+    }
+
+    for (let entry in OrderedMap.entries(nodes)) {
+      let _ = OrderedMap.insert(mut declared.genericNodes, entry.key.clone(), entry.value.clone());
+    }
+
+    for (let entry in UnorderedMap.entries(traitMethods)) {
+      let _ = UnorderedMap.insert(mut declared.traitMethodTypes, entry.key, entry.value.clone());
+    }
+
+    for (let entry in UnorderedMap.entries(written)) {
+      let _ = UnorderedMap.insert(mut declared.declaredTypes, entry.key, entry.value.clone());
+    }
+  }
+
+  let declared(mut this) {
+    if (Option.isNone(Arc.getMut(mut this.declarations))) {
+      let shared: View<Declarations> = this.declarations;
+      let fresh: Declarations = shared.clone();
+      this.declarations = Arc.new(move fresh);
+    }
+
+    return Option.unwrap(Arc.getMut(mut this.declarations));
+  }
+
   // The checker of a worker: the declarations' copy, and the substitutions
   // the declarations' passes made.
-  let forWorker(move declarations: Declarations, move substitutions: UnorderedMap<u32, Type>, below: u32): TypeChecker {
+  let forWorker(move declarations: Arc<Declarations>, move substitutions: UnorderedMap<u32, Type>, below: u32): TypeChecker {
     let mut state = InferenceState.new();
     state.substitutions = substitutions;
     state.sharedBelow = below;
@@ -28,6 +68,10 @@ impl TypeChecker = {
     return TypeChecker {
       references: References { qualifiers: NodeMap.new() };
       declarations: declarations;
+      addedGenerics: OrderedMap.new();
+      addedGenericNodes: OrderedMap.new();
+      addedTraitMethodTypes: UnorderedMap.new();
+      addedDeclaredTypes: UnorderedMap.new();
       state: state;
       deferred: Deferred.new();
       output: StateOutput.new();
@@ -68,12 +112,14 @@ impl TypeChecker = {
       return;
     }
 
+    this.joinAdded();
     let claimed = AtomicUsize.new(0);
     let workers = threads;
     let below = this.state.nextVariable;
 
     // The declarations and the state they left, read by every worker.
     let declarations: View<Declarations> = this.declarations;
+    let shared: View<Arc<Declarations>> = this.declarations;
     let baseline: View<InferenceState> = this.state;
 
     let progress = this.progress.clone();
@@ -109,7 +155,7 @@ impl TypeChecker = {
     let order: View<Vec<usize>> = indices;
 
     let mut grouped = inParallel(workers, workers, (worker: usize) => {
-      return runWorker(project, declarations, baseline, order, claimed, first, stride, below, progress.clone());
+      return runWorker(project, shared, baseline, order, claimed, first, stride, below, progress.clone());
     });
 
     for (let group in Vec.drain(mut grouped)) {
@@ -189,8 +235,8 @@ impl TypeChecker = {
     this.output = StateOutput.new();
     this.references = References { qualifiers: NodeMap.new() };
 
-    let functionsBefore = OrderedMap.len(this.declarations.genericFunctions);
-    let nodesBefore = OrderedMap.len(this.declarations.genericNodes);
+    let functionsBefore = OrderedMap.len(this.addedGenerics);
+    let nodesBefore = OrderedMap.len(this.addedGenericNodes);
 
     this.checkFunctionEntry(project, entry);
 
@@ -226,16 +272,16 @@ impl TypeChecker = {
     let mut nodes: Vec<(Generic, NodeKey)> = Vec.new();
 
     if (!touched) {
-      if (OrderedMap.len(this.declarations.genericFunctions) != functionsBefore) {
-        for (let found in OrderedMap.entries(this.declarations.genericFunctions)) {
+      if (OrderedMap.len(this.addedGenerics) != functionsBefore) {
+        for (let found in OrderedMap.entries(this.addedGenerics)) {
           if (!OrderedMap.contains(declarations.genericFunctions, found.key.clone())) {
             Vec.push(mut generics, (found.key.clone(), found.value.clone()));
           }
         }
       }
 
-      if (OrderedMap.len(this.declarations.genericNodes) != nodesBefore) {
-        for (let found in OrderedMap.entries(this.declarations.genericNodes)) {
+      if (OrderedMap.len(this.addedGenericNodes) != nodesBefore) {
+        for (let found in OrderedMap.entries(this.addedGenericNodes)) {
           if (!OrderedMap.contains(declarations.genericNodes, found.key.clone())) {
             Vec.push(mut nodes, (found.key.clone(), found.value.clone()));
           }
@@ -243,13 +289,14 @@ impl TypeChecker = {
       }
     }
 
-    // The next body of this worker starts from the declarations as they were.
-    if (OrderedMap.len(this.declarations.genericFunctions) != functionsBefore) {
-      this.declarations.genericFunctions = declarations.genericFunctions.clone();
+    // The next body of this worker starts from the declarations as they
+    // were: a worker records nothing before its first body.
+    if (OrderedMap.len(this.addedGenerics) != functionsBefore || functionsBefore > 0) {
+      this.addedGenerics = OrderedMap.new();
     }
 
-    if (OrderedMap.len(this.declarations.genericNodes) != nodesBefore) {
-      this.declarations.genericNodes = declarations.genericNodes.clone();
+    if (OrderedMap.len(this.addedGenericNodes) != nodesBefore || nodesBefore > 0) {
+      this.addedGenericNodes = OrderedMap.new();
     }
 
     if (touched) {
@@ -331,13 +378,13 @@ impl TypeChecker = {
 
     for (let entry in run.genericFunctions) {
       if (entry is (generic, found)) {
-        let _ = OrderedMap.insert(mut this.declarations.genericFunctions, generic.clone(), found.clone());
+        let _ = OrderedMap.insert(mut this.addedGenerics, generic.clone(), found.clone());
       }
     }
 
     for (let entry in run.genericNodes) {
       if (entry is (generic, node)) {
-        let _ = OrderedMap.insert(mut this.declarations.genericNodes, generic.clone(), node.clone());
+        let _ = OrderedMap.insert(mut this.addedGenericNodes, generic.clone(), node.clone());
       }
     }
 
@@ -430,9 +477,10 @@ impl TypeChecker = {
 
 // One worker: it takes the next body until none is left and gives each
 // one's run, with the body's position.
-let runWorker(project: ResolvedProject, declarations: Declarations, baseline: InferenceState, order: Vec<usize>, claimed: AtomicUsize, first: u32, stride: u32, below: u32, progress: Arc<CheckProgress>): Vec<(usize, Option<FunctionRun>)> {
+let runWorker(project: ResolvedProject, shared: Arc<Declarations>, baseline: InferenceState, order: Vec<usize>, claimed: AtomicUsize, first: u32, stride: u32, below: u32, progress: Arc<CheckProgress>): Vec<(usize, Option<FunctionRun>)> {
   let count = Vec.len(order);
-  let mut checker = TypeChecker.forWorker(declarations.forWorker(), baseline.substitutions.clone(), below);
+  let declarations: View<Declarations> = shared;
+  let mut checker = TypeChecker.forWorker(shared.clone(), baseline.substitutions.clone(), below);
   let mut done: Vec<(usize, Option<FunctionRun>)> = Vec.new();
   let mut at = claimed.fetchAdd(1);
 

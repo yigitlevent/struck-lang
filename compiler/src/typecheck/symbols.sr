@@ -69,25 +69,29 @@ let checkMethodSignatures(mut checker: TypeChecker, project: ResolvedProject, mo
 
 // Adds `method` to the impl methods named `name`.
 let pushImplMethod(mut checker: TypeChecker, name: str, move method: ImplMethod): unit {
-  if (OrderedMap.getMut(mut checker.declarations.implMethods, String.from(name)) is .Some(existing)) {
+  let declared = checker.declared();
+
+  if (OrderedMap.getMut(mut declared.implMethods, String.from(name)) is .Some(existing)) {
     Vec.push(mut existing, move method);
   }
   else {
     let mut methods: Vec<ImplMethod> = Vec.new();
     Vec.push(mut methods, move method);
-    let _ = OrderedMap.insert(mut checker.declarations.implMethods, String.from(name), move methods);
+    let _ = OrderedMap.insert(mut declared.implMethods, String.from(name), move methods);
   }
 }
 
 // Adds the impl of a generic trait that gives `key` a method.
 let pushOverload(mut checker: TypeChecker, key: SymbolKey, move overload: MethodOverload): unit {
-  if (OrderedMap.getMut(mut checker.declarations.methodOverloads, key.clone()) is .Some(existing)) {
+  let declared = checker.declared();
+
+  if (OrderedMap.getMut(mut declared.methodOverloads, key.clone()) is .Some(existing)) {
     Vec.push(mut existing, move overload);
   }
   else {
     let mut overloads: Vec<MethodOverload> = Vec.new();
     Vec.push(mut overloads, move overload);
-    let _ = OrderedMap.insert(mut checker.declarations.methodOverloads, key.clone(), move overloads);
+    let _ = OrderedMap.insert(mut declared.methodOverloads, key.clone(), move overloads);
   }
 }
 
@@ -97,10 +101,12 @@ let pushOverload(mut checker: TypeChecker, key: SymbolKey, move overload: Method
 let declareMethodType(mut checker: TypeChecker, key: SymbolKey, ty: Type, receiverMode: Option<ReceiverMode>): unit {
   if (!OrderedMap.contains(checker.declarations.globalTypes, key.clone())) {
     if (receiverMode is .Some { value: mode }) {
-      let _ = OrderedMap.insert(mut checker.declarations.methodReceivers, key.clone(), mode);
+      let declared = checker.declared();
+      let _ = OrderedMap.insert(mut declared.methodReceivers, key.clone(), mode);
     }
 
-    let _ = OrderedMap.insert(mut checker.declarations.globalTypes, key.clone(), ty.clone());
+    let declared = checker.declared();
+    let _ = OrderedMap.insert(mut declared.globalTypes, key.clone(), ty.clone());
   }
 }
 
@@ -136,8 +142,12 @@ let checkDestructor(mut checker: TypeChecker, module: ResolvedModule, method: Fu
   if (Vec.len(method.parameters) != 1 || !mutablyBorrowingSelf || !returnsUnit) {
     checker.error("O0009", String.from("destructors must be declared as `drop(mut this): unit`"), module.source.range(method.span));
   }
-  else if (!OrderedSet.insert(mut checker.declarations.destructorTargets, owner.clone())) {
-    checker.error("O0009", "type `{owner.name}` can declare only one destructor", module.source.range(method.span));
+  else {
+    let declared = checker.declared();
+
+    if (!OrderedSet.insert(mut declared.destructorTargets, owner.clone())) {
+      checker.error("O0009", "type `{owner.name}` can declare only one destructor", module.source.range(method.span));
+    }
   }
 }
 
@@ -166,7 +176,8 @@ let declareImplMethod(mut checker: TypeChecker, project: ResolvedProject, facts:
 
   let ty = checker.functionType(project, facts.moduleIndex, method, exported, Option.isSome(receiverMode), true);
   let node = module.key(method.id);
-  let _ = UnorderedMap.insert(mut checker.declarations.methodNodeTypes, node, ty.clone());
+  let declared = checker.declared();
+  let _ = UnorderedMap.insert(mut declared.methodNodeTypes, node, ty.clone());
 
   pushImplMethod(mut checker, method.name, ImplMethod {
     node: node;
@@ -197,13 +208,11 @@ let declareImplMethod(mut checker: TypeChecker, project: ResolvedProject, facts:
       Vec.push(mut parameters, own.clone());
     }
 
-    let _ = OrderedMap.insert(mut checker.declarations.genericFunctions, Generic.Method {
+    let _ = OrderedMap.insert(mut declared.genericFunctions, Generic.Method {
       node: node;
     }, (facts.moduleIndex, parameters));
 
-    let _ = OrderedMap.insert(mut checker.declarations.genericNodes, Generic.Method {
-      node: node;
-    }, node);
+    let _ = OrderedMap.insert(mut declared.genericNodes, Generic.Method { node: node }, node);
   }
 
   let mut receiverMutable = false;
@@ -212,7 +221,7 @@ let declareImplMethod(mut checker: TypeChecker, project: ResolvedProject, facts:
     receiverMutable = mode is .Mutable || mode is .Consume;
   }
 
-  checker.declarations.pushFunction(FunctionEntry {
+  declared.pushFunction(FunctionEntry {
     moduleIndex: facts.moduleIndex;
     function: method.clone();
     key: methodKey;
@@ -234,7 +243,8 @@ let declareInheritedMethods(mut checker: TypeChecker, project: ResolvedProject, 
     let node = project.modules[traitModule].key(method.id);
     let ty = checker.inheritedType(project, inherited);
     let receiverMode = method.declaredReceiver();
-    let _ = OrderedMap.insert(mut checker.declarations.inherited, (facts.targetNode, method.name.clone()), map.clone());
+    let declared = checker.declared();
+    let _ = OrderedMap.insert(mut declared.inherited, (facts.targetNode, method.name.clone()), map.clone());
 
     pushImplMethod(mut checker, method.name, ImplMethod {
       node: node;
@@ -282,14 +292,16 @@ let declareImpl(mut checker: TypeChecker, project: ResolvedProject, moduleIndex:
   }
 
   if (onAlias || !checker.checkImplParameters(project, moduleIndex, implementation)) {
-    let _ = OrderedSet.insert(mut checker.declarations.invalidImpls, (moduleIndex, implementation.span.start));
+    let declared = checker.declared();
+    let _ = OrderedSet.insert(mut declared.invalidImpls, (moduleIndex, implementation.span.start));
     return;
   }
 
   let genericImpl = Vec.len(implementation.typeParameters) > 0;
 
   if (genericImpl) {
-    let _ = UnorderedMap.insert(mut checker.declarations.implTargets, targetNode, (moduleIndex, implementation.target.clone()));
+    let declared = checker.declared();
+    let _ = UnorderedMap.insert(mut declared.implTargets, targetNode, (moduleIndex, implementation.target.clone()));
   }
 
   let traitRef: View<Option<TypeExpression>> = implementation.traitRef;
@@ -356,11 +368,13 @@ let declareImpl(mut checker: TypeChecker, project: ResolvedProject, moduleIndex:
   }
 
   if (Vec.len(traitArguments) > 0) {
-    let _ = OrderedMap.insert(mut checker.declarations.implTraitArguments, targetNode, traitArguments.clone());
+    let declared = checker.declared();
+    let _ = OrderedMap.insert(mut declared.implTraitArguments, targetNode, traitArguments.clone());
   }
 
   if (genericImpl) {
-    let _ = OrderedMap.insert(mut checker.declarations.implPatterns, targetNode, (selfType.clone(), implParameters.clone()));
+    let declared = checker.declared();
+    let _ = OrderedMap.insert(mut declared.implPatterns, targetNode, (selfType.clone(), implParameters.clone()));
   }
 
   let mut origin = String.new();
@@ -509,11 +523,14 @@ impl TypeChecker = {
 
       if (kind is .Type && Vec.len(key.module) == 1 && key.module[0] == "builtin") {
         if (primitiveType(key.name) is .Some { value: ty }) {
-          let _ = OrderedMap.insert(mut this.declarations.globalTypes, key.clone(), ty.clone());
+          let declared = this.declared();
+          let _ = OrderedMap.insert(mut declared.globalTypes, key.clone(), ty.clone());
         }
       }
       else if (kind is .Type || kind is .Variant) {
-        let _ = OrderedMap.insert(mut this.declarations.globalTypes, key.clone(), Type.Named {
+        let declared = this.declared();
+
+        let _ = OrderedMap.insert(mut declared.globalTypes, key.clone(), Type.Named {
           key: key.clone();
           arguments: Vec.new();
         });
@@ -524,13 +541,15 @@ impl TypeChecker = {
         if (Option.isSome(data)) {
           // Imported data is read-only unless declared `mut`.
           let (ty, mutable) = Option.unwrap(move data);
-          let _ = OrderedMap.insert(mut this.declarations.globalTypes, key.clone(), move ty);
-          let _ = OrderedMap.insert(mut this.declarations.globalMutability, key.clone(), mutable);
+          let declared = this.declared();
+          let _ = OrderedMap.insert(mut declared.globalTypes, key.clone(), move ty);
+          let _ = OrderedMap.insert(mut declared.globalMutability, key.clone(), mutable);
         }
         else {
           let variable = this.freshVariable();
-          let _ = OrderedMap.insert(mut this.declarations.globalTypes, key.clone(), move variable);
-          let _ = OrderedMap.insert(mut this.declarations.globalMutability, key.clone(), false);
+          let declared = this.declared();
+          let _ = OrderedMap.insert(mut declared.globalTypes, key.clone(), move variable);
+          let _ = OrderedMap.insert(mut declared.globalMutability, key.clone(), false);
         }
       }
       else if (kind is .Function) {
@@ -544,9 +563,10 @@ impl TypeChecker = {
           });
 
           let ty = this.functionType(project, moduleIndex, function, siteExported, false, false);
-          let _ = OrderedMap.insert(mut this.declarations.globalTypes, key.clone(), move ty);
+          let declared = this.declared();
+          let _ = OrderedMap.insert(mut declared.globalTypes, key.clone(), move ty);
 
-          this.declarations.pushFunction(FunctionEntry {
+          declared.pushFunction(FunctionEntry {
             moduleIndex: moduleIndex;
             function: function;
             key: key.clone();
@@ -562,7 +582,8 @@ impl TypeChecker = {
           // A foreign function has no Struck body: only its declared
           // signature participates in call inference.
           if (Option.isSome(foreign)) {
-            let _ = OrderedMap.insert(mut this.declarations.globalTypes, key.clone(), Option.unwrap(move foreign));
+            let declared = this.declared();
+            let _ = OrderedMap.insert(mut declared.globalTypes, key.clone(), Option.unwrap(move foreign));
           }
         }
       }
@@ -615,7 +636,8 @@ impl TypeChecker = {
             kind: SymbolKind.Value;
           };
 
-          let _ = OrderedMap.insert(mut this.declarations.globalMutability, move key, binding.mutable);
+          let declared = this.declared();
+          let _ = OrderedMap.insert(mut declared.globalMutability, move key, binding.mutable);
         }
       }
     }
@@ -763,17 +785,13 @@ impl TypeChecker = {
     let node = module.key(function.id);
     let entry = (moduleIndex, function.typeParameters.clone());
 
-    let _ = OrderedMap.insert(mut this.declarations.genericFunctions, Generic.Local {
-      node: node;
-    }, entry.clone());
+    let _ = OrderedMap.insert(mut this.addedGenerics, Generic.Local { node: node }, entry.clone());
 
-    let _ = OrderedMap.insert(mut this.declarations.genericNodes, Generic.Local {
-      node: node;
-    }, node);
+    let _ = OrderedMap.insert(mut this.addedGenericNodes, Generic.Local { node: node }, node);
 
     if (generic is .Some { value: given }) {
-      let _ = OrderedMap.insert(mut this.declarations.genericNodes, given.clone(), node);
-      let _ = OrderedMap.insert(mut this.declarations.genericFunctions, given.clone(), move entry);
+      let _ = OrderedMap.insert(mut this.addedGenericNodes, given.clone(), node);
+      let _ = OrderedMap.insert(mut this.addedGenerics, given.clone(), move entry);
     }
   }
 
