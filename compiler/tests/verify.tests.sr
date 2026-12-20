@@ -123,6 +123,19 @@ let reportOf(types: str, source: str, tests: str, native: bool): TestReport {
   return report;
 }
 
+// `reportOf` through `TestReport.ofOwned`, which drops the check once the
+// native program is built.
+let ownedReportOf(types: str, source: str, tests: str, native: bool): TestReport {
+  let root = projectRoot(types, source, tests);
+  let project = Result.expect(loadProject(root), "the project loads");
+  let found = checkProject(move project);
+  let wanted = keepAll;
+  let options = RunOptions { native: native; link: Link.empty() };
+  let report = TestReport.ofOwned(move found, wanted, options);
+  let _ = Directory.remove(root);
+  return report;
+}
+
 let cAbs(): str {
   return "extern \"C\" \{\n    import let abs(n: i32): i32;\n    import let abort(): unit;\n}\n\nexport let magnitude(n: i32): i32 \{\n    unsafe \{\n        return abs(n);\n    }\n}\n";
 }
@@ -262,6 +275,29 @@ test "acceptsTheSameReportFromBothWaysOfRunning" {
   let native = reportOf(shapesTypes(), shapesSource(), shapeTests(), true);
   assert(reportText(native) == reportText(interpreted));
   assert(interpreted.failed == 5);
+}
+
+// `struck test` drops its check before the native tests run (05
+// §14.01.03), and reports what a run that keeps it does: the shapes tests
+// natively and in the interpreter, and a C test, which only runs natively.
+test "acceptsTheSameReportWhenTheCheckIsDroppedBeforeTheRuns" {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  let modes: Array<bool, 2> = [false, true];
+
+  for (let native in modes) {
+    let kept = reportOf(shapesTypes(), shapesSource(), shapeTests(), native);
+    let dropped = ownedReportOf(shapesTypes(), shapesSource(), shapeTests(), native);
+    assert(reportText(dropped) == reportText(kept));
+  }
+
+  let tests = "test \"abs\" \{\n    assert(magnitude(-3) == 4);\n}\n\ntest \"plain\" \{\n    assert(1 + 1 == 2);\n}\n";
+  let kept = reportOf("", cAbs(), tests, false);
+  let dropped = ownedReportOf("", cAbs(), tests, false);
+  assert(reportText(dropped) == reportText(kept));
+  assert(dropped.failed == 1 && dropped.ran == 2);
 }
 
 test "acceptsANativeTestNestedPastTheInterpretersDepth" {

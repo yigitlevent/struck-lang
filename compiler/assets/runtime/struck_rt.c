@@ -68,6 +68,9 @@ typedef intptr_t ssize_t;
 #include <sys/random.h>
 #include <sys/ucontext.h>
 #include <unistd.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #endif
 
 int32_t struck_entry(void);
@@ -399,9 +402,25 @@ int8_t struck_reserve(uint64_t size, uint64_t align)
   return 1;
 }
 
+#if defined(__GLIBC__)
+/* The bytes freed since glibc's arenas were last trimmed, kept per thread
+ * and added to the shared count 64 MB at a time, so a free costs no atomic
+ * (`release_free_memory`). */
+static _Thread_local uint64_t freed_here = 0;
+static uint64_t freed_since_trim = 0;
+#endif
+
 void struck_free(void *memory, uint64_t size, uint64_t align)
 {
   uncount_one();
+#if defined(__GLIBC__)
+  freed_here += size;
+  if (freed_here >= ((uint64_t)64 << 20))
+  {
+    __atomic_fetch_add(&freed_since_trim, freed_here, __ATOMIC_RELAXED);
+    freed_here = 0;
+  }
+#endif
   if (size != 0)
     raw_free(memory, align);
 }
@@ -3198,6 +3217,20 @@ static int64_t real_start(_Bool piped)
   return (int64_t)(intptr_t)child;
 }
 #else
+/* glibc keeps the memory a program frees in its arenas, so a process that
+ * freed a large part of its heap before starting children, as `struck test`
+ * does once its check is dropped (05 §14.01.03), would keep it all
+ * resident while they run. Before a child starts, with more than 1 GB freed
+ * since the last time, the free memory is handed back to the system: a trim
+ * walks every arena and can take a second, so it isn't done per child. */
+static void release_free_memory(void)
+{
+#if defined(__GLIBC__)
+  if (__atomic_load_n(&freed_since_trim, __ATOMIC_RELAXED) > ((uint64_t)1 << 30) && __atomic_exchange_n(&freed_since_trim, 0, __ATOMIC_RELAXED) > ((uint64_t)1 << 30))
+    malloc_trim(0);
+#endif
+}
+
 /* A pipe whose two ends close when a program starts. */
 static int pipe_make(int ends[2])
 {
@@ -3292,6 +3325,7 @@ static int64_t real_start(_Bool piped)
       failure = pipe_make(ends[i]) != 0;
     signal(SIGPIPE, SIG_IGN);
   }
+  release_free_memory();
   posix_spawn_file_actions_t actions;
   posix_spawnattr_t attributes;
   posix_spawn_file_actions_init(&actions);

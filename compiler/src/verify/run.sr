@@ -11,9 +11,9 @@ import verify(projectTests);
 // instead of overflowing its stack.
 export let depth(): u32 { return 10_000; }
 
-// Runs `tests`, natively those `needsNative` picks and the rest in the
-// interpreter; the results come back in the tests' order.
-let runBoth(checked: CheckedProject, tests: Vec<Test>, options: RunOptions): Vec<TestResult> {
+// `runBoth` up to the native runs: the tests `needsNative` picks are
+// built into one program, and the rest run in the interpreter.
+let startBoth(checked: CheckedProject, tests: Vec<Test>, options: RunOptions): BothStage {
   let native = options.native;
   let mut natives: Vec<Test> = Vec.new();
   let mut interpreted: Vec<Test> = Vec.new();
@@ -27,20 +27,28 @@ let runBoth(checked: CheckedProject, tests: Vec<Test>, options: RunOptions): Vec
     }
   }
 
-  let mut nativeRuns = runNative(checked, natives, options.link);
-  let mut nativeResults: Vec<TestResult> = Vec.new();
-  let mut index: usize = 0;
+  let stage = prepareNative(checked, natives, options.link);
+  let interpretedResults = runTests(checked, interpreted);
 
-  for (let result in Vec.drain(mut nativeRuns)) {
-    Vec.push(mut nativeResults, compared(checked, natives[index], move result));
-    index = index + 1;
-  }
+  return BothStage {
+    tests: tests.clone();
+    natives: natives;
+    native: native;
+    stage: stage;
+    interpreted: interpretedResults;
+  };
+}
 
-  let mut interpretedResults = runTests(checked, interpreted);
+// Runs the native tests of `both`; every result, in the tests' order.
+let finishBoth(move both: BothStage): Vec<TestResult> {
+  let mut held = both;
+  let stage = Mem.replace(mut held.stage, emptyStage());
+  let mut nativeResults = finishNative(move stage, held.natives);
+  let mut interpretedResults = Mem.replace(mut held.interpreted, Vec.new());
   let mut results: Vec<TestResult> = Vec.new();
 
-  for (let testCase in tests) {
-    if (native || needsNative(testCase)) {
+  for (let testCase in held.tests) {
+    if (held.native || needsNative(testCase)) {
       if (Vec.len(nativeResults) > 0) {
         Vec.push(mut results, Vec.remove(mut nativeResults, 0));
       }
@@ -57,54 +65,70 @@ let runBoth(checked: CheckedProject, tests: Vec<Test>, options: RunOptions): Vec
 // (05 §13.08), compared with that run: a test the native run passes and the
 // interpreter failed fails, reporting both.
 export let compared(checked: CheckedProject, testCase: Test, move result: TestResult): TestResult {
+  return comparedWith(interpreterFailure(checked, testCase), move result);
+}
+
+// `compared`, given what the interpreter's run reported when it failed.
+let comparedWith(interpreted: Option<String>, move result: TestResult): TestResult {
   let outcome: View<TestOutcome> = result.outcome;
 
   if (!(outcome is Passed)) {
     return result;
   }
 
-  let mut found: Option<String> = Option.None;
-
-  for (let diagnostic in checked.analysis.diagnostics) {
-    if (Option.isNone(found) && diagnostic.code.startsWith("V") && diagnostic.primary.path == testCase.extent.path && diagnostic.primary.startByte >= testCase.extent.startByte && diagnostic.primary.endByte <= testCase.extent.endByte) {
-      found = Option.Some { value: diagnostic.message.clone() };
-    }
-  }
-
   let mut changed = result;
 
-  if (found is .Some(message)) {
+  if (interpreted is .Some(message)) {
     changed.outcome = failed("the native run passed, but the interpreter's failed: {message}", Vec.new());
   }
 
   return changed;
 }
 
+// The message of the check's V diagnostic inside `testCase`, if its
+// interpreter run failed.
+let interpreterFailure(checked: CheckedProject, testCase: Test): Option<String> {
+  for (let diagnostic in checked.analysis.diagnostics) {
+    if (diagnostic.code.startsWith("V") && diagnostic.primary.path == testCase.extent.path && diagnostic.primary.startByte >= testCase.extent.startByte && diagnostic.primary.endByte <= testCase.extent.endByte) {
+      return Option.Some { value: diagnostic.message.clone() };
+    }
+  }
+
+  return Option.None;
+}
+
 // Whether `test` calls C, which only a native run can (05 §14.01.03).
 let needsNative(testCase: Test): bool { return testCase.effects.contains(Effect.Unsafe); }
 
-// Runs `tests` natively: one program holds them all, and each runs in a
-// child process of its own, one per core at a time.
-let runNative(checked: CheckedProject, tests: Vec<Test>, link: Link): Vec<TestResult> {
-  let mut results: Vec<TestResult> = Vec.new();
-
-  if (Vec.len(tests) == 0) {
-    return results;
-  }
-
+// Builds `tests` into one native program, with what their runs read of
+// `checked`.
+let prepareNative(checked: CheckedProject, tests: Vec<Test>, link: Link): NativeStage {
   let sources = match (checked.project.sourceMap()) {
     | Ok { value }     => { value }
     | Err { error: _ } => { SourceMap.new() }
   };
 
+  let mut stage = NativeStage {
+    program: Option.None;
+    early: Vec.new();
+    root: checked.project.root.clone();
+    sources: sources;
+    asserts: UnorderedMap.new();
+    interpreted: Vec.new();
+  };
+
+  if (Vec.len(tests) == 0) {
+    return stage;
+  }
+
   if (!clangAvailable()) {
     for (let testCase in tests) {
-      Vec.push(mut results, resultOf(testCase, sources, TestOutcome.NotRun {
+      Vec.push(mut stage.early, resultOf(testCase, stage.sources, TestOutcome.NotRun {
         reason: String.from("a native run needs `clang`, which isn't on PATH");
       }));
     }
 
-    return results;
+    return stage;
   }
 
   let mut keys: Vec<SymbolKey> = Vec.new();
@@ -113,27 +137,58 @@ let runNative(checked: CheckedProject, tests: Vec<Test>, link: Link): Vec<TestRe
     Vec.push(mut keys, testCase.key.clone());
   }
 
-  let program = match (TestProgram.build(checked, keys, link)) {
+  match (TestProgram.build(checked, keys, link)) {
     | Ok { value } => {
-        value
+        stage.program = Option.Some { value: value };
       }
     | Err { error } => {
         let report = "the tests didn't build natively: {error.located(checked.project.root)}";
 
         for (let testCase in tests) {
-        Vec.push(mut results, resultOf(testCase, sources, failed(report.clone(), Vec.new())));
+        Vec.push(mut stage.early, resultOf(testCase, stage.sources, failed(report.clone(), Vec.new())));
       }
 
-        return results;
+        return stage;
       }
   };
 
-  let asserts = assertTexts(checked, sources);
-  let mut outcomes = runNativeInThreads(program, checked, tests, sources, asserts);
+  stage.asserts = assertTexts(checked, stage.sources);
+
+  for (let testCase in tests) {
+    Vec.push(mut stage.interpreted, interpreterFailure(checked, testCase));
+  }
+
+  return stage;
+}
+
+// A stage with nothing to run.
+let emptyStage(): NativeStage {
+  return NativeStage {
+    program: Option.None;
+    early: Vec.new();
+    root: String.new();
+    sources: SourceMap.new();
+    asserts: UnorderedMap.new();
+    interpreted: Vec.new();
+  };
+}
+
+// Runs `stage`'s program, each test in a child process of its own, one per
+// core at a time; the results of `tests`, in order.
+let finishNative(move given: NativeStage, tests: Vec<Test>): Vec<TestResult> {
+  let mut stage = given;
+
+  let .Some(program) = Mem.replace(mut stage.program, Option.None) else {
+    return Mem.replace(mut stage.early, Vec.new());
+  };
+
+  let mut outcomes = runNativeInThreads(program, stage.root, tests, stage.sources, stage.asserts);
+  let mut results: Vec<TestResult> = Vec.new();
   let mut index: usize = 0;
 
   for (let outcome in Vec.drain(mut outcomes)) {
-    Vec.push(mut results, resultOf(tests[index], sources, move outcome));
+    let result = resultOf(tests[index], stage.sources, move outcome);
+    Vec.push(mut results, comparedWith(stage.interpreted[index].clone(), move result));
     index = index + 1;
   }
 
@@ -163,7 +218,7 @@ let threadCount(tests: usize): usize {
 
 // `runNative`'s outcomes, in the tests' order: each thread starts the next
 // test's child process until none is left.
-let runNativeInThreads(program: TestProgram, checked: CheckedProject, tests: Vec<Test>, sources: SourceMap, asserts: UnorderedMap<String, String>): Vec<TestOutcome> {
+let runNativeInThreads(program: TestProgram, root: str, tests: Vec<Test>, sources: SourceMap, asserts: UnorderedMap<String, String>): Vec<TestOutcome> {
   let mut slots: Vec<Option<TestOutcome>> = Vec.new();
 
   for (let testCase in tests) {
@@ -180,7 +235,7 @@ let runNativeInThreads(program: TestProgram, checked: CheckedProject, tests: Vec
 
     while (started < count) {
       s.spawn(() => {
-        runNativeShare(program, checked, tests, sources, asserts, next, outcomes, trace);
+        runNativeShare(program, root, tests, sources, asserts, next, outcomes, trace);
       });
 
       started = started + 1;
@@ -198,7 +253,7 @@ let runNativeInThreads(program: TestProgram, checked: CheckedProject, tests: Vec
 }
 
 // One thread of `runNativeInThreads`, tracing as `runShare` does.
-let runNativeShare(program: TestProgram, checked: CheckedProject, tests: Vec<Test>, sources: SourceMap, asserts: UnorderedMap<String, String>, next: AtomicUsize, outcomes: Mutex<Vec<Option<TestOutcome>>>, trace: bool): unit {
+let runNativeShare(program: TestProgram, root: str, tests: Vec<Test>, sources: SourceMap, asserts: UnorderedMap<String, String>, next: AtomicUsize, outcomes: Mutex<Vec<Option<TestOutcome>>>, trace: bool): unit {
   let mut index = next.fetchAdd(1);
 
   while (index < Vec.len(tests)) {
@@ -214,7 +269,7 @@ let runNativeShare(program: TestProgram, checked: CheckedProject, tests: Vec<Tes
 
     let started = Instant.now();
 
-    let outcome = match (program.run(index, checked.project.root)) {
+    let outcome = match (program.run(index, root)) {
       | Ok { value } => {
           let (run, signal) = value;
           nativeOutcome(run, signal, asserts)
@@ -509,54 +564,27 @@ impl TestReport = {
   // is no such error: the run reports the test itself. The tests
   // `options.native` keeps run natively, the others in the interpreter as
   // `runTests` says.
-  let of(checked: CheckedProject, wanted: dyn Fn(Test) -> bool @effects(alloc), options: RunOptions): TestReport {
-    let mut errors: Vec<Diagnostic> = Vec.new();
+  let of(checked, wanted, options) {
+    let (errors, started) = startReport(checked, wanted, options);
 
-    for (let diagnostic in checked.analysis.diagnostics) {
-      if (diagnostic.severity == Severity.Error && !diagnostic.code.startsWith("V")) {
-        Vec.push(mut errors, diagnostic.clone());
-      }
-    }
-
-    let mut tests: Vec<TestResult> = Vec.new();
-
-    if (Vec.len(errors) == 0) {
-      let mut found = projectTests(checked);
-      let mut selected: Vec<Test> = Vec.new();
-
-      for (let testCase in Vec.drain(mut found)) {
-        if (wanted(testCase)) {
-          Vec.push(mut selected, move testCase);
-        }
-      }
-
-      tests = runBoth(checked, selected, options);
-    }
-
-    let mut notRun: usize = 0;
-    let mut failedCount: usize = 0;
-
-    for (let result in tests) {
-      let outcome: View<TestOutcome> = result.outcome;
-
-      match (outcome) {
-        | Passed => {}
-        | NotRun { reason: _ } => {
-            notRun = notRun + 1;
-          }
-        | Failed { report: _, left: _, right: _, printed: _, assert: _ } => {
-            failedCount = failedCount + 1;
-          }
-      };
-    }
-
-    return TestReport {
-      diagnostics: errors;
-      ran: Vec.len(tests) - notRun;
-      failed: failedCount;
-      notRun: notRun;
-      tests: tests;
+    let tests = match (started) {
+      | Some { value: both } => { finishBoth(move both) }
+      | None                 => { Vec.new() }
     };
+
+    return reportOf(move errors, move tests);
+  }
+
+  let ofOwned(checked, wanted, options) {
+    let (errors, started) = startReport(checked, wanted, options);
+    release(move checked);
+
+    let tests = match (started) {
+      | Some { value: both } => { finishBoth(move both) }
+      | None                 => { Vec.new() }
+    };
+
+    return reportOf(move errors, move tests);
   }
 
   // 1 when the project has an error or a test failed.
@@ -567,6 +595,64 @@ impl TestReport = {
 
     return 0;
   }
+}
+
+// `TestReport.of` up to the native runs: the check's errors, and when it
+// has none the tests `wanted` keeps, started.
+let startReport(checked: CheckedProject, wanted: dyn Fn(Test) -> bool @effects(alloc), options: RunOptions): (Vec<Diagnostic>, Option<BothStage>) {
+  let mut errors: Vec<Diagnostic> = Vec.new();
+
+  for (let diagnostic in checked.analysis.diagnostics) {
+    if (diagnostic.severity == Severity.Error && !diagnostic.code.startsWith("V")) {
+      Vec.push(mut errors, diagnostic.clone());
+    }
+  }
+
+  if (Vec.len(errors) > 0) {
+    return (errors, Option.None);
+  }
+
+  let mut found = projectTests(checked);
+  let mut selected: Vec<Test> = Vec.new();
+
+  for (let testCase in Vec.drain(mut found)) {
+    if (wanted(testCase)) {
+      Vec.push(mut selected, move testCase);
+    }
+  }
+
+  return (errors, Option.Some { value: startBoth(checked, selected, options) });
+}
+
+// Frees the check: what the native runs read of it is copied out.
+let release(move checked: CheckedProject): unit {}
+
+// The report of `tests`, with the check's `errors`.
+let reportOf(move errors: Vec<Diagnostic>, move tests: Vec<TestResult>): TestReport {
+  let mut notRun: usize = 0;
+  let mut failedCount: usize = 0;
+
+  for (let result in tests) {
+    let outcome: View<TestOutcome> = result.outcome;
+
+    match (outcome) {
+      | Passed => {}
+      | NotRun { reason: _ } => {
+          notRun = notRun + 1;
+        }
+      | Failed { report: _, left: _, right: _, printed: _, assert: _ } => {
+          failedCount = failedCount + 1;
+        }
+    };
+  }
+
+  return TestReport {
+    diagnostics: errors;
+    ran: Vec.len(tests) - notRun;
+    failed: failedCount;
+    notRun: notRun;
+    tests: tests;
+  };
 }
 
 impl AssertFinder = {
