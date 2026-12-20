@@ -89,13 +89,23 @@ impl BorrowAccess = {
 // both.
 impl Lookups = {
   let new(project, types) {
-    let mut expressionTypes: OrderedMap<NodeKey, Type> = OrderedMap.new();
+    let expressions = FileVec.sharedParts(types.expressions);
+    let mut expressionPlaces: OrderedMap<NodeKey, u64> = OrderedMap.new();
 
-    for (let expression in FileVec.items(types.expressions)) {
-      let _ = OrderedMap.insert(mut expressionTypes, expression.node, expression.ty.clone());
+    for (let part in 0..Vec.len(expressions)) {
+      let items: View<Vec<TypedExpression>> = expressions[part];
+
+      for (let at in 0..Vec.len(items)) {
+        let place = (u64.fromLossy(part) << 32) | u64.fromLossy(at);
+        let _ = OrderedMap.insert(mut expressionPlaces, items[at].node, place);
+      }
     }
 
-    return Lookups { expressionTypes: expressionTypes; destructors: destructorMap(project) };
+    return Lookups {
+      expressions: expressions;
+      expressionPlaces: expressionPlaces;
+      destructors: destructorMap(project);
+    };
   }
 
   let path(this, project, module) {
@@ -114,7 +124,13 @@ impl Lookups = {
   }
 
   let expressionType(this, module, expression) {
-    return OrderedMap.get(this.expressionTypes, this.key(module, expression.id));
+    return this.typeAt(this.key(module, expression.id));
+  }
+
+  let typeAt(this, key) {
+    let .Some(place) = OrderedMap.get(this.expressionPlaces, key) else { return Option.None; };
+    let items: View<Vec<TypedExpression>> = this.expressions[usize.fromLossy(place >> 32)];
+    return Option.Some(items[usize.fromLossy(place & 0xFFFF_FFFF)].ty);
   }
 }
 
@@ -891,7 +907,8 @@ export let analyzeSafetyReusing(project: ResolvedProject, types: TypeCheckOutput
   run.facts = joinFacts(move moduleFacts);
 
   let shared = Mem.replace(mut context.lookups, Lookups {
-    expressionTypes: OrderedMap.new();
+    expressions: Vec.new();
+    expressionPlaces: OrderedMap.new();
     destructors: OrderedMap.new();
   });
 
