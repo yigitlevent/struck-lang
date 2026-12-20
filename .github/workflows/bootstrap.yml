@@ -1,0 +1,145 @@
+name: Bootstrap pre-release
+
+# Run by hand when the last release can't build compiler/ (04 §11.01.01):
+# the fixed-point job fails because compiler/ uses something the pinned
+# compiler lacks. It builds the fixed point of `dev`, publishes stage 2 as a
+# statically linked Linux pre-release `struck-v<version>` whose
+# `struck --version` gives that version, and pins it on `dev`. The next
+# compiler release replaces the pin.
+#
+# The first compiler is the pinned one, or, with `via`, the stage 2 of a
+# commit whose own pin builds it and whose compiler builds `dev`, such as the
+# commit that added a standard-library item before compiler/ used it.
+#
+# A re-run after the pre-release is up skips to the pin.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "The pre-release's version, <compiler/'s version>-bootstrap.<n>, such as 0.5.1-bootstrap.2"
+        required: true
+        type: string
+      via:
+        description: "A commit to build first with its own pin, when the pinned compiler can't build dev itself (optional)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+# Its own group: release-please.yml's holds one waiting run, which a run of
+# this one would cancel. Both push to `dev` with a rebase instead.
+concurrency:
+  group: bootstrap
+  cancel-in-progress: false
+
+jobs:
+  bootstrap:
+    name: Build, publish and pin
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: dev
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_TOKEN }}
+      # The version is compiler/'s own with a `-bootstrap.<n>` part, so it
+      # sorts below the release it precedes.
+      - name: Check the version
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          current=$(jq -r .version compiler/struck.json)
+          if ! [[ $VERSION =~ ^${current//./\\.}-bootstrap\.[0-9]+$ ]]; then
+            echo "the version must be $current-bootstrap.<n>, such as $current-bootstrap.2" >&2
+            exit 1
+          fi
+          if gh release view "struck-v$VERSION" --repo "${{ github.repository }}" > /dev/null 2>&1; then
+            echo "struck-v$VERSION is up already: pinning it"
+            echo "PUBLISHED=1" >> "$GITHUB_ENV"
+          elif git rev-parse --verify --quiet "refs/tags/struck-v$VERSION" > /dev/null; then
+            echo "the tag struck-v$VERSION exists with no release" >&2
+            exit 1
+          fi
+      - name: Install clang
+        if: env.PUBLISHED != '1'
+        run: |
+          wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+          sudo bash /tmp/llvm.sh 23
+          echo "/usr/lib/llvm-23/bin" >> "$GITHUB_PATH"
+      - name: Build the first compiler from `via`
+        if: env.PUBLISHED != '1' && inputs.via != ''
+        env:
+          VIA: ${{ inputs.via }}
+        run: |
+          set -euo pipefail
+          git worktree add "$RUNNER_TEMP/via" "$VIA"
+          (cd "$RUNNER_TEMP/via" && scripts/fixed-point.sh)
+          echo "FIRST=$RUNNER_TEMP/via/target/fixed/stage2" >> "$GITHUB_ENV"
+      - name: Build the three stages
+        if: env.PUBLISHED != '1'
+        run: scripts/fixed-point.sh ${FIRST:+"$FIRST"}
+      # Stage 2 writes the LLVM text of compiler/ with the pre-release's
+      # version in `compilerVersion()`, linked statically with the runtime
+      # as `fixed-point.sh --from-ll` does, so it runs on any x86-64 Linux.
+      - name: Link stage 2 statically
+        if: env.PUBLISHED != '1'
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          current=$(jq -r .version compiler/struck.json)
+          sed -i "s/return \"$current\";/return \"$VERSION\";/" compiler/src/project/packages.sr
+          grep -q "return \"$VERSION\";" compiler/src/project/packages.sr
+          target/fixed/stage2 build --mode release --root compiler --emit ll --out target/bootstrap.ll
+          git checkout -- compiler/src/project/packages.sr
+          clang -O2 -w -static -DSTRUCK_STANDALONE target/bootstrap.ll compiler/assets/runtime/struck_rt.c \
+            -o target/struck-static -pthread -lm
+          [ "$(target/struck-static --version)" = "struck $VERSION" ]
+      # The binary to pin must build compiler/ itself.
+      - name: Check that it starts the fixed point
+        if: env.PUBLISHED != '1'
+        run: scripts/fixed-point.sh target/struck-static
+      - name: Package
+        if: env.PUBLISHED != '1'
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          name="struck-v${VERSION}-x86_64-unknown-linux-gnu"
+          mkdir -p archives "$name"
+          cp README.md LICENSE "$name/"
+          cp target/struck-static "$name/struck"
+          tar czf "archives/$name.tar.gz" "$name"
+          sums=$(cd archives && sha256sum -- *)
+          printf '%s\n' "$sums" > archives/SHA256SUMS
+      - name: Publish the pre-release
+        if: env.PUBLISHED != '1'
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          gh release create "struck-v$VERSION" archives/* --repo "${{ github.repository }}" \
+            --target "$(git rev-parse HEAD)" --prerelease --latest=false \
+            --title "struck $VERSION" \
+            --notes "A first compiler for scripts/fixed-point.sh, built from compiler/ at $(git rev-parse --short HEAD) because the last release can't build it (04 §11.01.01). Not a release: the next compiler release replaces it as the pin."
+      - name: Pin, commit and push
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          scripts/pin-release.sh "$VERSION"
+          if git diff --quiet -- scripts/bootstrap.json; then
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add scripts/bootstrap.json
+          git commit -m "build: pin struck $VERSION as the first compiler"
+          # Another push may have landed on `dev` since the checkout.
+          git pull --rebase origin dev
+          git push origin dev
