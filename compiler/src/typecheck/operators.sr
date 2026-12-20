@@ -5,6 +5,7 @@
 // is `Eq.eq`, `g[i]` is `Index.index`. Numbers, `bool`, `char` and `str`
 // have the operators built in, and they satisfy the matching trait bounds
 // without an impl.
+import project:known(builtinEqPreludeTypes);
 import project:prelude(preludeModule);
 import typecheck(displayType, halfType, isFloat, isNumeric, rawPointer, unwrapReferenceType);
 import typecheck:bits(shiftAmount);
@@ -157,8 +158,9 @@ impl TypeChecker = {
   // The operator trait `traitKey` as the toolchain implements it for a
   // builtin type: numbers have the arithmetic traits with `Output` the same
   // type, signed numbers `Neg`, `bool` `Not`, numbers `Ord`, and `Eq` holds
-  // for numbers, `bool`, `char`, `str`, `()`, and references and prelude
-  // types whose arguments have it. `Clone` holds for the copy builtins.
+  // for numbers, `bool`, `char`, `str`, `()`, references to a type that has
+  // it, and the prelude types `builtinEqPreludeTypes` lists. `Clone` holds
+  // for the copy builtins.
   let builtinImplementation(this, project: ResolvedProject, ty: Type, traitKey: SymbolKey): Option<OperatorView> {
     if (!inPrelude(traitKey)) {
       return Option.None;
@@ -251,16 +253,21 @@ impl TypeChecker = {
       return true;
     }
 
-    if (ty is Named { key: key, arguments: arguments }) {
-      if (inPrelude(key)) {
-        for (let argument in arguments) {
-          if (!this.hasOperator(project, argument.clone(), "Eq")) {
-            return false;
-          }
-        }
+    // Every other prelude type has `Eq` only from an impl the prelude
+    // writes, or from its parts as 01 §05.04.07 lists.
+    if (ty is Named { key: key, arguments: arguments } && inPrelude(key)) {
+      let listed = builtinEqPreludeTypes();
 
-        return true;
+      for (let entry in listed) {
+        if (entry is (name, onElement) && name == key.name) {
+          return
+            !onElement
+            || Vec.len(arguments) == 0
+            || this.hasOperator(project, arguments[0].clone(), "Eq");
+        }
       }
+
+      return false;
     }
 
     return isNumeric(ty.clone());
