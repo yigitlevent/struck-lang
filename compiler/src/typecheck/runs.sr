@@ -26,7 +26,7 @@ impl TypeChecker = {
     state.sharedBelow = below;
 
     return TypeChecker {
-      references: References { qualifiers: OrderedMap.new() };
+      references: References { qualifiers: NodeMap.new() };
       declarations: declarations;
       state: state;
       deferred: Deferred.new();
@@ -43,6 +43,10 @@ impl TypeChecker = {
       derivedAssumed: RefCell.new(Vec.new());
       threads: 1;
       progress: Arc.new(CheckProgress.new());
+      reuse: Option.None;
+      keepRuns: false;
+      keptRuns: Option.None;
+      reused: false;
     };
   }
 
@@ -73,30 +77,74 @@ impl TypeChecker = {
     let baseline: View<InferenceState> = this.state;
 
     let progress = this.progress.clone();
-
-    let mut grouped = inParallel(workers, workers, (worker: usize) => {
-      return runWorker(project, declarations, baseline, claimed, first, stride, below, progress.clone());
-    });
-
-    let mut runs: Vec<Option<FunctionRun>> = Vec.new();
+    let mut runs: Vec<Option<Arc<FunctionRun>>> = Vec.new();
+    let mut indices: Vec<usize> = Vec.new();
 
     for (let index in 0..count) {
       Vec.push(mut runs, Option.None);
     }
+
+    // After a body edit, the edited modules' bodies alone are checked; the
+    // others' kept runs hold (04 §11.01.03 "Incremental checking").
+    match (this.keptRunsFor(project, first, below)) {
+      | Some { value: reuse } => {
+          this.reused = true;
+
+          for (let index in 0..count) {
+          if (OrderedSet.contains(reuse.modules, this.declarations.functions[index].moduleIndex)) {
+            Vec.push(mut indices, index);
+          }
+          else if (reuse.runs.runs[index] is .Some(run)) {
+            runs[index] = Option.Some(shiftedRun(run, reuse.shifts));
+          }
+        }
+        }
+      | None => {
+          for (let index in 0..count) {
+            Vec.push(mut indices, index);
+          }
+        }
+    };
+
+    let order: View<Vec<usize>> = indices;
+
+    let mut grouped = inParallel(workers, workers, (worker: usize) => {
+      return runWorker(project, declarations, baseline, order, claimed, first, stride, below, progress.clone());
+    });
 
     for (let group in Vec.drain(mut grouped)) {
       let mut items = group;
 
       for (let done in Vec.drain(mut items)) {
         let (index, run) = done;
-        runs[index] = run;
+
+        match (run) {
+          | Some { value: found } => { runs[index] = Option.Some(Arc.new(move found)); }
+          | None                  => {}
+        };
       }
     }
 
+    if (this.keepRuns) {
+      let mut entries: Vec<(usize, NodeKey)> = Vec.new();
+
+      for (let entry in this.declarations.functions) {
+        Vec.push(mut entries, (entry.moduleIndex, project.modules[entry.moduleIndex].key(entry.function.id)));
+      }
+
+      this.keptRuns = Option.Some(Arc.new(BodyRuns {
+        first: first;
+        below: below;
+        entries: entries;
+        runs: runs.clone();
+      }));
+    }
+
     let mut reported: OrderedSet<(String, String, u32)> = OrderedSet.new();
+    let mut owned = ownedRuns(mut runs, workers);
 
     for (let index in 0..count) {
-      let run = Mem.replace(mut runs[index], Option.None);
+      let run = Mem.replace(mut owned[index], Option.None);
 
       if (Option.isSome(run) && !this.bindsOwnVariable(run)) {
         this.joinRun(Option.unwrap(move run), mut reported);
@@ -139,7 +187,7 @@ impl TypeChecker = {
     this.state = state;
     this.deferred = Deferred.new();
     this.output = StateOutput.new();
-    this.references = References { qualifiers: OrderedMap.new() };
+    this.references = References { qualifiers: NodeMap.new() };
 
     let functionsBefore = OrderedMap.len(this.declarations.genericFunctions);
     let nodesBefore = OrderedMap.len(this.declarations.genericNodes);
@@ -214,7 +262,7 @@ impl TypeChecker = {
       state: finished;
       deferred: Mem.replace(mut this.deferred, Deferred.new());
       output: Mem.replace(mut this.output, StateOutput.new());
-      qualifiers: Mem.replace(mut this.references.qualifiers, OrderedMap.new());
+      qualifiers: Mem.replace(mut this.references.qualifiers, NodeMap.new());
       genericFunctions: generics;
       genericNodes: nodes;
     });
@@ -232,6 +280,27 @@ impl TypeChecker = {
     }
 
     return false;
+  }
+
+  let keptRunsFor(this, project: ResolvedProject, first: u32, below: u32): Option<BodyReuse> {
+    let written: View<Option<BodyReuse>> = this.reuse;
+    let .Some(reuse) = written else { return Option.None; };
+    let kept: View<BodyRuns> = reuse.runs;
+
+    if (kept.first != first || kept.below != below || Vec.len(kept.entries) != Vec.len(this.declarations.functions)) {
+      return Option.None;
+    }
+
+    for (let index in 0..Vec.len(kept.entries)) {
+      let entry: View<FunctionEntry> = this.declarations.functions[index];
+      let (module, node) = kept.entries[index].clone();
+
+      if (module != entry.moduleIndex || node != project.modules[module].key(entry.function.id)) {
+        return Option.None;
+      }
+    }
+
+    return Option.Some(reuse.clone());
   }
 
   // The open variables of the body's own signature: no other body binds
@@ -272,7 +341,7 @@ impl TypeChecker = {
       }
     }
 
-    joinOrdered(mut this.references.qualifiers, run.qualifiers);
+    joinNodes(mut this.references.qualifiers, run.qualifiers);
     this.joinState(run.state);
     this.joinDeferred(mut run.deferred);
     this.joinOutput(mut run.output, mut reported);
@@ -309,10 +378,10 @@ impl TypeChecker = {
 
   let joinOutput(mut this, mut found: StateOutput, mut reported: OrderedSet<(String, String, u32)>): unit {
     Vec.extend(mut this.output.expressions, Mem.replace(mut found.expressions, Vec.new()));
-    joinOrdered(mut this.output.aliasExpansions, found.aliasExpansions);
-    joinSet(mut this.output.ranges, found.ranges);
-    joinOrdered(mut this.output.captures, found.captures);
-    joinSet(mut this.output.writingLambdas, found.writingLambdas);
+    joinNodes(mut this.output.aliasExpansions, found.aliasExpansions);
+    joinNodeSet(mut this.output.ranges, found.ranges);
+    joinNodes(mut this.output.captures, found.captures);
+    joinNodeSet(mut this.output.writingLambdas, found.writingLambdas);
     joinUnordered(mut this.output.expressionTypes, found.expressionTypes);
 
     // A dyn type written by value is reported once for each type
@@ -326,56 +395,147 @@ impl TypeChecker = {
       }
     }
 
-    joinSet(mut this.output.argumentLambdas, found.argumentLambdas);
+    joinNodeSet(mut this.output.argumentLambdas, found.argumentLambdas);
     joinSet(mut this.output.instantiations, found.instantiations);
-    joinOrdered(mut this.output.typeArguments, found.typeArguments);
-    joinOrdered(mut this.output.boundReceivers, found.boundReceivers);
-    joinOrdered(mut this.output.methodCalls, found.methodCalls);
-    joinSet(mut this.output.textReceivers, found.textReceivers);
-    joinOrdered(mut this.output.operatorImpls, found.operatorImpls);
-    joinOrdered(mut this.output.pipelineNames, found.pipelineNames);
-    joinOrdered(mut this.output.allocations, found.allocations);
-    joinOrdered(mut this.output.assetReads, found.assetReads);
-    joinSet(mut this.output.fnBoundArguments, found.fnBoundArguments);
-    joinSet(mut this.output.threadArguments, found.threadArguments);
+    joinNodes(mut this.output.typeArguments, found.typeArguments);
+    joinNodes(mut this.output.boundReceivers, found.boundReceivers);
+    joinNodes(mut this.output.methodCalls, found.methodCalls);
+    joinNodeSet(mut this.output.textReceivers, found.textReceivers);
+    joinNodes(mut this.output.operatorImpls, found.operatorImpls);
+    joinNodes(mut this.output.pipelineNames, found.pipelineNames);
+    joinNodes(mut this.output.allocations, found.allocations);
+    joinNodes(mut this.output.assetReads, found.assetReads);
+    joinNodeSet(mut this.output.fnBoundArguments, found.fnBoundArguments);
+    joinNodeSet(mut this.output.threadArguments, found.threadArguments);
     joinSet(mut this.output.threadParameters, found.threadParameters);
-    joinSet(mut this.output.textCalls, found.textCalls);
-    joinSet(mut this.output.diverging, found.diverging);
+    joinNodeSet(mut this.output.textCalls, found.textCalls);
+    joinNodeSet(mut this.output.diverging, found.diverging);
     Vec.extend(mut this.output.dynamicCoercions, Mem.replace(mut found.dynamicCoercions, Vec.new()));
-    joinSet(mut this.output.viewCoercions, found.viewCoercions);
-    joinOrdered(mut this.output.lentTypes, found.lentTypes);
+    joinNodeSet(mut this.output.viewCoercions, found.viewCoercions);
+    joinNodes(mut this.output.lentTypes, found.lentTypes);
     Vec.extend(mut this.output.givenPlaces, Mem.replace(mut found.givenPlaces, Vec.new()));
     Vec.extend(mut this.output.byValueParameters, Mem.replace(mut found.byValueParameters, Vec.new()));
-    joinOrdered(mut this.output.elaborations, found.elaborations);
-    joinOrdered(mut this.output.writtenVariants, found.writtenVariants);
-    joinOrdered(mut this.output.positionalPatterns, found.positionalPatterns);
-    joinOrdered(mut this.output.patternReferences, found.patternReferences);
-    joinOrdered(mut this.output.parameterModes, found.parameterModes);
-    joinOrdered(mut this.output.ownedLets, found.ownedLets);
-    joinOrdered(mut this.output.letChoices, found.letChoices);
-    joinOrdered(mut this.output.statedMoves, found.statedMoves);
-    joinOrdered(mut this.output.nominalCalls, found.nominalCalls);
-    joinSet(mut this.output.flattenedColumns, found.flattenedColumns);
+    joinNodes(mut this.output.elaborations, found.elaborations);
+    joinNodes(mut this.output.writtenVariants, found.writtenVariants);
+    joinNodes(mut this.output.positionalPatterns, found.positionalPatterns);
+    joinNodes(mut this.output.patternReferences, found.patternReferences);
+    joinNodes(mut this.output.parameterModes, found.parameterModes);
+    joinNodes(mut this.output.ownedLets, found.ownedLets);
+    joinNodes(mut this.output.letChoices, found.letChoices);
+    joinNodes(mut this.output.statedMoves, found.statedMoves);
+    joinNodes(mut this.output.nominalCalls, found.nominalCalls);
+    joinNodeSet(mut this.output.flattenedColumns, found.flattenedColumns);
   }
 }
 
 // One worker: it takes the next body until none is left and gives each
 // one's run, with the body's position.
-let runWorker(project: ResolvedProject, declarations: Declarations, baseline: InferenceState, claimed: AtomicUsize, first: u32, stride: u32, below: u32, progress: Arc<CheckProgress>): Vec<(usize, Option<FunctionRun>)> {
-  let count = Vec.len(declarations.functions);
+let runWorker(project: ResolvedProject, declarations: Declarations, baseline: InferenceState, order: Vec<usize>, claimed: AtomicUsize, first: u32, stride: u32, below: u32, progress: Arc<CheckProgress>): Vec<(usize, Option<FunctionRun>)> {
+  let count = Vec.len(order);
   let mut checker = TypeChecker.forWorker(declarations.forWorker(), baseline.substitutions.clone(), below);
   let mut done: Vec<(usize, Option<FunctionRun>)> = Vec.new();
-  let mut index = claimed.fetchAdd(1);
+  let mut at = claimed.fetchAdd(1);
 
-  while (index < count) {
+  while (at < count) {
+    let index = order[at];
     let low = first + u32.fromLossy(index) * stride;
     let run = checker.runFunction(project, declarations.functions[index], baseline, declarations, below, low, stride);
     Vec.push(mut done, (index, run));
     progress.step();
-    index = claimed.fetchAdd(1);
+    at = claimed.fetchAdd(1);
   }
 
   return done;
+}
+
+// Each run as the checker's own to join: moved out when no other check
+// holds it, else copied, the copies made on `workers` threads.
+let ownedRuns(mut runs: Vec<Option<Arc<FunctionRun>>>, workers: usize): Vec<Option<FunctionRun>> {
+  let mut owned: Vec<Option<FunctionRun>> = Vec.new();
+  let mut shared = false;
+
+  for (let index in 0..Vec.len(runs)) {
+    let mut mine: Option<FunctionRun> = Option.None;
+
+    if (runs[index] is .Some(run) && Arc.strongCount(run) == 1) {
+      let taken = Option.unwrap(Mem.replace(mut runs[index], Option.None));
+
+      match (Arc.tryUnwrap(move taken)) {
+        | Ok { value }         => { mine = Option.Some(move value); }
+        | Err { error: still } => { runs[index] = Option.Some(move still); }
+      };
+    }
+
+    if (Option.isSome(runs[index]) && Option.isNone(mine)) {
+      shared = true;
+    }
+
+    Vec.push(mut owned, move mine);
+  }
+
+  if (!shared) {
+    return owned;
+  }
+
+  let held: View<Vec<Option<Arc<FunctionRun>>>> = runs;
+
+  let mut copies = inParallel(workers, workers, (worker: usize) => {
+    let mut made: Vec<(usize, FunctionRun)> = Vec.new();
+    let mut index = worker;
+
+    while (index < Vec.len(held)) {
+      if (held[index] is .Some(run)) {
+        let kept: View<FunctionRun> = run;
+        Vec.push(mut made, (index, kept.clone()));
+      }
+
+      index = index + workers;
+    }
+
+    return made;
+  });
+
+  for (let group in Vec.drain(mut copies)) {
+    let mut items = group;
+
+    for (let made in Vec.drain(mut items)) {
+      let (index, run) = made;
+      owned[index] = Option.Some(move run);
+    }
+  }
+
+  return owned;
+}
+
+// A kept run with the ranges the edit moved moved: only its diagnostics
+// can point into another module's file.
+let shiftedRun(run: Arc<FunctionRun>, shifts: EditShifts): Arc<FunctionRun> {
+  let mut moves = false;
+
+  for (let diagnostic in run.output.diagnostics) {
+    if (shifts.touches(diagnostic.primary.path)) {
+      moves = true;
+    }
+
+    for (let related in diagnostic.related) {
+      if (shifts.touches(related.range.path)) {
+        moves = true;
+      }
+    }
+  }
+
+  if (!moves) {
+    return run.clone();
+  }
+
+  let kept: View<FunctionRun> = run;
+  let mut moved = kept.clone();
+
+  for (let at in 0..Vec.len(moved.output.diagnostics)) {
+    moved.output.diagnostics[at] = shifts.diagnostic(moved.output.diagnostics[at]);
+  }
+
+  return Arc.new(move moved);
 }
 
 // Whether the body's types hold a variable of the declarations that is
@@ -488,6 +648,18 @@ let openVariablesIn(substitutions: UnorderedMap<u32, Type>, types: Vec<Type>, be
 let joinOrdered<K: Ord + Clone, V: Clone>(mut into: OrderedMap<K, V>, source: OrderedMap<K, V>): unit {
   for (let entry in OrderedMap.entries(source)) {
     let _ = OrderedMap.insert(mut into, entry.key.clone(), entry.value.clone());
+  }
+}
+
+let joinNodes<V: Clone>(mut into: NodeMap<V>, source: NodeMap<V>): unit {
+  for (let entry in NodeMap.entries(source)) {
+    let _ = NodeMap.insert(mut into, entry.key, entry.value.clone());
+  }
+}
+
+let joinNodeSet(mut into: NodeSet, source: NodeSet): unit {
+  for (let item in NodeSet.items(source)) {
+    let _ = NodeSet.insert(mut into, item);
   }
 }
 

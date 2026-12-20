@@ -1,0 +1,400 @@
+import lexer(lex);
+import parser(parse);
+import semantic:json(expressionInfoJson, externItemJson, symbolInfoJson, typeInfoJson);
+
+
+// Edits of a loaded project, and the comparison of two checks of it: what the
+// replay and the equality rule use (04 §11.01.03 "Incremental checking").
+
+// `edit` applied to `project`'s file at its path, or why it can't be: the
+// file isn't in the project, or the range isn't on character boundaries of
+// its text.
+export let applyEdit(mut project: Project, edit: SourceEdit): Result<unit, String> {
+  for (let index in 0..Vec.len(project.modules)) {
+    if (project.modules[index].sourcePath == edit.path) {
+      let text = project.modules[index].source.text();
+
+      if (edit.start > edit.end || edit.end > String.len(text)) {
+        return Result.Err {
+          error: "{edit.path}: the range {edit.start}..{edit.end} is outside its {String.len(text)} bytes";
+        };
+      }
+
+      let .Some(head) = text.slice(0, edit.start) else {
+        return Result.Err { error: "{edit.path}: byte {edit.start} is inside a character" };
+      };
+
+      let .Some(tail) = text.slice(edit.end, String.len(text)) else {
+        return Result.Err { error: "{edit.path}: byte {edit.end} is inside a character" };
+      };
+
+      let edited = "{head}{edit.text}{tail}";
+
+      let module = match (ModuleSource.new(edit.path, move edited)) {
+        | Ok { value }  => { value }
+        | Err { error } => { return Result.Err { error: error.message() }; }
+      };
+
+      project.modules[index] = module;
+      return Result.Ok { value: () };
+    }
+  }
+
+  return Result.Err { error: "{edit.path}: no such file in the project" };
+}
+
+// The first way the check `found` differs from the check `fresh` of the same
+// sources, or `None` when they agree: their diagnostics, in order, every part
+// of the semantic model, and the tests left (04 §11.01.03 "Incremental
+// checking").
+export let checkDifference(found: CheckedProject, fresh: CheckedProject): Option<String> {
+  let a: View<SemanticModel> = found.model;
+  let b: View<SemanticModel> = fresh.model;
+
+  if (a.schemaVersion != b.schemaVersion) {
+    return Option.Some { value: "schema version: {a.schemaVersion}, fresh {b.schemaVersion}" };
+  }
+
+  if (firstDifference(a.diagnostics, b.diagnostics) is .Some(at)) {
+    return Option.Some(described("diagnostics", at, Vec.len(a.diagnostics), Vec.len(b.diagnostics), (index: usize) => diagnosticText(a.diagnostics[index]), (index: usize) => diagnosticText(b.diagnostics[index])));
+  }
+
+  if (firstDifference(a.modules, b.modules) is .Some(at)) {
+    return Option.Some(described("modules", at, Vec.len(a.modules), Vec.len(b.modules), (index: usize) => "{a.modules[index]}", (index: usize) => "{b.modules[index]}"));
+  }
+
+  // A recursive type (`TypeExpr`) is compared by its JSON.
+  let symbolsFound = (index: usize) => jsonText(symbolInfoJson(a.symbols[index]));
+  let symbolsFresh = (index: usize) => jsonText(symbolInfoJson(b.symbols[index]));
+
+  if (firstTextDifference(Vec.len(a.symbols), Vec.len(b.symbols), symbolsFound, symbolsFresh) is .Some(at)) {
+    return Option.Some(described("symbols", at, Vec.len(a.symbols), Vec.len(b.symbols), symbolsFound, symbolsFresh));
+  }
+
+  // A recursive type (`TypeExpr`) is compared by its JSON.
+  let externItemsFound = (index: usize) => jsonText(externItemJson(a.externItems[index]));
+  let externItemsFresh = (index: usize) => jsonText(externItemJson(b.externItems[index]));
+
+  if (firstTextDifference(Vec.len(a.externItems), Vec.len(b.externItems), externItemsFound, externItemsFresh) is .Some(at)) {
+    return Option.Some(described("extern items", at, Vec.len(a.externItems), Vec.len(b.externItems), externItemsFound, externItemsFresh));
+  }
+
+  // A recursive type (`TypeExpr`) is compared by its JSON.
+  let typesFound = (index: usize) => jsonText(typeInfoJson(a.types[index]));
+  let typesFresh = (index: usize) => jsonText(typeInfoJson(b.types[index]));
+
+  if (firstTextDifference(Vec.len(a.types), Vec.len(b.types), typesFound, typesFresh) is .Some(at)) {
+    return Option.Some(described("types", at, Vec.len(a.types), Vec.len(b.types), typesFound, typesFresh));
+  }
+
+  // A recursive type (`TypeExpr`) is compared by its JSON.
+  let foundExpressions = FileVec.joined(a.expressions);
+  let freshExpressions = FileVec.joined(b.expressions);
+  let expressionsFound = (index: usize) => jsonText(expressionInfoJson(foundExpressions[index]));
+  let expressionsFresh = (index: usize) => jsonText(expressionInfoJson(freshExpressions[index]));
+
+  if (firstTextDifference(Vec.len(foundExpressions), Vec.len(freshExpressions), expressionsFound, expressionsFresh) is .Some(at)) {
+    return Option.Some(described("expressions", at, Vec.len(foundExpressions), Vec.len(freshExpressions), expressionsFound, expressionsFresh));
+  }
+
+  if (firstDifference(a.safetyFacts, b.safetyFacts) is .Some(at)) {
+    return Option.Some(described("safety facts", at, Vec.len(a.safetyFacts), Vec.len(b.safetyFacts), (index: usize) => factText(a.safetyFacts[index]), (index: usize) => factText(b.safetyFacts[index])));
+  }
+
+  if (found.testsLeft != fresh.testsLeft) {
+    return Option.Some { value: "tests left: {found.testsLeft}, fresh {fresh.testsLeft}" };
+  }
+
+  return Option.None;
+}
+
+// The first index where `found` and `fresh` differ, or where the shorter
+// ends; `None` when they are equal.
+let firstDifference<T: Eq>(found: Vec<T>, fresh: Vec<T>): Option<usize> {
+  let mut index: usize = 0;
+
+  while (index < Vec.len(found) && index < Vec.len(fresh)) {
+    if (found[index] != fresh[index]) {
+      return Option.Some(index);
+    }
+
+    index = index + 1;
+  }
+
+  if (Vec.len(found) != Vec.len(fresh)) {
+    return Option.Some(index);
+  }
+
+  return Option.None;
+}
+
+// The first index where the texts of two lists' entries differ, or where
+// the shorter ends; `None` when they are equal.
+let firstTextDifference<F: Fn(usize) -> String, G: Fn(usize) -> String>(foundCount: usize, freshCount: usize, foundText: F, freshText: G): Option<usize> {
+  let mut index: usize = 0;
+
+  while (index < foundCount && index < freshCount) {
+    if (foundText(index) != freshText(index)) {
+      return Option.Some(index);
+    }
+
+    index = index + 1;
+  }
+
+  if (foundCount != freshCount) {
+    return Option.Some(index);
+  }
+
+  return Option.None;
+}
+
+// The difference at `index` of the part `name`: both entries, or the one
+// that only one side has.
+let described<F: Fn(usize) -> String, G: Fn(usize) -> String>(name: str, index: usize, foundCount: usize, freshCount: usize, foundText: F, freshText: G): String {
+  let mut text = "{name}[{index}] ({foundCount} entries, fresh {freshCount}):";
+
+  if (index < foundCount) {
+    let shown = shortened(foundText(index));
+    text = "{text}\n  found {shown}";
+  }
+
+  if (index < freshCount) {
+    let shown = shortened(freshText(index));
+    text = "{text}\n  fresh {shown}";
+  }
+
+  return text;
+}
+
+let jsonText(value: Json): String { return Result.unwrapOr(value.write(), String.from("?")); }
+
+let diagnosticText(diagnostic: Diagnostic): String {
+  return "{diagnostic.code} at {diagnostic.primary}: {diagnostic.message}";
+}
+
+let factText(fact: SafetyFact): String { return "{fact.operation} at {fact.range}"; }
+
+// `text` cut to about 600 bytes, on a character boundary.
+let shortened(text: str): String {
+  let mut end = String.len(text);
+
+  if (end <= 600) {
+    return String.from(text);
+  }
+
+  end = 600;
+
+  while (Option.isNone(text.slice(0, end))) {
+    end = end - 1;
+  }
+
+  let head = Option.unwrap(text.slice(0, end));
+  return "{head}…";
+}
+
+// The kind of the edit that turned `kept` into `project` (04 §11.01.03
+// "Incremental checking"). A file whose parse moves a body's braces changes
+// its tokens outside the bodies too, so it is a declaration edit.
+export let classifyEdit(kept: Project, project: Project): EditKind {
+  if (kept.root != project.root || kept.prelude != project.prelude || !sameManifest(kept.manifest, project.manifest)) {
+    return EditKind.Project;
+  }
+
+  if (Vec.len(kept.modules) != Vec.len(project.modules)) {
+    return EditKind.Project;
+  }
+
+  let mut edited: Vec<EditedModule> = Vec.new();
+  let mut declared: Vec<usize> = Vec.new();
+
+  for (let index in 0..Vec.len(kept.modules)) {
+    let before: View<ModuleSource> = kept.modules[index];
+    let after: View<ModuleSource> = project.modules[index];
+
+    if (before.sourcePath != after.sourcePath) {
+      return EditKind.Project;
+    }
+
+    if (before.source.text() != after.source.text()) {
+      match (editedBodies(before, after)) {
+        | Some { value: bodies } => {
+            Vec.push(mut edited, EditedModule { module: index; bodies: bodies });
+          }
+        | None => {
+            Vec.push(mut declared, index);
+          }
+      };
+    }
+  }
+
+  if (Vec.len(declared) > 0) {
+    return EditKind.Declaration { modules: declared };
+  }
+
+  if (Vec.len(edited) > 0) {
+    return EditKind.Body { modules: edited };
+  }
+
+  return EditKind.Unchanged;
+}
+
+// The slots of the bodies whose text changed between `before` and
+// `after`, or `None` when something outside a body changed.
+let editedBodies(before: ModuleSource, after: ModuleSource): Option<Vec<usize>> {
+  if (after.kind == ModuleKind.Schema) {
+    return Option.None;
+  }
+
+  let old = fileParts(before.source);
+  let new = fileParts(after.source);
+
+  if (old.declarations != new.declarations || Vec.len(old.bodies) != Vec.len(new.bodies)) {
+    return Option.None;
+  }
+
+  let mut bodies: Vec<usize> = Vec.new();
+
+  for (let body in 0..Vec.len(old.bodies)) {
+    if (old.bodies[body] != new.bodies[body]) {
+      Vec.push(mut bodies, body + 1);
+    }
+  }
+
+  return Option.Some(bodies);
+}
+
+let sameManifest(left: Option<SourceFile>, right: Option<SourceFile>): bool {
+  if (left is .Some(before)) {
+    if (right is .Some(after)) {
+      return before.text() == after.text();
+    }
+
+    return false;
+  }
+
+  return Option.isNone(right);
+}
+
+// The tokens of `source` outside its bodies, and the inside of each body.
+let fileParts(source: SourceFile): FileParts {
+  let lexed = lex(source.clone());
+  let parsed = parse(source.clone(), lex(source.clone()));
+  let mut interiors: Vec<Span> = Vec.new();
+
+  for (let declaration in parsed.tree.declarations) {
+    let kind: View<DeclarationKind> = declaration.kind;
+
+    match (kind) {
+      | Function { function } => {
+          pushInterior(mut interiors, function);
+        }
+      | Impl { declaration: block } => {
+          for (let method in block.methods) {
+            pushInterior(mut interiors, method);
+          }
+        }
+      | Trait { declaration: block } => {
+          for (let method in block.methods) {
+            pushInterior(mut interiors, method);
+          }
+        }
+      | Type { declaration: _ } => {}
+      | Binding { binding: _ } => {}
+      | Import { declaration: _ } => {}
+      | Extern { declaration: _ } => {}
+    };
+  }
+
+  let text = source.text();
+  let mut declarations: Vec<String> = Vec.new();
+  let mut declarationSpans: Vec<Span> = Vec.new();
+  let mut next: usize = 0;
+
+  for (let token in lexed.tokens) {
+    while (next < Vec.len(interiors) && interiors[next].end <= token.span.start) {
+      next = next + 1;
+    }
+
+    let inside = next < Vec.len(interiors) && token.span.start >= interiors[next].start;
+
+    if (!inside) {
+      let piece = Option.unwrapOr(text.slice(usize.fromLossy(token.span.start), usize.fromLossy(token.span.end)), "");
+      Vec.push(mut declarations, String.from(piece));
+      Vec.push(mut declarationSpans, token.span);
+    }
+  }
+
+  let mut bodies: Vec<String> = Vec.new();
+
+  for (let interior in interiors) {
+    let piece = Option.unwrapOr(text.slice(usize.fromLossy(interior.start), usize.fromLossy(interior.end)), "");
+    Vec.push(mut bodies, String.from(piece));
+  }
+
+  return FileParts {
+    declarations: declarations;
+    bodies: bodies;
+    interiors: interiors;
+    declarationSpans: declarationSpans;
+  };
+}
+
+// The inside of `function`'s body, past its `{` and before its `}`.
+let pushInterior(mut interiors: Vec<Span>, function: Function): unit {
+  let body: View<Option<Block>> = function.body;
+
+  if (body is .Some(block)) {
+    if (block.span.end >= block.span.start + 2) {
+      Vec.push(mut interiors, Span { start: block.span.start + 1; end: block.span.end - 1 });
+    }
+  }
+}
+
+// How the body edit that turned `kept` into `project` moved the bytes of
+// each file it changed (04 §11.01.03 "Incremental checking"): `modules` are
+// the edit's, as `classifyEdit` gives them. Every token outside the bodies
+// and every body's inside is an anchor.
+export let editShifts(kept: Project, project: Project, modules: Vec<EditedModule>): EditShifts {
+  let mut shifts = EditShifts.new();
+
+  for (let edited in modules) {
+    let before: View<ModuleSource> = kept.modules[edited.module];
+    let after: View<ModuleSource> = project.modules[edited.module];
+    let old = fileParts(before.source);
+    let new = fileParts(after.source);
+    let mut anchors: Vec<ShiftAnchor> = Vec.new();
+
+    for (let at in 0..Vec.len(old.declarationSpans)) {
+      if (at < Vec.len(new.declarationSpans)) {
+        Vec.push(mut anchors, ShiftAnchor {
+          old: old.declarationSpans[at].start;
+          new: new.declarationSpans[at].start;
+        });
+
+        Vec.push(mut anchors, ShiftAnchor {
+          old: old.declarationSpans[at].end;
+          new: new.declarationSpans[at].end;
+        });
+      }
+    }
+
+    for (let at in 0..Vec.len(old.interiors)) {
+      if (at < Vec.len(new.interiors)) {
+        Vec.push(mut anchors, ShiftAnchor {
+          old: old.interiors[at].start;
+          new: new.interiors[at].start;
+        });
+
+        Vec.push(mut anchors, ShiftAnchor {
+          old: old.interiors[at].end;
+          new: new.interiors[at].end;
+        });
+      }
+    }
+
+    Vec.sortBy(mut anchors, (anchor) => anchor.old);
+    OrderedMap.insert(mut shifts.files, before.sourcePath.clone(), move anchors);
+  }
+
+  return shifts;
+}

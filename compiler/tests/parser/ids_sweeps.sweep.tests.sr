@@ -1,0 +1,104 @@
+import driver:test_helpers(eachInParallel);
+import driver:tree_text(treeText);
+import parser:test_helpers(parsed, sameIdsBut);
+
+
+// Every `.sr` file of the compiler, with one body edited, keeps every node
+// id of its other declarations (04 §11.01.01 "Query-based architecture"
+// rule 1).
+
+// Each `.sr` file under `folder`.
+let codeFiles(folder: str, mut out: Vec<String>): unit {
+  let .Ok { value: entries } = Directory.list(folder) else { return; };
+
+  for (let entry in entries) {
+    if (entry.kind is .Folder) {
+      codeFiles(entry.path.text, mut out);
+    }
+    else if (entry.path.text.endsWith(".sr")) {
+      Vec.push(mut out, entry.path.text.clone());
+    }
+  }
+}
+
+// The declaration index and the offset just inside the `{` of each top-level
+// function's and method's body.
+let bodyStarts(tree: Module): Vec<(usize, usize)> {
+  let mut found: Vec<(usize, usize)> = Vec.new();
+
+  for (let index in 0..Vec.len(tree.declarations)) {
+    let kind: View<DeclarationKind> = tree.declarations[index].kind;
+
+    if (kind is .Function { function }) {
+      pushStart(mut found, index, function);
+    }
+    else if (kind is .Impl { declaration }) {
+      for (let method in declaration.methods) {
+        pushStart(mut found, index, method);
+      }
+    }
+  }
+
+  return found;
+}
+
+let pushStart(mut found: Vec<(usize, usize)>, index: usize, function: Function): unit {
+  let body: View<Option<Block>> = function.body;
+
+  if (body is .Some(block)) {
+    Vec.push(mut found, (index, usize.fromLossy(block.span.start) + 1));
+  }
+}
+
+test "acceptsABodyEditOfEveryCompilerFileMovingNoOtherDeclarationsIds" {
+  let mut files: Vec<String> = Vec.new();
+  codeFiles("src", mut files);
+  codeFiles("tests", mut files);
+  assert(Vec.len(files) > 500);
+
+  let mut results = eachInParallel(Vec.len(files), (index: usize) => {
+    let path = files[index].clone();
+    let none: Option<String> = Option.None;
+
+    let .Ok(text) = File.readText(path) else {
+      return Option.Some { value: "{path}: unreadable" };
+    };
+
+    let before = parsed(text);
+    let starts = bodyStarts(before);
+
+    if (Vec.len(starts) == 0) {
+      return none;
+    }
+
+    // A body picked by the file's length, so each file edits a different one.
+    let (declaration, at) = starts[String.len(text) % Vec.len(starts)];
+    let head = Option.unwrap(text.slice(0, at));
+    let tail = Option.unwrap(text.slice(at, String.len(text)));
+    let after = parsed("{head} let probeEdit = (n: i32) => n + 1; let probed = probeEdit(2);{tail}");
+
+    if (!sameIdsBut(treeText(before), treeText(after), declaration)) {
+      return Option.Some {
+        value: "{path}: an edit of declaration {declaration} moved another's ids";
+      };
+    }
+
+    return none;
+  });
+
+  let mut failures: Vec<String> = Vec.new();
+
+  for (let result in Vec.drain(mut results)) {
+    if (result is .Some(failure)) {
+      Vec.push(mut failures, failure.clone());
+    }
+  }
+
+  for (let index in 0..Vec.len(failures)) {
+    if (index < 5) {
+      print(failures[index]);
+    }
+  }
+
+  assert(Vec.len(failures) == 0);
+}

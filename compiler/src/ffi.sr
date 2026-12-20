@@ -14,6 +14,7 @@ import diagnostic(sortDiagnostics);
 import ffi:checkers(checkExternDeclaration);
 import layout(typeTable);
 import target(defaultTarget);
+import workers(checkThreads, inParallel);
 
 
 // Every `extern` declaration and foreign use of a project, for the default
@@ -32,21 +33,33 @@ export let validateFfiFor(project: ResolvedProject, types: TypeCheckOutput, entr
 // `validateFfiFor` with the project's type table already built.
 export let validateFfiWith(project: ResolvedProject, types: TypeCheckOutput, entry: TargetEntry, declared: TypeTable): Vec<Diagnostic> {
   let foreign = foreignImportSymbols(project);
-  let mut walk = UnsafeBoundaries.new();
-  let mut found: Vec<Diagnostic> = Vec.new();
 
-  for (let module in project.modules) {
+  // 04 §11.01.03 "Parallel checking": a module's checks read no other
+  // module's results.
+  let mut each = inParallel(checkThreads(), Vec.len(project.modules), (index: usize) => {
+    let module: View<ResolvedModule> = project.modules[index];
+    let mut one: Vec<Diagnostic> = Vec.new();
+
     if (!types.broken.file(module.sourcePath)) {
       for (let declaration in module.ast.declarations) {
         let kind: View<DeclarationKind> = declaration.kind;
 
         if (kind is .Extern { declaration: externDeclaration }) {
-          checkExternDeclaration(module, entry, externDeclaration, project.referenceIndex, declared, types, mut found);
+          checkExternDeclaration(module, entry, externDeclaration, project.referenceIndex, declared, types, mut one);
         }
       }
 
-      walk.checkBodies(module, project.referenceIndex, foreign, mut found);
+      let mut walk = UnsafeBoundaries.new();
+      walk.checkBodies(module, project.referenceIndex, foreign, mut one);
     }
+
+    return one;
+  });
+
+  let mut found: Vec<Diagnostic> = Vec.new();
+
+  for (let one in Vec.drain(mut each)) {
+    Vec.extend(mut found, move one);
   }
 
   // What an error switched off (04 §11.01): nothing is said of a function

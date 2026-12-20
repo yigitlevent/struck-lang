@@ -1,7 +1,11 @@
+import driver:edits(applyEdit, classifyEdit);
 import driver:test_helpers(eachInParallel, freshRoot, writeFile);
 import fuzz:test_helpers(Corpus, FuzzCase, Rng, fuzzCases, fuzzSeconds, fuzzSeed);
 import lexer(lex);
 import lower:crosscheck(projectDropDisagreements);
+import parser(parse);
+import project:scan(loadProject);
+import sai:replay(replayEdits);
 
 
 // Fuzzes SAI with mutated sources: no request may panic, whatever the
@@ -728,6 +732,299 @@ test "acceptsMutatedSourcesInEverySaiRequestWithoutAPanic" {
     }
 
     shown = shown + 1;
+  }
+
+  assert(Vec.len(failures) == 0);
+}
+
+// Fuzzes the equality rule of 04 §11.01.03 "Incremental checking": a body
+// edit checked through a session gives what a fresh check gives.
+//
+// Each case takes a source of the corpus and edits the inside of one of its
+// function or method bodies twice: a statement deleted, a name swapped for
+// another of the file's, a call or a fragment inserted. The project and both
+// edits are checked through one session, each compared with a fresh check.
+// `STRUCK_FUZZ_CASES` and `STRUCK_FUZZ_SECONDS` run it as they run the test
+// above; the inputs of a running case are in
+// `struck-edit-case-<seed>-<case>.txt` in the system temp directory.
+
+// The inside of each top-level function's and method's body in `code`, as
+// `(start, end)`: past its `{`, before its `}`.
+let bodyInteriors(code: str): Vec<(usize, usize)> {
+  let mut found: Vec<(usize, usize)> = Vec.new();
+
+  let .Ok(source) = SourceFile.new(String.from("src/main.sr"), String.from(code)) else {
+    return found;
+  };
+
+  let parsed = parse(source.clone(), lex(source));
+
+  for (let declaration in parsed.tree.declarations) {
+    let kind: View<DeclarationKind> = declaration.kind;
+
+    if (kind is .Function { function }) {
+      pushInterior(mut found, function);
+    }
+    else if (kind is .Impl { declaration: block }) {
+      for (let method in block.methods) {
+        pushInterior(mut found, method);
+      }
+    }
+  }
+
+  return found;
+}
+
+let pushInterior(mut found: Vec<(usize, usize)>, function: Function): unit {
+  let body: View<Option<Block>> = function.body;
+
+  if (body is .Some(block)) {
+    if (block.span.end >= block.span.start + 2) {
+      Vec.push(mut found, (usize.fromLossy(block.span.start) + 1, usize.fromLossy(block.span.end)
+        - 1));
+    }
+  }
+}
+
+// The offsets just past each `;` in `start..end` of `code`, and `start`.
+let statementStarts(code: str, start: usize, end: usize): Vec<usize> {
+  let mut starts: Vec<usize> = Vec.from([start]);
+
+  for (let index in start..end) {
+    if (String.byteAt(code, index) == 59u8) {
+      Vec.push(mut starts, index + 1);
+    }
+  }
+
+  return starts;
+}
+
+// One edit inside the body `start..end` of `code`, and whether it keeps
+// every brace where it was, so that it is a body edit when the file still
+// parses (04 §11.01.03 "Incremental checking").
+let bodyEdit(mut rng: Rng, code: str, start: usize, end: usize): (SourceEdit, bool) {
+  let starts = statementStarts(code, start, end);
+  let how = rng.below(4);
+  let mut cut = start;
+  let mut upTo = start;
+  let mut text = String.new();
+
+  if (how == 0 && Vec.len(starts) > 1) {
+    // A statement deleted: from one `;` to the next.
+    let which = rng.below(Vec.len(starts) - 1);
+    cut = starts[which];
+    upTo = starts[which + 1];
+  }
+  else if (how == 1) {
+    // A name or literal swapped for another of the same kind in the file.
+    let tokens = nameTokens(code);
+    let mut inside: Vec<(u32, usize, usize)> = Vec.new();
+
+    for (let token in tokens) {
+      if (token is (kind, first, last)) {
+        if (first >= start && last <= end) {
+          Vec.push(mut inside, (kind, first, last));
+        }
+      }
+    }
+
+    if (Vec.len(inside) > 0) {
+      let (kind, first, last) = inside[rng.below(Vec.len(inside))];
+      let mut candidates: Vec<String> = Vec.new();
+
+      for (let token in tokens) {
+        if (token is (other, otherFirst, otherLast)) {
+          if (other == kind) {
+            Vec.push(mut candidates, String.from(Option.unwrap(code.slice(otherFirst, otherLast))));
+          }
+        }
+      }
+
+      cut = first;
+      upTo = last;
+      text = candidates[rng.below(Vec.len(candidates))].clone();
+    }
+  }
+  else if (how == 2) {
+    // A call of one of the file's names, as a statement.
+    let names = declaredNames(code);
+    cut = starts[rng.below(Vec.len(starts))];
+    upTo = cut;
+
+    if (Vec.len(names) > 0) {
+      let name = names[rng.below(Vec.len(names))].clone();
+      text = " let fuzzed = {name}(1);";
+    }
+  }
+  else {
+    // A fragment, which may break the body's parse.
+    let pieces = fragments();
+    cut = boundary(code, start + rng.below(end - start + 1));
+    upTo = cut;
+    text = String.from(pieces[rng.below(Vec.len(pieces))]);
+  }
+
+  let keepsBraces = how == 1 || how == 2;
+
+  return (SourceEdit {
+    path: String.from("src/main.sr");
+    start: cut;
+    end: upTo;
+    text: text;
+  }, keepsBraces);
+}
+
+// Each edit as `start..end -> "text"`, a line each.
+let editsText(edits: Vec<SourceEdit>): String {
+  let mut text = String.new();
+
+  for (let edit in edits) {
+    let shown = quoted(edit.text);
+    text = "{text}{edit.start}..{edit.end} -> {shown}\n";
+  }
+
+  return text;
+}
+
+// Whether `code` lexes and parses with no diagnostic.
+let parsesCleanly(code: str): bool {
+  let .Ok(source) = SourceFile.new(String.from("src/main.sr"), String.from(code)) else {
+    return false;
+  };
+
+  let parsed = parse(source.clone(), lex(source));
+  return Vec.len(parsed.diagnostics) == 0;
+}
+
+// `text` with `edit` applied.
+let edited(text: str, edit: SourceEdit): String {
+  return splice(text, edit.start, edit.end, edit.text);
+}
+
+// Runs one edit case: `None` when every step agrees with a fresh check.
+let editCase(label: str, mut rng: Rng, all: Vec<Corpus>, number: usize): Option<String> {
+  let entry = all[rng.below(Vec.len(all))].clone();
+  let first = bodyInteriors(entry.code);
+
+  if (Vec.len(first) == 0) {
+    return Option.None;
+  }
+
+  let (start, end) = first[rng.below(Vec.len(first))];
+  let (one, firstKeeps) = bodyEdit(mut rng, entry.code, start, end);
+  let once = edited(entry.code, one);
+  let mut edits: Vec<SourceEdit> = Vec.from([one]);
+  let mut keeps: Vec<bool> = Vec.from([firstKeeps]);
+  let second = bodyInteriors(once);
+
+  if (Vec.len(second) > 0) {
+    let (start2, end2) = second[rng.below(Vec.len(second))];
+    let (two, secondKeeps) = bodyEdit(mut rng, once, start2, end2);
+    Vec.push(mut edits, move two);
+    Vec.push(mut keeps, secondKeeps);
+  }
+
+  let saved = Directory.temporary().join("struck-edit-case-{label}-{number}.txt").text;
+  let _ = File.writeText(saved, "case {number}\n--- types/main.srd\n{entry.types}\n--- src/main.sr\n{entry.code}\n--- edits\n{editsText(edits)}\n");
+  let root = freshRoot("edit{label}\u{0}{number}\u{0}{entry.types}\u{0}{entry.code}");
+  writeFile(root, "types/main.srd", entry.types);
+  writeFile(root, "src/main.sr", entry.code);
+  let differences: Arc<Mutex<Vec<String>>> = Arc.new(Mutex.new(Vec.new()));
+  let kept = differences.clone();
+
+  // An edit that keeps every brace, and leaves a file that parses, changes
+  // only bodies, if anything: a parse error may move where a body ends.
+  if (loadProject(root) is .Ok(loaded)) {
+    let mut projects: Vec<Project> = Vec.from([loaded.clone()]);
+    let mut texts: Vec<String> = Vec.from([entry.code.clone()]);
+
+    for (let index in 0..Vec.len(edits)) {
+      let mut after = projects[index].clone();
+      let applied = Result.isOk(applyEdit(mut after, edits[index]));
+      Vec.push(mut projects, move after);
+      let next = edited(texts[index], edits[index]);
+      Vec.push(mut texts, move next);
+
+      let kind = classifyEdit(projects[index], projects[index + 1]);
+
+      if (applied && keeps[index] && parsesCleanly(edited(texts[index], edits[index])) && !(kind is .Body { modules: _ }) && !(kind is .Unchanged)) {
+        let mut held = Mutex.lock(differences);
+        Vec.push(mut held, "step {index + 1}: an edit inside a body that keeps its braces isn't a body edit");
+      }
+    }
+  }
+
+  let _ = replayEdits(root, edits.clone(), true, (step: ReplayStep) => {
+    if (step.difference is .Some(difference)) {
+      let mut held = Mutex.lock(kept);
+      Vec.push(mut held, "step {step.step}: {difference}");
+    }
+  });
+
+  let _ = Directory.remove(root);
+  let _ = File.remove(saved);
+  let held = Mutex.lock(differences);
+  let .Some(difference) = Vec.get(held, 0) else { return Option.None; };
+
+  return Option.Some {
+    value: "case {number}: {difference}\n--- types/main.srd\n{entry.types}\n--- src/main.sr\n{entry.code}\n--- edits\n{editsText(edits)}\n";
+  };
+}
+
+test "acceptsBodyEditsCheckedThroughASessionLikeAFreshCheck" {
+  let cases = fuzzCases(0);
+  let all = corpus();
+  let mut failures: Vec<String> = Vec.new();
+  let budget = fuzzSeconds();
+  let base = Option.unwrapOr(fuzzSeed(), 1);
+
+  if (budget is .Some { value: seconds }) {
+    let started = Instant.now();
+
+    let mut shards = eachInParallel(Thread.coreCount(), (shard: usize) => {
+      let shardSeed = base + 2 * u64.fromLossy(shard);
+      let mut own = Rng { state: shardSeed | 1 };
+      let mut found: Vec<String> = Vec.new();
+      let mut number: usize = 0;
+
+      while (started.elapsed().asSeconds() < f64.fromLossy(seconds) && Vec.len(found) < 3) {
+        if (editCase("{shardSeed}", mut own, all, number) is .Some { value: failure }) {
+          Vec.push(mut found, "seed {shardSeed}: {failure}");
+        }
+
+        number = number + 1;
+      }
+
+      return (number, found);
+    });
+
+    let mut total: usize = 0;
+
+    for (let shard in Vec.drain(mut shards)) {
+      let (number, found) = shard;
+      total = total + number;
+
+      for (let failure in found) {
+        Vec.push(mut failures, failure.clone());
+      }
+    }
+
+    print("edit fuzz: {total} cases (seeds from {base})");
+  }
+  else {
+    let mut rng = Rng { state: base | 1 };
+
+    for (let number in 0..cases) {
+      if (editCase("{base}", mut rng, all, number) is .Some { value: failure }) {
+        Vec.push(mut failures, failure.clone());
+      }
+    }
+  }
+
+  for (let index in 0..Vec.len(failures)) {
+    if (index < 3) {
+      print(failures[index]);
+    }
   }
 
   assert(Vec.len(failures) == 0);

@@ -1,8 +1,95 @@
-impl Module = {
-  let freshId(mut this): NodeId {
-    let id = NodeId.from(this.nodeCount);
-    this.nodeCount += 1;
-    return id;
+// A slot's count is the low 21 bits of an id, its slot the bits above; ids
+// from the shared range start at 2^31 (04 §11.01.01 "Query-based
+// architecture" rule 1).
+let slotShift(): u32 { return 21; }
+
+let slotSize(): u32 { return 2097152; }
+
+let slotCount(): u32 { return 1024; }
+
+let spillStart(): u32 { return 2147483648; }
+
+// The slot of `id`, or `slotCount()` for an id of the shared range.
+export let slotOf(id: NodeId): u32 {
+  let value = u32.from(id);
+
+  if (value >= spillStart()) {
+    return slotCount();
+  }
+
+  return value >> slotShift();
+}
+
+impl NodeNumbers = {
+  let new(): NodeNumbers { return NodeNumbers { next: Vec.from([0u32]); spill: 0 }; }
+
+  let openSlot(mut this): u32 {
+    if (u32.fromLossy(Vec.len(this.next)) >= slotCount()) {
+      return slotCount();
+    }
+
+    Vec.push(mut this.next, 0);
+    return u32.fromLossy(Vec.len(this.next)) - 1;
+  }
+
+  let take(mut this, slot: u32): NodeId {
+    let index = usize.fromLossy(slot);
+
+    if (index < Vec.len(this.next) && this.next[index] < slotSize()) {
+      let id = (slot << slotShift()) | this.next[index];
+      this.next[index] = this.next[index] + 1;
+      return NodeId.from(id);
+    }
+
+    let id = spillStart() + this.spill;
+    this.spill = this.spill + 1;
+    return NodeId.from(id);
+  }
+
+  let takeNear(mut this, near: NodeId): NodeId { return this.take(slotOf(near)); }
+
+  let observe(mut this, id: NodeId): unit {
+    let value = u32.from(id);
+
+    if (value >= spillStart()) {
+      if (value - spillStart() >= this.spill) {
+        this.spill = value - spillStart() + 1;
+      }
+
+      return;
+    }
+
+    let index = usize.fromLossy(value >> slotShift());
+    let count = value & (slotSize() - 1);
+
+    while (Vec.len(this.next) <= index) {
+      Vec.push(mut this.next, 0);
+    }
+
+    if (count >= this.next[index]) {
+      this.next[index] = count + 1;
+    }
+  }
+
+  let text(this): String {
+    let mut text = String.new();
+
+    for (let count in this.next) {
+      text = "{text}{count} ";
+    }
+
+    return "{text}/ {this.spill}";
+  }
+
+  let gave(this, id: NodeId): bool {
+    let value = u32.from(id);
+
+    if (value >= spillStart()) {
+      return value - spillStart() < this.spill;
+    }
+
+    let index = usize.fromLossy(value >> slotShift());
+    return index < Vec.len(this.next) && (value & (slotSize() - 1)) < this.next[index];
   }
 }
 

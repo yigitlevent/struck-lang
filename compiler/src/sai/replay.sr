@@ -1,0 +1,114 @@
+// A replay: edits applied one at a time to a project and each result checked
+// through one session, as the language server checks it; with `verify`, each
+// check is compared with a fresh one (04 §11.01.03 "Incremental checking").
+
+import driver:edits(applyEdit, checkDifference);
+import project:scan(loadProject);
+import verify(checkProjectProgress);
+
+
+// Checks the project at `root`, then each edit of `edits` applied in order,
+// all through one session; `each` gets every step as it ends. Fails on a
+// project that doesn't load or an edit that doesn't apply.
+export let replayEdits(root: str, edits: Vec<SourceEdit>, verify: bool, each: dyn Fn(ReplayStep) -> unit @effects(alloc, io, panic, block)): Result<unit, String> {
+  let mut project = match (loadProject(root)) {
+    | Ok { value }  => { value }
+    | Err { error } => { return Result.Err { error: error.message() }; }
+  };
+
+  let sai = Sai.new(String.from(root));
+  let session = sai.session();
+  let first = replayStep(session, project, 0, verify) |> Result.mapErr($, describeError) |> try;
+  each(first);
+
+  for (let index in 0..Vec.len(edits)) {
+    applyEdit(mut project, edits[index]) |> try;
+
+    let step = replayStep(session, project, index + 1, verify)
+      |> Result.mapErr($, describeError) |> try;
+
+    each(step);
+  }
+
+  return Result.Ok { value: () };
+}
+
+// The check of `project` through `session`, measured, and compared with a
+// fresh check when `verify` asks.
+let replayStep(session: SaiSession, project: Project, step: usize, verify: bool): Result<ReplayStep, SaiCallError> {
+  resetPeakMemory();
+  let started = Instant.now();
+  let (checked, _) = session.checkUnrecorded(project.clone(), Option.None) |> try;
+  let took = started.elapsed();
+  let passes = session.cache.progress.passTimes();
+  let peakMib = memoryMib("VmHWM:");
+  let residentMib = memoryMib("VmRSS:");
+  let mut difference: Option<String> = Option.None;
+
+  if (verify) {
+    let .Some(fresh) = checkProjectProgress(project.clone(), Arc.new(CheckProgress.new())) else {
+      return Result.Err { error: SaiCallError.Cancelled };
+    };
+
+    difference = checkDifference(checked, fresh);
+  }
+
+  return Result.Ok {
+    value: ReplayStep {
+      step: step;
+      took: took;
+      passes: passes;
+      residentMib: residentMib;
+      peakMib: peakMib;
+      errors: errorCount(checked.model.diagnostics);
+      difference: difference;
+    };
+  };
+}
+
+let describeError(error: SaiCallError): String {
+  if (error is .Cancelled) {
+    return String.from("the check was stopped");
+  }
+
+  return String.from("the check failed");
+}
+
+let errorCount(diagnostics: Vec<Diagnostic>): usize {
+  let mut count: usize = 0;
+
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.severity == Severity.Error) {
+      count = count + 1;
+    }
+  }
+
+  return count;
+}
+
+// Starts the process's peak resident memory again from its current size
+// (Linux's `clear_refs`); does nothing elsewhere.
+let resetPeakMemory(): unit {
+  let _ = File.writeText("/proc/self/clear_refs", "5");
+}
+
+// The memory line `label` of `/proc/self/status`, in MiB; `None` where there
+// is no such file.
+let memoryMib(label: str): Option<u64> {
+  let .Ok(status) = File.readText("/proc/self/status") else { return Option.None; };
+
+  for (let line in status.split("\n")) {
+    if (line.startsWith(label)) {
+      // `VmHWM:\t  6316 kB`: the label, a tab, spaces, the size in KiB.
+      let spaced = line.replace("\t", " ");
+
+      for (let word in spaced.split(" ")) {
+        if (u64.parse(word) is .Ok(kib)) {
+          return Option.Some(kib / 1024);
+        }
+      }
+    }
+  }
+
+  return Option.None;
+}

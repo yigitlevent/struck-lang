@@ -21,9 +21,18 @@ export let checkTypes(project: ResolvedProject): TypeCheckOutput {
 
 // `checkTypes`, advancing `progress` a function body at a time.
 export let checkTypesWith(project: ResolvedProject, progress: Arc<CheckProgress>): TypeCheckOutput {
+  return checkTypesReusing(project, progress, Option.None, false);
+}
+
+// `checkTypesWith` after a body edit, from the kept runs of `reuse`; with
+// `keep`, the output keeps its runs for the next (04 §11.01.03 "Incremental
+// checking").
+export let checkTypesReusing(project: ResolvedProject, progress: Arc<CheckProgress>, reuse: Option<BodyReuse>, keep: bool): TypeCheckOutput {
   progress.mark("type declarations");
   let mut checker = TypeChecker.new(project);
   checker.progress = progress.clone();
+  checker.reuse = reuse.clone();
+  checker.keepRuns = keep;
 
   return checker.check(project);
 }
@@ -94,12 +103,12 @@ impl LetChoice = {
 }
 
 impl References = {
-  let get(this, written: OrderedMap<NodeKey, ReferenceTarget>, key: NodeKey): Option<ReferenceTarget> {
-    if (OrderedMap.get(written, key) is .Some(target)) {
+  let get(this, written: NodeMap<ReferenceTarget>, key: NodeKey): Option<ReferenceTarget> {
+    if (NodeMap.get(written, key) is .Some(target)) {
       return Option.Some { value: target.clone() };
     }
 
-    if (OrderedMap.get(this.qualifiers, key) is .Some(target)) {
+    if (NodeMap.get(this.qualifiers, key) is .Some(target)) {
       return Option.Some { value: target.clone() };
     }
 
@@ -109,13 +118,21 @@ impl References = {
 
 impl TypeCheckOutput = {
   let expressionOf(this, node: NodeKey): Option<TypedExpression> {
-    if (UnorderedMap.get(this.expressionPositions, node) is .Some(position)) {
-      if (position < Vec.len(this.expressions)) {
-        return Option.Some { value: this.expressions[position].clone() };
+    // A node's first record, by its place in its file's part.
+    if (NodeMap.get(this.expressionPositions, node) is .Some(position)) {
+      let paths = FileVec.paths(this.expressions);
+
+      for (let path in paths) {
+        let shared = FileVec.part(this.expressions, path);
+        let part: View<Vec<TypedExpression>> = shared;
+
+        if (position < Vec.len(part) && part[position].node == node) {
+          return Option.Some { value: part[position].clone() };
+        }
       }
     }
 
-    for (let expression in this.expressions) {
+    for (let expression in FileVec.items(this.expressions)) {
       if (expression.node == node) {
         return Option.Some { value: expression.clone() };
       }
@@ -128,8 +145,8 @@ impl TypeCheckOutput = {
     let mut seen: OrderedSet<NodeKey> = OrderedSet.new();
     let mut written: Vec<TypedExpression> = Vec.new();
 
-    for (let expression in this.expressions) {
-      if (!OrderedSet.contains(this.elaborated, expression.node)) {
+    for (let expression in FileVec.items(this.expressions)) {
+      if (!NodeSet.contains(this.elaborated, expression.node)) {
         if (OrderedSet.insert(mut seen, expression.node)) {
           Vec.push(mut written, expression.clone());
         }
@@ -149,7 +166,7 @@ impl TypeChecker = {
     }
 
     return TypeChecker {
-      references: References { qualifiers: OrderedMap.new() };
+      references: References { qualifiers: NodeMap.new() };
       declarations: Declarations.new(move symbols);
       state: InferenceState.new();
       deferred: Deferred.new();
@@ -166,6 +183,10 @@ impl TypeChecker = {
       derivedAssumed: RefCell.new(Vec.new());
       threads: checkThreads();
       progress: Arc.new(CheckProgress.new());
+      reuse: Option.None;
+      keepRuns: false;
+      keptRuns: Option.None;
+      reused: false;
     };
   }
 
@@ -192,6 +213,17 @@ impl TypeChecker = {
     }
 
     return taking;
+  }
+
+  // The facts of the declared types: the kept check's after a body edit,
+  // which leaves the declarations as they were (04 §11.01.03 "Incremental
+  // checking").
+  let declaredTypeFacts(this, project: ResolvedProject): (OrderedMap<SymbolKey, ThreadSafety>, OrderedMap<SymbolKey, Vec<DerivedTrait>>) {
+    if (this.reused && this.reuse is .Some(reuse)) {
+      return (reuse.threadSafety.clone(), reuse.derivedTraits.clone());
+    }
+
+    return (this.threadSafetyOfTypes(project), this.derivedTraitsOfTypes(project));
   }
 
   let check(move this, project: ResolvedProject): TypeCheckOutput {
@@ -242,9 +274,8 @@ impl TypeChecker = {
       this.checkCapabilities(project);
     }
 
-    let threadSafety = this.threadSafetyOfTypes(project);
+    let (threadSafety, derivedTraits) = this.declaredTypeFacts(project);
     let closureThreadSafety = this.threadSafetyOfClosures(project);
-    let derivedTraits = this.derivedTraitsOfTypes(project);
     let sortKeys = this.sortKeys();
 
     this.resolveExpressionTypes(project);
@@ -257,18 +288,18 @@ impl TypeChecker = {
       OrderedMap.insert(mut symbolTypes, entry.key.clone(), this.resolveType(project, entry.value.clone()));
     }
 
-    let mut localTypes: OrderedMap<NodeKey, Type> = OrderedMap.new();
+    let mut localTypes: NodeMap<Type> = NodeMap.new();
 
     for (let entry in OrderedMap.entries(this.state.localTypes)) {
-      OrderedMap.insert(mut localTypes, entry.key, this.resolveType(project, entry.value.clone()));
+      NodeMap.insert(mut localTypes, entry.key, this.resolveType(project, entry.value.clone()));
     }
 
-    let mut allocations: OrderedMap<NodeKey, Allocation> = OrderedMap.new();
+    let mut allocations: NodeMap<Allocation> = NodeMap.new();
 
-    for (let entry in OrderedMap.entries(this.output.allocations)) {
+    for (let entry in NodeMap.entries(this.output.allocations)) {
       let allocator = this.resolveType(project, entry.value.allocator.clone());
 
-      OrderedMap.insert(mut allocations, entry.key, Allocation {
+      NodeMap.insert(mut allocations, entry.key, Allocation {
         range: entry.value.range.clone();
         allocator: allocator;
         fallible: entry.value.fallible;
@@ -294,10 +325,10 @@ impl TypeChecker = {
       });
     }
 
-    let mut methodTypes: OrderedMap<NodeKey, Type> = OrderedMap.new();
+    let mut methodTypes: NodeMap<Type> = NodeMap.new();
 
     for (let entry in UnorderedMap.entries(this.declarations.methodNodeTypes)) {
-      OrderedMap.insert(mut methodTypes, entry.key, this.resolveType(project, entry.value.clone()));
+      NodeMap.insert(mut methodTypes, entry.key, this.resolveType(project, entry.value.clone()));
     }
 
     let mut inherited: OrderedMap<(NodeKey, String), Vec<(NodeKey, Type)>> = OrderedMap.new();
@@ -315,10 +346,10 @@ impl TypeChecker = {
 
     let broken = Broken.find(project, this.output.diagnostics, this.output.expressions, this.output.ranges);
 
-    let mut lentTypes: OrderedMap<NodeKey, Type> = OrderedMap.new();
+    let mut lentTypes: NodeMap<Type> = NodeMap.new();
 
-    for (let entry in OrderedMap.entries(this.output.lentTypes)) {
-      OrderedMap.insert(mut lentTypes, entry.key, this.resolveType(project, entry.value.clone()));
+    for (let entry in NodeMap.entries(this.output.lentTypes)) {
+      NodeMap.insert(mut lentTypes, entry.key, this.resolveType(project, entry.value.clone()));
     }
 
     // A place the checker reads or borrows is not given whole.
@@ -327,46 +358,90 @@ impl TypeChecker = {
     for (let place in this.output.givenPlaces) {
       let (placeKey, placeType) = place.clone();
 
-      if (!OrderedMap.contains(this.output.elaborations, placeKey)) {
+      if (!NodeMap.contains(this.output.elaborations, placeKey)) {
         Vec.push(mut givenPlaces, place.clone());
       }
     }
 
     let movedPlaces = this.takingOwnership(project, givenPlaces);
 
-    let mut operatorImpls: OrderedMap<NodeKey, Vec<Type>> = OrderedMap.new();
+    let mut operatorImpls: NodeMap<Vec<Type>> = NodeMap.new();
 
-    for (let entry in OrderedMap.entries(this.output.operatorImpls)) {
+    for (let entry in NodeMap.entries(this.output.operatorImpls)) {
       let mut arguments: Vec<Type> = Vec.new();
 
       for (let argument in entry.value) {
         Vec.push(mut arguments, this.resolveType(project, argument.clone()));
       }
 
-      OrderedMap.insert(mut operatorImpls, entry.key, move arguments);
+      NodeMap.insert(mut operatorImpls, entry.key, move arguments);
     }
 
     let byValueParameters = this.output.byValueParameters.clone();
     let movedParameters = this.takingOwnership(project, byValueParameters);
 
-    // Each node's first record, for `expressionOf`.
-    let mut expressionPositions: UnorderedMap<NodeKey, usize> = UnorderedMap.new();
+    // Each node's first record, by its place in its file's part, for
+    // `expressionOf`.
+    // Each file's part is built whole, then set: one insert at a time
+    // into the shared parts costs a check of a large project half a second.
+    let mut positionParts: OrderedMap<usize, OrderedMap<NodeKey, usize>> = OrderedMap.new();
+    let mut expressions: FileVec<TypedExpression> = FileVec.new();
+    let mut lastPath = String.new();
+    let mut part: Vec<TypedExpression> = Vec.new();
 
-    for (let position in 0..Vec.len(this.output.expressions)) {
-      let node = this.output.expressions[position].node;
+    for (let expression in Vec.drain(mut this.output.expressions)) {
+      if (expression.range.path != lastPath) {
+        if (Vec.len(part) > 0) {
+          FileVec.setPart(mut expressions, lastPath, Arc.new(Mem.replace(mut part, Vec.new())));
+        }
 
-      if (!UnorderedMap.contains(expressionPositions, node)) {
-        UnorderedMap.insert(mut expressionPositions, node, position);
+        lastPath = expression.range.path.clone();
       }
+
+      let module = usize.fromLossy(u32.from(expression.node.module));
+
+      if (!OrderedMap.contains(positionParts, module)) {
+        OrderedMap.insert(mut positionParts, module, OrderedMap.new());
+      }
+
+      if (OrderedMap.getMut(mut positionParts, module) is .Some(positions)) {
+        if (!OrderedMap.contains(positions, expression.node)) {
+          OrderedMap.insert(mut positions, expression.node, Vec.len(part));
+        }
+      }
+
+      Vec.push(mut part, move expression);
+    }
+
+    if (Vec.len(part) > 0) {
+      FileVec.setPart(mut expressions, lastPath, Arc.new(move part));
+    }
+
+    let mut expressionPositions: NodeMap<usize> = NodeMap.new();
+
+    let mut modules: Vec<usize> = Vec.new();
+
+    for (let module in OrderedMap.keys(positionParts)) {
+      Vec.push(mut modules, module);
+    }
+
+    for (let module in modules) {
+      match (OrderedMap.remove(mut positionParts, module)) {
+        | Some { value: positions } => {
+            NodeMap.setPart(mut expressionPositions, module, Arc.new(move positions));
+          }
+        | None => {}
+      };
     }
 
     return TypeCheckOutput {
+      runs: Mem.replace(mut this.keptRuns, Option.None);
       broken: broken;
       aliasExpansions: this.output.aliasExpansions;
       symbolTypes: symbolTypes;
       localTypes: localTypes;
       methodTypes: methodTypes;
-      expressions: this.output.expressions;
+      expressions: expressions;
       expressionPositions: expressionPositions;
       captures: this.output.captures;
       writingLambdas: this.output.writingLambdas;
@@ -378,8 +453,8 @@ impl TypeChecker = {
       textReceivers: this.output.textReceivers;
       operatorImpls: operatorImpls;
       pipelineNames: this.output.pipelineNames;
-      implPatterns: this.declarations.implPatterns;
-      implTraitArguments: this.declarations.implTraitArguments;
+      implPatterns: NodeMap.fromOrdered(this.declarations.implPatterns);
+      implTraitArguments: NodeMap.fromOrdered(this.declarations.implTraitArguments);
       allocations: allocations;
       assetReads: this.output.assetReads;
       copyTypes: this.declarations.copyTypes;
@@ -392,9 +467,9 @@ impl TypeChecker = {
       dynamicCoercions: dynamicCoercions;
       viewCoercions: this.output.viewCoercions;
       lentTypes: lentTypes;
-      movedPlaces: movedPlaces;
-      movedParameters: movedParameters;
-      elaborated: OrderedSet.new();
+      movedPlaces: NodeSet.fromOrdered(movedPlaces);
+      movedParameters: NodeSet.fromOrdered(movedParameters);
+      elaborated: NodeSet.new();
       elaborations: this.output.elaborations;
       writtenVariants: this.output.writtenVariants;
       positionalPatterns: this.output.positionalPatterns;
@@ -407,7 +482,7 @@ impl TypeChecker = {
       threadSafety: threadSafety;
       derivedTraits: derivedTraits;
       sortKeys: sortKeys;
-      closureThreadSafety: closureThreadSafety;
+      closureThreadSafety: NodeMap.fromOrdered(closureThreadSafety);
       inherited: inherited;
       nominalCalls: this.output.nominalCalls;
       diagnostics: this.output.diagnostics;
@@ -470,8 +545,8 @@ export let unwrapPointerType(ty: Type, keeps: dyn Fn(SymbolKey) -> bool @effects
 
 // `blockAlwaysReturns`, with the expressions `diverging` names in
 // `module` as the ones that diverge.
-export let blockAlwaysReturnsIn(block: Block, diverging: OrderedSet<NodeKey>, module: ResolvedModule): bool {
-  let diverges = (expression: Expression) => OrderedSet.contains(diverging, module.key(expression.id));
+export let blockAlwaysReturnsIn(block: Block, diverging: NodeSet, module: ResolvedModule): bool {
+  let diverges = (expression: Expression) => NodeSet.contains(diverging, module.key(expression.id));
   return blockAlwaysReturns(block, diverges);
 }
 

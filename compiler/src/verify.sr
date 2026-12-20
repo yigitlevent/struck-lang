@@ -4,7 +4,7 @@
 // it with the rest. It sits above the driver and the interpreter, which
 // both stop short of running a test.
 import diagnostic(sortDiagnostics);
-import driver(checkProjectFor as checkDriverFor, checkProjectWith as checkDriverWith);
+import driver(checkProjectAfter as checkDriverAfter, checkProjectFor as checkDriverFor, checkProjectWith as checkDriverWith);
 import progress(phaseTests);
 import project(testModule);
 
@@ -36,6 +36,114 @@ export let checkProjectProgress(move project: Project, progress: Arc<CheckProgre
   progress.mark("tests");
   runPureTests(mut checked);
   return Option.Some(checked);
+}
+
+// `checkProjectProgress` in a session, after `kept`: a session's second
+// check on keeps what the next check after a body edit starts from, as a
+// session checked once is seldom edited (04 §11.01.03 "Incremental
+// checking").
+export let checkProjectProgressAfter(move project: Project, progress: Arc<CheckProgress>, kept: Option<Arc<CheckedProject>>): Option<CheckedProject> {
+  let keeping = Option.isSome(kept);
+  return checkAfter(move project, progress, kept, keeping);
+}
+
+// `checkProjectProgressAfter` for text only tried out: it starts from
+// `kept` the same way, but keeps nothing for a next check (04 §11.03.03
+// "The session").
+export let checkProjectProgressAside(move project: Project, progress: Arc<CheckProgress>, kept: Option<Arc<CheckedProject>>): Option<CheckedProject> {
+  return checkAfter(move project, progress, kept, false);
+}
+
+let checkAfter(move project: Project, progress: Arc<CheckProgress>, kept: Option<Arc<CheckedProject>>, keeping: bool): Option<CheckedProject> {
+  let previous = kept.clone();
+  let mut checked = checkDriverAfter(move project, Option.None, progress.clone(), kept, keeping) |> try;
+
+  if (progress.isCancelled()) {
+    return Option.None;
+  }
+
+  progress.begin(phaseTests(), 0);
+  progress.mark("tests");
+
+  if (!reusePureTests(mut checked, previous)) {
+    runPureTests(mut checked);
+  }
+
+  return Option.Some(checked);
+}
+
+// Takes the kept check's pure test results when a body edit changed no file
+// the code they ran was lowered from; whether it did (04 §11.01.03
+// "Incremental checking").
+let reusePureTests(mut checked: CheckedProject, previous: Option<Arc<CheckedProject>>): bool {
+  let .Some(edited) = checked.editedPaths.clone() else { return false; };
+  let .Some(before) = previous else { return false; };
+  let .Some(results) = before.tests.clone() else { return false; };
+
+  for (let path in OrderedSet.items(edited)) {
+    if (OrderedSet.contains(results.reached, path.clone())) {
+      return false;
+    }
+  }
+
+  for (let diagnostic in checked.analysis.diagnostics) {
+    if (diagnostic.severity == Severity.Error) {
+      return false;
+    }
+  }
+
+  let mut keys: Vec<SymbolKey> = Vec.new();
+
+  let pure = pureTests(checked);
+
+  for (let testCase in pure) {
+    Vec.push(mut keys, testCase.key.clone());
+  }
+
+  if (keys != results.keys) {
+    return false;
+  }
+
+  checked.testsLeft = results.left;
+  checked.tests = Option.Some(results.clone());
+  addFailures(mut checked, results.failures);
+  return true;
+}
+
+// The tests of the project with no effect but `panic` (05 §13.08).
+let pureTests(checked: CheckedProject): Vec<Test> {
+  let mut found = projectTests(checked);
+  let mut pure: Vec<Test> = Vec.new();
+
+  for (let testCase in Vec.drain(mut found)) {
+    let mut effects = testCase.effects;
+    let _ = effects.remove(Effect.Panic);
+
+    if (effects.isEmpty()) {
+      Vec.push(mut pure, move testCase);
+    }
+  }
+
+  return pure;
+}
+
+// Adds the failed tests' diagnostics to the check's.
+let addFailures(mut checked: CheckedProject, failures: Vec<Diagnostic>): unit {
+  if (Vec.len(failures) == 0) {
+    return;
+  }
+
+  for (let diagnostic in failures) {
+    Vec.push(mut checked.analysis.diagnostics, diagnostic.clone());
+  }
+
+  sortDiagnostics(mut checked.analysis.diagnostics);
+
+  for (let diagnostic in failures) {
+    Vec.push(mut checked.model.diagnostics, diagnostic.clone());
+  }
+
+  sortDiagnostics(mut checked.model.diagnostics);
 }
 
 // `checkProject` for `entry`, as `driver`'s `checkProjectFor`.
@@ -124,17 +232,7 @@ export let runPureTests(mut checked: CheckedProject): unit {
     return;
   }
 
-  let mut found = projectTests(checked);
-  let mut pure: Vec<Test> = Vec.new();
-
-  for (let testCase in Vec.drain(mut found)) {
-    let mut effects = testCase.effects;
-    let _ = effects.remove(Effect.Panic);
-
-    if (effects.isEmpty()) {
-      Vec.push(mut pure, move testCase);
-    }
-  }
+  let pure = pureTests(checked);
 
   // A project with no pure test lowers nothing.
   if (Vec.len(pure) == 0) {
@@ -147,7 +245,19 @@ export let runPureTests(mut checked: CheckedProject): unit {
     Vec.push(mut keys, testCase.key.clone());
   }
 
-  let program = InterpTestProgram.new(checked, keys);
+  let program = InterpTestProgram.new(checked, keys.clone());
+  let mut reached: Option<OrderedSet<String>> = Option.None;
+
+  if (program.program is .Ok(lowered)) {
+    let mut files: OrderedSet<String> = OrderedSet.new();
+
+    for (let file in lowered.module.files) {
+      OrderedSet.insert(mut files, file.clone());
+    }
+
+    reached = Option.Some(files);
+  }
+
   let mut stepsLeft = stepsPerProject();
   let mut left: usize = 0;
   let mut failures: Vec<Diagnostic> = Vec.new();
@@ -193,21 +303,16 @@ export let runPureTests(mut checked: CheckedProject): unit {
 
   checked.testsLeft = left;
 
-  if (Vec.len(failures) == 0) {
-    return;
+  if (reached is .Some(files)) {
+    checked.tests = Option.Some(Arc.new(TestResults {
+      keys: keys;
+      reached: files.clone();
+      failures: failures.clone();
+      left: left;
+    }));
   }
 
-  for (let diagnostic in failures) {
-    Vec.push(mut checked.analysis.diagnostics, diagnostic.clone());
-  }
-
-  sortDiagnostics(mut checked.analysis.diagnostics);
-
-  for (let diagnostic in failures) {
-    Vec.push(mut checked.model.diagnostics, diagnostic.clone());
-  }
-
-  sortDiagnostics(mut checked.model.diagnostics);
+  addFailures(mut checked, failures);
 }
 
 // The V diagnostic of a test's abort.

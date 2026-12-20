@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Runs the SAI fuzzer (`acceptsMutatedSourcesInEverySaiRequestWithoutAPanic`)
-# for a time, a shard a core, each with its own seed.
+# and the body-edit fuzzer (`acceptsBodyEditsCheckedThroughASessionLikeAFreshCheck`,
+# 04 §11.01.03 "Incremental checking") side by side for a time, a shard a
+# core each, each shard with its own seed.
 #
 #   scripts/fuzz.sh            # 60 s
 #   scripts/fuzz.sh 600        # the long run: ten minutes
@@ -32,5 +34,6 @@ STRUCK_FUZZ_SECONDS=$seconds STRUCK_FUZZ_SEED=$seed STRUCK_SWEEP_THREADS=${STRUC
   echo "FAILED in $((SECONDS - start))s"
   exit 1
 }
-cases=$(sed -n 's/.*fuzz: \([0-9]*\) cases.*/\1/p' "${TMPDIR:-/tmp}/struck-fuzz.txt" | tail -1)
-echo "ok: ${cases:-?} cases, $((SECONDS - start))s"
+cases=$(grep -v 'edit fuzz:' "${TMPDIR:-/tmp}/struck-fuzz.txt" | sed -n 's/.*fuzz: \([0-9]*\) cases.*/\1/p' | tail -1)
+edits=$(sed -n 's/.*edit fuzz: \([0-9]*\) cases.*/\1/p' "${TMPDIR:-/tmp}/struck-fuzz.txt" | tail -1)
+echo "ok: ${cases:-?} cases, ${edits:-?} edit cases, $((SECONDS - start))s"

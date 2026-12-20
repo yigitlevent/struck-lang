@@ -9,8 +9,8 @@ import resolver:helpers(builtinSymbols, collectAssociatedBindings, collectDefaul
 import resolver:manifest(checkLayers, checkManifest);
 import resolver:naming(checkNameCase);
 import resolver:reserved(addRenameRepairs, checkTestPlacement);
-import resolver:schemas(checkPreludeNames, checkRawBufferNames, checkUniqueTypeNames, matchMethodSignatures);
-import resolver:sections(deriveSectionSignatures, qualifyImportedImpls);
+import resolver:schemas(checkPreludeNames, checkRawBufferNames, checkUniqueTypeNames, matchMethodSignatures, matchModuleSignatures);
+import resolver:sections(deriveModuleBodySignatures, deriveSectionSignatures, qualifyImportedImpls, qualifyModuleImpls, traitIndex);
 import workers(checkThreads, inParallel);
 
 
@@ -106,16 +106,16 @@ impl ResolvedProject = {
       modules: Vec.new();
       symbols: Vec.new();
       references: Vec.new();
-      referenceIndex: OrderedMap.new();
-      captures: OrderedMap.new();
-      openStages: OrderedSet.new();
-      typeParameters: OrderedMap.new();
-      associatedTypes: OrderedMap.new();
-      projections: OrderedMap.new();
-      associatedTypeParameters: OrderedMap.new();
-      traitBounds: OrderedMap.new();
-      selfTypes: OrderedMap.new();
-      wherePredicates: OrderedMap.new();
+      referenceIndex: NodeMap.new();
+      captures: NodeMap.new();
+      openStages: NodeSet.new();
+      typeParameters: NodeMap.new();
+      associatedTypes: NodeMap.new();
+      projections: NodeMap.new();
+      associatedTypeParameters: NodeMap.new();
+      traitBounds: NodeMap.new();
+      selfTypes: NodeMap.new();
+      wherePredicates: NodeMap.new();
       manifest: Option.None;
       methodSignatures: Vec.new();
       locals: Vec.new();
@@ -126,7 +126,7 @@ impl ResolvedProject = {
 
 // Parses each source module and adds it to the project, after the ones
 // already there. A module with a syntax error is noted in `invalidModules`.
-let addModules(modules: Vec<ModuleSource>, mut output: ResolvedProject, mut invalidModules: OrderedSet<String>, progress: Arc<CheckProgress>): unit {
+let addModules(modules: Vec<ModuleSource>, mut output: ResolvedProject, mut invalidModules: OrderedSet<String>, mut parsedDiagnostics: Vec<Vec<Diagnostic>>, progress: Arc<CheckProgress>): unit {
   // 04 §11.01.03 "Parallel checking": the modules are parsed side by side and
   // added in their order.
   let mut trees = inParallel(checkThreads(), Vec.len(modules), (at: usize) => {
@@ -148,6 +148,7 @@ let addModules(modules: Vec<ModuleSource>, mut output: ResolvedProject, mut inva
       }
     }
 
+    Vec.push(mut parsedDiagnostics, parsed.diagnostics.clone());
     Vec.extend(mut output.diagnostics, move parsed.diagnostics);
 
     let resolved = ResolvedModule {
@@ -164,7 +165,7 @@ let addModules(modules: Vec<ModuleSource>, mut output: ResolvedProject, mut inva
 }
 
 // Moves every entry of `source` into `target`.
-let moveEntries<V>(mut source: OrderedMap<NodeKey, V>, mut target: OrderedMap<NodeKey, V>): unit {
+let moveEntries<V: Clone>(mut source: OrderedMap<NodeKey, V>, mut target: NodeMap<V>): unit {
   let mut keys: Vec<NodeKey> = Vec.new();
 
   for (let key in OrderedMap.keys(source)) {
@@ -173,7 +174,7 @@ let moveEntries<V>(mut source: OrderedMap<NodeKey, V>, mut target: OrderedMap<No
 
   for (let key in Vec.drain(mut keys)) {
     let value = Option.unwrap(OrderedMap.remove(mut source, key.clone()));
-    OrderedMap.insert(mut target, move key, move value);
+    NodeMap.insert(mut target, move key, move value);
   }
 }
 
@@ -198,7 +199,7 @@ let addMirroredNames(module: ResolvedModule, index: SymbolIndex, mut moduleImpor
 }
 
 // Resolves each module's names and gathers what it found into `output`.
-let resolveModules(mut output: ResolvedProject, index: SymbolIndex, imports: ImportIndex, bindings: AssociatedBindings, scope: PackageScope, progress: Arc<CheckProgress>): unit {
+let resolveModules(mut output: ResolvedProject, index: SymbolIndex, imports: ImportIndex, bindings: AssociatedBindings, scope: PackageScope, mut resolvedDiagnostics: Vec<Vec<Diagnostic>>, progress: Arc<CheckProgress>): unit {
   // 04 §11.01.03 "Parallel checking": each module resolves on its own, and
   // what it found joins the project's in the modules' order.
   progress.begin(phaseResolving(), Vec.len(output.modules));
@@ -216,23 +217,29 @@ let resolveModules(mut output: ResolvedProject, index: SymbolIndex, imports: Imp
 
   for (let one in Vec.drain(mut resolvers)) {
     let mut resolver = move one;
-    Vec.extend(mut output.diagnostics, move resolver.diagnostics);
-    Vec.extend(mut output.references, move resolver.references);
-    Vec.extend(mut output.locals, move resolver.locals);
-    moveEntries(mut resolver.captures, mut output.captures);
-
-    for (let stage in OrderedSet.items(resolver.openStages)) {
-      OrderedSet.insert(mut output.openStages, stage.clone());
-    }
-
-    moveEntries(mut resolver.typeParameterInfo, mut output.typeParameters);
-    moveEntries(mut resolver.associatedTypes, mut output.associatedTypes);
-    moveEntries(mut resolver.projections, mut output.projections);
-    moveEntries(mut resolver.associatedTypeParameters, mut output.associatedTypeParameters);
-    moveEntries(mut resolver.traitBounds, mut output.traitBounds);
-    moveEntries(mut resolver.selfTypes, mut output.selfTypes);
-    moveEntries(mut resolver.wherePredicates, mut output.wherePredicates);
+    Vec.push(mut resolvedDiagnostics, resolver.diagnostics.clone());
+    joinResolver(mut output, mut resolver);
   }
+}
+
+// What one module's resolver found, joined into `output`.
+let joinResolver(mut output: ResolvedProject, mut resolver: ModuleResolver): unit {
+  Vec.extend(mut output.diagnostics, Mem.replace(mut resolver.diagnostics, Vec.new()));
+  Vec.extend(mut output.references, Mem.replace(mut resolver.references, Vec.new()));
+  Vec.extend(mut output.locals, Mem.replace(mut resolver.locals, Vec.new()));
+  moveEntries(mut resolver.captures, mut output.captures);
+
+  for (let stage in OrderedSet.items(resolver.openStages)) {
+    NodeSet.insert(mut output.openStages, stage.clone());
+  }
+
+  moveEntries(mut resolver.typeParameterInfo, mut output.typeParameters);
+  moveEntries(mut resolver.associatedTypes, mut output.associatedTypes);
+  moveEntries(mut resolver.projections, mut output.projections);
+  moveEntries(mut resolver.associatedTypeParameters, mut output.associatedTypeParameters);
+  moveEntries(mut resolver.traitBounds, mut output.traitBounds);
+  moveEntries(mut resolver.selfTypes, mut output.selfTypes);
+  moveEntries(mut resolver.wherePredicates, mut output.wherePredicates);
 }
 
 // The entry: every module of the project, its dependencies and the prelude,
@@ -243,6 +250,13 @@ export let resolveProject(project: Project): ResolvedProject {
 
 // `resolveProject`, advancing `progress` as it parses and resolves.
 export let resolveProjectWith(project: Project, progress: Arc<CheckProgress>): ResolvedProject {
+  let (output, _) = resolveProjectKeeping(project, progress, false);
+  return output;
+}
+
+// `resolveProjectWith`, and with `keep` what a check after a body edit
+// starts from (04 §11.01.03 "Incremental checking").
+export let resolveProjectKeeping(project: Project, progress: Arc<CheckProgress>, keep: bool): (ResolvedProject, Option<FrontState>) {
   let mut output = ResolvedProject.default();
   let mut invalidModules: OrderedSet<String> = OrderedSet.new();
 
@@ -258,13 +272,15 @@ export let resolveProjectWith(project: Project, progress: Arc<CheckProgress>): R
 
   progress.begin(phaseParsing(), files);
   progress.mark("parse");
-  addModules(project.modules, mut output, mut invalidModules, progress.clone());
+  let mut parsedDiagnostics: Vec<Vec<Diagnostic>> = Vec.new();
+  addModules(project.modules, mut output, mut invalidModules, mut parsedDiagnostics, progress.clone());
 
   for (let package in project.packages.packages) {
-    addModules(package.modules, mut output, mut invalidModules, progress.clone());
+    addModules(package.modules, mut output, mut invalidModules, mut parsedDiagnostics, progress.clone());
   }
 
-  addModules(prelude, mut output, mut invalidModules, progress.clone());
+  addModules(prelude, mut output, mut invalidModules, mut parsedDiagnostics, progress.clone());
+  let parsedUpTo = Vec.len(output.diagnostics);
   progress.begin(phaseResolving(), 0);
   progress.mark("collect");
 
@@ -273,7 +289,9 @@ export let resolveProjectWith(project: Project, progress: Arc<CheckProgress>): R
   checkPreludeNames(output.modules, mut output.diagnostics);
   qualifyImportedImpls(mut output.modules, scope);
   let withoutSchema = deriveSectionSignatures(mut output.modules, invalidModules, mut output.diagnostics);
-  output.methodSignatures = matchMethodSignatures(mut output.modules, invalidModules, withoutSchema, mut output.diagnostics);
+  let mut signatures: OrderedMap<(String, String, String, String), SchemaSignature> = OrderedMap.new();
+  let mut matches: Vec<ModuleMatch> = Vec.new();
+  output.methodSignatures = matchMethodSignatures(mut output.modules, invalidModules, withoutSchema, mut output.diagnostics, mut signatures, mut matches);
 
   let mut modulePaths: OrderedSet<String> = OrderedSet.new();
 
@@ -297,12 +315,117 @@ export let resolveProjectWith(project: Project, progress: Arc<CheckProgress>): R
   }
 
   let bindings = collectAssociatedBindings(output.modules, index, imports, scope);
-  resolveModules(mut output, index, imports, bindings, scope, progress.clone());
+  let resolvedFrom = Vec.len(output.diagnostics);
+  let mut resolvedDiagnostics: Vec<Vec<Diagnostic>> = Vec.new();
+  resolveModules(mut output, index, imports, bindings, scope, mut resolvedDiagnostics, progress.clone());
   progress.mark("resolve rest");
 
+  let mut front: Option<FrontState> = Option.None;
+
+  if (keep) {
+    // The diagnostics no module's own pass gave.
+    let mut own: Vec<bool> = Vec.new();
+
+    for (let at in 0..Vec.len(output.diagnostics)) {
+      Vec.push(mut own, at < parsedUpTo);
+    }
+
+    for (let found in matches) {
+      for (let at in found.start..found.end) {
+        own[at] = true;
+      }
+    }
+
+    let mut projectDiagnostics: Vec<Diagnostic> = Vec.new();
+
+    for (let at in parsedUpTo..resolvedFrom) {
+      if (!own[at]) {
+        Vec.push(mut projectDiagnostics, output.diagnostics[at].clone());
+      }
+    }
+
+    let mut moduleDiagnostics: Vec<Vec<Diagnostic>> = Vec.new();
+    let mut modulePairs: Vec<Vec<(SourceRange, SourceRange)>> = Vec.new();
+
+    for (let module in 0..Vec.len(output.modules)) {
+      let mut mine = parsedDiagnostics[module].clone();
+      let mut pairs: Vec<(SourceRange, SourceRange)> = Vec.new();
+
+      for (let found in matches) {
+        if (found.module == module) {
+          Vec.extend(mut mine, found.diagnostics.clone());
+          Vec.extend(mut pairs, found.pairs.clone());
+        }
+      }
+
+      Vec.extend(mut mine, resolvedDiagnostics[module].clone());
+      Vec.push(mut moduleDiagnostics, move mine);
+      Vec.push(mut modulePairs, move pairs);
+    }
+
+    let mut kept: Vec<Arc<ResolvedModule>> = Vec.new();
+
+    for (let module in output.modules) {
+      Vec.push(mut kept, Arc.new(module.clone()));
+    }
+
+    front = Option.Some(FrontState {
+      modules: kept;
+      index: index.clone();
+      imports: imports.clone();
+      bindings: bindings.clone();
+      scope: scope.clone();
+      traits: traitIndex(output.modules);
+      oneSided: withoutSchema.clone();
+      signatures: signatures.clone();
+      invalidModules: invalidModules.clone();
+      projectDiagnostics: projectDiagnostics;
+      moduleDiagnostics: moduleDiagnostics;
+      modulePairs: modulePairs;
+      resolved: ResolvedProject.default();
+    });
+  }
+
+  resolveRest(mut output, index, Option.None);
+
+  if (Option.isSome(front)) {
+    let mut state = Option.unwrap(move front);
+    state.resolved = withoutModules(output);
+    return (output, Option.Some(state));
+  }
+
+  return (output, Option.None);
+}
+
+// `output` with no modules and no diagnostics.
+let withoutModules(output: ResolvedProject): ResolvedProject {
+  let mut copied = ResolvedProject.default();
+  copied.symbols = output.symbols.clone();
+  copied.references = output.references.clone();
+  copied.referenceIndex = output.referenceIndex.clone();
+  copied.captures = output.captures.clone();
+  copied.openStages = output.openStages.clone();
+  copied.typeParameters = output.typeParameters.clone();
+  copied.associatedTypes = output.associatedTypes.clone();
+  copied.projections = output.projections.clone();
+  copied.associatedTypeParameters = output.associatedTypeParameters.clone();
+  copied.traitBounds = output.traitBounds.clone();
+  copied.selfTypes = output.selfTypes.clone();
+  copied.wherePredicates = output.wherePredicates.clone();
+  copied.manifest = output.manifest.clone();
+  copied.methodSignatures = output.methodSignatures.clone();
+  copied.locals = output.locals.clone();
+  return copied;
+}
+
+// The passes over the results of every module, once each module is
+// resolved. `rebuilt` names the modules whose `referenceIndex` part is to be
+// built from `references`; `None` for all.
+let resolveRest(mut output: ResolvedProject, index: SymbolIndex, rebuilt: Option<OrderedSet<u32>>): unit {
   checkRawBufferNames(output.modules, output.references, mut output.diagnostics);
   dropFollowOnErrors(mut output.diagnostics);
   checkLayers(mut output);
+  output.symbols = Vec.new();
 
   for (let entry in OrderedMap.entries(index)) {
     Vec.push(mut output.symbols, entry.value.clone());
@@ -314,7 +437,14 @@ export let resolveProjectWith(project: Project, progress: Arc<CheckProgress>): R
   Vec.sortBy(mut output.references, (reference) => (reference.range.path.clone(), reference.range.startByte, reference.name.clone()));
 
   for (let reference in output.references) {
-    OrderedMap.insert(mut output.referenceIndex, reference.node, reference.target.clone());
+    let wanted = match (rebuilt) {
+      | Some { value: modules } => { OrderedSet.contains(modules, u32.from(reference.node.module)) }
+      | None                    => { true }
+    };
+
+    if (wanted) {
+      NodeMap.insert(mut output.referenceIndex, reference.node, reference.target.clone());
+    }
   }
 
   checkAliasCycles(mut output);
@@ -324,5 +454,221 @@ export let resolveProjectWith(project: Project, progress: Arc<CheckProgress>): R
   Vec.extend(mut output.diagnostics, move naming);
   addRenameRepairs(mut output);
   sortDiagnostics(mut output.diagnostics);
-  return output;
+}
+
+// The resolution of `project`, a body edit after the check `front` was
+// kept from: the modules in `edited` parsed and resolved again, every other
+// module's results taken as they were, and the ranges the edit moved moved
+// (04 §11.01.03 "Incremental checking"). `None` when it can't be: an edited
+// file that doesn't parse, or one that didn't.
+export let resolveAfterBodyEdit(front: FrontState, project: Project, edited: Vec<usize>, shifts: EditShifts, progress: Arc<CheckProgress>): Option<(ResolvedProject, FrontState)> {
+  progress.mark("parse");
+  let mut isEdited: OrderedSet<usize> = OrderedSet.new();
+  let mut editedIds: OrderedSet<u32> = OrderedSet.new();
+  let mut editedPaths: OrderedSet<String> = OrderedSet.new();
+  let mut fresh: OrderedMap<usize, (ResolvedModule, Vec<Diagnostic>)> = OrderedMap.new();
+
+  for (let module in edited) {
+    if (module >= Vec.len(project.modules) || module >= Vec.len(front.modules)) {
+      return Option.None;
+    }
+
+    let source: View<ModuleSource> = project.modules[module];
+
+    if (source.kind != ModuleKind.Code || OrderedSet.contains(front.invalidModules, source.sourcePath.clone())) {
+      return Option.None;
+    }
+
+    let parsed = parse(source.source, lex(source.source));
+
+    if (Vec.len(parsed.diagnostics) > 0) {
+      return Option.None;
+    }
+
+    let resolved = ResolvedModule {
+      id: ModuleId.from(u32.fromLossy(module));
+      sourcePath: source.sourcePath.clone();
+      modulePath: source.modulePath.clone();
+      kind: source.kind;
+      source: copySource(source.source);
+      ast: parsed.tree;
+    };
+
+    OrderedSet.insert(mut isEdited, module);
+    OrderedSet.insert(mut editedIds, u32.fromLossy(module));
+    OrderedSet.insert(mut editedPaths, source.sourcePath.clone());
+    OrderedMap.insert(mut fresh, module, (resolved, parsed.diagnostics.clone()));
+  }
+
+  progress.mark("collect");
+  let mut output = ResolvedProject.default();
+
+  for (let module in 0..Vec.len(front.modules)) {
+    match (OrderedMap.remove(mut fresh, module)) {
+      | Some { value: found } => {
+          let (resolved, _) = found;
+          Vec.push(mut output.modules, move resolved);
+        }
+      | None => {
+          let kept: View<ResolvedModule> = front.modules[module];
+          Vec.push(mut output.modules, kept.clone());
+        }
+    };
+  }
+
+  let mut matched: OrderedMap<usize, ModuleMatch> = OrderedMap.new();
+
+  for (let module in edited) {
+    qualifyModuleImpls(mut output.modules, module, front.scope);
+    deriveModuleBodySignatures(mut output.modules, module, front.traits, front.oneSided);
+    let found = matchModuleSignatures(mut output.modules, module, front.invalidModules, front.signatures, front.oneSided);
+    OrderedMap.insert(mut matched, module, move found);
+  }
+
+  // The edited files' declarations moved with the edit.
+  let mut index = front.index.clone();
+
+  for (let entry in OrderedMap.entries(front.index)) {
+    if (entry.value.declaration is .Some(range) && shifts.touches(range.path)) {
+      if (OrderedMap.getMut(mut index, entry.key.clone()) is .Some(symbol)) {
+        symbol.declaration = Option.Some(shifts.range(range));
+      }
+    }
+  }
+
+  progress.mark("resolve");
+  let base: View<ResolvedProject> = front.resolved;
+  output.manifest = base.manifest.clone();
+  output.captures = base.captures.clone();
+  output.openStages = base.openStages.clone();
+  output.typeParameters = base.typeParameters.clone();
+  output.associatedTypes = base.associatedTypes.clone();
+  output.projections = base.projections.clone();
+  output.associatedTypeParameters = base.associatedTypeParameters.clone();
+  output.traitBounds = base.traitBounds.clone();
+  output.selfTypes = base.selfTypes.clone();
+  output.wherePredicates = base.wherePredicates.clone();
+  output.referenceIndex = base.referenceIndex.clone();
+
+  for (let module in edited) {
+    clearModule(mut output, module);
+  }
+
+  for (let reference in base.references) {
+    if (!OrderedSet.contains(editedPaths, reference.range.path.clone())) {
+      Vec.push(mut output.references, reference.clone());
+    }
+  }
+
+  for (let local in base.locals) {
+    if (!OrderedSet.contains(editedIds, u32.from(local.node.module))) {
+      Vec.push(mut output.locals, local.clone());
+    }
+  }
+
+  let mut resolvedDiagnostics: OrderedMap<usize, Vec<Diagnostic>> = OrderedMap.new();
+
+  for (let module in edited) {
+    let resolving: View<ResolvedModule> = output.modules[module];
+    let mut moduleImports = importsForModule(front.imports, resolving.modulePath);
+    addMirroredNames(resolving, index, mut moduleImports);
+    let mut resolver = ModuleResolver.new();
+    resolver.resolveModule(resolving, index, moduleImports, front.bindings, front.scope);
+    OrderedMap.insert(mut resolvedDiagnostics, module, resolver.diagnostics.clone());
+    joinResolver(mut output, mut resolver);
+  }
+
+  // The locals in the modules' order, as each module's resolver gave them.
+  Vec.sortBy(mut output.locals, (local) => u32.from(local.node.module));
+  progress.mark("resolve rest");
+
+  // Each module's own results, the edited modules' new.
+  let mut projectDiagnostics: Vec<Diagnostic> = Vec.new();
+
+  for (let diagnostic in front.projectDiagnostics) {
+    Vec.push(mut projectDiagnostics, shifts.diagnostic(diagnostic));
+  }
+
+  let mut moduleDiagnostics: Vec<Vec<Diagnostic>> = Vec.new();
+  let mut modulePairs: Vec<Vec<(SourceRange, SourceRange)>> = Vec.new();
+
+  for (let module in 0..Vec.len(front.modules)) {
+    let mut mine: Vec<Diagnostic> = Vec.new();
+    let mut pairs: Vec<(SourceRange, SourceRange)> = Vec.new();
+
+    if (OrderedMap.get(matched, module) is .Some(found)) {
+      Vec.extend(mut mine, found.diagnostics.clone());
+      Vec.extend(mut pairs, found.pairs.clone());
+
+      if (OrderedMap.get(resolvedDiagnostics, module) is .Some(resolvedHere)) {
+        Vec.extend(mut mine, resolvedHere.clone());
+      }
+    }
+    else {
+      for (let diagnostic in front.moduleDiagnostics[module]) {
+        Vec.push(mut mine, shifts.diagnostic(diagnostic));
+      }
+
+      for (let pair in front.modulePairs[module]) {
+        let (body, signature) = pair.clone();
+        Vec.push(mut pairs, (shifts.range(body), shifts.range(signature)));
+      }
+    }
+
+    Vec.push(mut moduleDiagnostics, move mine);
+    Vec.push(mut modulePairs, move pairs);
+  }
+
+  // Each module's own diagnostics, already joined for the edited ones.
+  output.diagnostics = projectDiagnostics.clone();
+
+  for (let module in 0..Vec.len(moduleDiagnostics)) {
+    Vec.extend(mut output.diagnostics, moduleDiagnostics[module].clone());
+    Vec.extend(mut output.methodSignatures, modulePairs[module].clone());
+  }
+
+  let mut kept: Vec<Arc<ResolvedModule>> = Vec.new();
+
+  for (let module in 0..Vec.len(front.modules)) {
+    if (OrderedSet.contains(isEdited, module)) {
+      Vec.push(mut kept, Arc.new(output.modules[module].clone()));
+    }
+    else {
+      Vec.push(mut kept, front.modules[module].clone());
+    }
+  }
+
+  resolveRest(mut output, index, Option.Some(editedIds));
+
+  let next = FrontState {
+    modules: kept;
+    index: index;
+    imports: front.imports.clone();
+    bindings: front.bindings.clone();
+    scope: front.scope.clone();
+    traits: front.traits.clone();
+    oneSided: front.oneSided.clone();
+    signatures: front.signatures.clone();
+    invalidModules: front.invalidModules.clone();
+    projectDiagnostics: projectDiagnostics;
+    moduleDiagnostics: moduleDiagnostics;
+    modulePairs: modulePairs;
+    resolved: withoutModules(output);
+  };
+
+  return Option.Some((output, next));
+}
+
+// Empties module `module`'s part of every result keyed by node.
+let clearModule(mut output: ResolvedProject, module: usize): unit {
+  NodeMap.setPart(mut output.referenceIndex, module, Arc.new(OrderedMap.new()));
+  NodeMap.setPart(mut output.captures, module, Arc.new(OrderedMap.new()));
+  NodeSet.setPart(mut output.openStages, module, Arc.new(OrderedMap.new()));
+  NodeMap.setPart(mut output.typeParameters, module, Arc.new(OrderedMap.new()));
+  NodeMap.setPart(mut output.associatedTypes, module, Arc.new(OrderedMap.new()));
+  NodeMap.setPart(mut output.projections, module, Arc.new(OrderedMap.new()));
+  NodeMap.setPart(mut output.associatedTypeParameters, module, Arc.new(OrderedMap.new()));
+  NodeMap.setPart(mut output.traitBounds, module, Arc.new(OrderedMap.new()));
+  NodeMap.setPart(mut output.selfTypes, module, Arc.new(OrderedMap.new()));
+  NodeMap.setPart(mut output.wherePredicates, module, Arc.new(OrderedMap.new()));
 }

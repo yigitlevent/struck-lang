@@ -12,135 +12,207 @@ import typecheck:let_views(decide);
 // Applies `types.elaborations` to `resolved`, and records the types of the
 // nodes it adds.
 export let elaborate(mut resolved: ResolvedProject, mut types: TypeCheckOutput): unit {
+  let _ = elaborateReusing(mut resolved, mut types, Option.None, false);
+}
+
+// `elaborate` after a body edit: a module outside `reuse`'s takes its kept
+// tree and replays what its walk changed outside it, which a body edit
+// elsewhere leaves as it was; with `keep`, each module's elaboration is kept
+// for the next check (04 §11.01.03 "Incremental checking").
+export let elaborateReusing(mut resolved: ResolvedProject, mut types: TypeCheckOutput, reuse: Option<ElaborationReuse>, keep: bool): Option<Arc<Elaborations>> {
   decide(resolved, mut types);
 
   // A read parameter typed `&T` is in every module with a body.
   let mut modules: OrderedSet<ModuleId> = OrderedSet.new();
 
-  for (let key in OrderedMap.keys(types.elaborations)) {
+  for (let key in NodeMap.keys(types.elaborations)) {
     OrderedSet.insert(mut modules, key.module);
   }
 
-  for (let key in OrderedMap.keys(types.localTypes)) {
+  for (let key in NodeMap.keys(types.localTypes)) {
     OrderedSet.insert(mut modules, key.module);
   }
 
-  for (let key in OrderedMap.keys(types.writtenVariants)) {
+  for (let key in NodeMap.keys(types.writtenVariants)) {
     OrderedSet.insert(mut modules, key.module);
   }
 
-  for (let key in OrderedMap.keys(types.positionalPatterns)) {
+  for (let key in NodeMap.keys(types.positionalPatterns)) {
     OrderedSet.insert(mut modules, key.module);
   }
 
-  // The last record of a node wins, as in the stages that read them.
+  let count = Vec.len(resolved.modules);
+  let mut kept: Vec<Option<Arc<ModuleElaboration>>> = Vec.new();
+
+  for (let at in 0..count) {
+    Vec.push(mut kept, Option.None);
+  }
+
+  if (reuse is .Some(given) && Vec.len(given.kept.modules) == count) {
+    for (let at in 0..count) {
+      let held: View<ModuleElaboration> = given.kept.modules[at];
+      let walked = OrderedSet.contains(modules, resolved.modules[at].id);
+
+      if (!OrderedSet.contains(given.modules, at) && held.walked == walked) {
+        kept[at] = Option.Some(given.kept.modules[at].clone());
+      }
+    }
+  }
+
+  // The last record of a node wins, as in the stages that read them; only
+  // the walked modules' nodes are read.
   let mut known: Known = UnorderedMap.new();
 
-  for (let expression in types.expressions) {
-    UnorderedMap.insert(mut known, expression.node, (expression.ty.clone(), expression.range.clone()));
+  for (let expression in FileVec.items(types.expressions)) {
+    let module = usize.fromLossy(u32.from(expression.node.module));
+
+    if (module >= count || Option.isNone(kept[module])) {
+      UnorderedMap.insert(mut known, expression.node, (expression.ty.clone(), expression.range.clone()));
+    }
   }
 
   // The qualifiers of short pipeline stages (06 §15.08 "Pipeline-directed
   // names") took fresh nodes in the checker.
-  let mut taken: UnorderedMap<ModuleId, u32> = UnorderedMap.new();
+  let mut taken: UnorderedMap<ModuleId, Vec<NodeId>> = UnorderedMap.new();
 
-  for (let entry in OrderedMap.entries(types.pipelineNames)) {
-    let qualifier = u32.from(entry.value.qualifier);
-    let mut last = qualifier;
-
-    if (entry.value.call is .Some { value: call }) {
-      let callId = u32.from(call);
-
-      if (callId > qualifier) {
-        last = callId;
-      }
+  for (let entry in NodeMap.entries(types.pipelineNames)) {
+    if (!UnorderedMap.contains(taken, entry.key.module)) {
+      UnorderedMap.insert(mut taken, entry.key.module, Vec.new());
     }
 
-    let mut following = last + 1;
+    if (UnorderedMap.getMut(mut taken, entry.key.module) is .Some(ids)) {
+      Vec.push(mut ids, entry.value.qualifier);
 
-    if (UnorderedMap.get(taken, entry.key.module) is .Some { value: existing }) {
-      if (existing > following) {
-        following = existing;
+      if (entry.value.call is .Some { value: call }) {
+        Vec.push(mut ids, call);
       }
     }
-
-    UnorderedMap.insert(mut taken, entry.key.module, following);
   }
 
   let mut qualifiers: Vec<(NodeKey, ReferenceTarget)> = Vec.new();
   let mut written: Vec<ResolvedReference> = Vec.new();
+  let mut done: Vec<Arc<ModuleElaboration>> = Vec.new();
 
-  for (let mut module in resolved.modules) {
-    if (OrderedSet.contains(modules, module.id)) {
-      let mut start = module.ast.nodeCount;
+  for (let at in 0..count) {
+    match (Mem.replace(mut kept[at], Option.None)) {
+      | Some { value: held } => {
+          let tree: View<ResolvedModule> = held.tree;
+          resolved.modules[at] = tree.clone();
+          replayEffects(mut types, held.effects);
+          Vec.extend(mut qualifiers, held.qualifiers.clone());
+          Vec.extend(mut written, held.written.clone());
 
-      if (UnorderedMap.get(taken, module.id) is .Some { value: existing }) {
-        if (existing > start) {
-          start = existing;
+          if (keep) {
+          Vec.push(mut done, move held);
         }
-      }
+        }
+      | None => {
+          let walked = OrderedSet.contains(modules, resolved.modules[at].id);
 
-      let mut walker = Walker {
-        module: module.id;
-        next: start;
-        added: UnorderedMap.new();
-        qualifiers: Vec.new();
-        written: Vec.new();
-      };
-
-      for (let mut item in module.ast.declarations) {
-        match (item.kind) {
-          | Function { function: mut function } => {
-              walker.function(known, mut types, mut function);
-            }
-          | Binding { binding: mut binding } => {
-              walker.expression(known, mut types, mut binding.value);
-            }
-          | Impl { declaration: mut declaration } => {
-              for (let mut method in declaration.methods) {
-                walker.function(known, mut types, mut method);
-              }
-            }
-          | Trait { declaration: mut declaration } => {
-              for (let mut method in declaration.methods) {
-                walker.function(known, mut types, mut method);
-              }
-            }
-          | Type { declaration: _ } => {}
-          | Import { declaration: _ } => {}
-          | Extern { declaration: _ } => {}
+          let mut walker = Walker {
+          module: resolved.modules[at].id;
+          numbers: resolved.modules[at].ast.numbers.clone();
+          added: UnorderedMap.new();
+          qualifiers: Vec.new();
+          written: Vec.new();
+          effects: Vec.new();
         };
-      }
 
-      module.ast.nodeCount = walker.next;
+          if (walked) {
+          walkModule(mut resolved.modules[at], known, mut types, taken, mut walker);
+        }
 
-      for (let pair in Vec.drain(mut walker.qualifiers)) {
-        Vec.push(mut qualifiers, move pair);
-      }
+          if (keep) {
+          Vec.push(mut done, Arc.new(ModuleElaboration {
+            walked: walked;
+            tree: Arc.new(resolved.modules[at].clone());
+            effects: walker.effects.clone();
+            qualifiers: walker.qualifiers.clone();
+            written: walker.written.clone();
+          }));
+        }
 
-      for (let reference in Vec.drain(mut walker.written)) {
-        Vec.push(mut written, move reference);
-      }
-    }
+          Vec.extend(mut qualifiers, Mem.replace(mut walker.qualifiers, Vec.new()));
+          Vec.extend(mut written, Mem.replace(mut walker.written, Vec.new()));
+        }
+    };
   }
 
   for (let pair in Vec.drain(mut qualifiers)) {
     let (key, target) = pair;
-    OrderedMap.insert(mut resolved.referenceIndex, key, move target);
+    NodeMap.insert(mut resolved.referenceIndex, key, move target);
   }
 
   for (let reference in Vec.drain(mut written)) {
     Vec.push(mut resolved.references, move reference);
   }
 
-  for (let reference in OrderedMap.values(types.patternReferences)) {
+  for (let reference in NodeMap.values(types.patternReferences)) {
     Vec.push(mut resolved.references, reference.clone());
+  }
+
+  if (keep) {
+    return Option.Some(Arc.new(Elaborations { modules: done }));
+  }
+
+  return Option.None;
+}
+
+// The walk of one module's tree.
+let walkModule(mut module: ResolvedModule, known: Known, mut types: TypeCheckOutput, taken: UnorderedMap<ModuleId, Vec<NodeId>>, mut walker: Walker): unit {
+  if (UnorderedMap.get(taken, module.id) is .Some { value: ids }) {
+    for (let id in ids) {
+      walker.numbers.observe(id);
+    }
+  }
+
+  for (let mut item in module.ast.declarations) {
+    match (item.kind) {
+      | Function { function: mut function } => {
+          walker.function(known, mut types, mut function);
+        }
+      | Binding { binding: mut binding } => {
+          walker.expression(known, mut types, mut binding.value);
+        }
+      | Impl { declaration: mut declaration } => {
+          for (let mut method in declaration.methods) {
+            walker.function(known, mut types, mut method);
+          }
+        }
+      | Trait { declaration: mut declaration } => {
+          for (let mut method in declaration.methods) {
+            walker.function(known, mut types, mut method);
+          }
+        }
+      | Type { declaration: _ } => {}
+      | Import { declaration: _ } => {}
+      | Extern { declaration: _ } => {}
+    };
+  }
+
+  module.ast.numbers = Mem.replace(mut walker.numbers, NodeNumbers.new());
+}
+
+// What a module's walk changed outside its tree, done again.
+let replayEffects(mut types: TypeCheckOutput, effects: Vec<ElaborationEffect>): unit {
+  for (let effect in effects) {
+    match (effect) {
+      | Elaborated { key } => {
+          NodeSet.insert(mut types.elaborated, key);
+        }
+      | Added { path, expression } => {
+          FileVec.push(mut types.expressions, path, expression.clone());
+        }
+      | Moved { old, fresh } => {
+          moveCoercions(mut types, old, fresh);
+        }
+    };
   }
 }
 
 // The elaboration recorded for `key`.
 let elaborationOf(types: TypeCheckOutput, key: NodeKey): Option<Elaboration> {
-  if (OrderedMap.get(types.elaborations, key) is .Some { value: found }) {
+  if (NodeMap.get(types.elaborations, key) is .Some { value: found }) {
     return Option.Some { value: found };
   }
 
@@ -179,7 +251,7 @@ let isMutableLend(types: TypeCheckOutput, key: NodeKey): bool {
 }
 
 let nominalCallOf(types: TypeCheckOutput, key: NodeKey): Option<NominalCall> {
-  if (OrderedMap.get(types.nominalCalls, key) is .Some { value: found }) {
+  if (NodeMap.get(types.nominalCalls, key) is .Some { value: found }) {
     return Option.Some { value: found };
   }
 
@@ -275,8 +347,8 @@ let positionalFields(move mut values: Vec<Expression>, field: Option<String>): V
 
 // A coercion recorded for `from` applies to `to`.
 let moveCoercions(mut types: TypeCheckOutput, fromKey: NodeKey, to: NodeKey): unit {
-  if (OrderedSet.remove(mut types.viewCoercions, fromKey)) {
-    OrderedSet.insert(mut types.viewCoercions, to);
+  if (NodeSet.remove(mut types.viewCoercions, fromKey)) {
+    NodeSet.insert(mut types.viewCoercions, to);
   }
 
   for (let mut coercion in types.dynamicCoercions) {
@@ -304,7 +376,7 @@ impl Walker = {
 
       let shared =
         parameter.mode is .Read
-        && OrderedMap.get(types.localTypes, key) is .Some { value: local }
+        && NodeMap.get(types.localTypes, key) is .Some { value: local }
         && isSharedReference(local);
 
       if (shared) {
@@ -450,7 +522,7 @@ impl Walker = {
   let variantPayload(mut this, known: Known, mut types: TypeCheckOutput, key: NodeKey, mut payload: VariantPayload): unit {
     if (payload is .Positional { patterns: _ }) {
       // `Some(n)` is `Some { value: n }` (01 §05.03 "Cheap variants").
-      let found = OrderedMap.get(types.positionalPatterns, key);
+      let found = NodeMap.get(types.positionalPatterns, key);
 
       if (!Option.isSome(found)) {
         return;
@@ -461,8 +533,7 @@ impl Walker = {
       let .Positional { patterns: given } = taken else { return; };
       let mut elements = given;
       let element = Vec.remove(mut elements, 0);
-      let id = NodeId.from(this.next);
-      this.next = this.next + 1;
+      let id = this.numbers.takeNear(element.id);
       let span = element.span;
       let mut fields: Vec<FieldPattern> = Vec.new();
 
@@ -596,7 +667,7 @@ impl Walker = {
       target: Box.new(this.typeOf(known, key));
     };
 
-    if (OrderedMap.get(types.lentTypes, key) is .Some { value: lent }) {
+    if (NodeMap.get(types.lentTypes, key) is .Some { value: lent }) {
       ty = lent.clone();
     }
 
@@ -659,7 +730,7 @@ impl Walker = {
       calleeId = callee.id;
     }
 
-    let found = OrderedMap.get(types.pipelineNames, this.key(calleeId));
+    let found = NodeMap.get(types.pipelineNames, this.key(calleeId));
 
     if (!Option.isSome(found)) {
       return;
@@ -698,7 +769,7 @@ impl Walker = {
 
   let writeVariant(mut this, known: Known, types: TypeCheckOutput, mut expression: Expression): unit {
     let key = this.key(expression.id);
-    let found = OrderedMap.get(types.writtenVariants, key);
+    let found = NodeMap.get(types.writtenVariants, key);
 
     if (!Option.isSome(found)) {
       return;
@@ -768,8 +839,7 @@ impl Walker = {
     let old = Mem.replace(mut expression.kind, ExpressionKind.Placeholder);
 
     if (shape == 1) {
-      let id = NodeId.from(this.next);
-      this.next = this.next + 1;
+      let id = this.numbers.takeNear(expression.id);
 
       let qualifier = Expression {
         id: id;
@@ -862,8 +932,7 @@ impl Walker = {
           base = inner.clone();
         }
 
-          let id = NodeId.from(this.next);
-          this.next = this.next + 1;
+          let id = this.numbers.takeNear(expression.id);
 
           let inner = Expression {
           id: id;
@@ -875,17 +944,23 @@ impl Walker = {
         };
 
           let fresh = this.key(id);
-          OrderedSet.insert(mut types.elaborated, fresh);
+          NodeSet.insert(mut types.elaborated, fresh);
+          Vec.push(mut this.effects, ElaborationEffect.Elaborated { key: fresh });
 
           if (UnorderedMap.get(known, key) is .Some { value: entry }) {
           let (entryType, entryRange) = entry.clone();
           UnorderedMap.insert(mut this.added, fresh, entryRange.clone());
 
-          Vec.push(mut types.expressions, TypedExpression {
-            node: fresh;
-            range: entryRange;
-            ty: base;
+          let path = entryRange.path.clone();
+
+          let added = TypedExpression { node: fresh; range: entryRange; ty: base };
+
+          Vec.push(mut this.effects, ElaborationEffect.Added {
+            path: path.clone();
+            expression: added.clone();
           });
+
+          FileVec.push(mut types.expressions, path, move added);
         }
 
           expression.kind = ExpressionKind.Unary {
@@ -897,8 +972,7 @@ impl Walker = {
   }
 
   let wrap(mut this, known: Known, mut types: TypeCheckOutput, mut expression: Expression, operator: UnaryOperator, ty: Type): unit {
-    let id = NodeId.from(this.next);
-    this.next = this.next + 1;
+    let id = this.numbers.takeNear(expression.id);
     let span = expression.span;
 
     let inner = Mem.replace(mut expression, Expression {
@@ -910,7 +984,8 @@ impl Walker = {
     let old = this.key(inner.id);
     expression.kind = ExpressionKind.Unary { operator: operator; operand: Box.new(move inner) };
     let fresh = this.key(id);
-    OrderedSet.insert(mut types.elaborated, fresh);
+    NodeSet.insert(mut types.elaborated, fresh);
+    Vec.push(mut this.effects, ElaborationEffect.Elaborated { key: fresh });
     let mut range: Option<SourceRange> = Option.None;
 
     if (UnorderedMap.get(known, old) is .Some { value: entry }) {
@@ -924,17 +999,21 @@ impl Walker = {
     if (range is .Some { value: found }) {
       UnorderedMap.insert(mut this.added, fresh, found.clone());
 
-      Vec.push(mut types.expressions, TypedExpression {
-        node: fresh;
-        range: found.clone();
-        ty: ty.clone();
+      let added = TypedExpression { node: fresh; range: found.clone(); ty: ty.clone() };
+
+      Vec.push(mut this.effects, ElaborationEffect.Added {
+        path: found.path.clone();
+        expression: added.clone();
       });
+
+      FileVec.push(mut types.expressions, found.path, move added);
     }
 
+    Vec.push(mut this.effects, ElaborationEffect.Moved { old: old; fresh: fresh });
     moveCoercions(mut types, old, fresh);
   }
 
-  let unmark(this, mut types: TypeCheckOutput, mut expression: Expression): unit {
+  let unmark(mut this, mut types: TypeCheckOutput, mut expression: Expression): unit {
     let mut taken: Option<Expression> = Option.None;
 
     if (expression.kind is .Unary { operator: _, operand: _ }) {
@@ -955,6 +1034,7 @@ impl Walker = {
     let old = this.key(expression.id);
     let fresh = this.key(operand.id);
     expression = operand;
+    Vec.push(mut this.effects, ElaborationEffect.Moved { old: old; fresh: fresh });
     moveCoercions(mut types, old, fresh);
   }
 

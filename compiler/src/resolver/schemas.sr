@@ -312,7 +312,7 @@ let schemaPath(modulePath: str): String { return "types/{modulePath}.srd"; }
 // (R0014), a body that disagrees with its signature (R0015), and a schema
 // with signatures whose mirrored code module doesn't exist (R0016). Nothing
 // is reported against a module that failed to parse.
-export let matchMethodSignatures(mut modules: Vec<ResolvedModule>, invalidModules: OrderedSet<String>, oneSided: OrderedSet<SectionKey>, mut diagnostics: Vec<Diagnostic>): Vec<(SourceRange, SourceRange)> {
+export let matchMethodSignatures(mut modules: Vec<ResolvedModule>, invalidModules: OrderedSet<String>, oneSided: OrderedSet<SectionKey>, mut diagnostics: Vec<Diagnostic>, mut signatures: OrderedMap<SchemaMethodKey, SchemaSignature>, mut perModule: Vec<ModuleMatch>): Vec<(SourceRange, SourceRange)> {
   // Module paths of every schema and code module, and whether each parsed.
   let mut schemas: OrderedMap<String, bool> = OrderedMap.new();
   let mut codeModules: OrderedMap<String, bool> = OrderedMap.new();
@@ -328,7 +328,6 @@ export let matchMethodSignatures(mut modules: Vec<ResolvedModule>, invalidModule
     }
   }
 
-  let mut signatures: OrderedMap<SchemaMethodKey, SchemaSignature> = OrderedMap.new();
   collectSignatures(modules, mut signatures, mut diagnostics);
 
   let mut matched: OrderedSet<SchemaMethodKey> = OrderedSet.new();
@@ -336,21 +335,27 @@ export let matchMethodSignatures(mut modules: Vec<ResolvedModule>, invalidModule
 
   for (let moduleIndex in 0..Vec.len(modules)) {
     if (modules[moduleIndex].kind == ModuleKind.Code) {
-      let text = modulePathText(modules[moduleIndex].modulePath);
-      let mut parsed = true;
+      let before = Vec.len(diagnostics);
+      let pairsBefore = Vec.len(pairs);
+      matchModule(mut modules, moduleIndex, schemas, signatures, oneSided, mut matched, mut pairs, mut diagnostics);
 
-      if (OrderedMap.get(schemas, text.clone()) is .Some(schemaValid)) {
-        parsed = schemaValid;
-      }
-
-      let site = MatchSite {
-        modulePath: text.clone();
-        sourcePath: modules[moduleIndex].sourcePath.clone();
-        schemaFile: schemaPath(text);
-        schemaParsed: parsed;
+      let mut found = ModuleMatch {
+        module: moduleIndex;
+        start: before;
+        end: Vec.len(diagnostics);
+        diagnostics: Vec.new();
+        pairs: Vec.new();
       };
 
-      matchCodeModule(mut modules, moduleIndex, site, signatures, oneSided, mut matched, mut pairs, mut diagnostics);
+      for (let at in before..Vec.len(diagnostics)) {
+        Vec.push(mut found.diagnostics, diagnostics[at].clone());
+      }
+
+      for (let at in pairsBefore..Vec.len(pairs)) {
+        Vec.push(mut found.pairs, pairs[at].clone());
+      }
+
+      Vec.push(mut perModule, move found);
     }
   }
 
@@ -374,7 +379,7 @@ export let matchMethodSignatures(mut modules: Vec<ResolvedModule>, invalidModule
 
 // Every method signature the schemas declare, by key; a repeated one is
 // R0009.
-let collectSignatures(modules: Vec<ResolvedModule>, mut signatures: OrderedMap<SchemaMethodKey, SchemaSignature>, mut diagnostics: Vec<Diagnostic>): unit {
+export let collectSignatures(modules: Vec<ResolvedModule>, mut signatures: OrderedMap<SchemaMethodKey, SchemaSignature>, mut diagnostics: Vec<Diagnostic>): unit {
   // Trait impls already seen; a repeated one is the checker's T0047, not
   // one R0009 per method.
   let mut traitImpls: OrderedSet<(String, String, String)> = OrderedSet.new();
@@ -465,12 +470,12 @@ let isTraitSpan(implementation: ImplDeclaration, span: Span): bool {
 
 // Matches the bodies of one code module with their signatures.
 let matchCodeModule(mut modules: Vec<ResolvedModule>, moduleIndex: usize, site: MatchSite, signatures: OrderedMap<SchemaMethodKey, SchemaSignature>, oneSided: OrderedSet<SectionKey>, mut matched: OrderedSet<SchemaMethodKey>, mut pairs: Vec<(SourceRange, SourceRange)>, mut diagnostics: Vec<Diagnostic>): unit {
-  let mut nodeCount: u32 = modules[moduleIndex].ast.nodeCount;
+  let mut numbers = modules[moduleIndex].ast.numbers.clone();
 
   for (let declarationIndex in 0..Vec.len(modules[moduleIndex].ast.declarations)) {
     match (modules[moduleIndex].ast.declarations[declarationIndex].kind) {
       | Impl { declaration: mut implementation } => {
-          matchImplBodies(mut implementation, site, signatures, oneSided, mut nodeCount, mut matched, mut pairs, mut diagnostics);
+          matchImplBodies(mut implementation, site, signatures, oneSided, mut numbers, mut matched, mut pairs, mut diagnostics);
         }
       | Type { declaration: _ } => {}
       | Function { function: _ } => {}
@@ -481,24 +486,69 @@ let matchCodeModule(mut modules: Vec<ResolvedModule>, moduleIndex: usize, site: 
     };
   }
 
-  modules[moduleIndex].ast.nodeCount = nodeCount;
+  modules[moduleIndex].ast.numbers = numbers;
 }
 
-let matchImplBodies(mut implementation: ImplDeclaration, site: MatchSite, signatures: OrderedMap<SchemaMethodKey, SchemaSignature>, oneSided: OrderedSet<SectionKey>, mut nodeCount: u32, mut matched: OrderedSet<SchemaMethodKey>, mut pairs: Vec<(SourceRange, SourceRange)>, mut diagnostics: Vec<Diagnostic>): unit {
+let matchImplBodies(mut implementation: ImplDeclaration, site: MatchSite, signatures: OrderedMap<SchemaMethodKey, SchemaSignature>, oneSided: OrderedSet<SectionKey>, mut numbers: NodeNumbers, mut matched: OrderedSet<SchemaMethodKey>, mut pairs: Vec<(SourceRange, SourceRange)>, mut diagnostics: Vec<Diagnostic>): unit {
   let traitWritten = traitText(implementation);
   let target = implementation.target.written();
 
   for (let mut method in implementation.methods) {
     if (Option.isSome(method.body)) {
       let key: SchemaMethodKey = (site.modulePath.clone(), traitWritten.clone(), target.clone(), method.name.clone());
-      matchBody(mut method, key, site, signatures, oneSided, mut nodeCount, mut matched, mut pairs, mut diagnostics);
+      matchBody(mut method, key, site, signatures, oneSided, mut numbers, mut matched, mut pairs, mut diagnostics);
     }
   }
 }
 
+// Matches code module `moduleIndex`'s bodies with the schemas' signatures.
+let matchModule(mut modules: Vec<ResolvedModule>, moduleIndex: usize, schemas: OrderedMap<String, bool>, signatures: OrderedMap<SchemaMethodKey, SchemaSignature>, oneSided: OrderedSet<SectionKey>, mut matched: OrderedSet<SchemaMethodKey>, mut pairs: Vec<(SourceRange, SourceRange)>, mut diagnostics: Vec<Diagnostic>): unit {
+  let text = modulePathText(modules[moduleIndex].modulePath);
+  let mut parsed = true;
+
+  if (OrderedMap.get(schemas, text.clone()) is .Some(schemaValid)) {
+    parsed = schemaValid;
+  }
+
+  let site = MatchSite {
+    modulePath: text.clone();
+    sourcePath: modules[moduleIndex].sourcePath.clone();
+    schemaFile: schemaPath(text);
+    schemaParsed: parsed;
+  };
+
+  matchCodeModule(mut modules, moduleIndex, site, signatures, oneSided, mut matched, mut pairs, mut diagnostics);
+}
+
+// `matchMethodSignatures` for code module `moduleIndex` alone, from the
+// signatures it collected (04 §11.01.03 "Incremental checking"): what it
+// reported, and the pairs it matched.
+export let matchModuleSignatures(mut modules: Vec<ResolvedModule>, moduleIndex: usize, invalidModules: OrderedSet<String>, signatures: OrderedMap<SchemaMethodKey, SchemaSignature>, oneSided: OrderedSet<SectionKey>): ModuleMatch {
+  let mut schemas: OrderedMap<String, bool> = OrderedMap.new();
+
+  for (let module in modules) {
+    if (module.kind == ModuleKind.Schema) {
+      OrderedMap.insert(mut schemas, modulePathText(module.modulePath), !OrderedSet.contains(invalidModules, module.sourcePath.clone()));
+    }
+  }
+
+  let mut matched: OrderedSet<SchemaMethodKey> = OrderedSet.new();
+
+  let mut found = ModuleMatch {
+    module: moduleIndex;
+    start: 0;
+    end: 0;
+    diagnostics: Vec.new();
+    pairs: Vec.new();
+  };
+
+  matchModule(mut modules, moduleIndex, schemas, signatures, oneSided, mut matched, mut found.pairs, mut found.diagnostics);
+  return found;
+}
+
 // One body against the signature of its key: R0014 without one, R0015 when
 // they disagree; otherwise the body takes what its signature gives.
-let matchBody(mut method: Function, key: SchemaMethodKey, site: MatchSite, signatures: OrderedMap<SchemaMethodKey, SchemaSignature>, oneSided: OrderedSet<SectionKey>, mut nodeCount: u32, mut matched: OrderedSet<SchemaMethodKey>, mut pairs: Vec<(SourceRange, SourceRange)>, mut diagnostics: Vec<Diagnostic>): unit {
+let matchBody(mut method: Function, key: SchemaMethodKey, site: MatchSite, signatures: OrderedMap<SchemaMethodKey, SchemaSignature>, oneSided: OrderedSet<SectionKey>, mut numbers: NodeNumbers, mut matched: OrderedSet<SchemaMethodKey>, mut pairs: Vec<(SourceRange, SourceRange)>, mut diagnostics: Vec<Diagnostic>): unit {
   let (keyModule, keyTrait, keyTarget, _) = key.clone();
 
   if (OrderedMap.get(signatures, key.clone()) is .Some(signature)) {
@@ -509,7 +559,7 @@ let matchBody(mut method: Function, key: SchemaMethodKey, site: MatchSite, signa
     }
 
     Vec.push(mut pairs, (rangeIn(site.sourcePath, method.span), signature.range.clone()));
-    fillFromSignature(mut method, signature, mut nodeCount);
+    fillFromSignature(mut method, signature, mut numbers);
     OrderedSet.insert(mut matched, key.clone());
     return;
   }
@@ -696,10 +746,15 @@ let optionalType(ty: Option<TypeExpression>): Option<TypeExpression> {
 // when the body leaves the type out. The copied types are anchored in the
 // body's file just after the parameter name (or at the start of the method
 // for the result), so their spans never point into the schema file; each
-// copy gets a new node id in the body's module, numbered from `nodeCount`.
-let fillFromSignature(mut body: Function, site: SchemaSignature, mut nodeCount: u32): unit {
+// copy gets a new node id in the body's module, in the slot of its
+// declarations, from `numbers`.
+let fillFromSignature(mut body: Function, site: SchemaSignature, mut numbers: NodeNumbers): unit {
   let signature: View<Function> = site.function;
-  let mut copies = Copies { next: nodeCount; copied: Vec.new() };
+
+  let mut copies = Copies {
+    numbers: Mem.replace(mut numbers, NodeNumbers.new());
+    copied: Vec.new();
+  };
 
   // `@effects` is written on the signature, so its spans, and the place a
   // repair adds one, stay in the schema file.
@@ -781,7 +836,7 @@ let fillFromSignature(mut body: Function, site: SchemaSignature, mut nodeCount: 
     }
   }
 
-  nodeCount = copies.next;
+  numbers = Mem.replace(mut copies.numbers, NodeNumbers.new());
 
   body.signature = Option.Some {
     value: SignatureSite {
@@ -815,10 +870,9 @@ let inheritBounds(mut parameter: TypeParameter, signature: Function, mut copies:
 }
 
 // A copy of `ty` with every node, nested ones included, renumbered from
-// `copies.next` and spanning `anchor`.
+// `copies.numbers` and spanning `anchor`.
 export let anchored(ty: TypeExpression, anchor: Span, mut copies: Copies): TypeExpression {
-  let id = NodeId.from(copies.next);
-  copies.next += 1;
+  let id = copies.numbers.take(0);
   Vec.push(mut copies.copied, (id, ty.span));
 
   let mut arguments: Vec<TypeExpression> = Vec.new();

@@ -1,0 +1,108 @@
+// A check after a body edit shares the kept check's parts of every module
+// it didn't edit (04 §11.01.03 "Incremental checking"): a module's facts
+// keyed by its nodes read only the declarations and its own file, which a
+// body edit elsewhere leaves as they were.
+
+// Takes into `fresh` every part of `kept` of a module not in `edited`, by
+// its `Arc`. Both checks are of one project, a body edit apart, so their
+// modules have the same ids and files.
+export let shareUnchanged(mut fresh: CheckedProject, kept: CheckedProject, edited: Vec<usize>): unit {
+  let mut skipped: OrderedSet<usize> = OrderedSet.new();
+  let mut paths: OrderedSet<String> = OrderedSet.new();
+
+  for (let module in edited) {
+    OrderedSet.insert(mut skipped, module);
+
+    if (module < Vec.len(fresh.project.modules)) {
+      OrderedSet.insert(mut paths, fresh.project.modules[module].sourcePath.clone());
+    }
+  }
+
+  shareFacts(mut fresh, kept, skipped);
+  shareFiles(mut fresh.analysis.types.expressions, kept.analysis.types.expressions, paths);
+  shareFiles(mut fresh.model.expressions, kept.model.expressions, paths);
+}
+
+let shareFacts(mut fresh: CheckedProject, kept: CheckedProject, edited: OrderedSet<usize>): unit {
+  shareNodes(mut fresh.resolved.referenceIndex, kept.resolved.referenceIndex, edited);
+  shareNodes(mut fresh.resolved.captures, kept.resolved.captures, edited);
+  shareNodes(mut fresh.resolved.typeParameters, kept.resolved.typeParameters, edited);
+  shareNodes(mut fresh.resolved.associatedTypes, kept.resolved.associatedTypes, edited);
+  shareNodes(mut fresh.resolved.projections, kept.resolved.projections, edited);
+  shareNodes(mut fresh.resolved.associatedTypeParameters, kept.resolved.associatedTypeParameters, edited);
+  shareNodes(mut fresh.resolved.traitBounds, kept.resolved.traitBounds, edited);
+  shareNodes(mut fresh.resolved.selfTypes, kept.resolved.selfTypes, edited);
+  shareNodes(mut fresh.resolved.wherePredicates, kept.resolved.wherePredicates, edited);
+  shareSet(mut fresh.resolved.openStages, kept.resolved.openStages, edited);
+  shareNodes(mut fresh.analysis.types.aliasExpansions, kept.analysis.types.aliasExpansions, edited);
+  shareNodes(mut fresh.analysis.types.localTypes, kept.analysis.types.localTypes, edited);
+  shareNodes(mut fresh.analysis.types.methodTypes, kept.analysis.types.methodTypes, edited);
+  shareNodes(mut fresh.analysis.types.expressionPositions, kept.analysis.types.expressionPositions, edited);
+  shareNodes(mut fresh.analysis.types.captures, kept.analysis.types.captures, edited);
+  shareNodes(mut fresh.analysis.types.typeArguments, kept.analysis.types.typeArguments, edited);
+  shareNodes(mut fresh.analysis.types.boundReceivers, kept.analysis.types.boundReceivers, edited);
+  shareNodes(mut fresh.analysis.types.methodCalls, kept.analysis.types.methodCalls, edited);
+  shareNodes(mut fresh.analysis.types.operatorImpls, kept.analysis.types.operatorImpls, edited);
+  shareNodes(mut fresh.analysis.types.pipelineNames, kept.analysis.types.pipelineNames, edited);
+  shareNodes(mut fresh.analysis.types.implPatterns, kept.analysis.types.implPatterns, edited);
+  shareNodes(mut fresh.analysis.types.implTraitArguments, kept.analysis.types.implTraitArguments, edited);
+  shareNodes(mut fresh.analysis.types.allocations, kept.analysis.types.allocations, edited);
+  shareNodes(mut fresh.analysis.types.assetReads, kept.analysis.types.assetReads, edited);
+  shareNodes(mut fresh.analysis.types.lentTypes, kept.analysis.types.lentTypes, edited);
+  shareNodes(mut fresh.analysis.types.parameterModes, kept.analysis.types.parameterModes, edited);
+  shareNodes(mut fresh.analysis.types.elaborations, kept.analysis.types.elaborations, edited);
+  shareNodes(mut fresh.analysis.types.writtenVariants, kept.analysis.types.writtenVariants, edited);
+  shareNodes(mut fresh.analysis.types.positionalPatterns, kept.analysis.types.positionalPatterns, edited);
+  shareNodes(mut fresh.analysis.types.patternReferences, kept.analysis.types.patternReferences, edited);
+  shareNodes(mut fresh.analysis.types.ownedLets, kept.analysis.types.ownedLets, edited);
+  shareNodes(mut fresh.analysis.types.letChoices, kept.analysis.types.letChoices, edited);
+  shareNodes(mut fresh.analysis.types.statedMoves, kept.analysis.types.statedMoves, edited);
+  shareNodes(mut fresh.analysis.types.closureThreadSafety, kept.analysis.types.closureThreadSafety, edited);
+  shareNodes(mut fresh.analysis.types.nominalCalls, kept.analysis.types.nominalCalls, edited);
+  shareSet(mut fresh.analysis.types.writingLambdas, kept.analysis.types.writingLambdas, edited);
+  shareSet(mut fresh.analysis.types.textReceivers, kept.analysis.types.textReceivers, edited);
+  shareSet(mut fresh.analysis.types.fnBoundArguments, kept.analysis.types.fnBoundArguments, edited);
+  shareSet(mut fresh.analysis.types.threadArguments, kept.analysis.types.threadArguments, edited);
+  shareSet(mut fresh.analysis.types.textCalls, kept.analysis.types.textCalls, edited);
+  shareSet(mut fresh.analysis.types.viewCoercions, kept.analysis.types.viewCoercions, edited);
+  shareSet(mut fresh.analysis.types.movedPlaces, kept.analysis.types.movedPlaces, edited);
+  shareSet(mut fresh.analysis.types.movedParameters, kept.analysis.types.movedParameters, edited);
+  shareSet(mut fresh.analysis.types.elaborated, kept.analysis.types.elaborated, edited);
+}
+
+let shareNodes<V: Clone>(mut fresh: NodeMap<V>, kept: NodeMap<V>, edited: OrderedSet<usize>): unit {
+  let count = NodeMap.partCount(kept);
+
+  for (let module in 0..count) {
+    if (!OrderedSet.contains(edited, module) && NodeMap.hasPart(kept, module) && NodeMap.hasPart(fresh, module)) {
+      NodeMap.setPart(mut fresh, module, NodeMap.part(kept, module));
+    }
+  }
+}
+
+let shareSet(mut fresh: NodeSet, kept: NodeSet, edited: OrderedSet<usize>): unit {
+  let count = NodeSet.partCount(kept);
+
+  for (let module in 0..count) {
+    if (!OrderedSet.contains(edited, module) && NodeSet.hasPart(kept, module) && NodeSet.hasPart(fresh, module)) {
+      NodeSet.setPart(mut fresh, module, NodeSet.part(kept, module));
+    }
+  }
+}
+
+let shareFiles<T: Clone>(mut fresh: FileVec<T>, kept: FileVec<T>, edited: OrderedSet<String>): unit {
+  let paths = FileVec.paths(kept);
+  let mut present: OrderedSet<String> = OrderedSet.new();
+
+  let freshPaths = FileVec.paths(fresh);
+
+  for (let path in freshPaths) {
+    OrderedSet.insert(mut present, path.clone());
+  }
+
+  for (let path in paths) {
+    if (!OrderedSet.contains(edited, path) && OrderedSet.contains(present, path)) {
+      FileVec.setPart(mut fresh, path, FileVec.part(kept, path));
+    }
+  }
+}

@@ -19,11 +19,11 @@ import resolver:schemas(anchored, duplicateOptionalType, duplicateType, modulePa
 // alone is a marker trait or one whose defaults the type keeps.
 export let deriveSectionSignatures(mut modules: Vec<ResolvedModule>, invalidModules: OrderedSet<String>, mut diagnostics: Vec<Diagnostic>): OrderedSet<SectionKey> {
   let traits = traitIndex(modules);
-  // The next fresh node id of each module.
-  let mut nextIds: Vec<u32> = Vec.new();
+  // How each module numbers its fresh nodes.
+  let mut nextIds: Vec<NodeNumbers> = Vec.new();
 
   for (let module in modules) {
-    Vec.push(mut nextIds, module.ast.nodeCount);
+    Vec.push(mut nextIds, module.ast.numbers.clone());
   }
 
   let schemas = writtenSections(modules, invalidModules, ModuleKind.Schema);
@@ -39,7 +39,10 @@ export let deriveSectionSignatures(mut modules: Vec<ResolvedModule>, invalidModu
   let mut bodySignatures: Vec<(usize, usize, usize, Function)> = Vec.new();
 
   for (let moduleIndex in 0..Vec.len(modules)) {
-    let mut copies = Copies { next: nextIds[moduleIndex]; copied: Vec.new() };
+    let mut copies = Copies {
+      numbers: Mem.replace(mut nextIds[moduleIndex], NodeNumbers.new());
+      copied: Vec.new();
+    };
 
     if (modules[moduleIndex].kind == ModuleKind.Schema) {
       collectSectionSignatures(modules, traits, codes, moduleIndex, mut copies, mut derivedSignatures);
@@ -48,7 +51,7 @@ export let deriveSectionSignatures(mut modules: Vec<ResolvedModule>, invalidModu
       collectBodySignatures(modules, traits, oneSided, moduleIndex, mut copies, mut bodySignatures);
     }
 
-    nextIds[moduleIndex] = copies.next;
+    nextIds[moduleIndex] = Mem.replace(mut copies.numbers, NodeNumbers.new());
   }
 
   for (let item in Vec.drain(mut derivedSignatures)) {
@@ -62,14 +65,30 @@ export let deriveSectionSignatures(mut modules: Vec<ResolvedModule>, invalidModu
   }
 
   for (let moduleIndex in 0..Vec.len(modules)) {
-    modules[moduleIndex].ast.nodeCount = nextIds[moduleIndex];
+    modules[moduleIndex].ast.numbers = nextIds[moduleIndex].clone();
   }
 
   return oneSided;
 }
 
+// The rewrites `deriveSectionSignatures` makes in code module
+// `moduleIndex`, alone, from the whole project's traits and one-sided
+// sections (04 §11.01.03 "Incremental checking").
+export let deriveModuleBodySignatures(mut modules: Vec<ResolvedModule>, moduleIndex: usize, traits: OrderedMap<(String, String), (usize, usize)>, oneSided: OrderedSet<SectionKey>): unit {
+  let mut copies = Copies { numbers: modules[moduleIndex].ast.numbers.clone(); copied: Vec.new() };
+  let mut bodySignatures: Vec<(usize, usize, usize, Function)> = Vec.new();
+  collectBodySignatures(modules, traits, oneSided, moduleIndex, mut copies, mut bodySignatures);
+
+  for (let item in Vec.drain(mut bodySignatures)) {
+    let (at, declarationIndex, bodyIndex, signature) = item;
+    fillSectionBody(mut modules, at, declarationIndex, bodyIndex, signature);
+  }
+
+  modules[moduleIndex].ast.numbers = Mem.replace(mut copies.numbers, NodeNumbers.new());
+}
+
 // Where each trait is declared, by its module path and name.
-let traitIndex(modules: Vec<ResolvedModule>): OrderedMap<(String, String), (usize, usize)> {
+export let traitIndex(modules: Vec<ResolvedModule>): OrderedMap<(String, String), (usize, usize)> {
   let mut traits: OrderedMap<(String, String), (usize, usize)> = OrderedMap.new();
 
   for (let moduleIndex in 0..Vec.len(modules)) {
@@ -292,21 +311,26 @@ let bodiesFromTrait(declared: TraitDeclaration, section: ImplDeclaration, traitR
 // and still pair (06 §15.12 "Names from other packages").
 export let qualifyImportedImpls(mut modules: Vec<ResolvedModule>, scope: PackageScope): unit {
   for (let moduleIndex in 0..Vec.len(modules)) {
-    for (let declarationIndex in 0..Vec.len(modules[moduleIndex].ast.declarations)) {
-      let kind: View<DeclarationKind> = modules[moduleIndex].ast.declarations[declarationIndex].kind;
-      let mut targetName: Option<(String, String)> = Option.None;
-      let mut traitName: Option<(String, String)> = Option.None;
+    qualifyModuleImpls(mut modules, moduleIndex, scope);
+  }
+}
 
-      if (kind is .Impl { declaration: implementation }) {
-        targetName = importedName(modules[moduleIndex], scope, implementation.target);
+// `qualifyImportedImpls` for module `moduleIndex` alone.
+export let qualifyModuleImpls(mut modules: Vec<ResolvedModule>, moduleIndex: usize, scope: PackageScope): unit {
+  for (let declarationIndex in 0..Vec.len(modules[moduleIndex].ast.declarations)) {
+    let kind: View<DeclarationKind> = modules[moduleIndex].ast.declarations[declarationIndex].kind;
+    let mut targetName: Option<(String, String)> = Option.None;
+    let mut traitName: Option<(String, String)> = Option.None;
 
-        if (implementation.traitRef is .Some { value: traitRef }) {
-          traitName = importedName(modules[moduleIndex], scope, traitRef);
-        }
+    if (kind is .Impl { declaration: implementation }) {
+      targetName = importedName(modules[moduleIndex], scope, implementation.target);
+
+      if (implementation.traitRef is .Some { value: traitRef }) {
+        traitName = importedName(modules[moduleIndex], scope, traitRef);
       }
-
-      requalify(mut modules, moduleIndex, declarationIndex, targetName, traitName);
     }
+
+    requalify(mut modules, moduleIndex, declarationIndex, targetName, traitName);
   }
 }
 
@@ -766,21 +790,18 @@ let substituted(ty: TypeExpression, arguments: OrderedMap<String, TypeExpression
 // The signature a section derives: every node renumbered in the schema's
 // module and spanning `anchor`.
 let derived(fromTrait: Function, anchor: Span, mut copies: Copies): Function {
-  let id = NodeId.from(copies.next);
-  copies.next += 1;
+  let id = copies.numbers.take(0);
 
   let mut typeParameterIds: Vec<NodeId> = Vec.new();
 
   for (let parameter in fromTrait.typeParameters) {
-    Vec.push(mut typeParameterIds, NodeId.from(copies.next));
-    copies.next += 1;
+    Vec.push(mut typeParameterIds, copies.numbers.take(0));
   }
 
   let mut parameterIds: Vec<NodeId> = Vec.new();
 
   for (let parameter in fromTrait.parameters) {
-    Vec.push(mut parameterIds, NodeId.from(copies.next));
-    copies.next += 1;
+    Vec.push(mut parameterIds, copies.numbers.take(0));
   }
 
   let mut typeParameters: Vec<TypeParameter> = Vec.new();

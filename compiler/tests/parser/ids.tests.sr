@@ -1,0 +1,75 @@
+import driver:test_helpers(freshRoot, resolveRoot, writeFile);
+import driver:tree_text(treeText);
+import parser:test_helpers(declarationIds, lineIdsOfAll, parsed, sameIdsBut);
+
+
+// A node's id is stable under edits to other declarations' bodies (04
+// §11.01.01 "Query-based architecture" rule 1): each body numbers its nodes
+// from a range of its own.
+
+// The source before and after an edit of `twice`'s body that adds a
+// statement, a lambda and a call.
+let original(): str {
+  return "let first(a: i32): i32 \{ return a + 1; }\nlet twice(x: i32): i32 \{ return x * 2; }\nlet third(b: i32): i32 \{ let c = b; return c - 1; }\n";
+}
+
+let edited(): str {
+  return "let first(a: i32): i32 \{ return a + 1; }\nlet twice(x: i32): i32 \{ let f = (y: i32) => y + x; let z = f(first(x)); return z * 2; }\nlet third(b: i32): i32 \{ let c = b; return c - 1; }\n";
+}
+
+test "acceptsABodyEditMovingNoIdOfAnotherDeclaration" {
+  let before = treeText(parsed(original()));
+  let after = treeText(parsed(edited()));
+  assert(sameIdsBut(before, after, 1));
+}
+
+test "acceptsABodyEditKeepingItsOwnSignaturesIds" {
+  let before = declarationIds(treeText(parsed(original())));
+  let after = declarationIds(treeText(parsed(edited())));
+
+  // `twice`, `x`, `i32` and the result `i32` come before the body.
+  for (let index in 0..4usize) {
+    assert(before[1][index] == after[1][index]);
+  }
+}
+
+test "acceptsAMethodBodyEditMovingNoIdOfAnotherMethod" {
+  let block = "impl Counter = \{ let add(mut this, n: i32) \{ this.value += n; } let get(this): i32 \{ return this.value; } }\n";
+  let changed = "impl Counter = \{ let add(mut this, n: i32) \{ let m = n * 2; this.value += m + n; } let get(this): i32 \{ return this.value; } }\n";
+  let before = treeText(parsed(block));
+  let after = treeText(parsed(changed));
+  // `get` is the second function line of the impl.
+  let getBefore = Option.unwrap(before.slice(Option.unwrap(before.find("name=\"get\"")), String.len(before)));
+  let getAfter = Option.unwrap(after.slice(Option.unwrap(after.find("name=\"get\"")), String.len(after)));
+  assert(lineIdsOfAll(getBefore) == lineIdsOfAll(getAfter));
+}
+
+test "acceptsABodyEditMovingNoIdOfAnotherDeclarationAfterResolution" {
+  let types = "type Counter = \{ value: i32; }\nimpl Counter = \{ let add(mut this, n: i32): unit; let get(this): i32; }\n";
+  let code = "impl Counter = \{ let add(this, n) \{ this.value += n; } let get(this) \{ return this.value; } }\nlet main(): i32 \{ let c = Counter \{ value: 1; }; return c.get(); }\n";
+  let changed = "impl Counter = \{ let add(this, n) \{ let m = (k: i32) => k + n; this.value += m(n); } let get(this) \{ return this.value; } }\nlet main(): i32 \{ let c = Counter \{ value: 1; }; return c.get(); }\n";
+  let before = resolvedTree(types, code);
+  let after = resolvedTree(types, changed);
+  assert(sameIdsBut(before, after, 0));
+  let getBefore = Option.unwrap(before.slice(Option.unwrap(before.find("name=\"get\"")), String.len(before)));
+  let getAfter = Option.unwrap(after.slice(Option.unwrap(after.find("name=\"get\"")), String.len(after)));
+  assert(lineIdsOfAll(getBefore) == lineIdsOfAll(getAfter));
+}
+
+// The tree of `src/main.sr` after resolution.
+let resolvedTree(types: str, code: str): String {
+  let root = freshRoot("ids\u{0}{types}\u{0}{code}");
+  writeFile(root, "types/main.srd", types);
+  writeFile(root, "src/main.sr", code);
+  let resolved = resolveRoot(root);
+  let mut text = String.new();
+
+  for (let module in resolved.modules) {
+    if (module.sourcePath == "src/main.sr") {
+      text = treeText(module.ast);
+    }
+  }
+
+  let _ = Directory.remove(root);
+  return text;
+}

@@ -1,0 +1,204 @@
+import driver:edits(applyEdit, checkDifference, classifyEdit);
+import driver:test_helpers(freshRoot, writeFile);
+import project:scan(loadProject);
+import verify(checkProject);
+
+
+// Edits of a loaded project and the comparison of two checks (04 §11.01.03
+// "Incremental checking").
+
+let edit(path: str, start: usize, end: usize, text: str): SourceEdit {
+  return SourceEdit { path: String.from(path); start: start; end: end; text: String.from(text) };
+}
+
+let loadedProject(code: str): (String, Project) {
+  let root = freshRoot("edits\u{0}{code}");
+  writeFile(root, "src/main.sr", code);
+  let loaded = Result.unwrap(loadProject(root));
+  return (root, loaded);
+}
+
+let textOf(loaded: Project, path: str): String {
+  for (let module in loaded.modules) {
+    if (module.sourcePath == path) {
+      return String.from(module.source.text());
+    }
+  }
+
+  return String.from("");
+}
+
+test "acceptsAnEditReplacingItsRangeOfTheFile" {
+  let (root, loaded) = loadedProject("let main(): i32 \{ return 1; }\n");
+  let mut edited = loaded;
+  assert(Result.isOk(applyEdit(mut edited, edit("src/main.sr", 25, 26, "40 + 2"))));
+  assert(textOf(edited, "src/main.sr") == "let main(): i32 \{ return 40 + 2; }\n");
+  let _ = Directory.remove(root);
+}
+
+test "rejectsAnEditOfAFileNotInTheProject" {
+  let (root, loaded) = loadedProject("let main() \{ }\n");
+  let mut edited = loaded;
+  assert(Result.isErr(applyEdit(mut edited, edit("src/other.sr", 0, 0, "x"))));
+  let _ = Directory.remove(root);
+}
+
+test "rejectsAnEditPastTheEndOrInsideACharacter" {
+  let (root, loaded) = loadedProject("let main() \{ let s = \"é\"; }\n");
+  let mut edited = loaded;
+  assert(Result.isErr(applyEdit(mut edited, edit("src/main.sr", 0, 999, ""))));
+  assert(Result.isErr(applyEdit(mut edited, edit("src/main.sr", 23, 23, "x"))));
+  assert(Result.isErr(applyEdit(mut edited, edit("src/main.sr", 5, 4, ""))));
+  let _ = Directory.remove(root);
+}
+
+test "acceptsTwoChecksOfTheSameSourcesAsTheSame" {
+  let (root, loaded) = loadedProject("let main(): i32 \{ let x = 1; return x; }\n");
+  let first = checkProject(loaded.clone());
+  let second = checkProject(move loaded);
+  assert(Option.isNone(checkDifference(first, second)));
+  let _ = Directory.remove(root);
+}
+
+test "rejectsAsTheSameChecksWithDifferentDiagnostics" {
+  let (root, loaded) = loadedProject("let main(): i32 \{ return 1; }\n");
+  let mut broken = loaded.clone();
+  assert(Result.isOk(applyEdit(mut broken, edit("src/main.sr", 25, 26, "true"))));
+  let found = checkDifference(checkProject(move broken), checkProject(move loaded));
+  assert(Option.isSome(found));
+  assert(Option.unwrap(move found).startsWith("diagnostics[0]"));
+  let _ = Directory.remove(root);
+}
+
+test "rejectsAsTheSameChecksWithDifferentExpressionTypes" {
+  let (root, loaded) = loadedProject("let main(): i64 \{ let x = 1; return 0; }\n");
+  let mut wider = loaded.clone();
+  assert(Result.isOk(applyEdit(mut wider, edit("src/main.sr", 26, 27, "1i32"))));
+  let found = checkDifference(checkProject(move wider), checkProject(move loaded));
+  assert(Option.isSome(found));
+  let _ = Directory.remove(root);
+}
+
+// The kind of an edit, from the sources alone (04 §11.01.03 "Incremental
+// checking"): which bodies a body edit changed, by their place in the file.
+
+let twoFiles(): (String, Project) {
+  let root = freshRoot("edit kinds");
+  writeFile(root, "types/main.srd", "type Counter = \{ value: i32; }\nimpl Counter = \{ let get(this): i32; }\n");
+  writeFile(root, "src/main.sr", "import other(helper);\n\nlet limit = 3;\n\nlet first(a: i32): i32 \{ return a + 1; }\n\n// A comment.\nlet second(b: i32): i32 \{ return helper(b); }\n\nimpl Counter = \{ let get(this) \{ return this.value; } }\n");
+  writeFile(root, "src/other.sr", "export let helper(n: i32): i32 \{ return n; }\n");
+  let loaded = Result.unwrap(loadProject(root));
+  return (root, loaded);
+}
+
+// `kept` with `text` in place of the first `old` of the file at `path`.
+let replaced(kept: Project, path: str, old: str, text: str): Project {
+  let mut edited = kept.clone();
+  let source = textOf(kept, path);
+  let at = Option.unwrap(source.find(old));
+  assert(Result.isOk(applyEdit(mut edited, edit(path, at, at + String.len(old), text))));
+  return edited;
+}
+
+let bodiesOf(kind: EditKind, path: str, kept: Project): Option<Vec<usize>> {
+  let .Body { modules } = kind else { return Option.None; };
+
+  for (let module in modules) {
+    if (kept.modules[module.module].sourcePath == path) {
+      return Option.Some(module.bodies.clone());
+    }
+  }
+
+  return Option.Some(Vec.new());
+}
+
+test "acceptsAnUnchangedProjectAsUnchanged" {
+  let (root, kept) = twoFiles();
+  assert(classifyEdit(kept, kept) is .Unchanged);
+  let _ = Directory.remove(root);
+}
+
+test "acceptsABodyEditWithTheBodyItChanged" {
+  let (root, kept) = twoFiles();
+  let edited = replaced(kept, "src/main.sr", "return helper(b);", "let c = b * 2; return helper(c);");
+
+  assert(bodiesOf(classifyEdit(kept, edited), "src/main.sr", kept)
+    == Option.Some(Vec.from([2usize])));
+
+  let _ = Directory.remove(root);
+}
+
+test "acceptsAMethodBodyEditWithItsPlaceAmongTheBodies" {
+  let (root, kept) = twoFiles();
+  let edited = replaced(kept, "src/main.sr", "return this.value;", "return this.value + 1;");
+
+  assert(bodiesOf(classifyEdit(kept, edited), "src/main.sr", kept)
+    == Option.Some(Vec.from([3usize])));
+
+  let _ = Directory.remove(root);
+}
+
+test "acceptsALambdaAddedInsideABodyAsABodyEdit" {
+  let (root, kept) = twoFiles();
+  let edited = replaced(kept, "src/main.sr", "return a + 1;", "let f = (x: i32) => x + a; return f(1);");
+
+  assert(bodiesOf(classifyEdit(kept, edited), "src/main.sr", kept)
+    == Option.Some(Vec.from([1usize])));
+
+  let _ = Directory.remove(root);
+}
+
+test "acceptsACommentOutsideABodyAsABodyEditOfNoBody" {
+  let (root, kept) = twoFiles();
+  let edited = replaced(kept, "src/main.sr", "// A comment.", "// A longer comment, which moves what follows.");
+  assert(bodiesOf(classifyEdit(kept, edited), "src/main.sr", kept) == Option.Some(Vec.new()));
+  let _ = Directory.remove(root);
+}
+
+test "acceptsBodyEditsInTwoFilesAsOneBodyEdit" {
+  let (root, kept) = twoFiles();
+  let once = replaced(kept, "src/main.sr", "return a + 1;", "return a + 2;");
+  let edited = replaced(once, "src/other.sr", "return n;", "return n * 1;");
+  let kind = classifyEdit(kept, edited);
+  assert(bodiesOf(kind, "src/main.sr", kept) == Option.Some(Vec.from([1usize])));
+  assert(bodiesOf(kind, "src/other.sr", kept) == Option.Some(Vec.from([1usize])));
+  let _ = Directory.remove(root);
+}
+
+test "rejectsAsBodyEditAChangedSignature" {
+  let (root, kept) = twoFiles();
+  let edited = replaced(kept, "src/main.sr", "let first(a: i32): i32", "let first(a: i64): i32");
+  assert(classifyEdit(kept, edited) is .Declaration { modules: _ });
+  let _ = Directory.remove(root);
+}
+
+test "rejectsAsBodyEditANewFunction" {
+  let (root, kept) = twoFiles();
+  let edited = replaced(kept, "src/main.sr", "// A comment.", "let added() \{ }");
+  assert(classifyEdit(kept, edited) is .Declaration { modules: _ });
+  let _ = Directory.remove(root);
+}
+
+test "rejectsAsBodyEditAnImportOrAModuleLevelLet" {
+  let (root, kept) = twoFiles();
+  let imported = replaced(kept, "src/main.sr", "import other(helper);", "import other(helper as aide);");
+  assert(classifyEdit(kept, imported) is .Declaration { modules: _ });
+  let bound = replaced(kept, "src/main.sr", "let limit = 3;", "let limit = 4;");
+  assert(classifyEdit(kept, bound) is .Declaration { modules: _ });
+  let _ = Directory.remove(root);
+}
+
+test "rejectsAsBodyEditASchemaEdit" {
+  let (root, kept) = twoFiles();
+  let edited = replaced(kept, "types/main.srd", "value: i32;", "value: i64;");
+  assert(classifyEdit(kept, edited) is .Declaration { modules: _ });
+  let _ = Directory.remove(root);
+}
+
+test "rejectsAsBodyEditAFileAdded" {
+  let (root, kept) = twoFiles();
+  writeFile(root, "src/third.sr", "let third() \{ }\n");
+  let grown = Result.unwrap(loadProject(root));
+  assert(classifyEdit(kept, grown) is .Project);
+  let _ = Directory.remove(root);
+}

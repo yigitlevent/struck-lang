@@ -1,0 +1,397 @@
+import driver(shareAfterBodyEdit);
+import driver:edits(applyEdit, checkDifference);
+import driver:test_helpers(freshRoot, writeFile);
+import project:scan(loadProject);
+import verify(checkProject, checkProjectProgressAfter, checkProjectProgressAside);
+
+
+// A check after a body edit shares the kept check's parts of the modules
+// the edit didn't change (04 §11.01.03 "Incremental checking").
+
+let moduleOf(checked: CheckedProject, path: str): usize {
+  for (let index in 0..Vec.len(checked.project.modules)) {
+    if (checked.project.modules[index].sourcePath == path) {
+      return index;
+    }
+  }
+
+  return 0;
+}
+
+test "acceptsACheckAfterABodyEditSharingEveryPartOfTheOtherModules" {
+  let root = freshRoot("share after a body edit");
+  writeFile(root, "src/main.sr", "import other(helper);\n\nlet main(): i32 \{ let a = helper(1); return a + 1; }\n");
+  writeFile(root, "src/other.sr", "export let helper(n: i32): i32 \{ let m = n * 2; return m; }\n");
+  let loaded = Result.unwrap(loadProject(root));
+  let kept = checkProject(loaded.clone());
+  let mut edited = loaded.clone();
+  let text = String.from(edited.modules[moduleOf(kept, "src/main.sr")].source.text());
+  let at = Option.unwrap(text.find("return a + 1;"));
+
+  let edit = SourceEdit {
+    path: String.from("src/main.sr");
+    start: at;
+    end: at + 13;
+    text: String.from("let b = a; return b + 2;");
+  };
+
+  assert(Result.isOk(applyEdit(mut edited, edit)));
+  let mut shared = checkProject(edited.clone());
+  shareAfterBodyEdit(mut shared, kept);
+  let main = moduleOf(kept, "src/main.sr");
+  let other = moduleOf(kept, "src/other.sr");
+  // Held by `kept`, `shared` and the copy read here.
+  assert(Arc.strongCount(NodeMap.part(shared.analysis.types.localTypes, other)) == 3);
+  assert(Arc.strongCount(NodeMap.part(shared.resolved.referenceIndex, other)) == 3);
+  assert(Arc.strongCount(FileVec.part(shared.model.expressions, "src/other.sr")) == 3);
+  // The edited module's parts are its own.
+  assert(Arc.strongCount(NodeMap.part(shared.analysis.types.localTypes, main)) == 2);
+  assert(Arc.strongCount(FileVec.part(shared.model.expressions, "src/main.sr")) == 2);
+  // And the result is a fresh check's.
+  let fresh = checkProject(move edited);
+  assert(Option.isNone(checkDifference(shared, fresh)));
+  let _ = Directory.remove(root);
+}
+
+// A session's check after a body edit parses and resolves the edited
+// modules alone, and equals a fresh check (04 §11.01.03 "Incremental
+// checking").
+
+let sessionCheck(cache: CheckCache, move project: Project): Arc<CheckedProject> {
+  let progress = Arc.new(CheckProgress.new());
+  let work = (move given: Project, kept: Option<Arc<CheckedProject>>) => checkProjectProgressAfter(move given, progress.clone(), kept);
+  return Option.unwrap(cache.checkWith(move project, String.from("snapshot"), work));
+}
+
+// `kept` with `text` in place of the first `old` of the file at `path`.
+let replaced(kept: Project, path: str, old: str, text: str): Project {
+  let mut edited = kept.clone();
+
+  for (let module in kept.modules) {
+    if (module.sourcePath == path) {
+      let source = String.from(module.source.text());
+      let at = Option.unwrap(source.find(old));
+
+      assert(Result.isOk(applyEdit(mut edited, SourceEdit {
+        path: String.from(path);
+        start: at;
+        end: at + String.len(old);
+        text: String.from(text);
+      })));
+    }
+  }
+
+  return edited;
+}
+
+// Whether the bodies of module `module` kept their runs from `previous`:
+// each held by both checks (04 §11.01.03 "Incremental checking").
+let runsShared(checked: Arc<CheckedProject>, previous: Arc<CheckedProject>, module: usize): bool {
+  let written: View<Option<Arc<BodyRuns>>> = checked.analysis.types.runs;
+  let .Some(now) = written else { return false; };
+  let mut found = false;
+
+  for (let index in 0..Vec.len(now.entries)) {
+    let (owner, _) = now.entries[index].clone();
+
+    if (owner == module) {
+      found = true;
+
+      if (now.runs[index] is .Some(run) && Arc.strongCount(run) < 2) {
+        return false;
+      }
+    }
+  }
+
+  return found;
+}
+
+let threeFiles(): (String, Project) {
+  let root = freshRoot("front after a body edit");
+  writeFile(root, "types/main.srd", "type Counter = \{ value: i32; }\ntrait Named = \{ let name(this): i32; }\nimpl Counter = \{\n  let get(this): i32;\n\n  when Named;\n}\n");
+  writeFile(root, "src/main.sr", "import other(helper);\n\n// A comment.\nlet main(): i32 \{ let c = Counter \{ value: 1 }; return helper(c.get()) + c.name(); }\n\nimpl Counter = \{\n  let get(this) \{ return this.value; }\n\n  when Named \{\n    let name(this) \{ return 2; }\n  }\n}\n");
+  writeFile(root, "src/other.sr", "export let helper(n: i32): i32 \{ let m = n * 2; return m; }\n");
+  let loaded = Result.unwrap(loadProject(root));
+  return (root, loaded);
+}
+
+// Checks `edits` one after another through one session, each equal to a
+// fresh check and each sharing the unedited `src/other.sr`'s kept tree.
+let checksEachLikeAFreshCheck(root: str, loaded: Project, edits: Vec<(str, str, str)>): bool {
+  let cache = CheckCache.new();
+  let mut project = loaded.clone();
+  let first = sessionCheck(cache, project.clone());
+
+  for (let diagnostic in first.model.diagnostics) {
+    if (diagnostic.severity == Severity.Error) {
+      print("the project starts with {diagnostic.code}: {diagnostic.message}");
+      return false;
+    }
+  }
+
+  let mut previous = first;
+
+  for (let step in edits) {
+    let (path, old, text) = step;
+    project = replaced(project, path, old, text);
+    let checked = sessionCheck(cache, project.clone());
+    let fresh = checkProject(project.clone());
+
+    if (checkDifference(checked, fresh) is .Some(difference)) {
+      print("{path}: {difference}");
+      return false;
+    }
+
+    let other = moduleOf(checked, "src/other.sr");
+    // The first check keeps nothing, so the first edit's is whole.
+    let mut shared = Option.isNone(previous.front);
+
+    if (checked.front is .Some(now) && previous.front is .Some(before)) {
+      shared =
+        Arc.strongCount(now.modules[other]) >= 2
+        && Arc.strongCount(before.modules[other]) >= 2;
+    }
+
+    if (Option.isNone(checked.front) || !shared) {
+      print("{path}: src/other.sr was resolved again");
+      return false;
+    }
+
+    let mut elaborationShared = Option.isNone(previous.analysis.elaborations);
+
+    if (checked.analysis.elaborations is .Some(now) && previous.analysis.elaborations is .Some(_)) {
+      elaborationShared = Arc.strongCount(now.modules[other]) >= 2;
+    }
+
+    if (!elaborationShared) {
+      print("{path}: src/other.sr was elaborated again");
+      return false;
+    }
+
+    if (Option.isSome(previous.analysis.types.runs) && !runsShared(checked, previous, other)) {
+      print("{path}: src/other.sr's bodies were checked again");
+      return false;
+    }
+
+    previous = checked;
+  }
+
+  let _ = Directory.remove(root);
+  return true;
+}
+
+test "acceptsBodyEditsOfAMethodASectionAndAFunctionResolvedAloneLikeAFreshCheck" {
+  let (root, loaded) = threeFiles();
+
+  let edits: Vec<(str, str, str)> = Vec.from([
+    ("src/main.sr", "return this.value;", "let v = this.value; return v + 1;"),
+    ("src/main.sr", "return 2;", "let two = 2; return two;"),
+    ("src/main.sr", "// A comment.", "// A comment that grew, so the bodies after it moved."),
+    ("src/main.sr", "return helper(c.get()) + c.name();", "let x = helper(c.get()); return x + c.name();"),
+  ]);
+
+  assert(checksEachLikeAFreshCheck(root, loaded, edits));
+}
+
+test "acceptsABodyEditThatAddsAndRemovesAResolutionErrorLikeAFreshCheck" {
+  let (root, loaded) = threeFiles();
+
+  let edits: Vec<(str, str, str)> = Vec.from([
+    ("src/main.sr", "return this.value;", "return missing + this.value;"),
+    ("src/main.sr", "return missing + this.value;", "return this.value;"),
+  ]);
+
+  assert(checksEachLikeAFreshCheck(root, loaded, edits));
+}
+
+// A body edit checks the edited module's bodies alone, from the
+// declarations as they were, and equals a fresh check (04 §11.01.03
+// "Incremental checking").
+
+let typedFiles(): (String, Project) {
+  let root = freshRoot("types after a body edit");
+  writeFile(root, "types/main.srd", "type Counter = \{ value: i32; }\nimpl Counter = \{\n  let get(this): i32;\n}\n");
+  writeFile(root, "src/main.sr", "import other(helper);\n\nlet same<T: Copy>(value: T): T \{ return value; }\n\nlet twice(n: i32) \{ return n * 2; }\n\nlet main(): i32 \{ let c = Counter \{ value: 1 }; return helper(c.get()) + twice(1); }\n\nimpl Counter = \{\n  let get(this) \{ return this.value; }\n}\n");
+  writeFile(root, "src/other.sr", "export let helper(n: i32): i32 \{ let m = n * 2; return m; }\n\nlet unused(): i32 \{ return helper(3); }\n");
+  let loaded = Result.unwrap(loadProject(root));
+  return (root, loaded);
+}
+
+test "acceptsBodyEditsCheckedFromTheKeptDeclarationsLikeAFreshCheck" {
+  let (root, loaded) = typedFiles();
+
+  let edits: Vec<(str, str, str)> = Vec.from([
+    // Warms the session: from here on each check keeps its runs.
+    ("src/main.sr", "return this.value;", "let v = this.value; return v;"),
+    // A local's type changes.
+    ("src/main.sr", "let v = this.value; return v;", "let v = 1.5; return this.value;"),
+    // A call to a generic.
+    ("src/main.sr", "return helper(c.get()) + twice(1);", "return helper(same(c.get())) + twice(1);"),
+    // A private function's unwritten result type, bound by a body.
+    ("src/main.sr", "let c = Counter \{ value: 1 };", "let c = Counter \{ value: 1 }; let t = twice(2);"),
+    // A lambda.
+    ("src/main.sr", "let v = 1.5; return this.value;", "let f = (k: i32) => k + 1; return f(this.value);"),
+  ]);
+
+  assert(checksEachLikeAFreshCheck(root, loaded, edits));
+}
+
+test "acceptsABodyEditThatAddsAndRemovesATypeErrorLikeAFreshCheck" {
+  let (root, loaded) = typedFiles();
+
+  let edits: Vec<(str, str, str)> = Vec.from([
+    ("src/main.sr", "return this.value;", "let v = this.value; return v;"),
+    ("src/main.sr", "let v = this.value; return v;", "return true;"),
+    ("src/main.sr", "return true;", "return this.value;"),
+  ]);
+
+  assert(checksEachLikeAFreshCheck(root, loaded, edits));
+}
+
+// Ownership after a body edit checks the edited modules alone while the
+// facts other modules read (each method's fields, each result's sources)
+// stay as they were (04 §11.01.03 "Incremental checking").
+
+let fieldFiles(): (String, Project) {
+  let root = freshRoot("ownership after a body edit");
+  writeFile(root, "types/main.srd", "type Pair = \{ pub a: i32; pub b: i32; }\nimpl Pair = \{\n  let setA(mut this): unit;\n  let pick(this, other: Pair): View<i32>;\n}\n");
+  writeFile(root, "src/main.sr", "import other(use);\n\nlet main(): i32 \{ let mut p = Pair \{ a: 1; b: 2 }; use(mut p); return p.a; }\n\nimpl Pair = \{\n  let setA(mut this) \{ this.a = 3; }\n\n  let pick(this, other) \{ return this.a; }\n}\n");
+  writeFile(root, "src/other.sr", "export let use(mut p: Pair): unit \{ p.setA(); let q = Pair \{ a: 5; b: 6 }; let v = p.pick(q); }\n");
+  let loaded = Result.unwrap(loadProject(root));
+  return (root, loaded);
+}
+
+test "acceptsBodyEditsThatChangeAMethodsFieldsOrSourcesLikeAFreshCheck" {
+  let (root, loaded) = fieldFiles();
+
+  let edits: Vec<(str, str, str)> = Vec.from([
+    ("src/main.sr", "return p.a;", "let x = p.a; return x;"),
+    // One more field written: the callers read it.
+    ("src/main.sr", "this.a = 3;", "this.a = 3; this.b = 4;"),
+    // The returned view views the other parameter.
+    ("src/main.sr", "return this.a;", "return other.a;"),
+    // Neither changes.
+    ("src/main.sr", "let x = p.a; return x;", "let y = p.a; return y;"),
+  ]);
+
+  assert(checksEachLikeAFreshCheck(root, loaded, edits));
+}
+
+test "acceptsABodyEditThatChangesNoFieldsCheckingOneModulesOwnership" {
+  let (root, loaded) = fieldFiles();
+  let cache = CheckCache.new();
+  let first = sessionCheck(cache, loaded.clone());
+  let warmed = replaced(loaded, "src/main.sr", "return p.a;", "let x = p.a; return x;");
+  let second = sessionCheck(cache, warmed.clone());
+  let edited = replaced(warmed, "src/main.sr", "let x = p.a; return x;", "let y = p.a; return y;");
+  let third = sessionCheck(cache, edited.clone());
+  assert(Option.isNone(checkDifference(third, checkProject(edited.clone()))));
+  let other = moduleOf(third, "src/other.sr");
+  let main = moduleOf(third, "src/main.sr");
+  let mut shared = false;
+
+  if (second.analysis.safetyRuns is .Some(before) && third.analysis.safetyRuns is .Some(now)) {
+    shared = Arc.strongCount(now.runs[other]) >= 2 && Arc.strongCount(now.runs[main]) == 1;
+  }
+
+  assert(shared);
+  let _ = first;
+  let _ = Directory.remove(root);
+}
+
+// The pure tests after a body edit run again only when the edit is in a
+// file the code they ran came from (04 §11.01.03 "Incremental checking").
+
+let testedFiles(): (String, Project) {
+  let root = freshRoot("tests after a body edit");
+  writeFile(root, "src/main.sr", "import other(helper);\n\nlet main(): i32 \{ return helper(1); }\n");
+  writeFile(root, "src/other.sr", "export let helper(n: i32): i32 \{ let m = n * 2; return m; }\n");
+  writeFile(root, "tests/other.tests.sr", "import other(helper);\n\ntest \"helperDoubles\" \{\n  assert(helper(2) == 4);\n}\n");
+  let loaded = Result.unwrap(loadProject(root));
+  return (root, loaded);
+}
+
+test "acceptsABodyEditOutsideWhatTheTestsRunKeepingTheirResults" {
+  let (root, loaded) = testedFiles();
+  let cache = CheckCache.new();
+  let first = sessionCheck(cache, loaded.clone());
+  let warmed = replaced(loaded, "src/main.sr", "return helper(1);", "let a = helper(1); return a;");
+  let second = sessionCheck(cache, warmed.clone());
+  let edited = replaced(warmed, "src/main.sr", "let a = helper(1); return a;", "let b = helper(1); return b;");
+  let third = sessionCheck(cache, edited.clone());
+  assert(Option.isNone(checkDifference(third, checkProject(edited.clone()))));
+  let mut kept = false;
+
+  if (second.tests is .Some(before) && third.tests is .Some(now)) {
+    kept =
+      Arc.strongCount(now) >= 2
+      && OrderedSet.contains(before.reached, String.from("src/other.sr"));
+
+    if (!kept) {
+      print("held {Arc.strongCount(now)}, reached {OrderedSet.len(before.reached)}");
+
+      for (let path in OrderedSet.items(before.reached)) {
+        print("  {path}");
+      }
+    }
+  }
+  else {
+    print("second kept {Option.isSome(second.tests)}, third kept {Option.isSome(third.tests)}, edited {Option.isSome(third.editedPaths)}");
+  }
+
+  assert(kept);
+  let _ = first;
+  let _ = Directory.remove(root);
+}
+
+test "acceptsABodyEditThatBreaksATestedFunctionLikeAFreshCheck" {
+  let (root, loaded) = testedFiles();
+
+  let edits: Vec<(str, str, str)> = Vec.from([
+    ("src/main.sr", "return helper(1);", "let a = helper(1); return a;"),
+    ("src/other.sr", "return m;", "return m + 1;"),
+    ("src/other.sr", "return m + 1;", "return m;"),
+  ]);
+
+  assert(testsEachLikeAFreshCheck(root, loaded, edits));
+}
+
+// Checks `edits` through one session, each equal to a fresh check, the
+// tests' failures included.
+let testsEachLikeAFreshCheck(root: str, loaded: Project, edits: Vec<(str, str, str)>): bool {
+  let cache = CheckCache.new();
+  let mut project = loaded.clone();
+  let _ = sessionCheck(cache, project.clone());
+
+  for (let step in edits) {
+    let (path, old, text) = step;
+    project = replaced(project, path, old, text);
+    let checked = sessionCheck(cache, project.clone());
+    let fresh = checkProject(project.clone());
+
+    if (checkDifference(checked, fresh) is .Some(difference)) {
+      print("{path}: {difference}");
+      return false;
+    }
+  }
+
+  let _ = Directory.remove(root);
+  return true;
+}
+
+// Text only tried out after a body edit is checked from the kept check too,
+// and keeps nothing (04 §11.03.03 "The session").
+test "acceptsTriedOutTextCheckedFromTheKeptCheckKeepingNothing" {
+  let (root, loaded) = testedFiles();
+  let cache = CheckCache.new();
+  let _ = sessionCheck(cache, loaded.clone());
+  let warmed = replaced(loaded, "src/main.sr", "return helper(1);", "let a = helper(1); return a;");
+  let _ = sessionCheck(cache, warmed.clone());
+  let tried = replaced(warmed, "src/other.sr", "return m;", "return m + 1;");
+  let aside = Option.unwrap(checkProjectProgressAside(tried.clone(), Arc.new(CheckProgress.new()), cache.newest()));
+  assert(Option.isNone(checkDifference(aside, checkProject(tried.clone()))));
+  assert(Option.isSome(aside.editedPaths));
+  assert(Option.isNone(aside.analysis.types.runs) && Option.isNone(aside.front));
+  assert(Option.isSome(cache.kept(warmed)));
+  let _ = Directory.remove(root);
+}

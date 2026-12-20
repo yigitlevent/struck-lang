@@ -23,6 +23,13 @@ export let supportedSchemaVersions(): Vec<String> {
 }
 
 export let buildSemanticModel(resolved: ResolvedProject, analysis: DriverAnalysis): SemanticModel {
+  return buildSemanticModelReusing(resolved, analysis, Option.None, Option.None);
+}
+
+// `buildSemanticModel` after a body edit: a file outside `edited` takes its
+// expressions from `kept`'s model, as a body edit elsewhere leaves its
+// typed expressions as they were (04 §11.01.03 "Incremental checking").
+export let buildSemanticModelReusing(resolved: ResolvedProject, analysis: DriverAnalysis, kept: Option<Arc<CheckedProject>>, edited: Option<OrderedSet<String>>): SemanticModel {
   let mut modules: Vec<ModuleInfo> = Vec.new();
 
   for (let module in resolved.modules) {
@@ -41,17 +48,35 @@ export let buildSemanticModel(resolved: ResolvedProject, analysis: DriverAnalysi
   }
 
   Vec.sortBy(mut symbols, (info) => (info.symbol.module.clone(), info.symbol.name.clone(), info.symbol.kind));
-  let mut expressions: Vec<ExpressionInfo> = Vec.new();
-  let written = analysis.types.writtenExpressions();
+  let mut byFile: FileVec<ExpressionInfo> = FileVec.new();
 
-  for (let expression in written) {
-    Vec.push(mut expressions, ExpressionInfo {
-      range: expression.range.clone();
-      typeName: typeExprFromType(analysis.types, expression.ty);
-    });
+  if (kept is .Some(before) && edited is .Some(paths)) {
+    let files = FileVec.paths(analysis.types.expressions);
+
+    for (let path in files) {
+      if (OrderedSet.contains(paths, path.clone())) {
+        let part = FileVec.part(analysis.types.expressions, path);
+        let held: View<Vec<TypedExpression>> = part;
+        let infos = expressionInfos(analysis.types, held.clone());
+
+        for (let info in infos) {
+          FileVec.push(mut byFile, path, info.clone());
+        }
+      }
+      else {
+        FileVec.setPart(mut byFile, path, FileVec.part(before.model.expressions, path));
+      }
+    }
   }
+  else {
+    let written = analysis.types.writtenExpressions();
+    let infos = expressionInfos(analysis.types, written);
 
-  Vec.sortBy(mut expressions, (info) => (info.range.path.clone(), info.range.startByte, info.range.endByte));
+    for (let info in infos) {
+      let path = info.range.path.clone();
+      FileVec.push(mut byFile, path, info.clone());
+    }
+  }
 
   return SemanticModel {
     schemaVersion: String.from(schemaVersion());
@@ -59,10 +84,29 @@ export let buildSemanticModel(resolved: ResolvedProject, analysis: DriverAnalysi
     symbols: symbols;
     externItems: externItems(resolved);
     types: typeInfos(resolved, analysis.types);
-    expressions: expressions;
+    expressions: byFile;
     safetyFacts: analysis.safetyFacts.clone();
     diagnostics: analysis.diagnostics.clone();
   };
+}
+
+// The model's entries of the written expressions among `expressions`, by
+// file then position.
+let expressionInfos(types: TypeCheckOutput, expressions: Vec<TypedExpression>): Vec<ExpressionInfo> {
+  let mut seen: OrderedSet<NodeKey> = OrderedSet.new();
+  let mut infos: Vec<ExpressionInfo> = Vec.new();
+
+  for (let expression in expressions) {
+    if (!NodeSet.contains(types.elaborated, expression.node) && OrderedSet.insert(mut seen, expression.node)) {
+      Vec.push(mut infos, ExpressionInfo {
+        range: expression.range.clone();
+        typeName: typeExprFromType(types, expression.ty);
+      });
+    }
+  }
+
+  Vec.sortBy(mut infos, (info) => (info.range.path.clone(), info.range.startByte, info.range.endByte));
+  return infos;
 }
 
 let typeInfos(resolved: ResolvedProject, types: TypeCheckOutput): Vec<TypeInfo> {

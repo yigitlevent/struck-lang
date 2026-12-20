@@ -7,6 +7,7 @@ import project:prelude(preludeText);
 import project:scan(loadProject);
 import sai(jsonObject, jsonSet, jsonTexts, saiError);
 import sai:helpers(projectError, validateProjectRoot);
+import sai:replay(replayEdits);
 
 
 export let runCheck(root: Option<String>, json: bool, format: bool): i32 {
@@ -116,6 +117,143 @@ let jsonHasError(result: Json): bool {
   }
 
   return false;
+}
+
+// `--replay <edits>`: the project checked, then each edit of the JSON file
+// `edits` applied and checked, all through one session, each step's time,
+// passes and memory printed; with `verify`, each compared with a fresh check
+// (04 §11.01.03 "Incremental checking"). The file is an array of `{"path",
+// "start", "end", "text"}`: bytes `start..end` of the project file `path`,
+// as the edits before it left it, replaced by `text`.
+export let runReplay(root: Option<String>, editsPath: str, verify: bool): i32 {
+  let checked = match (projectRoot(root, "check")) {
+    | Ok { value }  => { value }
+    | Err { error } => { return error; }
+  };
+
+  let edits = match (readEdits(editsPath)) {
+    | Ok { value }  => { value }
+    | Err { error } => { return fail(error); }
+  };
+
+  let differed = Arc.new(AtomicBool.new(false));
+  let seen = differed.clone();
+
+  let replayed = replayEdits(checked, edits, verify, (step: ReplayStep) => {
+    writeLine(stepText(step));
+
+    if (Option.isSome(step.difference)) {
+      seen.store(true);
+    }
+  });
+
+  if (replayed is .Err(error)) {
+    return fail(error.clone());
+  }
+
+  return if (differed.load()) {
+    1
+  }
+  else {
+    0
+  };
+}
+
+// The edits of the replay file at `path`.
+let readEdits(path: str): Result<Vec<SourceEdit>, String> {
+  let text = match (File.readText(path)) {
+    | Ok { value }  => { value }
+    | Err { error } => { return Result.Err { error: "{path}: {error}" }; }
+  };
+
+  let json = match (Json.parse(text)) {
+    | Ok { value }  => { value }
+    | Err { error } => { return Result.Err { error: "{path}: {error}" }; }
+  };
+
+  let mut edits: Vec<SourceEdit> = Vec.new();
+  let mut index: usize = 0;
+
+  while (Option.isSome(json.at(index))) {
+    let entry = Option.unwrap(json.at(index));
+
+    let .Some(file) = textField(entry, "path") else {
+      return Result.Err { error: "{path}: edit {index} has no `path` text" };
+    };
+
+    let .Some(first) = numberField(entry, "start") else {
+      return Result.Err { error: "{path}: edit {index} has no `start` number" };
+    };
+
+    let .Some(last) = numberField(entry, "end") else {
+      return Result.Err { error: "{path}: edit {index} has no `end` number" };
+    };
+
+    let .Some(inserted) = textField(entry, "text") else {
+      return Result.Err { error: "{path}: edit {index} has no `text` text" };
+    };
+
+    Vec.push(mut edits, SourceEdit { path: file; start: first; end: last; text: inserted });
+    index = index + 1;
+  }
+
+  return Result.Ok { value: edits };
+}
+
+let textField(entry: Json, key: str): Option<String> {
+  let .Some(value) = entry.get(key) else { return Option.None; };
+  let .Some(text) = value.asText() else { return Option.None; };
+  return Option.Some(String.from(text));
+}
+
+let numberField(entry: Json, key: str): Option<usize> {
+  let .Some(value) = entry.get(key) else { return Option.None; };
+  let .Some(number) = value.asU64() else { return Option.None; };
+  return Option.Some(usize.fromLossy(number));
+}
+
+// `step 3: 812.40 ms, 4123 MiB resident, 6011 MiB peak, 0 errors`, a line a
+// pass under it, and the difference from a fresh check when there is one.
+let stepText(step: ReplayStep): String {
+  let mut text = "step {step.step}: {millis(step.took)}";
+
+  if (step.residentMib is .Some(resident)) {
+    text = "{text}, {resident} MiB resident";
+  }
+
+  if (step.peakMib is .Some(peak)) {
+    text = "{text}, {peak} MiB peak";
+  }
+
+  text = "{text}, {step.errors} errors";
+
+  for (let pass in step.passes) {
+    if (pass is (label, took)) {
+      let shown = millis(took);
+      text = "{text}\n  {label}: {shown}";
+    }
+  }
+
+  if (step.difference is .Some(difference)) {
+    text = "{text}\n  differs from a fresh check: {difference}";
+  }
+
+  return text;
+}
+
+// `took` as `812.40 ms`.
+let millis(took: Duration): String {
+  let hundredths = took.asNanos() / 10000;
+  let part = hundredths % 100;
+
+  let pad = if (part < 10) {
+    "0"
+  }
+  else {
+    ""
+  };
+
+  return "{hundredths / 100}.{pad}{part} ms";
 }
 
 let fail(message: String): i32 {

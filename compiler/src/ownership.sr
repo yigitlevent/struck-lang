@@ -91,7 +91,7 @@ impl Lookups = {
   let new(project, types) {
     let mut expressionTypes: OrderedMap<NodeKey, Type> = OrderedMap.new();
 
-    for (let expression in types.expressions) {
+    for (let expression in FileVec.items(types.expressions)) {
       let _ = OrderedMap.insert(mut expressionTypes, expression.node, expression.ty.clone());
     }
 
@@ -123,7 +123,7 @@ impl OwnershipContext = {
     let (functionSources, methodSources) = declaredResultSources(project, types.aliasExpansions);
     let mut localDeclarations: OrderedMap<NodeKey, SourceRange> = OrderedMap.new();
 
-    for (let entry in OrderedMap.entries(project.referenceIndex)) {
+    for (let entry in NodeMap.entries(project.referenceIndex)) {
       let target: View<ReferenceTarget> = entry.value;
 
       if (target is .Local { name: _, declaration: declaration, node: node }) {
@@ -543,6 +543,224 @@ let emptyRun(): SafetyRun {
   };
 }
 
+// The facts of every module, each module's in order, in the order of all:
+// by file, then as each file's were. A file whose facts two modules gave is
+// put in order with the rest again.
+let joinFacts(move mut moduleFacts: Vec<Vec<SafetyFact>>): Vec<SafetyFact> {
+  let mut segments: Vec<(String, usize, usize, usize)> = Vec.new();
+  let mut owners: OrderedMap<String, usize> = OrderedMap.new();
+  let mut mixed = false;
+
+  for (let module in 0..Vec.len(moduleFacts)) {
+    let facts: View<Vec<SafetyFact>> = moduleFacts[module];
+    let mut start: usize = 0;
+
+    while (start < Vec.len(facts)) {
+      let mut end = start + 1;
+
+      while (end < Vec.len(facts) && facts[end].range.path == facts[start].range.path) {
+        end = end + 1;
+      }
+
+      let path = facts[start].range.path.clone();
+
+      if (OrderedMap.get(owners, path.clone()) is .Some(owner) && owner != module) {
+        mixed = true;
+      }
+
+      OrderedMap.insert(mut owners, path.clone(), module);
+      Vec.push(mut segments, (path, module, start, end));
+      start = end;
+    }
+  }
+
+  let mut joined: Vec<SafetyFact> = Vec.new();
+
+  if (mixed) {
+    for (let facts in Vec.drain(mut moduleFacts)) {
+      Vec.extend(mut joined, move facts);
+    }
+
+    normalizeFacts(mut joined, checkThreads());
+    return joined;
+  }
+
+  Vec.sortBy(mut segments, (segment) => {
+    let (path, _, _, _) = segment.clone();
+    return path;
+  });
+
+  // Each module's facts in one file, as nearly always: moved whole.
+  if (Vec.len(segments) == OrderedMap.len(owners)) {
+    let mut whole = true;
+
+    for (let segment in segments) {
+      let (_, module, start, end) = segment.clone();
+
+      if (start != 0 || end != Vec.len(moduleFacts[module])) {
+        whole = false;
+      }
+    }
+
+    if (whole) {
+      for (let segment in segments) {
+        let (_, module, _, _) = segment.clone();
+        Vec.extend(mut joined, Mem.replace(mut moduleFacts[module], Vec.new()));
+      }
+
+      return joined;
+    }
+  }
+
+  for (let segment in segments) {
+    let (_, module, start, end) = segment.clone();
+
+    for (let at in start..end) {
+      Vec.push(mut joined, moduleFacts[module][at].clone());
+    }
+  }
+
+  return joined;
+}
+
+// The names of the methods whose field uses differ between `kept`, its
+// ranges moved by `shifts`, and `now`.
+let changedMethods(kept: OrderedMap<SymbolKey, FieldUse>, now: OrderedMap<SymbolKey, FieldUse>, shifts: EditShifts): OrderedSet<String> {
+  let mut changed: OrderedSet<String> = OrderedSet.new();
+
+  for (let entry in OrderedMap.entries(now)) {
+    let same = match (OrderedMap.get(kept, entry.key.clone())) {
+      | Some { value: before } => { sameUse(before, entry.value, shifts) }
+      | None                   => { false }
+    };
+
+    if (!same) {
+      OrderedSet.insert(mut changed, entry.key.name.clone());
+    }
+  }
+
+  for (let key in OrderedMap.keys(kept)) {
+    if (!OrderedMap.contains(now, key.clone())) {
+      OrderedSet.insert(mut changed, key.name.clone());
+    }
+  }
+
+  return changed;
+}
+
+// Whether two maps of result sources hold the same entries (`==` on an
+// `OrderedMap` compares its layout).
+let sameSources(before: OrderedMap<SymbolKey, Vec<usize>>, now: OrderedMap<SymbolKey, Vec<usize>>): bool {
+  if (OrderedMap.len(before) != OrderedMap.len(now)) {
+    return false;
+  }
+
+  for (let entry in OrderedMap.entries(before)) {
+    let .Some(found) = OrderedMap.get(now, entry.key.clone()) else { return false; };
+
+    if (found != entry.value) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+// Whether `before`, its ranges moved by `shifts`, is `now`: entry by entry.
+let sameUse(before: FieldUse, now: FieldUse, shifts: EditShifts): bool {
+  return
+    before.whole == now.whole
+    && sameReaches(before.reads, now.reads, shifts)
+    && sameReaches(before.writes, now.writes, shifts);
+}
+
+let sameReaches(before: OrderedMap<String, Reach>, now: OrderedMap<String, Reach>, shifts: EditShifts): bool {
+  if (OrderedMap.len(before) != OrderedMap.len(now)) {
+    return false;
+  }
+
+  for (let entry in OrderedMap.entries(before)) {
+    let .Some(found) = OrderedMap.get(now, entry.key.clone()) else { return false; };
+
+    if (found.through != entry.value.through || shifts.range(entry.value.range) != found.range) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+// Whether module `module` calls or names a method of `names`, by its last
+// name: a member key's name ends with it.
+let namesAny(project: ResolvedProject, types: TypeCheckOutput, module: usize, names: OrderedSet<String>, naming: OrderedSet<String>): bool {
+  if (OrderedSet.len(names) == 0) {
+    return false;
+  }
+
+  let calls = NodeMap.part(types.methodCalls, module);
+  let held: View<OrderedMap<NodeKey, MethodCall>> = calls;
+
+  for (let call in OrderedMap.values(held)) {
+    for (let name in OrderedSet.items(names)) {
+      if (name.endsWith(call.name)) {
+        return true;
+      }
+    }
+  }
+
+  return OrderedSet.contains(naming, project.modules[module].sourcePath.clone());
+}
+
+// The files with a reference to a method of `names`.
+let filesNaming(project: ResolvedProject, names: OrderedSet<String>): OrderedSet<String> {
+  let mut files: OrderedSet<String> = OrderedSet.new();
+
+  if (OrderedSet.len(names) == 0) {
+    return files;
+  }
+
+  for (let reference in project.references) {
+    for (let name in OrderedSet.items(names)) {
+      if (name.endsWith(reference.name)) {
+        OrderedSet.insert(mut files, reference.range.path.clone());
+      }
+    }
+  }
+
+  return files;
+}
+
+// A kept run with the ranges the edit moved moved: only its diagnostics
+// can point into another module's file.
+let shiftedSafetyRun(run: Arc<SafetyRun>, shifts: EditShifts): Arc<SafetyRun> {
+  let mut moves = false;
+
+  for (let diagnostic in run.diagnostics) {
+    if (shifts.touches(diagnostic.primary.path)) {
+      moves = true;
+    }
+
+    for (let related in diagnostic.related) {
+      if (shifts.touches(related.range.path)) {
+        moves = true;
+      }
+    }
+  }
+
+  if (!moves) {
+    return run.clone();
+  }
+
+  let held: View<SafetyRun> = run;
+  let mut moved = held.clone();
+
+  for (let at in 0..Vec.len(moved.diagnostics)) {
+    moved.diagnostics[at] = shifts.diagnostic(moved.diagnostics[at]);
+  }
+
+  return Arc.new(move moved);
+}
+
 // Adds what `one` found after what `run` found.
 let joinRun(mut run: SafetyRun, move one: SafetyRun): unit {
   let mut part = move one;
@@ -581,6 +799,14 @@ export let analyzeSafety(project: ResolvedProject, types: TypeCheckOutput): Safe
 
 // `analyzeSafety`, advancing `progress` a module at a time.
 export let analyzeSafetyWith(project: ResolvedProject, types: TypeCheckOutput, progress: Arc<CheckProgress>): SafetyAnalysis {
+  return analyzeSafetyReusing(project, types, progress, Option.None, false);
+}
+
+// `analyzeSafetyWith` after a body edit: when the facts across modules are
+// the kept ones, only the modules of `reuse` are checked and the others'
+// kept runs taken; with `keep`, the result keeps its runs (04 §11.01.03
+// "Incremental checking").
+export let analyzeSafetyReusing(project: ResolvedProject, types: TypeCheckOutput, progress: Arc<CheckProgress>, reuse: Option<SafetyReuse>, keep: bool): SafetyAnalysis {
   let lookups = Lookups.new(project, types);
   let mut context = OwnershipContext.new(move lookups, project, types);
   inferResultSources(project, types, mut context);
@@ -592,7 +818,41 @@ export let analyzeSafetyWith(project: ResolvedProject, types: TypeCheckOutput, p
   // what it found joins in the modules' order.
   progress.begin(phaseOwnership(), Vec.len(project.modules));
 
-  let mut runs = inParallel(checkThreads(), Vec.len(project.modules), (at: usize) => {
+  let sources = inferredSources(context);
+  let count = Vec.len(project.modules);
+  let mut kept: Vec<Option<Arc<SafetyRun>>> = Vec.new();
+
+  for (let at in 0..count) {
+    Vec.push(mut kept, Option.None);
+  }
+
+  if (reuse is .Some(given)) {
+    let held: View<SafetyRuns> = given.runs;
+
+    if (Vec.len(held.runs) == count && sameSources(held.sources, sources)) {
+      // A method whose field uses changed, ranges too, is checked again in
+      // every module that names it.
+      let changed = changedMethods(held.fields, context.methodFields, given.shifts);
+      let naming = filesNaming(project, changed);
+
+      for (let at in 0..count) {
+        if (!OrderedSet.contains(given.modules, at) && !namesAny(project, types, at, changed, naming)) {
+          kept[at] = Option.Some(shiftedSafetyRun(held.runs[at], given.shifts));
+        }
+      }
+    }
+  }
+
+  let order: View<Vec<Option<Arc<SafetyRun>>>> = kept;
+
+  // Each module's facts are put in order on its own: the order is by file
+  // first, and no two files' facts merge.
+  let found = inParallel(checkThreads(), count, (at: usize) => {
+    if (order[at] is .Some(run)) {
+      let held: View<SafetyRun> = run;
+      return held.clone();
+    }
+
     let module: View<ResolvedModule> = project.modules[at];
     let mut one = emptyRun();
 
@@ -600,26 +860,54 @@ export let analyzeSafetyWith(project: ResolvedProject, types: TypeCheckOutput, p
       checkModule(project, types, context, mut one, module);
     }
 
+    normalizeFacts(mut one.facts, 1);
     progress.step();
     return one;
   });
 
-  let mut run = emptyRun();
+  let mut runs: Vec<Arc<SafetyRun>> = Vec.new();
 
-  for (let one in Vec.drain(mut runs)) {
-    joinRun(mut run, move one);
+  if (keep) {
+    for (let at in 0..count) {
+      if (kept[at] is .Some(run)) {
+        Vec.push(mut runs, run.clone());
+      }
+      else {
+        Vec.push(mut runs, Arc.new(found[at].clone()));
+      }
+    }
   }
 
-  normalizeFacts(mut run.facts, checkThreads());
+  let mut run = emptyRun();
+  let mut moduleFacts: Vec<Vec<SafetyFact>> = Vec.new();
+  let mut all = found;
 
-  let sources = inferredSources(context);
+  for (let one in Vec.drain(mut all)) {
+    let mut part = move one;
+    Vec.push(mut moduleFacts, Mem.replace(mut part.facts, Vec.new()));
+    joinRun(mut run, move part);
+  }
+
+  run.facts = joinFacts(move moduleFacts);
 
   let shared = Mem.replace(mut context.lookups, Lookups {
     expressionTypes: OrderedMap.new();
     destructors: OrderedMap.new();
   });
 
+  let keptRuns = if (keep) {
+    Option.Some(Arc.new(SafetyRuns {
+      sources: sources.clone();
+      fields: context.methodFields.clone();
+      runs: runs;
+    }))
+  }
+  else {
+    Option.None
+  };
+
   return SafetyAnalysis {
+    runs: keptRuns;
     diagnostics: run.diagnostics;
     facts: run.facts;
     drops: run.drops;

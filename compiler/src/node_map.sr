@@ -1,0 +1,337 @@
+let indexOf(key: NodeKey): usize { return usize.fromLossy(u32.from(key.module)); }
+
+impl<V: Clone> NodeMap<V> = {
+  let new() { return NodeMap { parts: Vec.new(); places: Vec.new() }; }
+
+  let fromOrdered(map) {
+    let mut out: NodeMap<V> = NodeMap.new();
+
+    for (let entry in OrderedMap.entries(map)) {
+      let _ = NodeMap.insert(mut out, entry.key, entry.value.clone());
+    }
+
+    return out;
+  }
+
+  let len(m) {
+    let mut count: usize = 0;
+
+    for (let part in m.parts) {
+      count = count + OrderedMap.len(part);
+    }
+
+    return count;
+  }
+
+  let get(m, key) {
+    if (placeOf(m, indexOf(key)) is .Some(at)) {
+      return OrderedMap.get(m.parts[at], key);
+    }
+
+    return Option.None;
+  }
+
+  let contains(m, key) { return Option.isSome(NodeMap.get(m, key)); }
+
+  let insert(m, key, value) {
+    let at = ownPart(mut m, indexOf(key));
+
+    if (Arc.getMut(mut m.parts[at]) is .Some(part)) {
+      return OrderedMap.insert(mut part, move key, move value);
+    }
+
+    return Option.None;
+  }
+
+  let getMut(m, key) {
+    if (!NodeMap.contains(m, key)) {
+      return Option.None;
+    }
+
+    let at = ownPart(mut m, indexOf(key));
+
+    if (Arc.getMut(mut m.parts[at]) is .Some(part)) {
+      return OrderedMap.getMut(mut part, key);
+    }
+
+    return Option.None;
+  }
+
+  let remove(m, key) {
+    if (!NodeMap.contains(m, key)) {
+      return Option.None;
+    }
+
+    let at = ownPart(mut m, indexOf(key));
+
+    if (Arc.getMut(mut m.parts[at]) is .Some(part)) {
+      return OrderedMap.remove(mut part, key);
+    }
+
+    return Option.None;
+  }
+
+  let entries(m) {
+    let state = MapEntry { key: 0usize; value: Option.None };
+    return Sequence.unfold(m, move state, (w, at) => nextEntry(w, mut at));
+  }
+
+  let keys(m) { return NodeMap.entries(m) |> Sequence.map((e: MapEntry<NodeKey, V>) => e.key); }
+  let values(m) { return NodeMap.entries(m) |> Sequence.map((e: MapEntry<NodeKey, V>) => e.value); }
+
+  let part(m, module) {
+    if (placeOf(m, module) is .Some(at)) {
+      return m.parts[at].clone();
+    }
+
+    return Arc.new(OrderedMap.new());
+  }
+
+  let setPart(m, module, part) {
+    let at = slotFor(mut m, module);
+    m.parts[at] = part;
+  }
+
+  let hasPart(m, module) { return Option.isSome(placeOf(m, module)); }
+  let partCount(m) { return Vec.len(m.places); }
+}
+
+// The place in `parts` of module `module`'s part, if it has one.
+let placeOf<V>(m: NodeMap<V>, module: usize): Option<usize> {
+  if (module < Vec.len(m.places) && m.places[module] > 0) {
+    return Option.Some(usize.fromLossy(m.places[module] - 1));
+  }
+
+  return Option.None;
+}
+
+// The place of module `module`'s part, added empty when it has none.
+let slotFor<V>(mut m: NodeMap<V>, module: usize): usize {
+  while (Vec.len(m.places) <= module) {
+    Vec.push(mut m.places, 0u32);
+  }
+
+  if (m.places[module] == 0) {
+    Vec.push(mut m.parts, Arc.new(OrderedMap.new()));
+    m.places[module] = u32.fromLossy(Vec.len(m.parts));
+  }
+
+  return usize.fromLossy(m.places[module] - 1);
+}
+
+// The place of module `module`'s part, its own: added when it has none,
+// copied when another map shares it.
+let ownPart<V: Clone>(mut m: NodeMap<V>, module: usize): usize {
+  let at = slotFor(mut m, module);
+
+  if (Option.isNone(Arc.getMut(mut m.parts[at]))) {
+    let shared: View<OrderedMap<NodeKey, V>> = m.parts[at];
+    let fresh: OrderedMap<NodeKey, V> = shared.clone();
+    m.parts[at] = Arc.new(move fresh);
+  }
+
+  return at;
+}
+
+// The entry after `at`'s, `at.key` being a module id: the next of its part,
+// else the first of a later module's part.
+let nextEntry<V: Clone>(m: NodeMap<V>, mut at: MapEntry<usize, Option<NodeKey>>): Option<View<MapEntry<NodeKey, V>>> {
+  while (at.key < Vec.len(m.places)) {
+    if (placeOf(m, at.key) is .Some(place)) {
+      let part: View<OrderedMap<NodeKey, V>> = m.parts[place];
+
+      let found = match (at.value) {
+        | Some { value: last } => { nextAfter(part, last) }
+        | None                 => { OrderedMap.first(part) }
+      };
+
+      if (found is .Some(entry)) {
+        at.value = Option.Some(entry.key);
+        return Option.Some(entry);
+      }
+    }
+
+    at.key = at.key + 1;
+    at.value = Option.None;
+  }
+
+  return Option.None;
+}
+
+let nextAfter<V>(part: OrderedMap<NodeKey, V>, last: NodeKey): Option<View<MapEntry<NodeKey, V>>> {
+  let high = NodeKey { module: last.module; node: NodeId.from(4294967295u32) };
+
+  return
+    OrderedMap.range(part, last, high)
+    |> Sequence.find((e: MapEntry<NodeKey, V>) => e.key != last);
+}
+
+impl NodeSet = {
+  let new() { return NodeSet { map: NodeMap.new() }; }
+
+  let fromOrdered(set) {
+    let mut out = NodeSet.new();
+
+    for (let key in OrderedSet.items(set)) {
+      let _ = NodeSet.insert(mut out, key);
+    }
+
+    return out;
+  }
+
+  let len(s) { return NodeMap.len(s.map); }
+  let contains(s, key) { return NodeMap.contains(s.map, key); }
+  let insert(s, key) { return Option.isNone(NodeMap.insert(mut s.map, key, ())); }
+  let remove(s, key) { return Option.isSome(NodeMap.remove(mut s.map, key)); }
+  let items(s) { return NodeMap.keys(s.map); }
+  let part(s, module) { return NodeMap.part(s.map, module); }
+  let hasPart(s, module) { return NodeMap.hasPart(s.map, module); }
+  let partCount(s) { return NodeMap.partCount(s.map); }
+
+  let setPart(s, module, part) {
+    NodeMap.setPart(mut s.map, module, move part);
+  }
+}
+
+impl<T: Clone> FileVec<T> = {
+  let new() { return FileVec { parts: Vec.new() }; }
+
+  let len(v) {
+    let mut count: usize = 0;
+
+    for (let part in v.parts) {
+      count = count + Vec.len(part.items);
+    }
+
+    return count;
+  }
+
+  let get(v, index) {
+    let mut left = index;
+
+    for (let part in v.parts) {
+      let items: View<Vec<T>> = part.items;
+
+      if (left < Vec.len(items)) {
+        return Option.Some(items[left]);
+      }
+
+      left = left - Vec.len(items);
+    }
+
+    return Option.None;
+  }
+
+  let push(v, path, item) {
+    let at = partAt(mut v, path);
+
+    if (Option.isNone(Arc.getMut(mut v.parts[at].items))) {
+      let shared: View<Vec<T>> = v.parts[at].items;
+      let fresh: Vec<T> = shared.clone();
+      v.parts[at].items = Arc.new(move fresh);
+    }
+
+    if (Arc.getMut(mut v.parts[at].items) is .Some(items)) {
+      Vec.push(mut items, move item);
+    }
+  }
+
+  let items(v) {
+    let state = MapEntry { key: 0usize; value: 0usize };
+    return Sequence.unfold(v, move state, (w, at) => nextItem(w, mut at));
+  }
+
+  let part(v, path) {
+    if (findPart(v, path) is .Ok(at)) {
+      return v.parts[at].items.clone();
+    }
+
+    return Arc.new(Vec.new());
+  }
+
+  let setPart(v, path, items) {
+    let at = partAt(mut v, path);
+    v.parts[at].items = items;
+  }
+
+  let paths(v) {
+    let mut out: Vec<String> = Vec.new();
+
+    for (let part in v.parts) {
+      Vec.push(mut out, part.path.clone());
+    }
+
+    return out;
+  }
+
+  let joined(v) {
+    let mut out: Vec<T> = Vec.new();
+
+    for (let item in FileVec.items(v)) {
+      Vec.push(mut out, item.clone());
+    }
+
+    return out;
+  }
+}
+
+// The place of `path`'s part, or where it would go.
+let findPart<T>(v: FileVec<T>, path: str): Result<usize, usize> {
+  // Facts mostly come grouped by file, in path order.
+  let count = Vec.len(v.parts);
+
+  if (count > 0 && v.parts[count - 1].path == path) {
+    return Result.Ok(count - 1);
+  }
+
+  let mut low: usize = 0;
+  let mut high = Vec.len(v.parts);
+
+  while (low < high) {
+    let middle = low + (high - low) / 2;
+    let here: View<String> = v.parts[middle].path;
+
+    if (here == path) {
+      return Result.Ok(middle);
+    }
+
+    if (here.cmp(String.from(path)) == Ordering.Less) {
+      low = middle + 1;
+    }
+    else {
+      high = middle;
+    }
+  }
+
+  return Result.Err(low);
+}
+
+// The place of `path`'s part, added empty when it has none.
+let partAt<T>(mut v: FileVec<T>, path: str): usize {
+  return match (findPart(v, path)) {
+    | Ok { value: at } => {
+        at
+      }
+    | Err { error: at } => {
+        Vec.insert(mut v.parts, at, FilePart { path: String.from(path); items: Arc.new(Vec.new()) });
+        at
+      }
+  };
+}
+
+let nextItem<T>(v: FileVec<T>, mut at: MapEntry<usize, usize>): Option<View<T>> {
+  while (at.key < Vec.len(v.parts)) {
+    let items: View<Vec<T>> = v.parts[at.key].items;
+
+    if (at.value < Vec.len(items)) {
+      let index = at.value;
+      at.value = at.value + 1;
+      return Option.Some(items[index]);
+    }
+
+    at.key = at.key + 1;
+    at.value = 0;
+  }
+
+  return Option.None;
+}

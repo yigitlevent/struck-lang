@@ -6,21 +6,24 @@
 // merges and sorts the diagnostics.
 
 import diagnostic(dropFollowOnErrors, sortDiagnostics);
+import driver:edits(classifyEdit, editShifts);
+import driver:share(shareUnchanged);
 import effects(checkEffects);
 import ffi(validateFfiWith);
 import layout(typeTable);
 import lexer(lex);
-import ownership(analyzeSafetyWith);
+import ownership(analyzeSafetyReusing);
 import parser(parse);
 import parser:nesting(nestingDiagnostics);
 import progress(phaseEffects, phaseModel, phaseTypes);
+import project(mirroredModule);
 import project:packages(isPackagePath);
-import resolver(resolve, resolveProjectWith);
-import semantic(buildSemanticModel);
+import resolver(resolve, resolveAfterBodyEdit, resolveProjectKeeping, resolveProjectWith);
+import semantic(buildSemanticModel, buildSemanticModelReusing);
 import semantic:closures(captureCopyWarnings);
 import target(defaultTarget, target);
-import typecheck(checkTypesWith, typecheck);
-import typecheck:elaborate(elaborate);
+import typecheck(checkTypesReusing, checkTypesWith, typecheck);
+import typecheck:elaborate(elaborateReusing);
 
 
 // The stack size `onLargeStack` gives a computation: enough that code within
@@ -54,15 +57,21 @@ export let analyzeFor(mut resolved: ResolvedProject, entry: Option<TargetEntry>)
 // `progress` is cancelled, checked before each pass (05 §14.01.06
 // "Stopping a check").
 export let analyzeWith(mut resolved: ResolvedProject, entry: Option<TargetEntry>, progress: Arc<CheckProgress>): Option<DriverAnalysis> {
+  return analyzeReusing(mut resolved, entry, progress, Option.None, Option.None, Option.None, false);
+}
+
+// `analyzeWith` after a body edit, from the kept runs of `reuse`; with
+// `keeping`, the result keeps its own (04 §11.01.03 "Incremental checking").
+let analyzeReusing(mut resolved: ResolvedProject, entry: Option<TargetEntry>, progress: Arc<CheckProgress>, reuse: Option<BodyReuse>, safetyReuse: Option<SafetyReuse>, elaborationReuse: Option<ElaborationReuse>, keeping: bool): Option<DriverAnalysis> {
   progress.begin(phaseTypes(), 0);
-  let mut types = checkTypesWith(resolved, progress.clone());
+  let mut types = checkTypesReusing(resolved, progress.clone(), reuse, keeping);
 
   if (progress.isCancelled()) {
     return Option.None;
   }
 
   progress.mark("elaborate");
-  elaborate(mut resolved, mut types);
+  let elaborations = elaborateReusing(mut resolved, mut types, elaborationReuse, keeping);
 
   if (progress.isCancelled()) {
     return Option.None;
@@ -71,7 +80,7 @@ export let analyzeWith(mut resolved: ResolvedProject, entry: Option<TargetEntry>
   progress.mark("ownership");
   // Ownership, then effects: the effects pass reads the values each function
   // drops, which the ownership pass finds.
-  let safety = analyzeSafetyWith(resolved, types, progress.clone());
+  let safety = analyzeSafetyReusing(resolved, types, progress.clone(), safetyReuse, keeping);
 
   if (progress.isCancelled()) {
     return Option.None;
@@ -112,6 +121,8 @@ export let analyzeWith(mut resolved: ResolvedProject, entry: Option<TargetEntry>
   sortDiagnostics(mut shown);
 
   return Option.Some(DriverAnalysis {
+    safetyRuns: safety.runs;
+    elaborations: elaborations;
     types: types;
     safetyFacts: safety.facts;
     effects: effects.known;
@@ -160,14 +171,76 @@ export let checkProjectFor(move project: Project, entry: Option<TargetEntry>): C
 // `checkProjectFor`, advancing `progress` as the passes run; `None` when
 // `progress` is cancelled before a pass (05 §14.01.06 "Stopping a check").
 export let checkProjectWith(move project: Project, entry: Option<TargetEntry>, progress: Arc<CheckProgress>): Option<CheckedProject> {
+  return checkProjectAfter(move project, entry, progress, Option.None, false);
+}
+
+// `checkProjectWith` in a session: with `keep`, the result keeps what the
+// next check after a body edit starts from; after a body edit of `kept`'s
+// project, the edited modules alone are parsed and resolved again (04
+// §11.01.03 "Incremental checking").
+export let checkProjectAfter(move project: Project, entry: Option<TargetEntry>, progress: Arc<CheckProgress>, kept: Option<Arc<CheckedProject>>, keeping: bool): Option<CheckedProject> {
   progress.resetTimes();
-  let mut resolved = resolveProjectWith(project, progress.clone());
+  let (resolvedFirst, front, edit) = resolveFor(project, kept, keeping, progress.clone());
+  let mut resolved = resolvedFirst;
 
   if (progress.isCancelled()) {
     return Option.None;
   }
 
-  let analysis = analyzeWith(mut resolved, entry, progress.clone()) |> try;
+  let mut editedPaths: Option<OrderedSet<String>> = Option.None;
+
+  if (edit is .Some(found)) {
+    let (edited, _) = found.clone();
+    let mut paths: OrderedSet<String> = OrderedSet.new();
+
+    for (let module in OrderedSet.items(withMirrors(resolved, edited))) {
+      OrderedSet.insert(mut paths, resolved.modules[module].sourcePath.clone());
+    }
+
+    editedPaths = Option.Some(paths);
+  }
+
+  let mut reuse: Option<BodyReuse> = Option.None;
+  let mut safetyReuse: Option<SafetyReuse> = Option.None;
+  let mut elaborationReuse: Option<ElaborationReuse> = Option.None;
+
+  if (kept is .Some(previous) && previous.analysis.elaborations is .Some(elaborations) && edit is .Some(found)) {
+    let (edited, _) = found.clone();
+
+    elaborationReuse = Option.Some(ElaborationReuse {
+      kept: elaborations.clone();
+      modules: withMirrors(resolved, edited);
+    });
+  }
+
+  if (kept is .Some(previous) && previous.analysis.safetyRuns is .Some(runs) && edit is .Some(found)) {
+    let (edited, shifts) = found.clone();
+
+    safetyReuse = Option.Some(SafetyReuse {
+      runs: runs.clone();
+      modules: withMirrors(resolved, edited);
+      shifts: shifts;
+    });
+  }
+
+  if (kept is .Some(previous) && previous.analysis.types.runs is .Some(runs) && edit is .Some(found)) {
+    let (edited, shifts) = found.clone();
+    let mut modules: OrderedSet<usize> = OrderedSet.new();
+
+    for (let module in edited) {
+      OrderedSet.insert(mut modules, module);
+    }
+
+    reuse = Option.Some(BodyReuse {
+      runs: runs.clone();
+      threadSafety: previous.analysis.types.threadSafety.clone();
+      derivedTraits: previous.analysis.types.derivedTraits.clone();
+      modules: modules;
+      shifts: shifts;
+    });
+  }
+
+  let analysis = analyzeReusing(mut resolved, entry, progress.clone(), reuse, safetyReuse, elaborationReuse, keeping) |> try;
 
   if (progress.isCancelled()) {
     return Option.None;
@@ -175,7 +248,7 @@ export let checkProjectWith(move project: Project, entry: Option<TargetEntry>, p
 
   progress.begin(phaseModel(), 0);
   progress.mark("semantic model");
-  let model = buildSemanticModel(resolved, analysis);
+  let model = buildSemanticModelReusing(resolved, analysis, kept.clone(), editedPaths.clone());
 
   return Option.Some(CheckedProject {
     project: project;
@@ -183,7 +256,76 @@ export let checkProjectWith(move project: Project, entry: Option<TargetEntry>, p
     analysis: analysis;
     model: model;
     testsLeft: 0;
+    front: Option.map(move front, (state: FrontState) => Arc.new(move state));
+    editedPaths: editedPaths;
+    tests: Option.None;
   });
+}
+
+// `edited`, with each one's test file and the module each tests: a test
+// file reads its module's private items, whose unwritten types a body binds
+// (04 §11.01.03 "Incremental checking").
+let withMirrors(resolved: ResolvedProject, edited: Vec<usize>): OrderedSet<usize> {
+  let mut paths: Vec<Vec<String>> = Vec.new();
+  let mut modules: OrderedSet<usize> = OrderedSet.new();
+
+  for (let module in edited) {
+    OrderedSet.insert(mut modules, module);
+    let path = resolved.modules[module].modulePath.clone();
+    Vec.push(mut paths, path.clone());
+
+    if (mirroredModule(path) is .Some(tested)) {
+      Vec.push(mut paths, tested.clone());
+    }
+  }
+
+  for (let at in 0..Vec.len(resolved.modules)) {
+    let path = resolved.modules[at].modulePath.clone();
+
+    for (let wanted in paths) {
+      let mirrored = mirroredModule(path.clone());
+
+      if (path == wanted || (mirrored is .Some(tested) && tested == wanted)) {
+        OrderedSet.insert(mut modules, at);
+      }
+    }
+  }
+
+  return modules;
+}
+
+// The resolution of `project`: after a body edit of `kept`'s project, from
+// what `kept` keeps; else whole.
+let resolveFor(project: Project, kept: Option<Arc<CheckedProject>>, keeping: bool, progress: Arc<CheckProgress>): (ResolvedProject, Option<FrontState>, Option<(Vec<usize>, EditShifts)>) {
+  if (kept is .Some(previous) && previous.front is .Some(front)) {
+    if (classifyEdit(previous.project, project) is .Body { modules }) {
+      let mut edited: Vec<usize> = Vec.new();
+
+      for (let module in modules) {
+        Vec.push(mut edited, module.module);
+      }
+
+      let shifts = editShifts(previous.project, project, modules.clone());
+
+      match (resolveAfterBodyEdit(front, project, edited.clone(), shifts.clone(), progress.clone())) {
+        | Some { value: found } => {
+            let (resolved, next) = found;
+
+            // Text only tried out keeps nothing for a next check (04
+            // §11.03.03 "The session").
+            if (!keeping) {
+            return (resolved, Option.None, Option.Some((edited, shifts)));
+          }
+
+            return (resolved, Option.Some(next), Option.Some((edited, shifts)));
+          }
+        | None => {}
+      };
+    }
+  }
+
+  let (resolved, front) = resolveProjectKeeping(project, progress, keeping);
+  return (resolved, front, Option.None);
 }
 
 impl CheckedProject = {
@@ -212,6 +354,27 @@ impl CheckCache = {
     return keptFor(this.recent, project);
   }
 
+  let newest(this): Option<Arc<CheckedProject>> { return newestKept(this.recent); }
+
+  let checkWith(this, move project: Project, snapshot: String, work: dyn Fn(move Project, Option<Arc<CheckedProject>>) -> Option<CheckedProject> @effects(alloc, io, panic, block)): Option<Arc<CheckedProject>> {
+    if (keptFor(this.recent, project) is .Some(found)) {
+      if (found is (checked, seen)) {
+        return Option.Some(checked.clone());
+      }
+    }
+
+    let previous = newestKept(this.recent);
+    let mut fresh = work(move project, previous.clone()) |> try;
+
+    if (previous is .Some(kept)) {
+      shareAfterBodyEdit(mut fresh, kept);
+    }
+
+    let checked = Arc.new(move fresh);
+    keep(this.recent, checked.clone(), snapshot);
+    return Option.Some(checked);
+  }
+
   let check(this, move project: Project, snapshot: String, work: dyn Fn(move Project) -> Option<CheckedProject> @effects(alloc, io, panic, block)): Option<Arc<CheckedProject>> {
     if (keptFor(this.recent, project) is .Some(found)) {
       if (found is (checked, seen)) {
@@ -221,9 +384,47 @@ impl CheckCache = {
 
     // The check runs with no lock held, so a request for a project that is
     // already kept never waits for it. A stopped check is not kept.
-    let checked = Arc.new(work(move project) |> try);
+    let previous = newestKept(this.recent);
+    let mut fresh = work(move project) |> try;
+
+    if (previous is .Some(kept)) {
+      shareAfterBodyEdit(mut fresh, kept);
+    }
+
+    let checked = Arc.new(move fresh);
     keep(this.recent, checked.clone(), snapshot);
     return Option.Some(checked);
+  }
+}
+
+let newestKept(recent: Mutex<Vec<(Arc<CheckedProject>, String)>>): Option<Arc<CheckedProject>> {
+  let held = Mutex.lock(recent);
+  return newestOf(held);
+}
+
+let newestOf(recent: Vec<(Arc<CheckedProject>, String)>): Option<Arc<CheckedProject>> {
+  let mut newest: Option<Arc<CheckedProject>> = Option.None;
+
+  for (let entry in recent) {
+    if (entry is (checked, _)) {
+      newest = Option.Some(checked.clone());
+    }
+  }
+
+  return newest;
+}
+
+// After a body edit, `fresh` takes the parts of `kept` of the modules the
+// edit didn't change (04 §11.01.03 "Incremental checking").
+export let shareAfterBodyEdit(mut fresh: CheckedProject, kept: CheckedProject): unit {
+  if (classifyEdit(kept.project, fresh.project) is .Body { modules }) {
+    let mut edited: Vec<usize> = Vec.new();
+
+    for (let module in modules) {
+      Vec.push(mut edited, module.module);
+    }
+
+    shareUnchanged(mut fresh, kept, edited);
   }
 }
 

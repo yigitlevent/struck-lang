@@ -18,7 +18,7 @@ import typecheck:closures(isCopyType);
 // way and never becomes a view: its W0004 is reported when the `let` would
 // move without `move` (02 §06.01.04 "A `let` from a place", rule 5).
 export let decide(project: ResolvedProject, mut types: TypeCheckOutput): unit {
-  if (OrderedMap.len(types.ownedLets) == 0 && OrderedMap.len(types.statedMoves) == 0) {
+  if (NodeMap.len(types.ownedLets) == 0 && NodeMap.len(types.statedMoves) == 0) {
     return;
   }
 
@@ -29,18 +29,18 @@ export let decide(project: ResolvedProject, mut types: TypeCheckOutput): unit {
   let mut stated: OrderedMap<NodeKey, (NodeKey, Diagnostic)> = OrderedMap.new();
   let mut statedKeys: Vec<NodeKey> = Vec.new();
 
-  for (let key in OrderedMap.keys(types.statedMoves)) {
+  for (let key in NodeMap.keys(types.statedMoves)) {
     Vec.push(mut statedKeys, key);
   }
 
   for (let key in statedKeys) {
-    let taken = Option.unwrap(OrderedMap.remove(mut types.statedMoves, key));
+    let taken = Option.unwrap(NodeMap.remove(mut types.statedMoves, key));
     OrderedMap.insert(mut stated, key, move taken);
   }
 
   let mut candidates: OrderedMap<NodeKey, NodeKey> = OrderedMap.new();
 
-  for (let entry in OrderedMap.entries(types.ownedLets)) {
+  for (let entry in NodeMap.entries(types.ownedLets)) {
     addCandidate(types, destructors, entry.key, entry.value, mut candidates);
   }
 
@@ -59,7 +59,7 @@ export let decide(project: ResolvedProject, mut types: TypeCheckOutput): unit {
 
   let mut withDrop: Vec<NodeKey> = Vec.new();
 
-  for (let binding in OrderedMap.keys(types.ownedLets)) {
+  for (let binding in NodeMap.keys(types.ownedLets)) {
     if (!OrderedMap.contains(candidates, binding)) {
       Vec.push(mut withDrop, binding);
     }
@@ -83,7 +83,7 @@ export let decide(project: ResolvedProject, mut types: TypeCheckOutput): unit {
 
   let mut known: UnorderedMap<NodeKey, (Type, SourceRange)> = UnorderedMap.new();
 
-  for (let expression in types.expressions) {
+  for (let expression in FileVec.items(types.expressions)) {
     UnorderedMap.insert(mut known, expression.node, (expression.ty.clone(), expression.range.clone()));
   }
 
@@ -207,7 +207,7 @@ export let decide(project: ResolvedProject, mut types: TypeCheckOutput): unit {
 // Adds `binding` rooted at `root` to `candidates` when its value has no
 // `drop`.
 let addCandidate(types: TypeCheckOutput, destructors: OrderedMap<SymbolKey, SourceRange>, binding: NodeKey, root: NodeKey, mut candidates: OrderedMap<NodeKey, NodeKey>): unit {
-  if (OrderedMap.get(types.localTypes, binding) is .Some { value: ty }) {
+  if (NodeMap.get(types.localTypes, binding) is .Some { value: ty }) {
     if (!hasDestructor(ty, destructors)) {
       OrderedMap.insert(mut candidates, binding, root);
     }
@@ -248,7 +248,7 @@ let explainReason(mut types: TypeCheckOutput, stated: OrderedMap<NodeKey, (NodeK
     return;
   }
 
-  let .Some { value: choice } = OrderedMap.get(types.letChoices, binding) else { return; };
+  let .Some { value: choice } = NodeMap.get(types.letChoices, binding) else { return; };
   let name = choice.name.clone();
   let mut root = String.from("the place");
   let mut seen = false;
@@ -278,23 +278,23 @@ let explainReason(mut types: TypeCheckOutput, stated: OrderedMap<NodeKey, (NodeK
 // Makes the `let` at `binding` a view: records `ViewBinding`, drops the
 // borrows of its uses, and gives the binding and its uses the type `&T`.
 let makeView(mut types: TypeCheckOutput, known: UnorderedMap<NodeKey, (Type, SourceRange)>, uses: LetViewsUses, binding: NodeKey): unit {
-  let .Some { value: target } = OrderedMap.get(types.localTypes, binding) else { return; };
+  let .Some { value: target } = NodeMap.get(types.localTypes, binding) else { return; };
   let view = Type.Reference { mutable: false; target: Box.new(target.clone()) };
-  OrderedMap.insert(mut types.elaborations, binding, Elaboration.ViewBinding);
-  OrderedMap.insert(mut types.localTypes, binding, view.clone());
+  NodeMap.insert(mut types.elaborations, binding, Elaboration.ViewBinding);
+  NodeMap.insert(mut types.localTypes, binding, view.clone());
 
   if (OrderedMap.get(uses.bindingUses, binding) is .Some { value: list }) {
     for (let used in list) {
       let (node, borrowed) = used;
 
       if (borrowed) {
-        OrderedMap.remove(mut types.elaborations, node);
+        NodeMap.remove(mut types.elaborations, node);
       }
 
       if (UnorderedMap.get(known, node) is .Some { value: found }) {
         let (_, range) = found.clone();
 
-        Vec.push(mut types.expressions, TypedExpression {
+        FileVec.push(mut types.expressions, range.path, TypedExpression {
           node: node;
           range: range.clone();
           ty: view.clone();
@@ -307,7 +307,7 @@ let makeView(mut types: TypeCheckOutput, known: UnorderedMap<NodeKey, (Type, Sou
 // Records why the `let` at `binding` moves, for the errors that follow from
 // it (rule 6).
 let explainMove(mut types: TypeCheckOutput, binding: NodeKey, move because: String): unit {
-  if (OrderedMap.getMut(mut types.letChoices, binding) is .Some { value: choice }) {
+  if (NodeMap.getMut(mut types.letChoices, binding) is .Some { value: choice }) {
     choice.movesBecause = Option.Some { value: because };
   }
 }
@@ -477,7 +477,7 @@ impl UseWalker = {
     let key = this.key(expression.id);
     let mut elaboration: Option<Elaboration> = Option.None;
 
-    if (OrderedMap.get(types.elaborations, key) is .Some { value: held }) {
+    if (NodeMap.get(types.elaborations, key) is .Some { value: held }) {
       elaboration = Option.Some { value: held };
     }
 
@@ -623,7 +623,7 @@ impl UseWalker = {
 
   // Records a mention of a candidate binding or of a root.
   let name(mut this, project: ResolvedProject, types: TypeCheckOutput, known: UnorderedMap<NodeKey, (Type, SourceRange)>, candidates: OrderedMap<NodeKey, NodeKey>, roots: OrderedSet<NodeKey>, mut uses: LetViewsUses, key: NodeKey, expression: Expression, context: LetViewsContext, elaboration: Option<Elaboration>): unit {
-    let .Some { value: target } = OrderedMap.get(project.referenceIndex, key) else { return; };
+    let .Some { value: target } = NodeMap.get(project.referenceIndex, key) else { return; };
     let .Local { node: node } = target else { return; };
     let mut borrowed = false;
 

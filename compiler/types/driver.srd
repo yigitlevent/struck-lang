@@ -5,6 +5,11 @@ type CheckOutput = {
 
 // The results of every pass after resolution.
 type DriverAnalysis = {
+  // Each module's ownership run, kept for the next check after a body
+  // edit (04 §11.01.03 "Incremental checking").
+  pub safetyRuns: Option<Arc<SafetyRuns>>;
+  // Each module's elaboration, kept the same way.
+  pub elaborations: Option<Arc<Elaborations>>;
   pub types: TypeCheckOutput;
   pub safetyFacts: Vec<SafetyFact>;
   // Each function's effects, where they are known; `symbol.inspect` reports
@@ -43,6 +48,24 @@ type CheckedProject = {
   // The pure tests a check left to `struck test`, past its limits (05 §13.08);
   // `verify` counts them, and a check without it has none.
   pub testsLeft: usize;
+  // What a session's next check after a body edit starts from (04
+  // §11.01.03 "Incremental checking"); `None` outside a session.
+  pub front: Option<Arc<FrontState>>;
+  // After a body edit, the files of the modules checked again; `None` after
+  // a whole check.
+  pub editedPaths: Option<OrderedSet<String>>;
+  // What the pure tests found, kept for the next check after a body edit.
+  pub tests: Option<Arc<TestResults>>;
+}
+
+// What a check's pure tests found (05 §13.08), with the files the code they
+// ran was lowered from: after a body edit in none of them, every result
+// holds (04 §11.01.03 "Incremental checking").
+type TestResults = {
+  pub keys: Vec<SymbolKey>;
+  pub reached: OrderedSet<String>;
+  pub failures: Vec<Diagnostic>;
+  pub left: usize;
 }
 
 impl CheckedProject = {
@@ -69,8 +92,13 @@ impl CheckCache = {
   let new(): CheckCache;
   // The kept result whose sources match `project`'s, with its snapshot.
   let kept(this, project: Project): Option<(Arc<CheckedProject>, String)>;
+  // The newest kept result, whatever its sources.
+  let newest(this): Option<Arc<CheckedProject>>;
   // Checks `project` with `work`, or returns a kept result if its sources
   // match; a new result is kept under `snapshot`. No lock is held while
   // `work` runs. A check `work` stops gives `None` and is not kept.
   let check(this, move project: Project, snapshot: String, work: dyn Fn(move Project) -> Option<CheckedProject> @effects(alloc, io, panic, block)): Option<Arc<CheckedProject>>;
+  // `check`, with `work` given the newest kept check, which a check after a
+  // body edit starts from.
+  let checkWith(this, move project: Project, snapshot: String, work: dyn Fn(move Project, Option<Arc<CheckedProject>>) -> Option<CheckedProject> @effects(alloc, io, panic, block)): Option<Arc<CheckedProject>>;
 }
