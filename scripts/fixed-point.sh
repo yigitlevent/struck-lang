@@ -21,9 +21,16 @@ mkdir -p "$out"
 
 exe=""
 libraries=(-pthread -lm)
+# compiler/struck.json names Linux x86-64; another machine builds for its own
+# target (04 §12.01).
+target=()
 case "$(uname -s)" in
+  Darwin)
+    target=(--target aarch64-apple-darwin)
+    ;;
   MINGW* | MSYS* | CYGWIN*)
     exe=".exe"
+    target=(--target x86_64-pc-windows-msvc)
     # Clang's builtins hold the helpers of 128-bit arithmetic, which the
     # MSVC link leaves out (04 §12.04).
     libraries=(-fuse-ld=lld -lws2_32 -lbcrypt -lsynchronization "$(clang -rtlib=compiler-rt -print-libgcc-file-name)")
@@ -49,7 +56,7 @@ fi
 
 for stage in $(seq "$first_stage" 3); do
   start=$(date +%s)
-  "$previous" build --mode release --root compiler --out "$out/stage$stage$exe" > "$out/stage$stage.txt" 2>&1 || {
+  "$previous" build --mode release --root compiler ${target[@]+"${target[@]}"} --out "$out/stage$stage$exe" > "$out/stage$stage.txt" 2>&1 || {
     tail -20 "$out/stage$stage.txt"
     echo "stage $stage didn't build: see $out/stage$stage.txt" >&2
     if [ "$stage" = 1 ] && [ -z "${1:-}${STRUCK:-}" ]; then
