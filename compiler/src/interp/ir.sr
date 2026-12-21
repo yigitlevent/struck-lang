@@ -61,7 +61,18 @@ export let runProgramWith(checked: CheckedProject, program: Program, move inputs
 }
 
 let runLowered(checked: CheckedProject, map: Option<SourceMap>, program: Program, symbol: str, limits: Limits, move inputs: Inputs): Run {
+  let keeps = inputs.host && Option.isSome(inputs.hosted.swaps);
   let mut machine = Machine.new(program.module, limits, move inputs, checked.programName());
+
+  // A run that keeps its state runs from a version it owns (05 §14.01.04
+  // "Keeping state").
+  if (keeps) {
+    let base = Rc.new(program.module.clone());
+    machine.keepVersions(base.clone());
+    let kept = machine.start(base, symbol);
+    return machine.finish(program.module, move kept, map);
+  }
+
   let result = machine.start(program.module, symbol);
   return machine.finish(program.module, move result, map);
 }
@@ -678,6 +689,12 @@ impl Machine = {
       depthLimit: limits.depth;
       reverseParallel: limits.reverseParallel;
       inputs: inputs;
+      generations: Vec.new();
+      targets: Vec.new();
+      generation: 0;
+      running: Vec.new();
+      laterInfos: UnorderedMap.new();
+      laterVtables: Vec.new();
     };
   }
 
@@ -718,28 +735,44 @@ impl Machine = {
   // addresses, its drop slot, then its type's size and alignment.
   let layOutStatics(mut this, module: IrModule): Step<unit> {
     for (let global in module.globals) {
-      if (!(global.linkage is .Import)) {
-        let mut bytes: Vec<u8> = Vec.new();
-        let init: View<Option<Constant>> = global.init;
-
-        if (init is .Some(constant)) {
-          bytes = this.constant(module, constant) |> try;
-        }
-        else {
-          let layout = this.layout(module, global.ty) |> try;
-          let mut left = layout.size;
-
-          while (left > 0) {
-            Vec.push(mut bytes, 0);
-            left = left - 1;
-          }
-        }
-
-        let address = this.memory.allocate(u64.fromLossy(Vec.len(bytes)));
-        memoryStep(this.memory.write(address, bytes)) |> try;
-        UnorderedMap.insert(mut this.globals, global.symbol.clone(), (address, global.ty.clone()));
-      }
+      this.layOutGlobal(module, global) |> try;
     }
+
+    this.vtables = this.layOutVtables(module) |> try;
+    return Result.Ok { value: () };
+  }
+
+  // A global of `module` in memory, with its value; none for an import.
+  let layOutGlobal(mut this, module: IrModule, global: IrGlobal): Step<unit> {
+    if (!(global.linkage is .Import)) {
+      let mut bytes: Vec<u8> = Vec.new();
+      let init: View<Option<Constant>> = global.init;
+
+      if (init is .Some(constant)) {
+        bytes = this.constant(module, constant) |> try;
+      }
+      else {
+        let layout = this.layout(module, global.ty) |> try;
+        let mut left = layout.size;
+
+        while (left > 0) {
+          Vec.push(mut bytes, 0);
+          left = left - 1;
+        }
+      }
+
+      let address = this.memory.allocate(u64.fromLossy(Vec.len(bytes)));
+      memoryStep(this.memory.write(address, bytes)) |> try;
+      UnorderedMap.insert(mut this.globals, global.symbol.clone(), (address, global.ty.clone()));
+    }
+
+    return Result.Ok { value: () };
+  }
+
+  // Each vtable of `module` in memory: its methods' addresses, its drop
+  // slot, then its type's size and alignment; their addresses.
+  let layOutVtables(mut this, module: IrModule): Step<Vec<u64>> {
+    let mut tables: Vec<u64> = Vec.new();
 
     for (let vtable in module.vtables) {
       let mut bytes: Vec<u8> = Vec.new();
@@ -762,10 +795,20 @@ impl Machine = {
       pushWord(mut bytes, layout.align);
       let address = this.memory.allocate(u64.fromLossy(Vec.len(bytes)));
       memoryStep(this.memory.write(address, bytes)) |> try;
-      Vec.push(mut this.vtables, address);
+      Vec.push(mut tables, address);
     }
 
-    return Result.Ok { value: () };
+    return Result.Ok { value: tables };
+  }
+
+  // A cache key of the running version: a type's index means another type
+  // in a later version (05 §14.01.04 "Keeping state").
+  let versionKey(this, move key: String): String {
+    if (this.generation == 0) {
+      return key;
+    }
+
+    return "{this.generation}:{key}";
   }
 
   let functionAddress(this, symbol: str): Step<u64> {
@@ -934,7 +977,7 @@ impl Machine = {
   }
 
   let layout(mut this, module: IrModule, ty: IrType): Step<Rc<Layout>> {
-    let key = typeKey(ty);
+    let key = this.versionKey(typeKey(ty));
 
     if (UnorderedMap.get(this.layouts, key) is .Some(found)) {
       return Result.Ok { value: found.clone() };
@@ -953,7 +996,7 @@ impl Machine = {
   }
 
   let needsDrop(mut this, module: IrModule, ty: IrType): bool {
-    let key = typeKey(ty);
+    let key = this.versionKey(typeKey(ty));
 
     if (UnorderedMap.get(this.drops, key) is .Some(found)) {
       return found;

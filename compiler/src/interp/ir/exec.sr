@@ -467,7 +467,14 @@ let rvalueDebug(rvalue: Rvalue): String {
 impl Machine = {
   // Function `index`'s frame layout, computed once.
   let info(mut this, module: IrModule, index: usize): Step<FnInfo> {
-    if (this.infos[index] is .Some(cached)) {
+    let later = "{this.generation}:{index}";
+
+    if (this.generation > 0) {
+      if (UnorderedMap.get(this.laterInfos, later.clone()) is .Some(cached)) {
+        return Result.Ok { value: cached.clone() };
+      }
+    }
+    else if (this.infos[index] is .Some(cached)) {
       return Result.Ok { value: cached.clone() };
     }
 
@@ -501,7 +508,13 @@ impl Machine = {
 
     let info = FnInfo { offsets: offsets; size: size; library: library };
 
-    this.infos[index] = Option.Some { value: info.clone() };
+    if (this.generation > 0) {
+      UnorderedMap.insert(mut this.laterInfos, move later, info.clone());
+    }
+    else {
+      this.infos[index] = Option.Some { value: info.clone() };
+    }
+
     return Result.Ok { value: info };
   }
 
@@ -528,6 +541,27 @@ impl Machine = {
   }
 
   let callFunction(mut this, module: IrModule, index: usize, move args: Vec<Vec<u8>>): Step<Vec<u8>> {
+    if (Vec.len(this.generations) == 0) {
+      return this.callIn(module, index, move args);
+    }
+
+    // A run that keeps its state (05 §14.01.04 "Keeping state"): a call
+    // takes a new version first, then runs the version its target names; a
+    // frame already running finishes in its own.
+    this.adoptSwap() |> try;
+    let (version, local) = this.targets[index];
+    let current = this.generations[usize.fromLossy(version)].clone();
+    let saved = this.generation;
+    this.generation = version;
+    Vec.push(mut this.running, (version, local));
+    let result = this.callIn(current, local, move args);
+    let _ = Vec.remove(mut this.running, Vec.len(this.running) - 1);
+    this.generation = saved;
+    return result;
+  }
+
+  // `callFunction` of function `index` of `module`, the version running.
+  let callIn(mut this, module: IrModule, index: usize, move args: Vec<Vec<u8>>): Step<Vec<u8>> {
     this.step() |> try;
 
     if (this.depthLimit is .Some(limit)) {
@@ -805,6 +839,13 @@ impl Machine = {
     let key = String.from(symbol);
 
     if (UnorderedMap.get(this.functions, key) is .Some(index)) {
+      // A run that keeps its state: the index names a version's function.
+      if (Vec.len(this.generations) > 0) {
+        let (version, local) = this.targets[index];
+        let owner = this.generations[usize.fromLossy(version)].clone();
+        return Result.Ok { value: owner.functions[local].signature() };
+      }
+
       return Result.Ok { value: module.functions[index].signature() };
     }
 
@@ -1313,7 +1354,14 @@ impl Machine = {
       let mut bytes = resized(pointerBytes, Math.min(8, Vec.len(pointerBytes)));
       let mut found: Option<u64> = Option.None;
 
-      if (Vec.get(this.vtables, usize.fromLossy(vtable)) is .Some(at)) {
+      if (this.generation > 0) {
+        let tables: View<Vec<u64>> = this.laterVtables[usize.fromLossy(this.generation) - 1];
+
+        if (Vec.get(tables, usize.fromLossy(vtable)) is .Some(at)) {
+          found = Option.Some { value: at };
+        }
+      }
+      else if (Vec.get(this.vtables, usize.fromLossy(vtable)) is .Some(at)) {
         found = Option.Some { value: at };
       }
 

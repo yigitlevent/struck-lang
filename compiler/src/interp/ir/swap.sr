@@ -1,0 +1,318 @@
+// A run that keeps its state (05 §14.01.04 "Keeping state"). Each save's
+// version of the program is kept; a call target is a number that names a
+// version and a function of it, so a call made after a swap runs the new
+// body, a frame already running finishes with the old one, and a function
+// value, which holds the number, calls the new body from then on. Globals,
+// the heap and the threads stay.
+
+import ir:print(functionText, globalText, typeDefText, typeText);
+import lexer:helpers(isDigit);
+
+
+// The request the box holds, taken out.
+let takeSwap(mut slot: Option<SwapRequest>): Option<SwapRequest> {
+  return Mem.replace(mut slot, Option.None);
+}
+
+let setOutcome(mut slot: Option<SwapOutcome>, move outcome: SwapOutcome): unit {
+  slot = Option.Some { value: outcome };
+}
+
+// The types of a function's locals, by name, one line.
+let localsText(module: IrModule, function: IrFunction): String {
+  let mut text = String.new();
+
+  for (let local in function.locals) {
+    String.push(mut text, typeText(module, local.ty));
+    String.push(mut text, ";");
+  }
+
+  return text;
+}
+
+// A symbol as a person reads it: its mangling prefix left off.
+export let shownSymbol(symbol: str): String {
+  if (symbol.startsWith("_S.")) {
+    return String.from(Option.unwrapOr(symbol.slice(3, String.len(symbol)), symbol));
+  }
+
+  return String.from(symbol);
+}
+
+// `text` with each line's source place (` at file:start..end`) left off,
+// so a function that only moved compares equal.
+let withoutPlaces(text: str): String {
+  let mut out = String.new();
+
+  for (let line in text.split("\n")) {
+    let mut kept = line;
+
+    let mut brace = false;
+
+    if (lastAt(line) is .Some(at)) {
+      let mut rest = Option.unwrapOr(line.slice(at + 4, String.len(line)), "");
+
+      // A function's first line: its place, then the brace.
+      if (rest.endsWith(" \{")) {
+        rest = Option.unwrapOr(rest.slice(0, String.len(rest) - 2), rest);
+        brace = true;
+      }
+
+      let mut place = String.len(rest) > 0;
+
+      for (let byte in String.bytes(rest)) {
+        if (!(isDigit(byte) || byte == b':' || byte == b'.')) {
+          place = false;
+        }
+      }
+
+      if (place) {
+        kept = Option.unwrapOr(line.slice(0, at), line);
+      }
+      else {
+        brace = false;
+      }
+    }
+
+    String.push(mut out, kept);
+
+    if (brace) {
+      String.push(mut out, " \{");
+    }
+
+    String.push(mut out, "\n");
+  }
+
+  return out;
+}
+
+// Where the last ` at ` in `line` starts.
+let lastAt(line: str): Option<usize> {
+  let mut found: Option<usize> = Option.None;
+  let mut start: usize = 0;
+  let mut looking = true;
+
+  while (looking) {
+    let rest = Option.unwrapOr(line.slice(start, String.len(line)), "");
+
+    match (rest.find(" at ")) {
+      | Some(at) => {
+          found = Option.Some { value: start + at };
+          start = start + at + 1;
+        }
+      | None => {
+          looking = false;
+        }
+    };
+  }
+
+  return found;
+}
+
+// A function's parameter and result types, by name.
+let signatureText(module: IrModule, function: IrFunction): String {
+  let mut text = String.new();
+  let count = Math.min(usize.fromLossy(function.params), Vec.len(function.locals));
+
+  for (let index in 0..count) {
+    String.push(mut text, typeText(module, function.locals[index].ty));
+    String.push(mut text, ",");
+  }
+
+  String.push(mut text, " -> {typeText(module, function.result)}");
+  return text;
+}
+
+// How the run of `old` takes `fresh` (05 §14.01.04 "Keeping state"). It
+// starts over when a type both have changed its layout or variants, a
+// function both have changed its signature, a global both have changed
+// its type or value, the C functions changed, or `entry` (`main`)
+// changed; else it swaps each function whose text changed or is new.
+export let swapPlan(old: IrModule, fresh: IrModule, entry: str): SwapPlan {
+  let mut types: UnorderedMap<String, String> = UnorderedMap.new();
+
+  for (let definition in old.types) {
+    UnorderedMap.insert(mut types, definition.name.clone(), typeDefText(old, definition));
+  }
+
+  for (let definition in fresh.types) {
+    if (UnorderedMap.get(types, definition.name.clone()) is .Some(before)) {
+      if (before != typeDefText(fresh, definition)) {
+        return SwapPlan.Restart { cause: "the type `{shownSymbol(definition.name)}` changed" };
+      }
+    }
+  }
+
+  let mut globals: UnorderedMap<String, String> = UnorderedMap.new();
+
+  for (let global in old.globals) {
+    UnorderedMap.insert(mut globals, global.symbol.clone(), globalText(old, global));
+  }
+
+  for (let global in fresh.globals) {
+    if (UnorderedMap.get(globals, global.symbol.clone()) is .Some(before)) {
+      if (before != globalText(fresh, global)) {
+        return SwapPlan.Restart { cause: "the global `{shownSymbol(global.symbol)}` changed" };
+      }
+    }
+  }
+
+  let mut oldExterns: OrderedSet<String> = OrderedSet.new();
+  let mut freshExterns: OrderedSet<String> = OrderedSet.new();
+
+  for (let item in old.externs) {
+    let _ = OrderedSet.insert(mut oldExterns, item.symbol.clone());
+  }
+
+  for (let item in fresh.externs) {
+    let _ = OrderedSet.insert(mut freshExterns, item.symbol.clone());
+  }
+
+  if (oldExterns != freshExterns) {
+    return SwapPlan.Restart { cause: String.from("the C functions it calls changed") };
+  }
+
+  let mut functions: UnorderedMap<String, usize> = UnorderedMap.new();
+
+  for (let index in 0..Vec.len(old.functions)) {
+    UnorderedMap.insert(mut functions, old.functions[index].symbol.clone(), index);
+  }
+
+  let mut changed: Vec<String> = Vec.new();
+  let mut names: Vec<String> = Vec.new();
+
+  for (let function in fresh.functions) {
+    let text = functionText(fresh, function);
+
+    match (UnorderedMap.get(functions, function.symbol.clone())) {
+      | Some(index) => {
+          let before: View<IrFunction> = old.functions[index];
+
+          if (signatureText(old, before) != signatureText(fresh, function)) {
+            return SwapPlan.Restart {
+              cause: "the signature of `{shownSymbol(function.symbol)}` changed";
+            };
+          }
+
+          let previous = functionText(old, before);
+
+          if (previous != text) {
+            let moved = withoutPlaces(previous) == withoutPlaces(text);
+
+            if (function.symbol == entry && !moved) {
+              return SwapPlan.Restart { cause: String.from("`main` changed") };
+            }
+
+            Vec.push(mut changed, function.symbol.clone());
+
+            if (!moved) {
+              Vec.push(mut names, shownSymbol(function.symbol));
+            }
+          }
+        }
+      | None => {
+          Vec.push(mut changed, function.symbol.clone());
+        }
+    };
+  }
+
+  return SwapPlan.Swap { changed: changed; names: names };
+}
+
+impl Machine = {
+  let keepVersions(mut this, base) {
+    let count = Vec.len(base.functions);
+
+    for (let index in 0..count) {
+      Vec.push(mut this.targets, (0u32, index));
+    }
+
+    Vec.push(mut this.generations, move base);
+  }
+
+  let adoptSwap(mut this) {
+    let box = match (this.inputs.hosted.swaps.clone()) {
+      | Some { value } => { value }
+      | None           => { return Result.Ok { value: () }; }
+    };
+
+    if (!box.ready.load()) {
+      return Result.Ok { value: () };
+    }
+
+    box.ready.store(false);
+    let mut held = box.pending.lock();
+
+    let request = match (takeSwap(mut held)) {
+      | Some { value } => { value }
+      | None           => { return Result.Ok { value: () }; }
+    };
+
+    let mut changed: OrderedSet<String> = OrderedSet.new();
+
+    for (let symbol in request.changed) {
+      let _ = OrderedSet.insert(mut changed, symbol.clone());
+    }
+
+    let names = request.names.clone();
+    let fresh = Rc.new(request.module);
+    let version = u32.fromLossy(Vec.len(this.generations));
+
+    // A changed function running in a frame its new locals don't fit.
+    for (let frame in this.running) {
+      let (frameVersion, local) = frame;
+      let old = this.generations[usize.fromLossy(frameVersion)].clone();
+      let symbol = old.functions[local].symbol.clone();
+
+      if (OrderedSet.contains(changed, symbol.clone())) {
+        for (let function in fresh.functions) {
+          if (function.symbol == symbol && localsText(old, old.functions[local]) != localsText(fresh, function)) {
+            let mut slot = box.outcome.lock();
+
+            setOutcome(mut slot, SwapOutcome.Restart {
+              cause: "`{shownSymbol(symbol)}` is running, and its locals changed";
+            });
+
+            return Result.Err { error: Stop.Limit { limit: Limit.Stopped } };
+          }
+        }
+      }
+    }
+
+    for (let index in 0..Vec.len(fresh.functions)) {
+      let symbol = fresh.functions[index].symbol.clone();
+
+      match (UnorderedMap.get(this.functions, symbol.clone())) {
+        | Some(stable) => {
+            if (OrderedSet.contains(changed, symbol.clone())) {
+              this.targets[stable] = (version, index);
+            }
+          }
+        | None => {
+            let stable = Vec.len(this.targets);
+            Vec.push(mut this.targets, (version, index));
+            UnorderedMap.insert(mut this.functions, symbol.clone(), stable);
+          }
+      };
+    }
+
+    Vec.push(mut this.generations, fresh.clone());
+    let saved = this.generation;
+    this.generation = version;
+
+    // A global the new version adds, such as a new text's bytes; one both
+    // have keeps its place and value.
+    for (let global in fresh.globals) {
+      if (Option.isNone(UnorderedMap.get(this.globals, global.symbol.clone()))) {
+        this.layOutGlobal(fresh, global) |> try;
+      }
+    }
+
+    let tables = this.layOutVtables(fresh) |> try;
+    this.generation = saved;
+    Vec.push(mut this.laterVtables, move tables);
+    let mut slot = box.outcome.lock();
+    setOutcome(mut slot, SwapOutcome.Swapped { names: names });
+    return Result.Ok { value: () };
+  }
+}

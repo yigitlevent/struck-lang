@@ -1,9 +1,11 @@
 // `struck run`: a script from the nearest `struck.json`.
 
+import ast(joinTexts);
 import command_line(projectRoot, writeLine);
 import command_line:check(render);
 import driver(analysisStackBytes, checkProject, onLargeStack);
 import interp(runOnHostWith, runProgramOnHost, runStatus);
+import interp:ir:swap(swapPlan);
 import lower(lowerFrom);
 import native:bridge(bridgePlan, buildBridge);
 import project:manifest(manifestFile, parseManifest);
@@ -214,7 +216,7 @@ let runChecked(folder: String, arguments: Vec<String>): i32 {
     }
   }
 
-  let run = hostRun(checked, arguments, Option.None);
+  let run = hostRun(checked, arguments, Option.None, Option.None);
   let mut output = Console.output();
   let _ = output.flush();
   return statusOf(run);
@@ -232,9 +234,11 @@ let statusOf(run: Run): i32 {
 }
 
 // `struck run --interpreted --watch` (05 §14.01.04 "Watching"): a cycle,
-// then on each save a new one; a save during a run stops it first. It ends
-// when the process is stopped.
-export let runWatching(root: Option<String>, arguments: Vec<String>): i32 {
+// then on each save a new one; a save during a run stops it first. With
+// `keep` (`--keep-state`, 05 §14.01.04 "Keeping state"), a save while
+// `main` runs swaps the changed functions into it instead, unless the
+// change needs a new run. It ends when the process is stopped.
+export let runWatching(root: Option<String>, arguments: Vec<String>, keep: bool): i32 {
   let folder = match (projectRoot(root, "run")) {
     | Ok { value }  => { value }
     | Err { error } => { return error; }
@@ -242,6 +246,7 @@ export let runWatching(root: Option<String>, arguments: Vec<String>): i32 {
 
   let mut watch = FileWatch.new(folder);
   let mut changes: Vec<WatchChange> = Vec.new();
+  let mut cause: Option<String> = Option.None;
 
   while (true) {
     let cancel = Arc.new(AtomicBool.new(false));
@@ -249,17 +254,70 @@ export let runWatching(root: Option<String>, arguments: Vec<String>): i32 {
     let given = arguments.clone();
     let here = folder.clone();
     let cycle = Mem.replace(mut changes, Vec.new());
-    let worker = Thread.spawnWithStack(move () => watchCycle(here.clone(), given.clone(), cycle.clone(), flag.clone()), analysisStackBytes());
+    let why = Mem.replace(mut cause, Option.None);
+    let mut state: Option<KeepState> = Option.None;
+
+    if (keep) {
+      state = Option.Some { value: KeepState.fresh() };
+    }
+
+    let mut shared: Option<KeepState> = Option.None;
+
+    if (state is .Some(kept)) {
+      shared = Option.Some { value: kept.share() };
+    }
+
+    let worker = Thread.spawnWithStack(move () => watchCycle(here.clone(), given.clone(), cycle.clone(), why.clone(), flag.clone(), shareOf(shared)), analysisStackBytes());
     let mut waiting = true;
 
     while (waiting) {
       Thread.sleep(Duration.fromMillis(100));
-      let seen = watch.poll();
+
+      if (state is .Some(kept)) {
+        let mut held = kept.swaps.outcome.lock();
+
+        match (takeOutcome(mut held)) {
+          | Some { value: SwapOutcome.Swapped { names } } => {
+              watchLine(swappedLine(names));
+            }
+          | Some { value: SwapOutcome.Restart { cause: stopped } } => {
+              cause = Option.Some { value: stopped };
+              waiting = false;
+            }
+          | None => {}
+        };
+      }
+
+      let seen = if (waiting) {
+        watch.poll()
+      }
+      else {
+        Vec.new()
+      };
 
       if (Vec.len(seen) > 0) {
-        cancel.store(true);
-        changes = seen;
-        waiting = false;
+        let mut restart: Option<String> = Option.Some { value: String.new() };
+
+        if (state is .Some(kept)) {
+          if (kept.live.load()) {
+            let swapping = kept.share();
+            let saved = seen.clone();
+            let there = folder.clone();
+            let swapper = Thread.spawnWithStack(move () => swapCycle(there.clone(), saved.clone(), swapping.share()), analysisStackBytes());
+            restart = JoinHandle.join(move swapper);
+          }
+        }
+
+        if (restart is .Some(text)) {
+          cancel.store(true);
+          changes = seen;
+
+          if (String.len(text) > 0) {
+            cause = Option.Some { value: text.clone() };
+          }
+
+          waiting = false;
+        }
       }
     }
 
@@ -269,9 +327,180 @@ export let runWatching(root: Option<String>, arguments: Vec<String>): i32 {
   return 0;
 }
 
+// The state a cycle's thread gets.
+let shareOf(state: Option<KeepState>): Option<KeepState> {
+  if (state is .Some(kept)) {
+    return Option.Some { value: kept.share() };
+  }
+
+  return Option.None;
+}
+
+let takeOutcome(mut slot: Option<SwapOutcome>): Option<SwapOutcome> {
+  return Mem.replace(mut slot, Option.None);
+}
+
+let takeRequest(mut slot: Option<SwapRequest>): Option<SwapRequest> {
+  return Mem.replace(mut slot, Option.None);
+}
+
+let putRequest(mut slot: Option<SwapRequest>, move request: SwapRequest): unit {
+  slot = Option.Some { value: request };
+}
+
+let putBase(mut slot: Option<(IrModule, String)>, move base: (IrModule, String)): unit {
+  slot = Option.Some { value: base };
+}
+
+// The loop's line for a swap the run took.
+let swappedLine(names: Vec<String>): String {
+  if (Vec.len(names) == 0) {
+    return String.from("── swapped ──");
+  }
+
+  let joined = joinTexts(names, ", ");
+  return "── swapped: {joined} ──";
+}
+
+impl KeepState = {
+  let fresh() {
+    return KeepState {
+      swaps: Arc.new(SwapBox {
+        ready: AtomicBool.new(false);
+        pending: Mutex.new(Option.None);
+        outcome: Mutex.new(Option.None);
+      });
+      live: Arc.new(AtomicBool.new(false));
+      base: Arc.new(Mutex.new(Option.None));
+    };
+  }
+
+  let share(this) {
+    return KeepState {
+      swaps: this.swaps.clone();
+      live: this.live.clone();
+      base: this.base.clone();
+    };
+  }
+}
+
+// A save while a run that keeps its state is running (05 §14.01.04
+// "Keeping state"): check it, then hand the run the new version, or say
+// why it needs a new run. The tests the change reaches run as in a cycle.
+// The cause of a new run, if one is needed; an empty text starts one with
+// the save as the cause.
+let swapCycle(folder: String, changes: Vec<WatchChange>, kept: KeepState): Option<String> {
+  let mut files: Vec<WatchedFile> = Vec.new();
+
+  for (let change in changes) {
+    Vec.push(mut files, WatchedFile {
+      path: change.path.clone();
+      previous: change.previous.clone();
+    });
+  }
+
+  let project = match (loadProject(folder)) {
+    | Ok { value } => {
+        value
+      }
+    | Err { error } => {
+        Console.error("struck run: {error.message()}");
+        return Option.None;
+      }
+  };
+
+  let checked = checkProject(move project);
+  let mut failed = false;
+
+  for (let diagnostic in checked.analysis.diagnostics) {
+    if (diagnostic.severity == Severity.Error) {
+      Console.error(render(folder, diagnostic));
+      failed = true;
+    }
+  }
+
+  // The run goes on with the version it has.
+  if (failed) {
+    watchLine("── not swapped: the project has errors ──");
+    return Option.None;
+  }
+
+  let .Ok(program) = lowerFrom(checked, Option.Some { value: String.from("main") }) else {
+    return Option.Some { value: String.new() };
+  };
+
+  let entry = Option.unwrapOr(program.entry.clone(), String.new());
+  let mut held = kept.base.lock();
+
+  let plan = match (baseOf(held)) {
+    | Some { value: (module, _) } => { swapPlan(module, program.module, entry) }
+    | None                        => { SwapPlan.Restart { cause: String.new() } }
+  };
+
+  match (plan) {
+    | Restart { cause } => {
+        return Option.Some { value: cause };
+      }
+    | Swap { changed, names } => {
+        if (Vec.len(changed) > 0) {
+          let mut pending = kept.swaps.pending.lock();
+          let earlier = takeRequest(mut pending);
+
+          let request = SwapRequest {
+            module: program.module.clone();
+            changed: merged(changed, earlier, true);
+            names: merged(names, earlier, false);
+          };
+
+          putRequest(mut pending, move request);
+          kept.swaps.ready.store(true);
+        }
+
+        putBase(mut held, (program.module.clone(), entry.clone()));
+      }
+  };
+
+  watchTests(folder, checked, files);
+  return Option.None;
+}
+
+// `texts` with those of a version the run hasn't taken yet that it lacks:
+// the new version replaces it and swaps what either changed. Its changed
+// symbols with `symbols`, else its names.
+let merged(texts: Vec<String>, earlier: Option<SwapRequest>, symbols: bool): Vec<String> {
+  let mut all = texts.clone();
+
+  let .Some(request) = earlier else { return all; };
+
+  let others = if (symbols) {
+    request.changed.clone()
+  }
+  else {
+    request.names.clone()
+  };
+
+  for (let text in others) {
+    let mut found = false;
+
+    for (let have in all) {
+      found = found || have == text;
+    }
+
+    if (!found) {
+      Vec.push(mut all, text.clone());
+    }
+  }
+
+  return all;
+}
+
+// The version a run that keeps its state has, viewed.
+let baseOf(slot: Option<(IrModule, String)>): Option<(IrModule, String)> { return slot.clone(); }
+
 // One cycle of the loop: check, run `main` unless the check has errors,
-// then the tests that reach what `changes` changed.
-let watchCycle(folder: String, arguments: Vec<String>, changes: Vec<WatchChange>, cancel: Arc<AtomicBool>): unit {
+// then the tests that reach what `changes` changed. `cause`, when set,
+// names why the run started over; `kept` is a run that keeps its state's.
+let watchCycle(folder: String, arguments: Vec<String>, changes: Vec<WatchChange>, cause: Option<String>, cancel: Arc<AtomicBool>, kept: Option<KeepState>): unit {
   let mut paths: Vec<String> = Vec.new();
   let mut files: Vec<WatchedFile> = Vec.new();
 
@@ -286,7 +515,10 @@ let watchCycle(folder: String, arguments: Vec<String>, changes: Vec<WatchChange>
 
   let first = Vec.len(changes) == 0;
 
-  if (!first) {
+  if (cause is .Some(text)) {
+    watchLine("── restarted: {text} ──");
+  }
+  else if (!first) {
     watchLine("── restarted: {watchCause(paths)} ──");
   }
 
@@ -322,7 +554,11 @@ let watchCycle(folder: String, arguments: Vec<String>, changes: Vec<WatchChange>
   }
 
   if (!library) {
-    let run = hostRun(checked, arguments, Option.Some { value: cancel.clone() });
+    let run = hostRun(checked, arguments, Option.Some { value: cancel.clone() }, shareOf(kept));
+
+    if (kept is .Some(state)) {
+      state.live.store(false);
+    }
 
     if (run.outcome == InterpOutcome.Limit { limit: Limit.Stopped }) {
       return;
@@ -394,7 +630,7 @@ let watchLine(text: str): unit {
 // A program that calls C gets the helper that calls it, built first (04
 // §12.05 "C calls from the interpreter"); without `clang`, or when the
 // build fails, a C call ends the run saying why.
-let hostRun(checked: CheckedProject, arguments: Vec<String>, cancel: Option<Arc<AtomicBool>>): Run {
+let hostRun(checked: CheckedProject, arguments: Vec<String>, cancel: Option<Arc<AtomicBool>>, kept: Option<KeepState>): Run {
   let mut options = HostOptions {
     capture: false;
     cancel: cancel.clone();
@@ -403,11 +639,21 @@ let hostRun(checked: CheckedProject, arguments: Vec<String>, cancel: Option<Arc<
     bridgeImports: Vec.new();
     bridgeExports: Vec.new();
     bridgeError: Option.None;
+    swaps: Option.None;
   };
 
   let lowered = lowerFrom(checked, Option.Some { value: String.from("main") });
 
   let .Ok(program) = lowered else { return runOnHostWith(checked, arguments, options); };
+
+  // A run that keeps its state: the version it starts with, and where a
+  // save's next one arrives (05 §14.01.04 "Keeping state").
+  if (kept is .Some(state)) {
+    let mut held = state.base.lock();
+    putBase(mut held, (program.module.clone(), Option.unwrapOr(program.entry.clone(), String.new())));
+    options.swaps = Option.Some { value: state.swaps.clone() };
+    state.live.store(true);
+  }
 
   let plan = bridgePlan(program.module, program.imports);
 

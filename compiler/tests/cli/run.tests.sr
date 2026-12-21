@@ -1,4 +1,4 @@
-import command_line:test_helpers(below, buildJson, buildable, cliProject, ensureRun, exitedWith, runWithInput, struckBinary, struckIn, struckWatching, struckWith, struckWithVariable, toolRuns);
+import command_line:test_helpers(below, buildJson, buildable, cliProject, ensureRun, exitedWith, occurrences, runWithInput, struckBinary, struckIn, struckWatching, struckWatchingWith, struckWith, struckWithVariable, toolRuns);
 import driver:test_helpers(writeFile);
 import sai:test_helpers(textAt);
 
@@ -321,6 +321,72 @@ test "acceptsCMemoryPassedBackButRejectsReadingIt" {
 
   ensureRun(exitedWith(run, 1)
     && run.stderr.contains("memory C allocated"), "reading it stops the run", run);
+
+  let _ = Directory.remove(root);
+}
+
+// `--keep-state` (05 §14.01.04 "Keeping state"): a save that changes a
+// body swaps it into the running program. The counter goes on, and the
+// function value `count` got before the save calls the new body.
+test "acceptsAKeptStateSwapThatKeepsTheCounter" {
+  let root = cliProject("run-keep-swap", "", "let line(n: i32): i32 \{\n  return n;\n}\n\n@effects(io, block)\nlet count(f: dyn Fn(i32) -> i32): unit \{\n  let mut n = 0;\n\n  while (n < 600) \{\n    n = n + 1;\n    print(\"\{n} \{f(n)}\");\n    Thread.sleep(Duration.fromMillis(100));\n  }\n}\n\n@effects(io, block)\nlet main(): i32 \{\n  count(line);\n  return 0;\n}\n");
+
+  let saves = Vec.from([
+    (String.from("3 3\n"), String.from("src/main.sr"), String.from("let line(n: i32): i32 \{\n  return -n;\n}\n\n@effects(io, block)\nlet count(f: dyn Fn(i32) -> i32): unit \{\n  let mut n = 0;\n\n  while (n < 600) \{\n    n = n + 1;\n    print(\"\{n} \{f(n)}\");\n    Thread.sleep(Duration.fromMillis(100));\n  }\n}\n\n@effects(io, block)\nlet main(): i32 \{\n  count(line);\n  return 0;\n}\n")),
+    (String.from("── swapped"), String.from("src/main.sr"), String.from("let line(n: i32): i32 \{\n  return n * 3;\n}\n\n@effects(io, block)\nlet count(f: dyn Fn(i32) -> i32): unit \{\n  let mut n = 0;\n\n  while (n < 600) \{\n    n = n + 1;\n    print(\"\{n} \{f(n)}\");\n    Thread.sleep(Duration.fromMillis(100));\n  }\n}\n\n@effects(io, block)\nlet main(): i32 \{\n  count(line);\n  return 0;\n}\n")),
+  ]);
+
+  let run = struckWatchingWith(root, Vec.from([String.from("--keep-state")]), saves, "── swapped");
+  let output = run.stdout.clone();
+
+  ensureRun(output.contains("── swapped: main.line ──"), "the loop names the swapped function", run.clone());
+
+  ensureRun(occurrences(output, "1 1\n") == 1
+    && !output.contains("1 -1\n")
+    && !output.contains("restarted"), "the run goes on", run.clone());
+
+  ensureRun(output.contains(" -"), "the function value calls the new body", run);
+  let _ = Directory.remove(root);
+}
+
+// A save that changes a type with live values starts over and says why;
+// one with errors leaves the run going.
+test "acceptsAKeptStateRestartWhenATypeChanges" {
+  let root = cliProject("run-keep-type", "type Crate = \{ a: i32; }\n", "let show(c: Crate): String \{\n  return \"crate \{c.a}\";\n}\n\n@effects(io, block)\nlet main(): i32 \{\n  let mut n = 0;\n\n  while (n < 600) \{\n    n = n + 1;\n    print(show(Crate \{ a: n }));\n    Thread.sleep(Duration.fromMillis(100));\n  }\n\n  return 0;\n}\n");
+
+  // The source first, which doesn't check until the type changes too.
+  let saves = Vec.from([
+    (String.from("crate 3\n"), String.from("src/main.sr"), String.from("let show(c: Crate): String \{\n  return \"crate \{c.a}\";\n}\n\n@effects(io, block)\nlet main(): i32 \{\n  let mut n = 0;\n\n  while (n < 600) \{\n    n = n + 1;\n    print(show(Crate \{ a: n; b: 0 }));\n    Thread.sleep(Duration.fromMillis(100));\n  }\n\n  return 0;\n}\n")),
+    (String.from("── not swapped"), String.from("types/main.srd"), String.from("type Crate = \{ a: i32; b: i32; }\n")),
+  ]);
+
+  let run = struckWatchingWith(root, Vec.from([String.from("--keep-state")]), saves, "crate 2\n");
+  ensureRun(run.stdout.contains("── not swapped: the project has errors ──"), "an error leaves the run going", run.clone());
+  ensureRun(run.stdout.contains("── restarted: the type `main.Crate` changed ──\ncrate 1\n"), "the run starts over and names the type", run);
+  let _ = Directory.remove(root);
+}
+
+// A save that changes the locals of a function a frame is running in
+// stops the run and starts it over (05 §14.01.04 "Keeping state").
+test "acceptsAKeptStateRestartWhenARunningFrameChanges" {
+  let root = cliProject("run-keep-frame", "", "@effects(io, block)\nlet spin(): unit \{\n  let mut n = 0;\n\n  while (n < 600) \{\n    n = n + 1;\n    print(\"spin \{n}\");\n    Thread.sleep(Duration.fromMillis(100));\n  }\n}\n\n@effects(io, block)\nlet main(): i32 \{\n  spin();\n  return 0;\n}\n");
+
+  let saves = Vec.from([
+    (String.from("spin 3\n"), String.from("src/main.sr"), String.from("@effects(io, block)\nlet spin(): unit \{\n  let mut n = 0;\n  let extra: i64 = 1;\n\n  while (n < 600) \{\n    n = n + 1;\n    print(\"spin \{n} \{extra}\");\n    Thread.sleep(Duration.fromMillis(100));\n  }\n}\n\n@effects(io, block)\nlet main(): i32 \{\n  spin();\n  return 0;\n}\n")),
+  ]);
+
+  let run = struckWatchingWith(root, Vec.from([String.from("--keep-state")]), saves, "spin 2 1\n");
+  ensureRun(run.stdout.contains("── restarted: `main.spin` is running, and its locals changed ──\nspin 1 1\n"), "the run starts over and names the function", run);
+  let _ = Directory.remove(root);
+}
+
+// `--keep-state` needs `--watch`.
+test "rejectsKeepStateWithoutWatch" {
+  let root = cliProject("run-keep-alone", "", "let main(): i32 \{ return 0; }\n");
+  let run = struckIn(root, "run --interpreted --keep-state");
+
+  ensureRun(exitedWith(run, 2)
+    && run.stderr.contains("needs `--watch`"), "it asks for `--watch`", run);
 
   let _ = Directory.remove(root);
 }
