@@ -4,6 +4,7 @@
 // SAI can't answer is added to SAI first.
 
 import driver(analysisStackBytes, onLargeStack);
+import lexer(lex);
 import lsp:cache(answerKey, cachedAnswer, loadCache, saveCache, savedDiagnostics, wordStarts);
 import lsp:diagnostics(convert, fileOf, isPreludeFolder, preludeParts, preludePlace, projectRoot, watchArea);
 import lsp:inlay_hints(encode as encodeHints);
@@ -13,13 +14,18 @@ import lsp:protocol(copyDiagnostic, copyJson, lspArray, lspFlag, lspNumber, lspO
 import lsp:semantic_tokens(encode as encodeTokens, legend);
 import lsp:transport(copyRequestId, readMessage, sendTo);
 import lsp:uri(filePath, fileUri);
+import parser(parse);
 import progress(phaseLoading);
 import project:packages(compilerVersion);
 import sai(saiError);
-import sai:at(targetIn, targetsIn);
+import sai:at(targetIn, targetsIn, wordAt);
 import sai:handlers(checkWithOverlays, snapshotWithOverlays);
+import sai:hints(hintsIn);
+import sai:outline(outlineOf);
 import sai:rename(invalidName);
 import sai:scope(quickScopeNames);
+import sai:signature(signatureFromCheck);
+import sai:tokens(classifiedTokens);
 import workers(checkThreads, inParallel);
 
 
@@ -517,49 +523,195 @@ let sameTexts(left: OrderedMap<String, String>, right: OrderedMap<String, String
   return true;
 }
 
-// How many bytes the two texts begin with in common.
-let commonPrefix(left: str, right: str): usize {
-  let limit = if (String.len(left) < String.len(right)) {
-    String.len(left)
-  }
-  else {
-    String.len(right)
-  };
+// For each open file of the project at `root` whose text isn't the one its
+// last check read, a `publishDiagnostics` at once: the parse errors of the
+// open text, and the last check's other diagnostics of the file the edits
+// left alone, carried to the open text (05 §14.01.06 "Diagnostics").
+export let quickDiagnostics(shared: Arc<CheckShared>, root: str, open: Open, encoding: Encoding): Vec<LspNotification> {
+  let mut sent: Vec<LspNotification> = Vec.new();
 
-  let mut at: usize = 0;
-
-  while (at < limit && String.byteAt(left, at) == String.byteAt(right, at)) {
-    at = at + 1;
+  if (Vec.len(open.parts.files()) > 0) {
+    return sent;
   }
 
-  return at;
-}
+  let last = lastOf(shared, root);
+  let mut texts = Texts.new(String.from(root), open.texts, open.parts);
 
-// Where in the text `last` checked the cursor's offset is, when the file
-// has changed only after it: a word a check read the same as it is now.
-let reusable(last: LastCheck, cursor: Cursor): Option<usize> {
-  let mut before: Option<String> = Option.None;
+  for (let entry in OrderedMap.entries(open.texts)) {
+    let path: View<String> = entry.key;
+    let text: View<String> = entry.value;
+    let mut old: Option<String> = Option.None;
 
-  for (let module in last.checked.project.modules) {
-    if (module.sourcePath == cursor.path) {
-      before = Option.Some { value: String.from(module.source.text()) };
+    if (last is .Some(checked)) {
+      old = checkedText(checked, path);
+    }
+
+    let unchanged = if (old is .Some(read)) {
+      read == text
+    }
+    else {
+      false
+    };
+
+    if (!unchanged) {
+      let mut found: Vec<Diagnostic> = Vec.new();
+
+      if (SourceFile.new(path.clone(), text.clone()) is .Ok(source)) {
+        found = parse(source, lex(source)).diagnostics;
+      }
+
+      if (last is .Some(checked)) {
+        if (old is .Some(read)) {
+          Vec.extend(mut found, carriedDiagnostics(checked, path, TextShift.between(read, text)));
+        }
+      }
+
+      let mut converted: Vec<LspDiagnostic> = Vec.new();
+
+      for (let diagnostic in found) {
+        if (convert(diagnostic, mut texts, encoding) is .Some(pair)) {
+          if (pair is (_, lsp)) {
+            Vec.push(mut converted, copyDiagnostic(lsp));
+          }
+        }
+      }
+
+      Vec.push(mut sent, publish(uriOf(open.uris, root, path), move converted));
     }
   }
 
-  let .Some(old) = before else { return Option.None; };
-  let .Some(now) = OrderedMap.get(cursor.open, cursor.path.clone()) else { return Option.None; };
+  return sent;
+}
 
-  if (old == now) {
-    return Option.Some { value: cursor.offset };
+// The diagnostics of `path` in the check `last` but its lexer's and parser's,
+// at their places in the open text; those the edits changed are left out,
+// and so are their repairs.
+let carriedDiagnostics(last: LastCheck, path: str, shift: TextShift): Vec<Diagnostic> {
+  let mut carried: Vec<Diagnostic> = Vec.new();
+
+  for (let diagnostic in last.checked.model.diagnostics) {
+    let syntax = diagnostic.code.startsWith("L") || diagnostic.code.startsWith("P");
+
+    if (diagnostic.primary.path == path && !syntax) {
+      let start = usize.fromLossy(diagnostic.primary.startByte);
+      let end = usize.fromLossy(diagnostic.primary.endByte);
+
+      if (shift.rangeToNew(start, end) is .Some(moved)) {
+        let (newStart, newEnd) = moved;
+        let mut kept = diagnostic.clone();
+        kept.primary.startByte = u32.fromLossy(newStart);
+        kept.primary.endByte = u32.fromLossy(newEnd);
+        kept.repairs = Vec.new();
+        Vec.retain(mut kept.related, (related) => related.range.path != path);
+        Vec.push(mut carried, move kept);
+      }
+    }
   }
 
-  // A hovered word and the text round it lie inside the part that is the
-  // same, with room to spare.
-  if (cursor.offset + 128 <= commonPrefix(old, now)) {
-    return Option.Some { value: cursor.offset };
+  return carried;
+}
+
+// The hints of `path` in the check `last` that end inside `range` of the
+// open text, carried across the edits since; those the edits changed are
+// left out.
+let carriedHints(last: LastCheck, shift: TextShift, path: str, range: SourceRange): Vec<Hint> {
+  let mut kept: Vec<Hint> = Vec.new();
+  let .Some(found) = hintsIn(last.checked, path) else { return kept; };
+
+  for (let hint in found) {
+    let start = usize.fromLossy(hint.range.startByte);
+    let end = usize.fromLossy(hint.range.endByte);
+
+    if (shift.rangeToNew(start, end) is .Some(moved)) {
+      let (newStart, newEnd) = moved;
+
+      let inside =
+        u32.fromLossy(newEnd) >= range.startByte
+        && u32.fromLossy(newEnd) <= range.endByte;
+
+      if (inside) {
+        let mut carried = hint.clone();
+        carried.range.startByte = u32.fromLossy(newStart);
+        carried.range.endByte = u32.fromLossy(newEnd);
+        Vec.push(mut kept, move carried);
+      }
+    }
+  }
+
+  return kept;
+}
+
+// The text the check `last` read for `path`.
+let checkedText(last: LastCheck, path: str): Option<String> {
+  for (let module in last.checked.project.modules) {
+    if (module.sourcePath == path) {
+      return Option.Some(String.from(module.source.text()));
+    }
   }
 
   return Option.None;
+}
+
+// The last finished check of the project at `root`, and the shift from the
+// text it read for `path` to the open text (05 §14.01.06 "Answers from the
+// last check").
+let lastFile(shared: Arc<CheckShared>, root: str, path: str, open: OrderedMap<String, String>): Option<(LastCheck, TextShift)> {
+  let last = lastOf(shared, root) |> try;
+  let old = checkedText(last, path) |> try;
+
+  let now = if (OrderedMap.get(open, String.from(path)) is .Some(text)) {
+    text.clone()
+  }
+  else {
+    old.clone()
+  };
+
+  let shift = TextShift.between(old, now);
+  return Option.Some((last, shift));
+}
+
+// `range`, of the text the check `last` read, in the open text; `None` when
+// the edit since the check changed it.
+let shiftRange(last: LastCheck, open: OrderedMap<String, String>, range: SourceRange): Option<SourceRange> {
+  let .Some(now) = OrderedMap.get(open, range.path.clone()) else {
+    return Option.Some(range.clone());
+  };
+
+  let .Some(old) = checkedText(last, range.path) else { return Option.Some(range.clone()); };
+
+  if (old == now) {
+    return Option.Some(range.clone());
+  }
+
+  let shift = TextShift.between(old, now);
+  let (start, end) = shift.rangeToNew(usize.fromLossy(range.startByte), usize.fromLossy(range.endByte)) |> try;
+
+  return Option.Some(SourceRange {
+    path: range.path.clone();
+    startByte: u32.fromLossy(start);
+    endByte: u32.fromLossy(end);
+  });
+}
+
+// `target`, found in the check `last`, with its ranges in the open text: a
+// declaration the edit changed is left out.
+let shiftedTarget(last: LastCheck, open: OrderedMap<String, String>, target: SymbolAt): SymbolAt {
+  let mut shifted = target.clone();
+
+  if (shiftRange(last, open, target.range) is .Some(range)) {
+    shifted.range = range.clone();
+  }
+
+  let mut declarations: Vec<SourceRange> = Vec.new();
+
+  for (let declaration in target.declarations) {
+    if (shiftRange(last, open, declaration) is .Some(range)) {
+      Vec.push(mut declarations, range.clone());
+    }
+  }
+
+  shifted.declarations = declarations;
+  return shifted;
 }
 
 let lastOf(shared: Arc<CheckShared>, root: str): Option<LastCheck> {
@@ -1001,10 +1153,94 @@ let runJob(shared: Arc<CheckShared>, job: CheckJob): unit {
   }
 
   if (outcome.done is .Some(found)) {
+    if (found is (_, last)) {
+      // The open files' names are classified before the client is asked
+      // to fetch them again.
+      for (let path in OrderedMap.keys(job.open.texts)) {
+        let _ = tokensOf(shared, job.root, last, path);
+      }
+    }
+  }
+
+  if (Option.isSome(outcome.done)) {
+    let mut requests = refreshRequests(shared);
+
+    for (let request in Vec.drain(mut requests)) {
+      let _ = sendTo(shared.output.clone(), LspMessage.Request { request: request });
+    }
+  }
+
+  if (outcome.done is .Some(found)) {
     if (found is (now, last)) {
       saveCheck(shared, job, last.clone());
     }
   }
+}
+
+// The classified names of `path` in the check `last` of the project at
+// `root`, classified at the first call for the check and kept.
+let tokensOf(shared: Arc<CheckShared>, root: str, last: LastCheck, path: str): Option<Vec<ClassifiedToken>> {
+  let known = keptTokens(shared, root, last.snapshot, path);
+
+  if (Option.isSome(known)) {
+    return known;
+  }
+
+  let tokens = classifiedTokens(last.checked, path) |> try;
+  let mut held = shared.state.lock();
+  let mut files: OrderedMap<String, Vec<ClassifiedToken>> = OrderedMap.new();
+
+  let mut removed = OrderedMap.remove(mut held.classified, String.from(root));
+
+  if (Option.isSome(removed)) {
+    let (snapshot, kept) = Option.unwrap(move removed);
+
+    if (snapshot == last.snapshot) {
+      files = kept;
+    }
+  }
+
+  OrderedMap.insert(mut files, String.from(path), tokens.clone());
+  OrderedMap.insert(mut held.classified, String.from(root), (last.snapshot.clone(), files));
+  return Option.Some(tokens);
+}
+
+// The classified names of `path` kept for the check with `snapshot`.
+let keptTokens(shared: Arc<CheckShared>, root: str, snapshot: str, path: str): Option<Vec<ClassifiedToken>> {
+  let held = shared.state.lock();
+  let entry = OrderedMap.get(held.classified, String.from(root)) |> try;
+
+  if (entry is (kept, files)) {
+    if (kept == snapshot && OrderedMap.get(files, String.from(path)) is .Some(tokens)) {
+      return Option.Some(tokens.clone());
+    }
+  }
+
+  return Option.None;
+}
+
+// The requests that ask the client to fetch again what it shows from the
+// last check, after a check ends (05 §14.01.06 "Answers from the last
+// check").
+export let refreshRequests(shared: Arc<CheckShared>): Vec<LspRequest> {
+  let mut requests: Vec<LspRequest> = Vec.new();
+  let mut methods: Vec<str> = Vec.new();
+
+  if (shared.refreshTokens) {
+    Vec.push(mut methods, "workspace/semanticTokens/refresh");
+  }
+
+  if (shared.refreshHints) {
+    Vec.push(mut methods, "workspace/inlayHint/refresh");
+  }
+
+  for (let method in methods) {
+    let number = shared.refreshes.fetchAdd(1);
+    let id = LspRequestId.Text { value: "struck-check-refresh-{number}" };
+    Vec.push(mut requests, LspRequest.new(move id, String.from(method), Json.Null));
+  }
+
+  return requests;
 }
 
 // The worker thread: after the text of a project has been quiet for
@@ -1046,12 +1282,16 @@ impl Server = {
       hintsChanged: false;
       shared: Option.None;
       workDone: false;
+      refreshTokens: false;
+      refreshHints: false;
       folders: OrderedMap.new();
       waiting: Waiting.new();
       clock: 0;
       answering: Option.None;
       cancelled: false;
       inbox: Vec.new();
+      parked: Vec.new();
+      dropped: Vec.new();
     };
   }
 
@@ -1167,6 +1407,15 @@ impl Server = {
       return Result.Ok(Option.unwrap(move quick));
     }
 
+    // With a worker no request waits for a check: no items now, and the
+    // client asks again as the word grows (05 §14.01.06 "Completion").
+    if (Option.isSome(this.shared)) {
+      let mut fields: Vec<JsonField> = Vec.new();
+      lspPut(mut fields, "isIncomplete", lspFlag(true));
+      lspPut(mut fields, "items", lspArray(Vec.new()));
+      return Result.Ok(lspObject(move fields));
+    }
+
     let request = SaiRequest.ScopeNames {
       params: ScopeNamesParams {
         path: cursor.path.clone();
@@ -1205,21 +1454,9 @@ impl Server = {
 
     let .Some(cursor) = this.cursor(position) else { return Result.Ok(Json.Null); };
 
-    let request = SaiRequest.SignatureHelp {
-      params: SignatureHelpParams {
-        path: cursor.path.clone();
-        offset: u32.fromLossy(cursor.offset);
-        sources: Option.Some { value: overlays(cursor.open) };
-      };
-    };
+    let found = this.signatureAt(cursor);
 
-    let .Ok(response) = this.callSai(cursor.root, move request) else {
-      return Result.Ok(Json.Null);
-    };
-
-    let .SignatureHelp { result } = response else { return Result.Ok(Json.Null); };
-
-    let .Some(signature) = result.signature else { return Result.Ok(Json.Null); };
+    let .Some(signature) = found else { return Result.Ok(Json.Null); };
 
     // Label offsets count UTF-16 code units, whatever the position
     // encoding.
@@ -1246,6 +1483,133 @@ impl Server = {
     };
 
     return Result.Ok(help.toJson());
+  }
+
+  let take(mut this, move request: LspRequest): Option<LspResponse> {
+    if (this.parkFor(request.method, request.params) is .Some(roots)) {
+      Vec.push(mut this.parked, (request, roots.clone()));
+      return Option.None;
+    }
+
+    return Option.Some(this.request(move request));
+  }
+
+  let parkFor(mut this, method: str, params: Json): Option<Vec<String>> {
+    let .Some(shared) = this.shared.clone() else { return Option.None; };
+
+    let mut roots: Vec<String> = Vec.new();
+
+    if (method == "workspace/symbol") {
+      let mut all: OrderedSet<String> = OrderedSet.new();
+
+      for (let document in OrderedMap.values(this.documents)) {
+        if (copyPlace(document.place) is .Some(place)) {
+          if (place is (root, _)) {
+            OrderedSet.insert(mut all, root.clone());
+          }
+        }
+      }
+
+      for (let root in OrderedSet.items(all)) {
+        Vec.push(mut roots, root.clone());
+      }
+    }
+    else if (method == "textDocument/references" || method == "textDocument/implementation" || method == "textDocument/rename") {
+      let .Ok(position) = LspTextDocumentPositionParams.fromJson(params) else {
+        return Option.None;
+      };
+
+      let .Some(document) = OrderedMap.get(this.documents, position.uri.clone()) else {
+        return Option.None;
+      };
+
+      let .Some(place) = copyPlace(document.place) else { return Option.None; };
+
+      let (root, _) = place;
+      Vec.push(mut roots, move root);
+    }
+    else {
+      return Option.None;
+    }
+
+    let mut waiting: Vec<String> = Vec.new();
+
+    for (let root in roots) {
+      if (!this.settled(root)) {
+        Vec.push(mut waiting, root.clone());
+      }
+    }
+
+    if (Vec.len(waiting) == 0) {
+      return Option.None;
+    }
+
+    return Option.Some(waiting);
+  }
+
+  let settled(mut this, root: str): bool {
+    let .Some(shared) = this.shared.clone() else { return true; };
+
+    if (checkWaiting(shared, root)) {
+      return false;
+    }
+
+    let .Some(last) = lastOf(shared, root) else { return true; };
+
+    let open = this.openIn(root);
+    return Vec.len(open.parts.files()) > 0 || sameTexts(last.texts, open.texts);
+  }
+
+  let answerParked(mut this): Vec<LspResponse> {
+    let mut answers = Mem.replace(mut this.dropped, Vec.new());
+
+    if (Vec.len(this.parked) == 0) {
+      return answers;
+    }
+
+    let mut parked = Mem.replace(mut this.parked, Vec.new());
+
+    for (let entry in Vec.drain(mut parked)) {
+      let (request, roots) = entry;
+      let mut ready = true;
+
+      for (let root in roots) {
+        ready = ready && this.settled(root);
+      }
+
+      if (ready) {
+        Vec.push(mut answers, this.request(move request));
+      }
+      else {
+        Vec.push(mut this.parked, (request, roots));
+      }
+    }
+
+    return answers;
+  }
+
+  // The signature of the call open at the cursor: with a worker from the
+  // last check, never waiting (05 §14.01.06 "Answers from the last check");
+  // else from a check of the open text.
+  let signatureAt(mut this, cursor: Cursor): Option<CallSignature> {
+    if (this.shared is .Some(shared) && Vec.len(cursor.parts.files()) == 0) {
+      let (last, shift) = lastFile(shared, cursor.root, cursor.path, cursor.open) |> try;
+      return signatureFromCheck(last.checked, cursor.path, shift, cursor.offset);
+    }
+
+    let request = SaiRequest.SignatureHelp {
+      params: SignatureHelpParams {
+        path: cursor.path.clone();
+        offset: u32.fromLossy(cursor.offset);
+        sources: Option.Some { value: overlays(cursor.open) };
+      };
+    };
+
+    let .Ok(response) = this.callSai(cursor.root, move request) else { return Option.None; };
+
+    let .SignatureHelp { result } = response else { return Option.None; };
+
+    return result.signature;
   }
 
   let references(mut this, move params: Json): Result<Json, String> {
@@ -1493,6 +1857,28 @@ impl Server = {
       endByte: u32.fromLossy(offsetOf(text, read.range.end, this.encoding) + first);
     };
 
+    // A file of the project: the last check's hints, carried across the
+    // edits since (05 §14.01.06 "Answers from the last check").
+    if (this.shared is .Some(shared) && Option.isNone(open.parts.joined(written))) {
+      let mut kept: Vec<Hint> = Vec.new();
+      let mut held = lastFile(shared, root, written, open.texts);
+
+      if (Option.isSome(held)) {
+        let (last, shift) = Option.unwrap(move held);
+        kept = carriedHints(last, shift, written, range);
+      }
+
+      Vec.sortBy(mut kept, (hint) => (hint.range.endByte, hint.kind == HintKind.Chain));
+      let encoded = encodeHints(text, 0, kept, settings, this.encoding);
+      let mut shown: Vec<Json> = Vec.new();
+
+      for (let hint in encoded) {
+        Vec.push(mut shown, hint.toJson());
+      }
+
+      return Result.Ok(lspArray(move shown));
+    }
+
     let request = SaiRequest.HintsList {
       params: HintsListParams {
         path: path;
@@ -1539,6 +1925,37 @@ impl Server = {
         path = prelude.clone();
         first = part.start;
       }
+    }
+
+    // A file of the project: the last check's tokens, carried across the
+    // edits since; those the edits changed are left to the editor's grammar
+    // (05 §14.01.06 "Answers from the last check").
+    if (this.shared is .Some(shared) && Vec.len(open.parts.files()) == 0) {
+      let mut tokens: Vec<ClassifiedToken> = Vec.new();
+
+      let mut held = lastFile(shared, root, written, open.texts);
+
+      if (Option.isSome(held)) {
+        let (last, shift) = Option.unwrap(move held);
+
+        if (tokensOf(shared, root, last, written) is .Some(classified)) {
+          for (let token in classified) {
+            let start = usize.fromLossy(token.range.startByte);
+            let end = usize.fromLossy(token.range.endByte);
+
+            if (shift.rangeToNew(start, end) is .Some(moved)) {
+              let (newStart, newEnd) = moved;
+              let mut carried = token.clone();
+              carried.range.startByte = u32.fromLossy(newStart);
+              carried.range.endByte = u32.fromLossy(newEnd);
+              Vec.push(mut tokens, move carried);
+            }
+          }
+        }
+      }
+
+      let data = encodeTokens(text, 0, tokens, this.encoding);
+      return Result.Ok(LspSemanticTokens { resultId: Option.None; data: data } .toJson());
     }
 
     let request = SaiRequest.TokensClassify {
@@ -1588,23 +2005,36 @@ impl Server = {
       }
     }
 
-    let request = SaiRequest.SymbolOutline {
-      params: SymbolOutlineParams {
-        path: path;
-        sources: Option.Some { value: overlays(open.texts) };
+    // A file of the project: a parse of its open text alone, never a check
+    // (05 §14.01.06 "Answers from the last check").
+    let mut outline: Vec<OutlineSymbol> = Vec.new();
+
+    if (bounded) {
+      let request = SaiRequest.SymbolOutline {
+        params: SymbolOutlineParams {
+          path: path;
+          sources: Option.Some { value: overlays(open.texts) };
+        };
       };
-    };
 
-    let response: SaiResponse = match (this.callSai(root, move request)) {
-      | Ok { value }  => { value }
-      | Err { error } => { return Result.Err(saiError(error)); }
-    };
+      let response: SaiResponse = match (this.callSaiNow(root, move request)) {
+        | Ok { value }  => { value }
+        | Err { error } => { return Result.Err(saiError(error)); }
+      };
 
-    let .SymbolOutline { result } = response else { return Result.Ok(Json.Null); };
+      let .SymbolOutline { result } = response else { return Result.Ok(Json.Null); };
+
+      outline = result.symbols;
+    }
+    else {
+      let .Some(parsed) = outlineOf(path, text) else { return Result.Ok(Json.Null); };
+
+      outline = parsed;
+    }
 
     let mut symbols: Vec<Json> = Vec.new();
 
-    for (let symbol in result.symbols) {
+    for (let symbol in outline) {
       let start = usize.fromLossy(symbol.range.startByte);
       let end = usize.fromLossy(symbol.range.endByte);
       let inside = start >= first && (!bounded || (start < last && end <= last));
@@ -1749,6 +2179,7 @@ impl Server = {
       published: OrderedMap.new();
       saved: OrderedMap.new();
       tried: OrderedSet.new();
+      classified: OrderedMap.new();
     };
 
     this.shared = Option.Some {
@@ -1758,18 +2189,22 @@ impl Server = {
         encoding: this.encoding;
         workDone: this.workDone;
         tokens: AtomicUsize.new(0);
+        refreshTokens: this.refreshTokens;
+        refreshHints: this.refreshHints;
+        refreshes: AtomicUsize.new(0);
       });
     };
   }
 
   let schedule(mut this): Vec<LspNotification> {
-    let sent = Mem.replace(mut this.logs, Vec.new());
+    let mut sent = Mem.replace(mut this.logs, Vec.new());
     let dirty = Mem.replace(mut this.dirty, OrderedSet.new());
     let .Some(shared) = this.shared.clone() else { return sent; };
     let mut queued = false;
 
     for (let root in OrderedSet.items(dirty)) {
       let open = this.openIn(root);
+      Vec.extend(mut sent, quickDiagnostics(shared, root, open, this.encoding));
       let session = this.sessionOf(root);
       putJob(shared, CheckJob { root: root.clone(); open: open; session: session });
       queued = true;
@@ -1840,6 +2275,9 @@ impl Server = {
     }
   }
 
+  // The answer from the last check, or a saved one; with a worker never
+  // a wait: no answer at once when neither holds (05 §14.01.06 "Answers
+  // from the last check").
   let fastTarget(mut this, cursor: Cursor): Option<(Option<SymbolAt>, Texts)> {
     let shared = this.shared.clone() |> try;
 
@@ -1849,44 +2287,43 @@ impl Server = {
     }
 
     let session = this.sessionOf(cursor.root);
-    let mut waiting = true;
-    let mut answer: Option<(Option<SymbolAt>, Texts)> = Option.None;
 
-    while (waiting) {
-      let last = lastOf(shared, cursor.root);
+    let mut held = lastFile(shared, cursor.root, cursor.path, cursor.open);
 
-      let at: Option<usize> = if (last is .Some(found)) {
-        reusable(found, cursor)
-      }
-      else {
-        Option.None
-      };
+    if (Option.isSome(held)) {
+      let (last, shift) = Option.unwrap(move held);
+      let mut start = cursor.offset;
+      let mut end = cursor.offset;
 
-      if (at is .Some(offset)) {
-        waiting = false;
-        let found = Option.unwrap(move last);
-        let target = targetIn(session.clone(), found.checked.clone(), cursor.path, u32.fromLossy(offset));
-
-        if (target is .Ok { value }) {
-          answer = Option.Some {
-            value: (value.clone(), Texts.new(cursor.root.clone(), found.texts.clone(), Parts.empty()));
-          };
+      if (wordAt(shift.new, cursor.offset) is .Some(word)) {
+        if (word is (wordStart, wordEnd)) {
+          start = wordStart;
+          end = wordEnd;
         }
       }
-      else if (savedAnswer(shared, cursor) is .Some(saved)) {
-        waiting = false;
-        answer = Option.Some { value: saved.clone() };
-      }
-      else if (!this.cancelled && checkWaiting(shared, cursor.root)) {
-        Thread.sleep(Duration.fromMillis(pollMillis()));
-        this.cancelled = this.cancelledWhileWaiting();
-      }
-      else {
-        waiting = false;
+
+      if (shift.rangeToOld(start, end) is .Some(old)) {
+        if (old is (oldStart, oldEnd)) {
+          let offset = oldStart + (cursor.offset - start);
+
+          if (targetIn(session.clone(), last.checked.clone(), cursor.path, u32.fromLossy(offset)) is .Ok { value }) {
+            let mut answer: Option<SymbolAt> = Option.None;
+
+            if (value is .Some(target)) {
+              answer = Option.Some(shiftedTarget(last, cursor.open, target));
+            }
+
+            return Option.Some((answer, cursor.texts()));
+          }
+        }
       }
     }
 
-    return answer;
+    if (savedAnswer(shared, cursor) is .Some(saved)) {
+      return Option.Some(saved.clone());
+    }
+
+    return Option.Some((Option.None, cursor.texts()));
   }
 
   let target(mut this, cursor: Cursor): Option<SymbolAt> {
@@ -1960,6 +2397,27 @@ impl Server = {
   let notification(mut this, message: LspNotification): unit {
     let params = copyJson(message.params);
     let method = message.method.clone();
+
+    // A parked request the client cancelled is answered so at once (05
+    // §14.01.06 "Stopping a check").
+    if (method == "$/cancelRequest") {
+      let resent = LspNotification.new(method.clone(), copyJson(params));
+
+      if (cancelTarget(LspMessage.Notification { notification: resent }) is .Some(target)) {
+        let mut parked = Mem.replace(mut this.parked, Vec.new());
+
+        for (let entry in Vec.drain(mut parked)) {
+          let (request, roots) = entry;
+
+          if (sameRequestId(request.id, target)) {
+            Vec.push(mut this.dropped, LspResponse.err(copyRequestId(request.id), LspErrorCode.RequestCancelled.code(), String.from("the request was cancelled")));
+          }
+          else {
+            Vec.push(mut this.parked, (request, roots));
+          }
+        }
+      }
+    }
 
     if (method == "textDocument/didOpen") {
       if (LspDidOpenParams.fromJson(params) is .Ok(opened)) {
@@ -2289,6 +2747,8 @@ export let serve(mut connection: LspConnection): Result<unit, String> {
 
   let mut server = Server.new(encoding);
   server.workDone = Option.unwrapOr(params.workDoneProgress, false);
+  server.refreshTokens = Option.unwrapOr(params.semanticTokensRefreshSupport, false);
+  server.refreshHints = refreshes;
 
   // On standard input the checks run on a worker thread, so a request is
   // answered while one runs.
@@ -2321,9 +2781,23 @@ export let serve(mut connection: LspConnection): Result<unit, String> {
         return Result.Err(error.clone());
       }
 
-      // Files changed outside the editor wait for their quiet period: the
-      // next message is waited for no longer than that (05 §14.01.06).
-      if (server.dueAt() is .Some(limit)) {
+      // Files changed outside the editor wait for their quiet period, and
+      // parked requests for their check: the next message is waited for no
+      // longer than that (05 §14.01.06).
+      let mut due = server.dueAt();
+
+      if (Vec.len(server.parked) > 0) {
+        let poll = connection.now() + u64.fromLossy(pollMillis());
+
+        due = if (due is .Some(limit)) {
+          Option.Some(Math.min(limit, poll))
+        }
+        else {
+          Option.Some(poll)
+        };
+      }
+
+      if (due is .Some(limit)) {
         let arrival = connection.receiveBefore(limit) |> try;
 
         match (arrival) {
@@ -2346,6 +2820,8 @@ export let serve(mut connection: LspConnection): Result<unit, String> {
               if (server.release(upto)) {
               sendAll(mut connection, dispatch(mut server)) |> try;
             }
+
+              sendAnswers(mut connection, server.answerParked()) |> try;
             }
         };
       }
@@ -2368,8 +2844,14 @@ export let serve(mut connection: LspConnection): Result<unit, String> {
             return Result.Ok(());
           }
 
-            let response = server.request(move request);
-            connection.send(LspMessage.Response { response: response }) |> try;
+            let mut taken = server.take(move request);
+            let mut answered: Vec<LspResponse> = Vec.new();
+
+            if (Option.isSome(taken)) {
+            Vec.push(mut answered, Option.unwrap(move taken));
+          }
+
+            sendAnswers(mut connection, move answered) |> try;
           }
         | Response { response } => {}
         | Notification { notification: note } => {
@@ -2384,6 +2866,7 @@ export let serve(mut connection: LspConnection): Result<unit, String> {
             pending = next;
             failure = failed;
             sendAll(mut connection, dispatch(mut server)) |> try;
+            sendAnswers(mut connection, server.answerParked()) |> try;
             let changed = Mem.replace(mut server.hintsChanged, false);
 
             if (changed && refreshes) {
@@ -2399,6 +2882,17 @@ export let serve(mut connection: LspConnection): Result<unit, String> {
           }
       };
     }
+  }
+
+  return Result.Ok(());
+}
+
+// Sends each of `answers`.
+let sendAnswers(mut connection: LspConnection, move answers: Vec<LspResponse>): Result<unit, String> {
+  let mut all = answers;
+
+  for (let response in Vec.drain(mut all)) {
+    connection.send(LspMessage.Response { response: response }) |> try;
   }
 
   return Result.Ok(());

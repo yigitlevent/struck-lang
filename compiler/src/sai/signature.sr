@@ -5,6 +5,7 @@ import sai:at(wordAt);
 import sai:handlers(applyOverlays);
 import sai:helpers(projectError);
 import sai:imports(jsonArray, jsonCheckObject, jsonNumber, jsonObject, jsonOptional, jsonPut, jsonPutOverlays, jsonRanges, jsonReadItems, jsonReadOverlays, jsonReadRanges, jsonReadText, jsonReadU32, jsonRequired, jsonText);
+import sai:scope(quickScopeNames);
 
 
 impl SignatureHelpParams = {
@@ -265,6 +266,91 @@ export let signatureHelp(session: SaiSession, move params: SignatureHelpParams):
       continuation: Option.None;
       snapshot: session.metaSnapshot(snapshot);
     };
+  });
+}
+
+// `signatureHelp` from the check `checked` of older text, without a check
+// of the file as the editor has it, `shift.new` (05 §14.01.06 "Answers from
+// the last check"): the call open at `offset` of it; its callee found in the
+// check in the text it read, `shift.old`, when the edit since the check left
+// the callee's word alone; else by its name among the names the check gives
+// where the callee is typed.
+export let signatureFromCheck(checked: CheckedProject, path: str, shift: TextShift, offset: usize): Option<CallSignature> {
+  let text: View<String> = shift.new;
+  let checkedText: View<String> = shift.old;
+  let call = openCall(text, offset) |> try;
+  let (start, end) = wordAt(text, call.open) |> try;
+
+  if (end != call.open) {
+    return Option.None;
+  }
+
+  if (shift.rangeToOld(start, end) is .Some(old)) {
+    let (oldStart, _) = old;
+    let mut finder = Finder.new();
+    let moved = OpenCall { open: oldStart + (end - start); commas: call.commas };
+    return signatureOf(mut finder, checked, path, checkedText, moved);
+  }
+
+  let sliced = text.slice(start, end) |> try;
+  let word = String.from(sliced);
+  let (_, names) = quickScopeNames(checked, path, text, end) |> try;
+  let mut symbol: Option<SymbolRef> = Option.None;
+
+  for (let name in names) {
+    let callable = name.kind == SymbolAtKind.Function || name.kind == SymbolAtKind.Method;
+
+    if (Option.isNone(symbol) && callable && name.name == word) {
+      symbol = name.symbol.clone();
+    }
+  }
+
+  let wanted = symbol |> try;
+  let mut declaration: Option<SourceRange> = Option.None;
+
+  for (let info in checked.model.symbols) {
+    if (Option.isNone(declaration) && info.symbol == wanted) {
+      declaration = info.declaration.clone();
+    }
+  }
+
+  let declared = declaration |> try;
+  let mut label: Option<String> = Option.None;
+
+  for (let module in checked.resolved.modules) {
+    if (Option.isNone(label) && module.sourcePath == declared.path) {
+      label = header(module.source.text(), declared);
+    }
+  }
+
+  let written = label |> try;
+  let mut parameters = parameterRanges(written) |> try;
+  // `p.shift(…)` gives `this`; `Point.shift(…)`, through a type's name, doesn't.
+  let dotted = start > 0 && String.byteAt(text, start - 1) == b'.';
+  let mut throughType = false;
+
+  if (dotted && wordAt(text, start - 1) is .Some(before)) {
+    let (wordStart, _) = before;
+    let first = String.byteAt(text, wordStart);
+    throughType = first >= b'A' && first <= b'Z';
+  }
+
+  if (dotted && !throughType && Vec.len(parameters) > 0) {
+    let first =
+      written.slice(usize.fromLossy(parameters[0].start), usize.fromLossy(parameters[0].end))
+      |> Option.unwrapOr("");
+
+    if (first.trim().endsWith("this")) {
+      let _ = Vec.remove(mut parameters, 0);
+    }
+  }
+
+  return Option.Some(CallSignature {
+    label: written;
+    parameters: parameters;
+    activeParameter: u32.fromLossy(call.commas);
+    symbol: Option.Some(wanted);
+    declarations: Vec.from([declared]);
   });
 }
 

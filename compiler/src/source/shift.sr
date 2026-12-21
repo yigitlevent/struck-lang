@@ -1,0 +1,119 @@
+// Offsets carried across an edit, for answers from the last check (05
+// §14.01.06 "Answers from the last check").
+
+impl TextShift = {
+  let between(old, new) {
+    let oldLength = String.len(old);
+    let newLength = String.len(new);
+    let limit = Math.min(oldLength, newLength);
+    let mut prefix: usize = 0;
+
+    while (prefix < limit && String.byteAt(old, prefix) == String.byteAt(new, prefix)) {
+      prefix = prefix + 1;
+    }
+
+    // Back to the start of the word the two may differ inside: of `two`
+    // and `three`, the shared `t` is no common part.
+    while (prefix > 0 && wordByte(String.byteAt(old, prefix - 1))) {
+      prefix = prefix - 1;
+    }
+
+    let mut suffix: usize = 0;
+
+    while (suffix < limit - prefix && String.byteAt(old, oldLength - 1 - suffix) == String.byteAt(new, newLength - 1 - suffix)) {
+      suffix = suffix + 1;
+    }
+
+    // Forward to the start of a word in both texts.
+    while (suffix > 0 && wordByte(String.byteAt(old, oldLength - suffix)) && (wordBefore(old, oldLength - suffix) || wordBefore(new, newLength - suffix))) {
+      suffix = suffix - 1;
+    }
+
+    return TextShift {
+      old: String.from(old);
+      new: String.from(new);
+      prefix: prefix;
+      oldEnd: oldLength - suffix;
+      newEnd: newLength - suffix;
+    };
+  }
+
+  let toNew(this, offset) {
+    if (offset < this.prefix || (offset == this.prefix && this.oldEnd == this.prefix && this.newEnd == this.prefix)) {
+      return Option.Some(offset);
+    }
+
+    if (offset >= this.oldEnd && offset <= String.len(this.old)) {
+      return Option.Some(offset - this.oldEnd + this.newEnd);
+    }
+
+    return Option.None;
+  }
+
+  let toOld(this, offset) {
+    if (offset < this.prefix || (offset == this.prefix && this.oldEnd == this.prefix && this.newEnd == this.prefix)) {
+      return Option.Some(offset);
+    }
+
+    if (offset >= this.newEnd && offset <= String.len(this.new)) {
+      return Option.Some(offset - this.newEnd + this.oldEnd);
+    }
+
+    return Option.None;
+  }
+
+  let rangeToNew(this, start, end) {
+    return carried(this.old, this.new, this.prefix, this.oldEnd, this.newEnd, start, end);
+  }
+
+  let rangeToOld(this, start, end) {
+    return carried(this.new, this.old, this.prefix, this.newEnd, this.oldEnd, start, end);
+  }
+}
+
+// The range `start..end` of `source` in `target`, where the two share `prefix`
+// bytes and `source` from `sourceEnd` is `target` from `targetEnd`.
+let carried(source: str, target: str, prefix: usize, sourceEnd: usize, targetEnd: usize, start: usize, end: usize): Option<(usize, usize)> {
+  if (start > end || end > String.len(source)) {
+    return Option.None;
+  }
+
+  let mut moved: Option<(usize, usize)> = Option.None;
+
+  if (end <= prefix) {
+    moved = Option.Some((start, end));
+  }
+  else if (start >= sourceEnd) {
+    moved = Option.Some((start - sourceEnd + targetEnd, end - sourceEnd + targetEnd));
+  }
+
+  let .Some(found) = moved else { return Option.None; };
+  let (newStart, newEnd) = found;
+
+  // The bytes round the range are as they were: a word the edit made
+  // longer isn't the word that was read.
+  if (wordBefore(source, start) != wordBefore(target, newStart) || wordAfter(source, end) != wordAfter(target, newEnd)) {
+    return Option.None;
+  }
+
+  return Option.Some((newStart, newEnd));
+}
+
+// Whether the byte before `at` belongs to a word.
+let wordBefore(text: str, at: usize): bool {
+  return at > 0 && wordByte(String.byteAt(text, at - 1));
+}
+
+// Whether the byte at `at` belongs to a word.
+let wordAfter(text: str, at: usize): bool {
+  return at < String.len(text) && wordByte(String.byteAt(text, at));
+}
+
+let wordByte(byte: u8): bool {
+  return
+    (byte >= b'a' && byte <= b'z')
+    || (byte >= b'A' && byte <= b'Z')
+    || (byte >= b'0' && byte <= b'9')
+    || byte == b'_'
+    || byte >= 128;
+}

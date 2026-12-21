@@ -56,6 +56,11 @@ type Server = {
   pub shared: Option<Arc<CheckShared>>;
   // The client shows work-done progress, which a check reports.
   pub workDone: bool;
+  // The client can be asked to fetch semantic tokens and inlay hints again,
+  // which the worker does after each check (05 §14.01.06 "Answers from the
+  // last check").
+  pub refreshTokens: bool;
+  pub refreshHints: bool;
   // The last dependency folders of each project's check, for a server with
   // no worker thread; with one they are in `CheckShared`'s last checks.
   pub folders: OrderedMap<String, Vec<String>>;
@@ -71,6 +76,12 @@ type Server = {
   // The messages read from standard input while a request waited, in
   // order: the serve loop handles them before reading more.
   pub inbox: Vec<LspMessage>;
+  // The requests that wait for a check of the text the editor has, and the
+  // projects each waits for; the serve loop answers each when those are
+  // checked (05 §14.01.06 "Answers from the last check").
+  pub parked: Vec<(LspRequest, Vec<String>)>;
+  // The answers to parked requests the client cancelled, sent next.
+  pub dropped: Vec<LspResponse>;
 }
 
 // The projects whose files changed outside the editor and wait to be
@@ -138,6 +149,10 @@ type CheckState = {
   pub saved: OrderedMap<String, LspCache>;
   // The projects whose saved check was looked for.
   pub tried: OrderedSet<String>;
+  // The classified names of the files of each project's last check, by
+  // the check's snapshot, then by path: classified once per check (05
+  // §14.01.06 "Answers from the last check").
+  pub classified: OrderedMap<String, (String, OrderedMap<String, Vec<ClassifiedToken>>)>;
 }
 
 type CheckShared = {
@@ -149,6 +164,10 @@ type CheckShared = {
   pub workDone: bool;
   // Numbers the progress tokens.
   pub tokens: AtomicUsize;
+  pub refreshTokens: bool;
+  pub refreshHints: bool;
+  // Numbers the refresh requests the worker sends.
+  pub refreshes: AtomicUsize;
 }
 
 // What `Server.navigate` answers about the symbol at a position. Rust passes
@@ -181,6 +200,17 @@ impl Server = {
   // `textDocument/signatureHelp`, over SAI `signature.help`.
   let signatureHelp(mut this, move params: Json): Result<Json, String>;
   // `textDocument/references`, over SAI `symbol.references`.
+  let signatureAt(mut this, cursor: Cursor): Option<CallSignature>;
+  // Takes `request`: its answer, or none when it is parked.
+  let take(mut this, move request: LspRequest): Option<LspResponse>;
+  // The projects a request of `method` waits for a check of, when it needs
+  // its project checked as the editor has it and isn't.
+  let parkFor(mut this, method: str, params: Json): Option<Vec<String>>;
+  // Whether the project at `root` is checked as the editor has it, or no
+  // check of it will come.
+  let settled(mut this, root: str): bool;
+  // The answers to the parked requests now settled, and to those cancelled.
+  let answerParked(mut this): Vec<LspResponse>;
   let references(mut this, move params: Json): Result<Json, String>;
   // `textDocument/implementation`, over SAI `symbol.implementations`.
   let implementations(mut this, move params: Json): Result<Json, String>;

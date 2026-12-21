@@ -192,6 +192,30 @@ export let tokensClassify(session: SaiSession, move params: TokensClassifyParams
 
   let (checked, snapshot) = session.checkUnrecorded(move project, params.expectedSnapshot) |> try;
   let path = Result.unwrapOr(normalizeSourcePath(params.path), params.path.clone());
+
+  let .Some(kept) = classifiedTokens(checked, path) else {
+    return Result.Err {
+      error: SaiCallError.Operation {
+        error: SaiError.notFound("file.not_found", "path", jsonText(params.path));
+      };
+    };
+  };
+
+  return Result.Ok {
+    value: TokensClassifyResult {
+      tokens: kept;
+      meta: ResultMeta {
+        truncated: false;
+        continuation: Option.None;
+        snapshot: session.metaSnapshot(snapshot);
+      };
+    };
+  };
+}
+
+// The classified names of the file at `path` in the check `checked`, in
+// order; `None` when the check has no such file (04 §11.03.16).
+export let classifiedTokens(checked: CheckedProject, path: str): Option<Vec<ClassifiedToken>> {
   let mut index: Option<usize> = Option.None;
 
   for (let at in 0..Vec.len(checked.resolved.modules)) {
@@ -200,13 +224,7 @@ export let tokensClassify(session: SaiSession, move params: TokensClassifyParams
     }
   }
 
-  let .Some(moduleIndex) = index else {
-    return Result.Err {
-      error: SaiCallError.Operation {
-        error: SaiError.notFound("file.not_found", "path", jsonText(params.path));
-      };
-    };
-  };
+  let moduleIndex = index |> try;
 
   let module: View<ResolvedModule> = checked.resolved.modules[moduleIndex];
   // A file that doesn't parse gets no tokens: its recovered tree drops
@@ -255,16 +273,7 @@ export let tokensClassify(session: SaiSession, move params: TokensClassifyParams
     }
   }
 
-  return Result.Ok {
-    value: TokensClassifyResult {
-      tokens: kept;
-      meta: ResultMeta {
-        truncated: false;
-        continuation: Option.None;
-        snapshot: session.metaSnapshot(snapshot);
-      };
-    };
-  };
+  return Option.Some(kept);
 }
 
 let finderRange(path: str, start: usize, end: usize): SourceRange {

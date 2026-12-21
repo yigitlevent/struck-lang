@@ -423,15 +423,8 @@ export let hintsList(session: SaiSession, move params: HintsListParams): Result<
 
   let (checked, snapshot) = session.checkUnrecorded(move project, params.expectedSnapshot) |> try;
   let path = Result.unwrapOr(normalizeSourcePath(params.path), params.path.clone());
-  let mut index: Option<usize> = Option.None;
 
-  for (let at in 0..Vec.len(checked.resolved.modules)) {
-    if (Option.isNone(index) && checked.resolved.modules[at].sourcePath == path) {
-      index = Option.Some { value: at };
-    }
-  }
-
-  let .Some(moduleIndex) = index else {
+  let .Some(hints) = hintsIn(checked, path) else {
     return Result.Err {
       error: SaiCallError.Operation {
         error: SaiError.notFound("file.not_found", "path", jsonText(params.path));
@@ -439,25 +432,11 @@ export let hintsList(session: SaiSession, move params: HintsListParams): Result<
     };
   };
 
-  let module: View<ResolvedModule> = checked.resolved.modules[moduleIndex];
-  let types: View<TypeCheckOutput> = checked.analysis.types;
-  let mut bindings = Bindings { hints: Vec.new() };
-
-  for (let declaration in module.ast.declarations) {
-    visitDeclaration(mut bindings, module, types, declaration);
-  }
-
-  let mut hints = bindings.hints;
-
-  for (let pipeline in checked.analysis.pipelines) {
-    if (pipeline.range.path == path) {
-      Vec.push(mut hints, chainHint(pipeline));
-    }
-  }
-
   let mut kept: Vec<Hint> = Vec.new();
 
-  for (let hint in Vec.drain(mut hints)) {
+  let mut all = hints;
+
+  for (let hint in Vec.drain(mut all)) {
     if (endsInside(params.range, hint)) {
       Vec.push(mut kept, move hint);
     }
@@ -503,6 +482,38 @@ let visitDeclaration(mut bindings: Bindings, module: ResolvedModule, types: Type
 }
 
 // Whether `hint` ends inside `range`; every hint when it is absent.
+// Every hint of the file at `path` in the check `checked`, in no order;
+// `None` when the check has no such file (04 §11.03.17).
+export let hintsIn(checked: CheckedProject, path: str): Option<Vec<Hint>> {
+  let mut index: Option<usize> = Option.None;
+
+  for (let at in 0..Vec.len(checked.resolved.modules)) {
+    if (Option.isNone(index) && checked.resolved.modules[at].sourcePath == path) {
+      index = Option.Some { value: at };
+    }
+  }
+
+  let moduleIndex = index |> try;
+
+  let module: View<ResolvedModule> = checked.resolved.modules[moduleIndex];
+  let types: View<TypeCheckOutput> = checked.analysis.types;
+  let mut bindings = Bindings { hints: Vec.new() };
+
+  for (let declaration in module.ast.declarations) {
+    visitDeclaration(mut bindings, module, types, declaration);
+  }
+
+  let mut hints = bindings.hints;
+
+  for (let pipeline in checked.analysis.pipelines) {
+    if (pipeline.range.path == path) {
+      Vec.push(mut hints, chainHint(pipeline));
+    }
+  }
+
+  return Option.Some(hints);
+}
+
 let endsInside(range: Option<SourceRange>, hint: Hint): bool {
   if (range is .Some(within)) {
     return within.startByte <= hint.range.endByte && hint.range.endByte <= within.endByte;
