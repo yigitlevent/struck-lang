@@ -80,8 +80,16 @@ let finishedRun(output: Output): Result<(NativeRun, Option<i32>), NativeError> {
   let ended: View<ExitStatus> = output.status;
 
   match (ended) {
-    | Exited { code }              => { status = Option.Some { value: code }; }
-    | Signaled { signal: stopped } => { signal = Option.Some { value: stopped }; }
+    | Exited { code } => {
+        signal = crashSignal(code, Env.os() == "windows");
+
+        if (Option.isNone(signal)) {
+          status = Option.Some { value: code };
+        }
+      }
+    | Signaled { signal: stopped } => {
+        signal = Option.Some { value: stopped };
+      }
   };
 
   let finished = NativeRun {
@@ -92,4 +100,35 @@ let finishedRun(output: Output): Result<(NativeRun, Option<i32>), NativeError> {
   };
 
   return Result.Ok { value: (finished, signal) };
+}
+
+// The signal a Windows exit code stands for: a crash there ends the process
+// with its exception code, not a signal, so the common ones are reported as
+// the signal Linux gives (05 §14.01.03). `None` for an ordinary exit code.
+let crashSignal(code: i32, windows: bool): Option<i32> {
+  if (!windows) {
+    return Option.None;
+  }
+
+  // 0xC0000005 access violation, 0xC00000FD stack overflow.
+  if (code == -1073741819 || code == -1073741571) {
+    return Option.Some { value: 11 };
+  }
+
+  // 0xC000001D illegal instruction, 0xC0000096 privileged instruction.
+  if (code == -1073741795 || code == -1073741674) {
+    return Option.Some { value: 4 };
+  }
+
+  // 0xC0000094 integer division by zero.
+  if (code == -1073741676) {
+    return Option.Some { value: 8 };
+  }
+
+  // 0xC0000409 a fast fail, which `abort` raises.
+  if (code == -1073740791) {
+    return Option.Some { value: 6 };
+  }
+
+  return Option.None;
 }
