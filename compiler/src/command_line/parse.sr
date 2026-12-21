@@ -531,6 +531,10 @@ let parsePackageInstall(words: Vec<String>): Result<CliCommand, CliLine> {
 }
 
 let parseRun(words: Vec<String>): Result<CliCommand, CliLine> {
+  if (interpretedRun(words)) {
+    return parseRunInterpreted(words);
+  }
+
   if (Vec.len(words) < 2) {
     return Result.Err {
       error: failure("the following required arguments were not provided:\n  <SCRIPT>", "run");
@@ -828,4 +832,68 @@ export let parseLine(args: Vec<String>): CliLine {
   }
 
   return failure("unrecognized subcommand '{first}'", "");
+}
+
+// Whether `run`'s words before `--` hold `--interpreted`.
+let interpretedRun(words: Vec<String>): bool {
+  let mut index: usize = 1;
+
+  while (index < Vec.len(words)) {
+    if (words[index] == "--") {
+      return false;
+    }
+
+    if (words[index] == "--interpreted") {
+      return true;
+    }
+
+    index = index + 1;
+  }
+
+  return false;
+}
+
+// `run --interpreted [--root <dir>] [-- <arguments>…]` (05 §14.01.04).
+let parseRunInterpreted(words: Vec<String>): Result<CliCommand, CliLine> {
+  let mut root: Option<String> = Option.None;
+  let mut arguments: Vec<String> = Vec.new();
+  let mut index: usize = 1;
+  let mut rest = false;
+
+  while (index < Vec.len(words)) {
+    let word = words[index].clone();
+
+    if (rest) {
+      Vec.push(mut arguments, move word);
+    }
+    else if (word == "--") {
+      rest = true;
+    }
+    else if (word == "-h" || word == "--help") {
+      return Result.Err { error: helpLine("run") };
+    }
+    else if (word == "--root") {
+      if (index + 1 >= Vec.len(words)) {
+        return Result.Err {
+          error: failure("a value is required for '--root <ROOT>' but none was supplied", "run");
+        };
+      }
+
+      root = Option.Some { value: words[index + 1].clone() };
+      index = index + 1;
+    }
+    else if (word != "--interpreted") {
+      if (word.startsWith("-")) {
+        return Result.Err { error: unexpected(word, "run") };
+      }
+
+      return Result.Err {
+        error: failure("`--interpreted` runs the project's `main`, not the script `{word}`; put the program's arguments after `--`", "run");
+      };
+    }
+
+    index = index + 1;
+  }
+
+  return Result.Ok { value: CliCommand.RunInterpreted { root: root; arguments: arguments } };
 }

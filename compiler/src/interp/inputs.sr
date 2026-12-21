@@ -521,11 +521,87 @@ impl Inputs = {
       taken: Vec.new();
       children: Vec.new();
       pipes: Vec.new();
+      host: false;
+      hosted: HostIo.empty();
     };
+  }
+
+  // The host's inputs (04 §11.01.06 "Run inputs"): every operation reaches
+  // the machine's console, files, clock, entropy, resolver and processes,
+  // as a native program does; only the arguments are given.
+  let host(arguments: Vec<String>): Inputs {
+    let mut given = RunInputs.empty();
+    given.arguments = arguments.clone();
+    let mut inputs = Inputs.new(move given);
+    inputs.host = true;
+    inputs.hosted = HostIo.new();
+    return inputs;
+  }
+
+  // Whether a byte of standard input can be read without waiting: 1, 0 when
+  // `milliseconds` ran out; the given input is all there at once.
+  let waitInput(mut this, milliseconds: i64): i32 {
+    if (this.host) {
+      return this.hosted.consoleWait(milliseconds);
+    }
+
+    return 1;
+  }
+
+  // The child's variable, working folder and drain: the host's; a scripted
+  // child takes none.
+  let processVariable(mut this, name: str, value: str): unit {
+    if (this.host) {
+      this.hosted.commandVariable(name, value);
+    }
+  }
+
+  let processFolder(mut this, path: str): unit {
+    if (this.host) {
+      this.hosted.commandFolder(path);
+    }
+  }
+
+  let processDrain(mut this, child: i64): i32 {
+    if (this.host) {
+      return this.hosted.drain(child);
+    }
+
+    return 0;
+  }
+
+  // Looks `host` up as the runtime's `lookup` does: 0 when found, keeping
+  // its addresses for `found`, 1 when not, and the host's other codes.
+  let lookupCode(mut this, host: str): i32 {
+    if (!this.host) {
+      return match (this.resolve(host)) {
+        | Ok { value: _ }  => { 0 }
+        | Err { error: _ } => { 1 }
+      };
+    }
+
+    return this.hosted.lookup(host);
+  }
+
+  // The host's sleep; a given run's clock moves only when read.
+  let sleep(this, nanos: i64): unit {
+    if (this.host) {
+      this.hosted.sleep(nanos);
+    }
   }
 
   // The next byte of standard input; `None` past the last.
   let readByte(mut this): Option<u8> {
+    if (this.host) {
+      let read = this.hosted.consoleByte();
+
+      if (read < 0) {
+        return Option.None;
+      }
+
+      return Option.Some { value: u8.fromLossy(read) };
+    }
+
     if (this.stdinAt < Vec.len(this.stdin)) {
       let byte = this.stdin[this.stdinAt];
       this.stdinAt = this.stdinAt + 1;
@@ -536,11 +612,21 @@ impl Inputs = {
   }
 
   // How many bytes of standard input are left: all of it is there at once.
-  let buffered(this): usize { return Vec.len(this.stdin) - this.stdinAt; }
+  let buffered(this): usize {
+    if (this.host) {
+      return this.hosted.consoleBuffered();
+    }
+
+    return Vec.len(this.stdin) - this.stdinAt;
+  }
 
   // Each file whose bytes differ from what the run was given, or that it
   // made, with its text, by path.
   let changedFiles(this): Vec<(String, String)> {
+    if (this.host) {
+      return Vec.new();
+    }
+
     let mut changed: Vec<(String, String)> = Vec.new();
 
     for (let entry in OrderedMap.entries(this.files)) {
@@ -604,6 +690,10 @@ impl Inputs = {
   // Opens `path`: 0 read, 1 write (made or emptied), 2 append, 3 read and
   // write. A handle, or -1.
   let openFile(mut this, path: str, mode: u32): i64 {
+    if (this.host) {
+      return this.hosted.fileOpen(path, mode);
+    }
+
     let .Some(key) = resolve(path) else { return i64.from(this.fail(fileNotFound())); };
 
     if (this.isFolder(key)) {
@@ -666,6 +756,10 @@ impl Inputs = {
   // The next byte of the file `handle`: -1 at its end, -2 when it isn't
   // open.
   let readFileByte(mut this, handle: i64): i32 {
+    if (this.host) {
+      return this.hosted.fileByte(handle);
+    }
+
     let .Some(index) = this.handle(handle) else {
       let _ = this.fail(fileBadHandle());
       return -2;
@@ -692,6 +786,10 @@ impl Inputs = {
   // Writes `byte` at the position of the file `handle`, or at its end when
   // it appends.
   let writeFileByte(mut this, handle: i64, byte: u8): i32 {
+    if (this.host) {
+      return this.hosted.fileWriteByte(handle, byte);
+    }
+
     let .Some(index) = this.handle(handle) else { return this.fail(fileBadHandle()); };
     let file = Option.unwrap(Mem.replace(mut this.open[index], Option.None));
     this.touch(file.path);
@@ -727,6 +825,10 @@ impl Inputs = {
   }
 
   let seekFile(mut this, handle: i64, position: u64): i32 {
+    if (this.host) {
+      return this.hosted.fileSeek(handle, position);
+    }
+
     let .Some(index) = this.handle(handle) else { return this.fail(fileBadHandle()); };
     let file = Option.unwrap(Mem.replace(mut this.open[index], Option.None));
     let at = usize.tryFrom(position) |> Option.unwrapOr(usize.fromLossy(0xFFFF_FFFF_FFFF_FFFFu64));
@@ -739,6 +841,10 @@ impl Inputs = {
   }
 
   let filePosition(mut this, handle: i64): i64 {
+    if (this.host) {
+      return this.hosted.filePosition(handle);
+    }
+
     let .Some(index) = this.handle(handle) else { return i64.from(this.fail(fileBadHandle())); };
 
     if (this.open[index] is .Some(file)) {
@@ -750,6 +856,10 @@ impl Inputs = {
 
   // A flush or a sync: the run's files have nothing to pass on.
   let syncFile(mut this, handle: i64): i32 {
+    if (this.host) {
+      return this.hosted.fileSync(handle);
+    }
+
     if (Option.isSome(this.handle(handle))) {
       return 0;
     }
@@ -758,12 +868,20 @@ impl Inputs = {
   }
 
   let closeFile(mut this, handle: i64): i32 {
+    if (this.host) {
+      return this.hosted.fileClose(handle);
+    }
+
     let .Some(index) = this.handle(handle) else { return this.fail(fileBadHandle()); };
     this.open[index] = Option.None;
     return 0;
   }
 
   let renameFile(mut this, source: str, target: str): i32 {
+    if (this.host) {
+      return this.hosted.rename(source, target);
+    }
+
     let .Some(sourceKey) = resolve(source) else { return this.fail(fileNotFound()); };
     let .Some(targetKey) = resolve(target) else { return this.fail(fileNotFound()); };
 
@@ -874,6 +992,10 @@ impl Inputs = {
   }
 
   let removeFile(mut this, path: str): i32 {
+    if (this.host) {
+      return this.hosted.remove(path);
+    }
+
     let .Some(key) = resolve(path) else { return this.fail(fileNotFound()); };
 
     if (Option.isSome(OrderedMap.remove(mut this.files, key))) {
@@ -891,6 +1013,10 @@ impl Inputs = {
   // What `path` is: 1 a file, 2 a folder; -1 when nothing is there. The run
   // has no links, so `follow` changes nothing.
   let pathKind(mut this, path: str, follow: bool): i32 {
+    if (this.host) {
+      return this.hosted.kind(path, follow);
+    }
+
     if (resolve(path) is .Some(key)) {
       if (OrderedMap.contains(this.files, key)) {
         return 1;
@@ -906,6 +1032,10 @@ impl Inputs = {
 
   // The size of a file; -1 when it failed.
   let fileSize(mut this, path: str): i64 {
+    if (this.host) {
+      return this.hosted.size(path);
+    }
+
     if (resolve(path) is .Some(key)) {
       if (OrderedMap.get(this.files, key) is .Some(bytes)) {
         return countOf(Vec.len(bytes));
@@ -923,6 +1053,10 @@ impl Inputs = {
   // clock's start for one the run was given and never wrote, the clock's
   // next reading for one it wrote. The least `i64` when it failed.
   let fileModified(mut this, path: str): i64 {
+    if (this.host) {
+      return this.hosted.modified(path);
+    }
+
     if (resolve(path) is .Some(key)) {
       if (OrderedMap.contains(this.files, key) || this.isFolder(key)) {
         let mut time = this.given.clock.start;
@@ -941,6 +1075,10 @@ impl Inputs = {
 
   // Makes the folder `path`, whose parent is there.
   let makeFolder(mut this, path: str): i32 {
+    if (this.host) {
+      return this.hosted.makeFolder(path);
+    }
+
     let .Some(key) = resolve(path) else { return this.fail(fileNotFound()); };
 
     if (OrderedMap.contains(this.files, key) || this.isFolder(key)) {
@@ -960,6 +1098,10 @@ impl Inputs = {
 
   // Removes the folder `path` when nothing is in it.
   let removeFolder(mut this, path: str): i32 {
+    if (this.host) {
+      return this.hosted.removeFolder(path);
+    }
+
     let .Some(key) = resolve(path) else { return this.fail(fileNotFound()); };
 
     if (String.len(key) == 0) {
@@ -981,7 +1123,11 @@ impl Inputs = {
 
   // A mode change: the run's files keep none, so it succeeds when `path` is
   // there.
-  let setPermissions(mut this, path: str): i32 {
+  let setPermissions(mut this, path: str, mode: u32): i32 {
+    if (this.host) {
+      return this.hosted.setPermissions(path, mode);
+    }
+
     if (resolve(path) is .Some(key)) {
       if (OrderedMap.contains(this.files, key) || this.isFolder(key)) {
         return 0;
@@ -994,6 +1140,10 @@ impl Inputs = {
   // Keeps the names in the folder `path`, sorted bytewise, and gives how
   // many; -1 when `path` isn't a folder.
   let listFolder(mut this, path: str): i64 {
+    if (this.host) {
+      return this.hosted.list(path);
+    }
+
     let .Some(key) = resolve(path) else { return i64.from(this.fail(fileNotFound())); };
 
     if (!this.isFolder(key)) {
@@ -1037,6 +1187,10 @@ impl Inputs = {
 
   // Keeps the working folder's absolute path.
   let currentFolder(mut this): i64 {
+    if (this.host) {
+      return this.hosted.current();
+    }
+
     let mut names: Vec<Vec<u8>> = Vec.new();
     Vec.push(mut names, bytesOf(runFolder()));
     this.names = names;
@@ -1046,6 +1200,10 @@ impl Inputs = {
   // Keeps the absolute path of `path`, which must be there; -1 when it
   // isn't.
   let canonicalPath(mut this, path: str): i64 {
+    if (this.host) {
+      return this.hosted.canonical(path);
+    }
+
     if (resolve(path) is .Some(key)) {
       if (OrderedMap.contains(this.files, key) || this.isFolder(key)) {
         let mut text = String.from(runFolder());
@@ -1067,10 +1225,20 @@ impl Inputs = {
 
   // Starts a new command for `program`.
   let processBegin(mut this, program: str): unit {
+    if (this.host) {
+      this.hosted.commandBegin(program);
+      return;
+    }
+
     this.pending = PendingCommand { program: String.from(program); arguments: Vec.new() };
   }
 
   let processArgument(mut this, value: str): unit {
+    if (this.host) {
+      this.hosted.commandArgument(value);
+      return;
+    }
+
     Vec.push(mut this.pending.arguments, String.from(value));
   }
 
@@ -1080,6 +1248,10 @@ impl Inputs = {
   // child three pipes: what it writes is held in its output and errors, and
   // what is written to its input is dropped.
   let processStart(mut this, piped: bool): i64 {
+    if (this.host) {
+      return this.hosted.start(piped);
+    }
+
     let count = Vec.len(this.given.processes);
 
     while (Vec.len(this.taken) > count) {
@@ -1140,6 +1312,10 @@ impl Inputs = {
 
   // The handle of a child's `which`th pipe; -1 when there is none.
   let processPipe(this, child: i64, which: u32): i64 {
+    if (this.host) {
+      return this.hosted.pipe(child, which);
+    }
+
     let .Some(at) = indexOf(child) else { return -1; };
 
     if (at >= Vec.len(this.children)) {
@@ -1171,6 +1347,10 @@ impl Inputs = {
 
   // A pipe's next byte: -1 at its end and -2 when it is an input.
   let pipeRead(mut this, handle: i64): i32 {
+    if (this.host) {
+      return this.hosted.pipeRead(handle);
+    }
+
     if (this.pipeOf(handle) is .Some(at)) {
       let pipe = Option.unwrap(Mem.replace(mut this.pipes[at], Option.None));
 
@@ -1198,6 +1378,10 @@ impl Inputs = {
   }
 
   let pipeBuffered(mut this, handle: i64): usize {
+    if (this.host) {
+      return this.hosted.pipeBuffered(handle);
+    }
+
     let .Some(at) = this.pipeOf(handle) else { return 0; };
 
     if (this.pipes[at] is .Some(pipe)) {
@@ -1207,8 +1391,12 @@ impl Inputs = {
     return 0;
   }
 
-  // A byte written to a child's input is dropped.
-  let pipeWrite(mut this, handle: i64): i32 {
+  // A byte written to a scripted child's input is dropped.
+  let pipeWrite(mut this, handle: i64, byte: u8): i32 {
+    if (this.host) {
+      return this.hosted.pipeWrite(handle, byte);
+    }
+
     if (this.pipeOf(handle) is .Some(at)) {
       if (this.pipes[at] is .Some(pipe)) {
         if (pipe.writer) {
@@ -1221,6 +1409,10 @@ impl Inputs = {
   }
 
   let pipeClose(mut this, handle: i64): i32 {
+    if (this.host) {
+      return this.hosted.pipeClose(handle);
+    }
+
     let .Some(at) = indexOf(handle) else { return this.fail(processBadHandle()); };
 
     if (at >= Vec.len(this.pipes)) {
@@ -1236,6 +1428,10 @@ impl Inputs = {
 
   // Moves a pipe's bytes to a new handle, leaving the old pipe empty.
   let pipeMove(mut this, handle: i64): i64 {
+    if (this.host) {
+      return this.hosted.pipeMove(handle);
+    }
+
     let .Some(at) = this.pipeOf(handle) else { return i64.from(this.fail(processBadHandle())); };
     let pipe = Option.unwrap(Mem.replace(mut this.pipes[at], Option.None));
     let writer = pipe.writer;
@@ -1254,6 +1450,10 @@ impl Inputs = {
   // How a child ends: its exit code, or -1 less the signal; -1 when the
   // child isn't there. The child is forgotten.
   let processWait(mut this, child: i64): i64 {
+    if (this.host) {
+      return this.hosted.wait(child);
+    }
+
     return match (this.takeChild(child)) {
       | Some { value: taken } => { taken.code }
       | None                  => { i64.from(this.fail(processBadHandle())) }
@@ -1273,6 +1473,10 @@ impl Inputs = {
   // A kill of a child that is there changes nothing: it ends as its entry
   // says.
   let processKill(mut this, child: i64): i32 {
+    if (this.host) {
+      return this.hosted.kill(child);
+    }
+
     if (indexOf(child) is .Some(at)) {
       if (at < Vec.len(this.children) && Option.isSome(this.children[at])) {
         return 0;
@@ -1283,11 +1487,20 @@ impl Inputs = {
   }
 
   let processRelease(mut this, child: i64): unit {
+    if (this.host) {
+      this.hosted.release(child);
+      return;
+    }
+
     let _ = this.takeChild(child);
   }
 
   // Keeps the program's own path, `/run/<name>`.
   let executable(mut this, name: str): i64 {
+    if (this.host) {
+      return this.hosted.executable();
+    }
+
     let mut text = String.from(runFolder());
     String.push(mut text, "/");
     String.push(mut text, name);
@@ -1298,21 +1511,62 @@ impl Inputs = {
   }
 
   // The names the last listing kept.
-  let names(this): Vec<Vec<u8>> { return this.names.clone(); }
-  let lastFileError(this): i32 { return this.lastError; }
-  let system(this): i32 { return i32.fromLossy(this.given.system); }
-  let architecture(this): i32 { return i32.fromLossy(this.given.architecture); }
+  let names(this): Vec<Vec<u8>> {
+    if (this.host) {
+      return this.hosted.names.clone();
+    }
+
+    return this.names.clone();
+  }
+
+  let lastFileError(this): i32 {
+    if (this.host) {
+      return this.hosted.lastError;
+    }
+
+    return this.lastError;
+  }
+
+  let system(this): i32 {
+    if (this.host) {
+      return systemNumber();
+    }
+
+    return i32.fromLossy(this.given.system);
+  }
+
+  let architecture(this): i32 {
+    if (this.host) {
+      return architectureNumber();
+    }
+
+    return i32.fromLossy(this.given.architecture);
+  }
+
   let arguments(this): Vec<String> { return this.given.arguments.clone(); }
 
   let variable(this, name: str): Option<String> {
+    if (this.host) {
+      return Env.get(name);
+    }
+
     return match (OrderedMap.get(this.given.environment, String.from(name))) {
       | Some { value: text } => { Option.Some { value: text.clone() } }
       | None                 => { Option.None }
     };
   }
 
-  // The clock's time in nanoseconds; each read moves it one step.
-  let clock(mut this): u64 {
+  // The clock's time in nanoseconds, the system clock's when `system`; each
+  // read of the given clock moves it one step, and both read it.
+  let clock(mut this, system: bool): u64 {
+    if (this.host && system) {
+      return this.hosted.clock(true);
+    }
+
+    if (this.host) {
+      return this.hosted.clock(false);
+    }
+
     let now = this.nextTime();
     this.clockReads = this.clockReads + 1;
     return now;
@@ -1359,16 +1613,51 @@ impl Inputs = {
   }
 
   // The addresses the last `resolve` found.
-  let found(this): Vec<Vec<u8>> { return this.found.clone(); }
+  let found(this): Vec<Vec<u8>> {
+    if (this.host) {
+      return this.hosted.found.clone();
+    }
+
+    return this.found.clone();
+  }
+
   let entropy(this): u64 { return this.given.entropy; }
 
   // The next entropy read: the next SplitMix64 output from the seed, as a
   // harness build of the C runtime gives it.
   let readEntropy(mut this): u64 {
+    if (this.host) {
+      return this.hosted.entropy();
+    }
+
     this.entropyReads = this.entropyReads + 1;
     let mut z = this.given.entropy.wrappingAdd(this.entropyReads.wrappingMul(0x9E37_79B9_7F4A_7C15));
     z = (z ^ (z >> 30)).wrappingMul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrappingMul(0x94D0_49BB_1331_11EB);
     return z ^ (z >> 31);
   }
+}
+
+// The system the host is, as `RawFile.system` gives it: 0 Linux, 1 macOS,
+// 2 Windows.
+let systemNumber(): i32 {
+  if (Env.os() == "macos") {
+    return 1;
+  }
+
+  if (Env.os() == "windows") {
+    return 2;
+  }
+
+  return 0;
+}
+
+// The host's architecture, as `RawFile.architecture` gives it: 0 x86-64,
+// 1 ARM64.
+let architectureNumber(): i32 {
+  if (Env.architecture() == "aarch64") {
+    return 1;
+  }
+
+  return 0;
 }

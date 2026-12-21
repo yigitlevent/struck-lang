@@ -1,5 +1,6 @@
-import command_line:test_helpers(below, cliProject, ensureRun, exitedWith, struckIn, struckWith);
+import command_line:test_helpers(below, buildJson, buildable, cliProject, ensureRun, exitedWith, runWithInput, struckBinary, struckIn, struckWith, toolRuns);
 import driver:test_helpers(writeFile);
+import sai:test_helpers(textAt);
 
 
 // `struck run` (05 §14.01.05).
@@ -70,4 +71,126 @@ test "rejectsRunWithAnInvalidManifestWithExit1" {
   ensureRun(exitedWith(run, 1), "an invalid manifest", run);
   ensureRun(run.stderr.contains("struck.json:1:1: error[M0003]"), "the manifest's diagnostics", run);
   let _ = Directory.remove(root);
+}
+
+// `struck run --interpreted` (05 §14.01.04): the interpreter on the host
+// gives a native build's output and status.
+
+// The project `label` built natively and run in a folder of its own, and
+// run with `--interpreted` in another; each folder starts with `seed.txt`,
+// and both runs get `input` and `arguments`. `None` without `clang`.
+let bothWays(label: str, source: str, input: str, arguments: Vec<String>): Option<(CliRun, CliRun)> {
+  if (!toolRuns("clang")) {
+    return Option.None;
+  }
+
+  let root = buildable(label, "binary", source);
+  let (code, result) = buildJson(root, "");
+  assert(code == Option.Some { value: 0 });
+  let program = textAt(result, "artifact");
+  writeFile(root, "native/seed.txt", "seed\n");
+  writeFile(root, "interpreted/seed.txt", "seed\n");
+  let native = runWithInput(program, below(root, "native"), arguments.clone(), input);
+
+  let mut words: Vec<String> = Vec.from([
+    String.from("run"),
+    String.from("--interpreted"),
+    String.from("--root"),
+    root.clone(),
+    String.from("--"),
+  ]);
+
+  for (let argument in arguments) {
+    Vec.push(mut words, argument.clone());
+  }
+
+  let interpreted = runWithInput(struckBinary(), below(root, "interpreted"), words, input);
+  let _ = Directory.remove(root);
+  return Option.Some { value: (native, interpreted) };
+}
+
+// Both runs printed and ended alike.
+let alike(label: str, source: str, input: str, arguments: Vec<String>): unit {
+  if (bothWays(label, source, input, arguments) is .Some((native, interpreted))) {
+    ensureRun(interpreted.code == native.code, "the native status", interpreted);
+    ensureRun(interpreted.stdout == native.stdout, "the output `{native.stdout}`", interpreted);
+    ensureRun(interpreted.stderr == native.stderr, "the errors `{native.stderr}`", interpreted);
+  }
+}
+
+let noArguments(): Vec<String> { return Vec.new(); }
+
+test "acceptsAnInterpretedRunOfTheConsole" {
+  let source = "let main(): i32 \{\n  print(\"first\");\n  let mut out = Console.output();\n  let raw: Vec<u8> = Sequence.collect(String.bytes(\"raw\\n\"));\n  let _ = out.write(raw);\n  if (Console.readLine() is .Ok(line)) \{ print(\"line \{line}\"); }\n  if (Console.readLine() is .Ok(line)) \{ print(\"line \{line}\"); }\n  if (Console.readLine() is .Err(error)) \{ print(\"ended\"); }\n  Console.error(\"warned\");\n  return 3;\n}\n";
+  alike("run-interpreted-console", source, "one\ntwo\n", noArguments());
+}
+
+test "acceptsAnInterpretedRunOfArgumentsAndVariables" {
+  let source = "let main() \{\n  let args = Process.args();\n  print(\"count \{Vec.len(args)}\");\n  for (let i in 1..Vec.len(args)) \{ print(args[i]); }\n  let path = Option.isSome(Env.get(\"PATH\"));\n  print(\"path \{path}\");\n  let none = Option.isNone(Env.get(\"STRUCK_NO_SUCH_VARIABLE\"));\n  print(\"none \{none}\");\n}\n";
+
+  alike("run-interpreted-arguments", source, "", Vec.from([
+    String.from("a b"),
+    String.from(""),
+    String.from("--flag"),
+  ]));
+}
+
+test "acceptsAnInterpretedRunOfFilesAndFolders" {
+  let source = "let main() \{\n  if (File.readText(\"seed.txt\") is .Ok(text)) \{ print(\"seed \{text.trim()}\"); }\n  let _ = File.writeText(\"a.txt\", \"hello\");\n  let _ = File.append(\"a.txt\", Sequence.collect(String.bytes(\" world\")));\n  if (File.size(\"a.txt\") is .Ok(size)) \{ print(\"size \{size}\"); }\n  let reading = File.open(\"a.txt\", FileMode.Read);\n  if (Result.isOk(reading)) \{\n    let mut opened = Result.unwrap(move reading);\n    let _ = opened.seek(6);\n    let mut bytes: Vec<u8> = Vec.new();\n    let _ = opened.readAll(mut bytes);\n    print(\"tail \{String.fromUtf8Lossy(bytes)}\");\n  }\n  let _ = File.rename(\"a.txt\", \"b.txt\");\n  let before = File.exists(\"a.txt\");\n  let after = File.exists(\"b.txt\");\n  print(\"moved \{before} \{after}\");\n  let _ = Directory.create(\"d/e\");\n  let _ = File.writeText(\"d/e/f.txt\", \"x\");\n  if (Directory.list(\"d\") is .Ok(entries)) \{ for (let entry in entries) \{ print(\"entry \{entry.name}\"); } }\n  let modified = File.modified(\"b.txt\") is .Ok(_);\n  print(\"modified \{modified}\");\n  let refused = File.remove(\"d\") is .Err(_);\n  print(\"remove folder \{refused}\");\n  let _ = Directory.remove(\"d\");\n  let _ = File.remove(\"b.txt\");\n  let folder = Directory.exists(\"d\");\n  let file = File.exists(\"b.txt\");\n  print(\"gone \{folder} \{file}\");\n  let missing = File.readText(\"nothing.txt\") is .Err(IoError.NotFound);\n  print(\"missing \{missing}\");\n}\n";
+  alike("run-interpreted-files", source, "", noArguments());
+}
+
+test "acceptsAnInterpretedRunOfTheClockAndEntropy" {
+  let source = "let main() \{\n  let start = Instant.now();\n  Thread.sleep(Duration.fromMillis(5));\n  print(\"slept \{start.elapsed().asMillis() >= 5}\");\n  print(\"year \{DateTime.now().year() >= 2026}\");\n  let mut random = Random.fromEntropy();\n  let a = random.next();\n  let mut other = Random.fromEntropy();\n  print(\"differ \{a != other.next()}\");\n}\n";
+  alike("run-interpreted-clock", source, "", noArguments());
+}
+
+test "acceptsAnInterpretedRunOfProcesses" {
+  let source = "let main() \{\n  let shell = if (Env.os() == \"windows\") \{ Command.new(\"cmd\").arg(\"/c\").arg(\"echo hi& exit 3\") } else \{ Command.new(\"sh\").arg(\"-c\").arg(\"echo hi; exit 3\") };\n  if (shell.output() is .Ok(output)) \{\n    print(\"said \{String.fromUtf8Lossy(output.stdout).trim()}\");\n    let three = output.status == ExitStatus.Exited \{ code: 3 };\n    print(\"ended \{three}\");\n  }\n  let missing = Command.new(\"struck-no-such-program\").output() is .Err(_);\n  print(\"missing \{missing}\");\n}\n";
+  alike("run-interpreted-processes", source, "", noArguments());
+}
+
+test "acceptsAnInterpretedRunOfTheResolver" {
+  let source = "let main() \{\n  if (Net.lookup(\"127.0.0.1\", 80) is .Ok(found)) \{ for (let address in found) \{ print(\"\{address}\"); } }\n}\n";
+  alike("run-interpreted-resolver", source, "", noArguments());
+}
+
+test "acceptsAnInterpretedRunThatExitsOrAborts" {
+  alike("run-interpreted-exit", "let main() \{\n  print(\"out\");\n  Process.exit(4);\n}\n", "", noArguments());
+  alike("run-interpreted-abort", "let main() \{\n  print(\"out\");\n  let v: Vec<i32> = Vec.new();\n  print(\"\{v[2]}\");\n}\n", "", noArguments());
+}
+
+// A C function ends an interpreted run with an error naming the call.
+test "rejectsAnInterpretedRunThatCallsC" {
+  let root = buildable("run-interpreted-c", "binary", "extern \"C\" \{ @effects() import let cRoot(x: f64): i32; }\n@effects(unsafe) let main(): i32 \{ unsafe \{ return cRoot(49.0); } }\n");
+  let run = struckIn(root, "run --interpreted");
+  ensureRun(exitedWith(run, 1), "the run fails", run);
+
+  ensureRun(run.stderr.contains("the C function `cRoot`")
+    && run.stderr.contains("struck build"), "it names the call", run);
+
+  let _ = Directory.remove(root);
+}
+
+test "rejectsAnInterpretedRunOfAProjectWithErrorsOrALibrary" {
+  let broken = buildable("run-interpreted-broken", "binary", "let main() \{ let x: i32 = true; }\n");
+  let run = struckIn(broken, "run --interpreted");
+
+  ensureRun(exitedWith(run, 1)
+    && run.stderr.contains("error[T0002]")
+    && run.stdout == "", "it prints the errors and runs nothing", run);
+
+  let library = buildable("run-interpreted-library", "library", "export let one(): i32 \{ return 1; }\n");
+  let again = struckIn(library, "run --interpreted");
+
+  ensureRun(exitedWith(again, 1)
+    && again.stderr.contains("a library has no `main`"), "a library", again);
+
+  let script = struckIn(library, "run --interpreted start");
+
+  ensureRun(exitedWith(script, 2)
+    && script.stderr.contains("not the script `start`"), "a script name", script);
+
+  let _ = Directory.remove(broken);
+  let _ = Directory.remove(library);
 }

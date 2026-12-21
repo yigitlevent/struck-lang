@@ -1,7 +1,11 @@
 // `struck run`: a script from the nearest `struck.json`.
 
+import command_line(projectRoot);
 import command_line:check(render);
+import driver(checkProject, onLargeStack);
+import interp(runOnHost);
 import project:manifest(manifestFile, parseManifest);
+import project:scan(loadProject);
 
 
 export let runScript(script: str, arguments: Vec<String>): i32 {
@@ -156,4 +160,103 @@ let exitCode(status: ExitStatus): i32 {
         }
       }
   };
+}
+
+// `struck run --interpreted` (05 §14.01.04): checks the project and runs
+// its `main` in the reference interpreter on the host. The status is a
+// native build's: `main`'s integer value, `Process.exit`'s code, or 101
+// for an abort, reported on standard error.
+export let runInterpreted(root: Option<String>, arguments: Vec<String>): i32 {
+  let folder = match (projectRoot(root, "run")) {
+    | Ok { value }  => { value }
+    | Err { error } => { return error; }
+  };
+
+  let given = arguments.clone();
+  return onLargeStack(move () => runChecked(folder.clone(), given.clone()));
+}
+
+// The rest of `runInterpreted`, on a large stack: checking and the run
+// both recurse.
+let runChecked(folder: String, arguments: Vec<String>): i32 {
+  let project = match (loadProject(folder)) {
+    | Ok { value } => {
+        value
+      }
+    | Err { error } => {
+        Console.error("struck run: {error.message()}");
+        return 1;
+      }
+  };
+
+  let checked = checkProject(move project);
+  let mut failed = false;
+
+  for (let diagnostic in checked.analysis.diagnostics) {
+    if (diagnostic.severity == Severity.Error) {
+      Console.error(render(folder, diagnostic));
+      failed = true;
+    }
+  }
+
+  if (failed) {
+    return 1;
+  }
+
+  if (checked.resolved.manifest is .Some(manifest)) {
+    if (manifest.kind == ProjectKind.Library) {
+      Console.error("struck run: a library has no `main` to run");
+      return 1;
+    }
+  }
+
+  let run = runOnHost(checked, arguments);
+  let mut output = Console.output();
+  let _ = output.flush();
+  return statusOf(run);
+}
+
+// The status of an interpreted run, its report written first.
+let statusOf(run: Run): i32 {
+  let ended: View<InterpOutcome> = run.outcome;
+
+  return match (ended) {
+    | Returned { value } => {
+        match (i64.parse(value)) {
+          | Ok { value: number } => { i32.fromLossy(number) }
+          | Err { error: _ }     => { 0 }
+        }
+      }
+    | Exited { code } => {
+        code
+      }
+    | Aborted { abort } => {
+        let report = Option.unwrapOr(run.report.clone(), abort.describe());
+        Console.error(report);
+        101
+      }
+    | Unsupported { what } => {
+        Console.error(unsupported(what));
+        1
+      }
+    | Fault { what } => {
+        Console.error("struck run: the interpreter stopped at a state the checker rules out: {what}");
+        1
+      }
+    | Limit { limit: _ } => {
+        Console.error("struck run: the run went past a limit");
+        1
+      }
+  };
+}
+
+// The message for what the interpreter can't run: a C function names the
+// call and says to build natively (05 §14.01.04).
+let unsupported(what: str): String {
+  if (what.startsWith("function `") && !what.startsWith("function `struck_")) {
+    let name = Option.unwrapOr(what.slice(10, String.len(what) - 1), String.from(what));
+    return "struck run: the program calls the C function `{name}`, which an interpreted run can't call; build it with `struck build` and run that";
+  }
+
+  return "struck run: the interpreter can't run {what}";
 }

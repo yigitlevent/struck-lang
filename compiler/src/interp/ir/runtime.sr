@@ -665,6 +665,19 @@ export let fixedTextOf(x: f64, decimals: u64): String {
 impl Machine = {
   let fileReadInto(mut this, handle: i64, fat: Slice<u8>): Step<i128> {
     let length = wordFrom(fat, 8);
+
+    if (this.inputs.host) {
+      return match (this.inputs.hosted.fileInto(handle, length)) {
+        | Some { value } => {
+            memoryStep(this.memory.write(word(fat), value)) |> try;
+            Result.Ok { value: i128.fromLossy(Vec.len(value)) }
+          }
+        | None => {
+            Result.Ok { value: -1 }
+          }
+      };
+    }
+
     let mut bytes: Vec<u8> = Vec.new();
     let mut more = true;
 
@@ -994,7 +1007,17 @@ impl Machine = {
     let result: View<IrType> = item.signature.result;
     let mut value: i128 = 0;
 
-    if (symbol == "struck_print") {
+    if (symbol == "struck_print" && this.inputs.host) {
+      let message = this.text(args[0]) |> try;
+
+      for (let byte in message) {
+        this.inputs.hosted.writeOut(byte);
+      }
+
+      this.inputs.hosted.writeOut(b'\n');
+      this.printed += 1;
+    }
+    else if (symbol == "struck_print") {
       let message = this.text(args[0]) |> try;
       this.textOut("\u{2}P\u{1}b{Vec.len(message)}:");
 
@@ -1092,7 +1115,15 @@ impl Machine = {
         return faultOf(String.from("waits for a lock another thread holds: the interpreter runs each thread to its end when it is spawned"));
       }
     }
-    else if (symbol == wake() || symbol == threadJoin() || symbol == sleep() || symbol == consoleFlush()) {
+    else if (symbol == sleep()) {
+      this.inputs.sleep(i64.fromLossy(numberAt(params, args, 0)));
+    }
+    else if (symbol == consoleFlush()) {
+      if (this.inputs.host) {
+        this.inputs.hosted.flushOut();
+      }
+    }
+    else if (symbol == wake() || symbol == threadJoin()) {
       value = 0;
     }
     else if (symbol == threadCores()) {
@@ -1161,8 +1192,15 @@ impl Machine = {
       value = i128.fromLossy(this.inputs.buffered());
     }
     else if (symbol == consoleWaitInput()) {
-      // The run's input is all there: a byte left, or the end, is read at once.
-      value = 1;
+      value = i128.from(this.inputs.waitInput(i64.fromLossy(numberAt(params, args, 0))));
+    }
+    else if (symbol == consoleWriteByte() && this.inputs.host) {
+      this.inputs.hosted.writeOut(u8.fromLossy(numberAt(params, args, 0)));
+    }
+    else if (symbol == consoleError() && this.inputs.host) {
+      let message = this.text(args[0]) |> try;
+      this.inputs.hosted.flushOut();
+      Console.error(String.fromUtf8Lossy(message));
     }
     else if (symbol == consoleWriteByte()) {
       this.textOut("\u{2}O{u8.fromLossy(numberAt(params, args, 0))}\u{3}");
@@ -1252,7 +1290,7 @@ impl Machine = {
     else if (symbol == fileSetPermissions()) {
       let pathBytes = this.text(fatAt(args, 0)) |> try;
       let path = String.fromUtf8Lossy(pathBytes);
-      value = i128.from(this.inputs.setPermissions(path));
+      value = i128.from(this.inputs.setPermissions(path, u32.fromLossy(numberAt(params, args, 1))));
     }
     else if (symbol == fileList()) {
       let pathBytes = this.text(fatAt(args, 0)) |> try;
@@ -1342,16 +1380,13 @@ impl Machine = {
       return Result.Err { error: Stop.Exit { code: i32.fromLossy(numberAt(params, args, 0)) } };
     }
     else if (symbol == clockMonotonic() || symbol == clockSystem()) {
-      value = i128.from(this.inputs.clock());
+      value = i128.from(this.inputs.clock(symbol == clockSystem()));
     }
     else if (symbol == netLookup()) {
       let hostBytes = this.text(fatAt(args, 0)) |> try;
       let host = String.fromUtf8Lossy(hostBytes);
 
-      value = match (this.inputs.resolve(host)) {
-        | Ok { value: resolved } => { 0 }
-        | Err { error }          => { 1 }
-      };
+      value = i128.from(this.inputs.lookupCode(host));
     }
     else if (symbol == netCount()) {
       value = i128.fromLossy(Vec.len(this.inputs.found()));
@@ -1387,8 +1422,14 @@ impl Machine = {
       let argument = String.fromUtf8Lossy(argumentBytes);
       this.inputs.processArgument(argument);
     }
-    else if (symbol == processVariable() || symbol == processFolder()) {
-      value = 0;
+    else if (symbol == processVariable()) {
+      let nameBytes = this.text(fatAt(args, 0)) |> try;
+      let valueBytes = this.text(fatAt(args, 1)) |> try;
+      this.inputs.processVariable(String.fromUtf8Lossy(nameBytes), String.fromUtf8Lossy(valueBytes));
+    }
+    else if (symbol == processFolder()) {
+      let pathBytes = this.text(fatAt(args, 0)) |> try;
+      this.inputs.processFolder(String.fromUtf8Lossy(pathBytes));
     }
     else if (symbol == processStart()) {
       value = i128.from(this.inputs.processStart(numberAt(params, args, 0) != 0));
@@ -1403,7 +1444,7 @@ impl Machine = {
       value = i128.fromLossy(this.inputs.pipeBuffered(i64.fromLossy(numberAt(params, args, 0))));
     }
     else if (symbol == processPipeWrite()) {
-      value = i128.from(this.inputs.pipeWrite(i64.fromLossy(numberAt(params, args, 0))));
+      value = i128.from(this.inputs.pipeWrite(i64.fromLossy(numberAt(params, args, 0)), u8.fromLossy(numberAt(params, args, 1))));
     }
     else if (symbol == processPipeClose()) {
       value = i128.from(this.inputs.pipeClose(i64.fromLossy(numberAt(params, args, 0))));
@@ -1412,7 +1453,7 @@ impl Machine = {
       value = i128.from(this.inputs.pipeMove(i64.fromLossy(numberAt(params, args, 0))));
     }
     else if (symbol == processDrain()) {
-      value = 0;
+      value = i128.from(this.inputs.processDrain(i64.fromLossy(numberAt(params, args, 0))));
     }
     else if (symbol == processWait()) {
       value = i128.from(this.inputs.processWait(i64.fromLossy(numberAt(params, args, 0))));

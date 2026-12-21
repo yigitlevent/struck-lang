@@ -1,0 +1,927 @@
+// The host's side of a run's inputs (04 §11.01.06 "Run inputs"): what an
+// interpreted run (`struck run --interpreted`) reads and writes, through
+// the standard library, with the codes the C runtime gives.
+
+// The kind `RawFile.lastError` gives for `error`.
+let codeOf(error: IoError): i32 {
+  return match (error) {
+    | NotFound         => { 1 }
+    | PermissionDenied => { 2 }
+    | AlreadyExists    => { 3 }
+    | IsADirectory     => { 4 }
+    | Interrupted      => { 5 }
+    | EndOfInput       => { 1005 }
+    | InvalidData      => { 1022 }
+    | Other { code }   => { 1000 + code }
+  };
+}
+
+// The system's error number for a folder that isn't empty, as a kind.
+let notEmpty(): i32 {
+  if (Env.os() == "macos") {
+    return 1066;
+  }
+
+  if (Env.os() == "windows") {
+    return 1041;
+  }
+
+  return 1039;
+}
+
+// `EBADF`, as a kind: a handle that names nothing open.
+let badHandle(): i32 { return 1009; }
+
+// The least `i64`: what `RawFile.modified` gives when it failed.
+let leastTime(): i64 { return -9_223_372_036_854_775_807 - 1; }
+
+// The index a handle names in a table of `count`, if it names one.
+let slotOf(handle: i64, count: usize): Option<usize> {
+  if (usize.tryFrom(handle) is .Some(index)) {
+    if (index < count) {
+      return Option.Some { value: index };
+    }
+  }
+
+  return Option.None;
+}
+
+let handleOf(index: usize): i64 { return i64.tryFrom(index) |> Option.unwrapOr(-1); }
+
+let zeros(count: usize): Vec<u8> {
+  let mut bytes: Vec<u8> = Vec.new();
+  let mut left = count;
+
+  while (left > 0) {
+    Vec.push(mut bytes, 0);
+    left = left - 1;
+  }
+
+  return bytes;
+}
+
+// The first `count` bytes of `bytes`.
+let prefix(bytes: Vec<u8>, count: usize): Vec<u8> {
+  let mut kept: Vec<u8> = Vec.new();
+  let mut at: usize = 0;
+
+  while (at < count && at < Vec.len(bytes)) {
+    Vec.push(mut kept, bytes[at]);
+    at = at + 1;
+  }
+
+  return kept;
+}
+
+let textBytes(text: str): Vec<u8> { return Sequence.collect(String.bytes(text)); }
+
+// `RawProcess.wait`'s code for how a child ended: the exit code, or -1
+// less the signal.
+let statusCode(status: ExitStatus): i64 {
+  return match (status) {
+    | Exited { code }     => { i64.from(code) }
+    | Signaled { signal } => { -1 - i64.from(signal) }
+  };
+}
+
+let addressBytes(address: IpAddress): Vec<u8> {
+  let mut kept: Vec<u8> = Vec.new();
+
+  match (address) {
+    | V4 { bytes } => {
+        for (let byte in bytes) {
+          Vec.push(mut kept, byte);
+        }
+      }
+    | V6 { bytes } => {
+        for (let byte in bytes) {
+          Vec.push(mut kept, byte);
+        }
+      }
+  };
+
+  return kept;
+}
+
+let pipeOf(move pipe: Option<Pipe>, writer: bool): HostPipe {
+  let ended = Option.isNone(pipe);
+  return HostPipe { pipe: pipe; writer: writer; bytes: Vec.new(); at: 0; ended: ended };
+}
+
+impl HostIo = {
+  let new() {
+    let mut io = HostIo.empty();
+    io.origin = Option.Some { value: Instant.now() };
+    io.random = Option.Some { value: Random.fromEntropy() };
+    return io;
+  }
+
+  let empty() {
+    return HostIo {
+      stdin: Vec.new();
+      stdinAt: 0;
+      files: Vec.new();
+      lastError: 0;
+      names: Vec.new();
+      found: Vec.new();
+      origin: Option.None;
+      random: Option.None;
+      program: String.new();
+      arguments: Vec.new();
+      variables: Vec.new();
+      folder: Option.None;
+      children: Vec.new();
+      pipes: Vec.new();
+    };
+  }
+
+  let fail(mut this, error) {
+    this.lastError = codeOf(error);
+    return -1;
+  }
+
+  // The next byte of standard input, read a block at a time; -1 at its end
+  // and -2 when the read failed.
+  let consoleByte(mut this) {
+    if (this.stdinAt >= Vec.len(this.stdin)) {
+      let mut block = zeros(4096);
+      let mut input = Console.input();
+
+      let read = match (input.read(mut block)) {
+        | Ok { value }     => { value }
+        | Err { error: _ } => { return -2; }
+      };
+
+      if (read == 0) {
+        return -1;
+      }
+
+      this.stdin = prefix(block, read);
+      this.stdinAt = 0;
+    }
+
+    let byte = this.stdin[this.stdinAt];
+    this.stdinAt = this.stdinAt + 1;
+    return i32.from(byte);
+  }
+
+  let consoleBuffered(this) { return Vec.len(this.stdin) - this.stdinAt; }
+
+  let consoleWait(mut this, milliseconds) {
+    if (this.consoleBuffered() > 0) {
+      return 1;
+    }
+
+    return match (Console.waitInput(milliseconds)) {
+      | Ok { value } => {
+          if (value) {
+            1
+          }
+          else {
+            0
+          }
+        }
+      | Err { error: _ } => {
+          -2
+        }
+    };
+  }
+
+  let writeOut(mut this, byte) {
+    let mut output = Console.output();
+    let _ = output.write(Vec.from([byte]));
+  }
+
+  let flushOut(mut this) {
+    let mut output = Console.output();
+    let _ = output.flush();
+  }
+
+  let fileOpen(mut this, path, mode) {
+    let chosen = if (mode == 0) {
+      FileMode.Read
+    }
+    else if (mode == 1) {
+      FileMode.Write
+    }
+    else if (mode == 2) {
+      FileMode.Append
+    }
+    else {
+      FileMode.ReadWrite
+    };
+
+    return match (File.open(path, chosen)) {
+      | Ok { value } => {
+          Vec.push(mut this.files, Option.Some { value: value });
+          handleOf(Vec.len(this.files) - 1)
+        }
+      | Err { error } => {
+          i64.from(this.fail(error))
+        }
+    };
+  }
+
+  let fileByte(mut this, handle) {
+    let read = this.fileInto(handle, 1);
+
+    return match (read) {
+      | Some { value } => {
+          if (Vec.len(value) == 0) {
+            -1
+          }
+          else {
+            i32.from(value[0])
+          }
+        }
+      | None => {
+          -2
+        }
+    };
+  }
+
+  let fileInto(mut this, handle, length) {
+    let .Some(index) = slotOf(handle, Vec.len(this.files)) else {
+      this.lastError = badHandle();
+      return Option.None;
+    };
+
+    if (Option.isNone(this.files[index])) {
+      this.lastError = badHandle();
+      return Option.None;
+    }
+
+    let mut file = Option.unwrap(Mem.replace(mut this.files[index], Option.None));
+    let mut wanted = usize.fromLossy(length);
+
+    if (wanted > 65536) {
+      wanted = 65536;
+    }
+
+    let mut block = zeros(wanted);
+    let read = file.read(mut block);
+    this.files[index] = Option.Some { value: file };
+
+    return match (read) {
+      | Ok { value } => {
+          Option.Some { value: prefix(block, value) }
+        }
+      | Err { error } => {
+          this.lastError = codeOf(error);
+          Option.None
+        }
+    };
+  }
+
+  let fileWriteByte(mut this, handle, byte) {
+    let .Some(index) = slotOf(handle, Vec.len(this.files)) else {
+      return this.fail(IoError.Other { code: 9 });
+    };
+
+    if (Option.isNone(this.files[index])) {
+      return this.fail(IoError.Other { code: 9 });
+    }
+
+    let mut file = Option.unwrap(Mem.replace(mut this.files[index], Option.None));
+    let written = file.write(Vec.from([byte]));
+    this.files[index] = Option.Some { value: file };
+
+    return match (written) {
+      | Ok { value: _ } => { 0 }
+      | Err { error }   => { this.fail(error) }
+    };
+  }
+
+  let fileSeek(mut this, handle, position) {
+    let .Some(index) = slotOf(handle, Vec.len(this.files)) else {
+      return this.fail(IoError.Other { code: 9 });
+    };
+
+    if (Option.isNone(this.files[index])) {
+      return this.fail(IoError.Other { code: 9 });
+    }
+
+    let mut file = Option.unwrap(Mem.replace(mut this.files[index], Option.None));
+    let moved = file.seek(position);
+    this.files[index] = Option.Some { value: file };
+
+    return match (moved) {
+      | Ok { value: _ } => { 0 }
+      | Err { error }   => { this.fail(error) }
+    };
+  }
+
+  let filePosition(mut this, handle) {
+    let .Some(index) = slotOf(handle, Vec.len(this.files)) else {
+      return i64.from(this.fail(IoError.Other { code: 9 }));
+    };
+
+    if (this.files[index] is .Some(file)) {
+      let at = file.position();
+
+      return match (at) {
+        | Ok { value }  => { i64.fromLossy(value) }
+        | Err { error } => { i64.from(this.fail(error)) }
+      };
+    }
+
+    return i64.from(this.fail(IoError.Other { code: 9 }));
+  }
+
+  let fileSync(mut this, handle) {
+    let .Some(index) = slotOf(handle, Vec.len(this.files)) else {
+      return this.fail(IoError.Other { code: 9 });
+    };
+
+    if (Option.isNone(this.files[index])) {
+      return this.fail(IoError.Other { code: 9 });
+    }
+
+    let mut file = Option.unwrap(Mem.replace(mut this.files[index], Option.None));
+    let flushed = file.flush();
+    this.files[index] = Option.Some { value: file };
+
+    return match (flushed) {
+      | Ok { value: _ } => { 0 }
+      | Err { error }   => { this.fail(error) }
+    };
+  }
+
+  let fileClose(mut this, handle) {
+    let .Some(index) = slotOf(handle, Vec.len(this.files)) else {
+      return this.fail(IoError.Other { code: 9 });
+    };
+
+    if (Option.isNone(this.files[index])) {
+      return this.fail(IoError.Other { code: 9 });
+    }
+
+    let file = Option.unwrap(Mem.replace(mut this.files[index], Option.None));
+
+    return match (file.close()) {
+      | Ok { value: _ } => { 0 }
+      | Err { error }   => { this.fail(error) }
+    };
+  }
+
+  let rename(mut this, source, target) {
+    return match (File.rename(source, target)) {
+      | Ok { value: _ } => { 0 }
+      | Err { error }   => { this.fail(error) }
+    };
+  }
+
+  let remove(mut this, path) {
+    return match (File.remove(path)) {
+      | Ok { value: _ } => { 0 }
+      | Err { error }   => { this.fail(error) }
+    };
+  }
+
+  // 1 a file, 2 a folder, 3 a link, 4 another kind; links followed when
+  // `follow`. A link is found in its folder's listing, which doesn't
+  // follow it.
+  let kind(mut this, path, follow) {
+    if (follow && File.exists(path)) {
+      return 1;
+    }
+
+    if (follow && Directory.exists(path)) {
+      return 2;
+    }
+
+    let written = Path.of(path);
+
+    if (written.fileName() is .Some(name)) {
+      let mut folder = String.from(".");
+
+      if (written.parent() is .Some(parent)) {
+        if (String.len(parent.text) > 0) {
+          folder = parent.text.clone();
+        }
+      }
+
+      if (Directory.list(folder) is .Ok(entries)) {
+        for (let entry in entries) {
+          if (entry.name == name) {
+            let found: View<EntryKind> = entry.kind;
+
+            return match (found) {
+              | Regular => {
+                  1
+                }
+              | Folder => {
+                  2
+                }
+              | Link => {
+                  if (follow) {
+                    this.fail(IoError.NotFound)
+                  }
+                  else {
+                    3
+                  }
+                }
+              | Other => {
+                  4
+                }
+            };
+          }
+        }
+      }
+    }
+    else if (File.exists(path)) {
+      return 1;
+    }
+    else if (Directory.exists(path)) {
+      return 2;
+    }
+
+    return this.fail(IoError.NotFound);
+  }
+
+  let size(mut this, path) {
+    return match (File.size(path)) {
+      | Ok { value }  => { i64.fromLossy(value) }
+      | Err { error } => { i64.from(this.fail(error)) }
+    };
+  }
+
+  let modified(mut this, path) {
+    return match (File.modified(path)) {
+      | Ok { value } => {
+          value.unixSeconds() * 1_000_000_000 + i64.from(value.nanosecond())
+        }
+      | Err { error } => {
+          let _ = this.fail(error);
+          leastTime()
+        }
+    };
+  }
+
+  let makeFolder(mut this, path) {
+    return match (Directory.createNew(path)) {
+      | Ok { value: _ } => { 0 }
+      | Err { error }   => { this.fail(error) }
+    };
+  }
+
+  // Removes an empty folder; one that holds anything fails.
+  let removeFolder(mut this, path) {
+    let entries = match (Directory.list(path)) {
+      | Ok { value }  => { value }
+      | Err { error } => { return this.fail(error); }
+    };
+
+    if (Vec.len(entries) > 0) {
+      this.lastError = notEmpty();
+      return -1;
+    }
+
+    return match (Directory.remove(path)) {
+      | Ok { value: _ } => { 0 }
+      | Err { error }   => { this.fail(error) }
+    };
+  }
+
+  let setPermissions(mut this, path, mode) {
+    return match (File.setPermissions(path, mode)) {
+      | Ok { value: _ } => { 0 }
+      | Err { error }   => { this.fail(error) }
+    };
+  }
+
+  let list(mut this, path) {
+    let entries = match (Directory.list(path)) {
+      | Ok { value }  => { value }
+      | Err { error } => { return i64.from(this.fail(error)); }
+    };
+
+    let mut names: Vec<Vec<u8>> = Vec.new();
+
+    for (let entry in entries) {
+      Vec.push(mut names, textBytes(entry.name));
+    }
+
+    this.names = names;
+    return handleOf(Vec.len(this.names));
+  }
+
+  let current(mut this) {
+    return match (Directory.current()) {
+      | Ok { value } => {
+          this.names = Vec.from([textBytes(value.text)]);
+          1
+        }
+      | Err { error } => {
+          i64.from(this.fail(error))
+        }
+    };
+  }
+
+  let canonical(mut this, path) {
+    return match (Path.of(path).canonical()) {
+      | Ok { value } => {
+          this.names = Vec.from([textBytes(value.text)]);
+          1
+        }
+      | Err { error } => {
+          i64.from(this.fail(error))
+        }
+    };
+  }
+
+  let executable(mut this) {
+    return match (Process.executable()) {
+      | Ok { value } => {
+          this.names = Vec.from([textBytes(value.text)]);
+          1
+        }
+      | Err { error } => {
+          i64.from(this.fail(error))
+        }
+    };
+  }
+
+  let commandBegin(mut this, program) {
+    this.program = String.from(program);
+    this.arguments = Vec.new();
+    this.variables = Vec.new();
+    this.folder = Option.None;
+  }
+
+  let commandArgument(mut this, value) {
+    Vec.push(mut this.arguments, String.from(value));
+  }
+
+  let commandVariable(mut this, name, value) {
+    Vec.push(mut this.variables, (String.from(name), String.from(value)));
+  }
+
+  let commandFolder(mut this, path) {
+    this.folder = Option.Some { value: String.from(path) };
+  }
+
+  // Starts the kept command, piped or with the parent's console, which
+  // runs it to its end here; the child's handle, or -1.
+  let start(mut this, piped) {
+    let mut command = Command.new(this.program);
+
+    for (let argument in this.arguments) {
+      command = command.arg(argument);
+    }
+
+    for (let variable in this.variables) {
+      if (variable is (name, value)) {
+        command = command.env(name, value);
+      }
+    }
+
+    if (this.folder is .Some(path)) {
+      command = command.folder(path);
+    }
+
+    if (!piped) {
+      return match (command.status()) {
+        | Ok { value } => {
+            Vec.push(mut this.children, Option.Some {
+              value: HostChild {
+                child: Option.None;
+                ended: Option.Some { value: statusCode(value) };
+                pipes: [-1, -1, -1];
+              };
+            });
+
+            handleOf(Vec.len(this.children) - 1)
+          }
+        | Err { error } => {
+            i64.from(this.fail(error))
+          }
+      };
+    }
+
+    let mut child = match (command.spawn()) {
+      | Ok { value }  => { value }
+      | Err { error } => { return i64.from(this.fail(error)); }
+    };
+
+    let input = child.takeInput();
+    let output = child.takeOutput();
+    let errors = child.takeErrors();
+    Vec.push(mut this.pipes, Option.Some { value: pipeOf(move input, true) });
+    let first = handleOf(Vec.len(this.pipes) - 1);
+    Vec.push(mut this.pipes, Option.Some { value: pipeOf(move output, false) });
+    Vec.push(mut this.pipes, Option.Some { value: pipeOf(move errors, false) });
+
+    Vec.push(mut this.children, Option.Some {
+      value: HostChild {
+        child: Option.Some { value: child };
+        ended: Option.None;
+        pipes: [first, first + 1, first + 2];
+      };
+    });
+
+    return handleOf(Vec.len(this.children) - 1);
+  }
+
+  let pipe(this, child, which) {
+    let .Some(index) = slotOf(child, Vec.len(this.children)) else { return -1; };
+
+    if (this.children[index] is .Some(found)) {
+      if (which < 3) {
+        return found.pipes[usize.fromLossy(which)];
+      }
+    }
+
+    return -1;
+  }
+
+  // A pipe's next byte, a block read when it holds none; -1 at its end, -2
+  // when the read failed.
+  let pipeRead(mut this, handle) {
+    let .Some(index) = slotOf(handle, Vec.len(this.pipes)) else {
+      return this.fail(IoError.Other { code: 9 });
+    };
+
+    if (Option.isNone(this.pipes[index])) {
+      return this.fail(IoError.Other { code: 9 });
+    }
+
+    let mut entry = Option.unwrap(Mem.replace(mut this.pipes[index], Option.None));
+
+    if (entry.at >= Vec.len(entry.bytes) && !entry.ended) {
+      let mut block = zeros(4096);
+      let mut read: Result<usize, IoError> = Result.Ok { value: 0 };
+
+      if (Option.isSome(entry.pipe)) {
+        let mut open = Option.unwrap(Mem.replace(mut entry.pipe, Option.None));
+        read = open.read(mut block);
+        entry.pipe = Option.Some { value: open };
+      }
+
+      match (read) {
+        | Ok { value } => {
+            if (value == 0) {
+              entry.ended = true;
+            }
+
+            entry.bytes = prefix(block, value);
+            entry.at = 0;
+          }
+        | Err { error } => {
+            this.pipes[index] = Option.Some { value: entry };
+            let _ = this.fail(error);
+            return -2;
+          }
+      };
+    }
+
+    let mut value: i32 = -1;
+
+    if (entry.at < Vec.len(entry.bytes)) {
+      value = i32.from(entry.bytes[entry.at]);
+      entry.at = entry.at + 1;
+    }
+
+    this.pipes[index] = Option.Some { value: entry };
+    return value;
+  }
+
+  let pipeBuffered(this, handle) {
+    if (slotOf(handle, Vec.len(this.pipes)) is .Some(index)) {
+      if (this.pipes[index] is .Some(entry)) {
+        return Vec.len(entry.bytes) - entry.at;
+      }
+    }
+
+    return 0;
+  }
+
+  let pipeWrite(mut this, handle, byte) {
+    let .Some(index) = slotOf(handle, Vec.len(this.pipes)) else {
+      return this.fail(IoError.Other { code: 9 });
+    };
+
+    if (Option.isNone(this.pipes[index])) {
+      return this.fail(IoError.Other { code: 9 });
+    }
+
+    let mut entry = Option.unwrap(Mem.replace(mut this.pipes[index], Option.None));
+    let mut written: Result<usize, IoError> = Result.Err { error: IoError.Other { code: 9 } };
+
+    if (entry.writer && Option.isSome(entry.pipe)) {
+      let mut pipe = Option.unwrap(Mem.replace(mut entry.pipe, Option.None));
+      written = pipe.write(Vec.from([byte]));
+      entry.pipe = Option.Some { value: pipe };
+    }
+
+    this.pipes[index] = Option.Some { value: entry };
+
+    return match (written) {
+      | Ok { value: _ } => { 0 }
+      | Err { error }   => { this.fail(error) }
+    };
+  }
+
+  let pipeClose(mut this, handle) {
+    let .Some(index) = slotOf(handle, Vec.len(this.pipes)) else {
+      return this.fail(IoError.Other { code: 9 });
+    };
+
+    if (Option.isNone(this.pipes[index])) {
+      return this.fail(IoError.Other { code: 9 });
+    }
+
+    this.pipes[index] = Option.None;
+    return 0;
+  }
+
+  // Moves what the pipe holds to a new handle and leaves the old one empty
+  // and ended.
+  let pipeMove(mut this, handle) {
+    let .Some(index) = slotOf(handle, Vec.len(this.pipes)) else {
+      return i64.from(this.fail(IoError.Other { code: 9 }));
+    };
+
+    if (Option.isNone(this.pipes[index])) {
+      return i64.from(this.fail(IoError.Other { code: 9 }));
+    }
+
+    let entry = Option.unwrap(Mem.replace(mut this.pipes[index], Option.None));
+    this.pipes[index] = Option.Some { value: pipeOf(Option.None, entry.writer) };
+    Vec.push(mut this.pipes, Option.Some { value: entry });
+    return handleOf(Vec.len(this.pipes) - 1);
+  }
+
+  // Reads the child's output and errors to their ends.
+  let drain(mut this, child) {
+    let output = this.pipe(child, 1);
+    let errors = this.pipe(child, 2);
+
+    this.drainPipe(output);
+    this.drainPipe(errors);
+
+    return 0;
+  }
+
+  // Reads the pipe `handle` to its end, keeping what it read.
+  let drainPipe(mut this, handle) {
+    let .Some(index) = slotOf(handle, Vec.len(this.pipes)) else { return; };
+
+    if (Option.isNone(this.pipes[index])) {
+      return;
+    }
+
+    let mut entry = Option.unwrap(Mem.replace(mut this.pipes[index], Option.None));
+
+    while (!entry.ended && Option.isSome(entry.pipe)) {
+      let mut open = Option.unwrap(Mem.replace(mut entry.pipe, Option.None));
+      let mut block = zeros(4096);
+      let read = open.read(mut block);
+      entry.pipe = Option.Some { value: open };
+
+      match (read) {
+        | Ok { value } => {
+            if (value == 0) {
+              entry.ended = true;
+            }
+
+            let mut kept = prefix(entry.bytes, Vec.len(entry.bytes));
+            let mut at: usize = 0;
+
+            while (at < value) {
+              Vec.push(mut kept, block[at]);
+              at = at + 1;
+            }
+
+            entry.bytes = kept;
+          }
+        | Err { error: _ } => {
+            entry.ended = true;
+          }
+      };
+    }
+
+    this.pipes[index] = Option.Some { value: entry };
+  }
+
+  let wait(mut this, child) {
+    let .Some(index) = slotOf(child, Vec.len(this.children)) else {
+      return i64.from(this.fail(IoError.Other { code: 10 }));
+    };
+
+    if (Option.isNone(this.children[index])) {
+      return i64.from(this.fail(IoError.Other { code: 10 }));
+    }
+
+    let mut entry = Option.unwrap(Mem.replace(mut this.children[index], Option.None));
+
+    if (Option.isNone(entry.ended) && Option.isSome(entry.child)) {
+      let mut running = Option.unwrap(Mem.replace(mut entry.child, Option.None));
+
+      match (running.wait()) {
+        | Ok { value } => {
+            entry.ended = Option.Some { value: statusCode(value) };
+          }
+        | Err { error } => {
+            entry.child = Option.Some { value: running };
+            this.children[index] = Option.Some { value: entry };
+            return i64.from(this.fail(error));
+          }
+      };
+    }
+
+    let code = Option.unwrapOr(entry.ended, -1);
+    this.children[index] = Option.Some { value: entry };
+    return code;
+  }
+
+  let kill(mut this, child) {
+    let .Some(index) = slotOf(child, Vec.len(this.children)) else {
+      return this.fail(IoError.Other { code: 3 });
+    };
+
+    if (Option.isNone(this.children[index])) {
+      return this.fail(IoError.Other { code: 3 });
+    }
+
+    let mut entry = Option.unwrap(Mem.replace(mut this.children[index], Option.None));
+    let mut killed: Result<unit, IoError> = Result.Ok { value: () };
+
+    if (Option.isSome(entry.child)) {
+      let mut running = Option.unwrap(Mem.replace(mut entry.child, Option.None));
+      killed = running.kill();
+      entry.child = Option.Some { value: running };
+    }
+
+    this.children[index] = Option.Some { value: entry };
+
+    return match (killed) {
+      | Ok { value: _ } => { 0 }
+      | Err { error }   => { this.fail(error) }
+    };
+  }
+
+  let release(mut this, child) {
+    if (slotOf(child, Vec.len(this.children)) is .Some(index)) {
+      this.children[index] = Option.None;
+    }
+  }
+
+  // 0 when `host` was found, its addresses kept; 1 not found, 2 timed out,
+  // 3 unreachable, and minus the system's error number otherwise.
+  let lookup(mut this, host) {
+    let addresses = match (Net.lookup(host, 0)) {
+      | Ok { value } => {
+          value
+        }
+      | Err { error } => {
+          this.found = Vec.new();
+
+          return match (error) {
+            | NotFound              => { 1 }
+            | TimedOut              => { 2 }
+            | Unreachable           => { 3 }
+            | Refused               => { 3 }
+            | Io { error: failure } => { -(codeOf(failure) - 1000) }
+          };
+        }
+    };
+
+    let mut found: Vec<Vec<u8>> = Vec.new();
+
+    for (let address in addresses) {
+      Vec.push(mut found, addressBytes(address.address));
+    }
+
+    this.found = found;
+    return 0;
+  }
+
+  let clock(this, system) {
+    if (system) {
+      let now = DateTime.now();
+      return u64.fromLossy(now.unixSeconds() * 1_000_000_000 + i64.from(now.nanosecond()));
+    }
+
+    if (this.origin is .Some(origin)) {
+      return u64.fromLossy(origin.elapsed().asNanos()) + 1;
+    }
+
+    return 1;
+  }
+
+  let entropy(mut this) {
+    if (Option.isNone(this.random)) {
+      this.random = Option.Some { value: Random.fromEntropy() };
+    }
+
+    let mut random = Option.unwrap(Mem.replace(mut this.random, Option.None));
+    let value = random.next();
+    this.random = Option.Some { value: random };
+    return value;
+  }
+
+  let sleep(this, nanos) {
+    Thread.sleep(Duration.fromNanos(nanos));
+  }
+}
