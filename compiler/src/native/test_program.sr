@@ -1,7 +1,7 @@
 import llvm(emitTests);
 import native(compile, locator, prepareTests);
 import project:packages:strings(ioMessage);
-import target(defaultTarget);
+import target(hostTargetFor);
 
 
 // A project's tests as one native program (05 §13.08): it runs the test
@@ -10,11 +10,13 @@ import target(defaultTarget);
 
 impl TestProgram = {
   // Builds `tests`, functions of `checked`'s test modules, into one program
-  // at `-O1`, linking `link`'s files and libraries.
+  // at `-O1` for the machine it runs on, linking `link`'s files and
+  // libraries.
   let build(checked: CheckedProject, tests: Vec<SymbolKey>, link: Link): Result<TestProgram, NativeError> {
     let program = prepareTests(checked, tests) |> try;
     let locate = locator(checked, program.module.files);
-    let emitted = emitTests(program.module, program.tests, move locate, defaultTarget());
+    let host = hostTargetFor(Env.architecture(), Env.os());
+    let emitted = emitTests(program.module, program.tests, move locate, host.clone());
     let mut ir = String.new();
 
     match (emitted) {
@@ -24,12 +26,7 @@ impl TestProgram = {
 
     let folder = Scratch.create() |> try;
     let exe = folder.join("tests");
-    let mut options = BuildOptions.standard();
-    options.optimize = String.from("-O1");
-    // 05 §14.01.03: a test program meets the system and writes the
-    // harness's entries.
-    options.system = true;
-    options.link = link.clone();
+    let options = testProgramOptions(host, link);
     compile(ir, program.imports, options, exe) |> try;
     return Result.Ok { value: TestProgram { folder: folder; exe: exe } };
   }
@@ -63,6 +60,17 @@ impl TestProgram = {
   let remove(this): unit {
     this.folder.remove();
   }
+}
+
+// A test program's build options: `-O1` for `host`, linking `link` (05
+// §14.01.03). It meets the system and writes the harness's entries.
+let testProgramOptions(host: TargetEntry, link: Link): BuildOptions {
+  let mut options = BuildOptions.standard();
+  options.optimize = String.from("-O1");
+  options.target = host.clone();
+  options.system = true;
+  options.link = link.clone();
+  return options;
 }
 
 // What a finished test run did, and the signal that stopped it, if one did.
