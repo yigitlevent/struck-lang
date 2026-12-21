@@ -6,8 +6,43 @@ The shared layer of a Struck program with an interface: its element tree, layout
 struck package add https://github.com/yigitlevent/struck-lang/tree/main/packages/ui
 ```
 
+```struck-sketch
+import ui(Action, Element, Length, Program);
+
+type Counter = { count: i32; }
+type Step = | Add | Reset;
+
+let update(mut model: Counter, step: Step): Action<Step> {
+  match (step) {
+    | Add => { model.count = model.count + 1; }
+    | Reset => { model.count = 0; }
+  };
+  return Action.none();
+}
+
+let view(model: Counter): Element<Step> {
+  let add: Step = Step.Add;
+  let reset: Step = Step.Reset;
+  return Element.column(Vec.from([
+    Element.text("{model.count}"),
+    Element.row(Vec.from([Element.text("add").onClick(add), Element.text("reset").onClick(reset)])).gap(1.0),
+  ])).width(Length.fill(1.0));
+}
+
+let program(): Program<Counter, Step> { return Program.of(Box.new(update), Box.new(view)); }
+```
+
+A message given to `onClick` is bound to a typed local first: a variant value types as its own variant.
+
 | Item | What it does |
 | --- | --- |
+| `Element<Msg>` | A node of the tree `view` builds: its kind, an optional key, its layout and its handlers |
+| `Element.text`, `row`, `column`, `layers`, `scroll`, `spacer` | The kinds of element; children are a `Vec`, written `Vec.from([…])` |
+| `.key`, `.width`, `.height`, `.minWidth`, `.maxWidth`, `.minHeight`, `.maxHeight`, `.padding`, `.paddingEdges`, `.gap`, `.align` | The key and the layout |
+| `.onClick(message)`, `.onText(call)` | The message of a click, and the function that gives one for typed text |
+| `Length.fixed`, `percent`, `fill`, `content` | How long an element is along one axis |
+| `Program.of(update, view)` | A program's two functions, each boxed: one with an effect other than `alloc` is O0017 |
+| `Action<Msg>` | The work `update` asks for; `Action.none()` and `Action.batch(…)` |
 | `Size`, `Point`, `Rect` | Sizes and places in a backend's units: cells on a terminal, logical pixels elsewhere |
 | `rect.contains(point)` | Whether the point is inside; the top and left edges count, the bottom and right don't |
 
