@@ -43,9 +43,11 @@ A message given to `onClick` is bound to a typed local first: a variant value ty
 | `.onText(call)`, `.onKey(call)`, `.onPaste(call)`, `.onPointer(call)`, `.onDrag(call)` | The functions that give a message for typed text, a key, a paste, the pointer coming over, leaving or moving over the element, and each phase of a drag that started on it; one that returns `None` passes the event on to the parent |
 | `Length.fixed`, `percent`, `fill`, `content` | How long an element is along one axis |
 | `Program.of(update, view)` | A program's two functions, each boxed: one with an effect other than `alloc` is O0017 |
+| `.subscribe(subscriptions)` | A third function: what the program listens to for a model, read again after each `update` |
+| `Subscription.none()`, `batch`, `every(id, interval, tick)`, `resizes(resized)` | A tick each interval, with the time in a `Tick`, and the screen's size each time it changes, in a `Resized`. An interval whose id and length stay the same keeps its times; a changed one starts again; one no longer given stops |
 | `Action<Msg>` | The work `update` asks for, which the backend does: `Action.none()`, `batch`, `after(delay, message)`, `readFile`, `writeFile`, `request`, `copyText`, `readClipboard`, `store`, `load` and `quit`. A result comes back through a function that gives a message; a failure is the error's text |
 | `HttpRequest.get(url)`, `post(url, body)`, `.header(name, value)`, `HttpResponse` | An HTTP request and what came back, bodies as text |
-| `Driver.new(model, program, size)` | A backend with no screen, for tests. It fires timers as `advance` moves the time, keeps a clipboard and a store, and holds file and HTTP actions until a test replies: `send`, `event`, `press`, `typeText`, `paste`, `resize`, `advance`, `pointerMove`, `pointerPress`, `pointerRelease`, `click`, `wheel`, `focusKey`, `clickKey`, `typeInto`, `replyText`, `replyDone`, `replyResponse`, `replyFailure`, then `focusedKey()`, `pending()`, `clipboard()`, `stored(key)`, `quitted()`, `hoveredKey()`, `scrollOffset(key)`, `model()`, `tree()`, `laid()`, `patches()`, `actions()` and `screen()` |
+| `Driver.new(model, program, size)` | A backend with no screen, for tests. It fires timers and intervals as `advance` moves the time, keeps a clipboard and a store, and holds file and HTTP actions until a test replies: `send`, `event`, `press`, `typeText`, `paste`, `resize`, `advance`, `pointerMove`, `pointerPress`, `pointerRelease`, `click`, `wheel`, `focusKey`, `clickKey`, `typeInto`, `replyText`, `replyDone`, `replyResponse`, `replyFailure`, then `focusedKey()`, `pending()`, `clipboard()`, `stored(key)`, `quitted()`, `hoveredKey()`, `scrollOffset(key)`, `model()`, `tree()`, `laid()`, `patches()`, `actions()` and `screen()` |
 | `Laid.of(element, area, measure)` | The tree laid out: a rectangle for each element. Fixed and percent lengths first, then content, then the fills share the rest by weight within their bounds; a row or column that overflows shrinks its fixed and percent children down to their minimums, and a content length never below its content |
 | `laid.snapped()` | Every edge rounded to a whole unit, so elements that meet still meet |
 | `Measure` | The trait a backend gives the layout to measure text; `CellMeasure` measures one cell a `char`, as a terminal does, and `wrap` gives its lines |
@@ -64,7 +66,7 @@ A message given to `onClick` is bound to a typed local first: a variant value ty
 - **The wheel** scrolls the deepest scroll under the pointer, from 0 to as far as its content is longer than it. The offset is kept by the scroll's key, or by its path when it has none. Only the vertical wheel scrolls.
 - **A resize** lays the tree out again at the new size; the root fills the screen.
 
-`KeyPress` is not `Copy`: a handler reads it as it reads a `String` ([#114](https://github.com/yigitlevent/struck-lang/issues/114)).
+`KeyPress` is not `Copy`, and a tick and a resize reach their handler in `Tick` and `Resized` rather than as a `Duration` and a `Size`: a `Copy` type as a handler's parameter doesn't match ([#114](https://github.com/yigitlevent/struck-lang/issues/114)).
 
 `snapshots/` is a test project beside the package: the texts it pins are what every backend is checked against.
 

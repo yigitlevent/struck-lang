@@ -46,6 +46,38 @@ type HttpResponse = {
 type Program<Model, Msg> = {
   pub update: Box<dyn Fn(mut Model, Msg) -> Action<Msg> @effects(alloc)>;
   pub view: Box<dyn Fn(Model) -> Element<Msg> @effects(alloc)>;
+  // The streams the model listens to, read again after each `update`.
+  pub subscriptions: Option<Subscriber<Model, Msg>>;
+}
+
+// A program's third function, in a record: the driver calls it through the
+// field, as it calls a handler.
+type Subscriber<Model, Msg> = {
+  pub call: Box<dyn Fn(Model) -> Subscription<Msg> @effects(alloc)>;
+}
+
+// What a program listens to for a model. The backend reads it after each
+// `update`: an interval whose id and length are the same keeps its times,
+// a changed one starts again from now, one no longer given stops.
+type Subscription<Msg> =
+  | Nothing
+  // Each of the list.
+  | Batch { pub subscriptions: Vec<Subscription<Msg>> }
+  // A tick each `interval`, the first one `interval` after it starts.
+  | Every { pub id: String; pub interval: Duration; pub tick: Handler<Tick, Msg> }
+  // The screen's size each time it changes.
+  | Resizes { pub resized: Handler<Resized, Msg> }
+
+// An interval's tick: the time since the program started. A record, not a
+// `Duration`, since a `Copy` type as a handler's parameter doesn't match
+// (#114).
+type Tick = {
+  pub at: Duration;
+}
+
+// The screen's new size, in a record for the same reason.
+type Resized = {
+  pub size: Size;
 }
 
 impl<Msg> Action<Msg> = {
@@ -69,7 +101,25 @@ impl<Msg> Action<Msg> = {
 }
 
 impl<Model, Msg> Program<Model, Msg> = {
+  // A program that listens to nothing.
   let of(move update: Box<dyn Fn(mut Model, Msg) -> Action<Msg> @effects(alloc)>, move view: Box<dyn Fn(Model) -> Element<Msg> @effects(alloc)>): Program<Model, Msg>;
+  // The program, listening to what `call` gives for each model.
+  let subscribe(move this, move call: Box<dyn Fn(Model) -> Subscription<Msg> @effects(alloc)>): Program<Model, Msg>;
+}
+
+impl<Msg> Subscription<Msg> = {
+  let none(): Subscription<Msg>;
+  let batch(move subscriptions: Vec<Subscription<Msg>>): Subscription<Msg>;
+  let every(id: str, interval: Duration, move tick: Box<dyn Fn(Tick) -> Option<Msg> @effects(alloc)>): Subscription<Msg>;
+  let resizes(move resized: Box<dyn Fn(Resized) -> Option<Msg> @effects(alloc)>): Subscription<Msg>;
+}
+
+impl Tick = {
+  when Clone;
+}
+
+impl Resized = {
+  when Clone;
 }
 
 impl HttpRequest = {

@@ -1,0 +1,109 @@
+let ms(count: i64): Duration { return Duration.fromMillis(count); }
+
+let isStep(step: String, name: str): bool { return step == String.from(name); }
+
+// The model is a log; its last command, kept apart, picks the
+// subscriptions.
+let update(mut log: String, step: String): Action<String> {
+  String.push(mut log, step);
+  String.push(mut log, ";");
+  return Action.none();
+}
+
+let ticks(name: str): Box<dyn Fn(Tick) -> Option<String> @effects(alloc)> {
+  let label = String.from(name);
+  return Box.new(move (tick: Tick) => Option.Some("{label} {tick.at.asMillis()}"));
+}
+
+// A clock of 100 ms while the log holds no `stop`; after `fast`, of 50 ms;
+// resizes always.
+let subscriptions(log: String): Subscription<String> {
+  let resized: Box<dyn Fn(Resized) -> Option<String> @effects(alloc)> = Box.new((resized: Resized) => Option.Some("size {resized.size.width}"));
+  let sizes = Subscription.resizes(move resized);
+
+  if (log.contains("stop")) {
+    return sizes;
+  }
+
+  let mut interval = ms(100);
+
+  if (log.contains("fast")) {
+    interval = ms(50);
+  }
+
+  return Subscription.batch(Vec.from([
+    Subscription.every("clock", interval, ticks("tick")),
+    sizes,
+  ]));
+}
+
+let view(log: String): Element<String> { return Element.text("log"); }
+
+let app(): Driver<String, String> {
+  let program = Program.of(Box.new(update), Box.new(view)).subscribe(Box.new(subscriptions));
+  return Driver.new(String.new(), move program, Size.of(10.0, 1.0));
+}
+
+test "an interval ticks at each of its times, with the time" {
+  let mut driver = app();
+  driver.advance(ms(1000));
+  driver.advance(ms(99));
+  let wanted = "tick 100;tick 200;tick 300;tick 400;tick 500;tick 600;tick 700;tick 800;tick 900;tick 1000;";
+  assert(driver.model() == String.from(wanted));
+}
+
+test "a subscription the model drops stops" {
+  let mut driver = app();
+  driver.advance(ms(250));
+  driver.send(String.from("stop"));
+  driver.advance(ms(1000));
+  assert(driver.model() == String.from("tick 100;tick 200;stop;"));
+}
+
+test "a subscription kept by its id keeps its times through other messages" {
+  let mut driver = app();
+  driver.advance(ms(150));
+  driver.send(String.from("other"));
+  driver.advance(ms(60));
+  assert(driver.model() == String.from("tick 100;other;tick 200;"));
+}
+
+test "a changed interval starts again from now" {
+  let mut driver = app();
+  driver.advance(ms(130));
+  driver.send(String.from("fast"));
+  driver.advance(ms(100));
+  assert(driver.model() == String.from("tick 100;fast;tick 180;tick 230;"));
+}
+
+test "a resize gives the resizes subscription a message" {
+  let mut driver = app();
+  driver.resize(Size.of(30.0, 4.0));
+  assert(driver.model() == String.from("size 30.0;"));
+}
+
+test "a program with no subscriptions gets no tick" {
+  let program = Program.of(Box.new(update), Box.new(view));
+  let mut driver = Driver.new(String.new(), move program, Size.of(10.0, 1.0));
+  driver.advance(ms(1000));
+  driver.resize(Size.of(30.0, 4.0));
+  assert(driver.model() == String.new());
+}
+
+test "a timer and a tick at one time fire the timer first" {
+  let mut driver = Driver.new(String.new(), Program.of(Box.new(timed), Box.new(view)).subscribe(Box.new(subscriptions)), Size.of(10.0, 1.0));
+  driver.send(String.from("set"));
+  driver.advance(ms(100));
+  assert(driver.model() == String.from("set;timer;tick 100;"));
+}
+
+let timed(mut log: String, step: String): Action<String> {
+  String.push(mut log, step.clone());
+  String.push(mut log, ";");
+
+  if (isStep(step, "set")) {
+    return Action.after(ms(100), String.from("timer"));
+  }
+
+  return Action.none();
+}

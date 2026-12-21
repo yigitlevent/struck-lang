@@ -6,6 +6,10 @@ impl<Model, Msg: Clone> Driver<Model, Msg> = {
   let new(move model, move program, size) {
     let tree = program.view(model);
     let laid = layOut(tree, size, Vec.new());
+    let subscriptions = subscriptionsOf(program, model);
+    let mut intervals: Vec<Interval> = Vec.new();
+    let none: Vec<Interval> = Vec.new();
+    scheduled(subscriptions, none, Duration.zero(), mut intervals);
 
     return Driver {
       program: program;
@@ -27,6 +31,8 @@ impl<Model, Msg: Clone> Driver<Model, Msg> = {
       clipboard: String.new();
       store: Vec.new();
       quitted: false;
+      subscriptions: subscriptions;
+      intervals: intervals;
     };
   }
 
@@ -86,6 +92,9 @@ impl<Model, Msg: Clone> Driver<Model, Msg> = {
     }
 
     this.laid = layOut(this.tree, this.size, this.scrolls);
+    this.subscriptions = subscriptionsOf(this.program, this.model);
+    let before = Mem.replace(mut this.intervals, Vec.new());
+    scheduled(this.subscriptions, before, this.now, mut this.intervals);
 
     for (let answer in Vec.drain(mut answers)) {
       this.send(move answer);
@@ -146,6 +155,12 @@ impl<Model, Msg: Clone> Driver<Model, Msg> = {
       | Resize { size, at: _ } => {
           this.size = size;
           this.laid = layOut(this.tree, this.size, this.scrolls);
+          let mut messages: Vec<Msg> = Vec.new();
+          resized(this.subscriptions, size, mut messages);
+
+          for (let message in Vec.drain(mut messages)) {
+            this.send(move message);
+          }
         }
     };
   }
@@ -175,30 +190,70 @@ impl<Model, Msg: Clone> Driver<Model, Msg> = {
     let mut more = true;
 
     while (more) {
-      let mut first: Option<usize> = Option.None;
+      let mut timer: Option<usize> = Option.None;
       let mut index: usize = 0;
 
-      for (let timer in this.timers) {
-        if (timer.due <= until) {
-          if (first is .Some { value: best }) {
-            if (timer.due < this.timers[best].due) {
-              first = Option.Some(index);
+      for (let each in this.timers) {
+        if (each.due <= until) {
+          if (timer is .Some { value: best }) {
+            if (each.due < this.timers[best].due) {
+              timer = Option.Some(index);
             }
           }
           else {
-            first = Option.Some(index);
+            timer = Option.Some(index);
           }
         }
 
         index = index + 1;
       }
 
-      more = Option.isSome(first);
+      let mut tick: Option<usize> = Option.None;
+      index = 0;
 
-      if (more) {
-        let timer = Vec.remove(mut this.timers, Option.unwrap(move first));
-        this.now = timer.due;
-        this.send(move timer.message);
+      for (let each in this.intervals) {
+        if (each.next <= until) {
+          if (tick is .Some { value: best }) {
+            if (each.next < this.intervals[best].next) {
+              tick = Option.Some(index);
+            }
+          }
+          else {
+            tick = Option.Some(index);
+          }
+        }
+
+        index = index + 1;
+      }
+
+      if (timer is .Some { value: first } && tick is .Some { value: other }) {
+        if (this.intervals[other].next < this.timers[first].due) {
+          timer = Option.None;
+        }
+        else {
+          tick = Option.None;
+        }
+      }
+
+      more = Option.isSome(timer) || Option.isSome(tick);
+
+      if (Option.isSome(timer)) {
+        let fired = Vec.remove(mut this.timers, Option.unwrap(move timer));
+        this.now = fired.due;
+        this.send(move fired.message);
+      }
+      else if (Option.isSome(tick)) {
+        let at = Option.unwrap(move tick);
+        let interval = this.intervals[at].interval;
+        let due = this.intervals[at].next;
+        this.intervals[at].next = due + interval;
+        this.now = due;
+        let id = this.intervals[at].id.clone();
+        let message = tickOf(this.subscriptions, id, due);
+
+        if (Option.isSome(message)) {
+          this.send(Option.unwrap(move message));
+        }
       }
     }
 
@@ -1603,4 +1658,93 @@ let reply<Model, Msg: Clone>(mut app: Driver<Model, Msg>, index: usize, move ans
   }
 
   return true;
+}
+
+// What `program` listens to for `model`.
+let subscriptionsOf<Model, Msg>(program: Program<Model, Msg>, model: Model): Subscription<Msg> {
+  if (program.subscriptions is .Some { value: subscriber }) {
+    return subscriber.call(model);
+  }
+
+  return Subscription.Nothing;
+}
+
+// The intervals of `subscriptions` with their next tick: one of `old` with
+// the same id and length keeps its tick, any other ticks first an interval
+// after `now`.
+let scheduled<Msg>(subscriptions: Subscription<Msg>, old: Slice<Interval>, now: Duration, mut out: Vec<Interval>): unit {
+  match (subscriptions) {
+    | Nothing => {}
+    | Batch { subscriptions: inner } => {
+        for (let each in inner) {
+          scheduled(each, old, now, mut out);
+        }
+      }
+    | Every { id, interval, tick: _ } => {
+        let mut next = now + interval;
+
+        for (let kept in old) {
+          if (kept.id == id && kept.interval == interval) {
+            next = kept.next;
+          }
+        }
+
+        Vec.push(mut out, Interval { id: id.clone(); interval: interval; next: next });
+      }
+    | Resizes { resized: _ } => {}
+  };
+}
+
+// The message the interval `id` gives for a tick at `at`.
+let tickOf<Msg>(subscriptions: Subscription<Msg>, id: String, at: Duration): Option<Msg> {
+  let found: Option<Msg> = match (subscriptions) {
+    | Nothing => {
+        Option.None
+      }
+    | Batch { subscriptions: inner } => {
+        let mut first: Option<Msg> = Option.None;
+
+        for (let each in inner) {
+          if (Option.isNone(first)) {
+            first = tickOf(each, id.clone(), at);
+          }
+        }
+
+        first
+      }
+    | Every { id: own, interval: _, tick } => {
+        let mut message: Option<Msg> = Option.None;
+
+        if (own == id) {
+          message = tick.call(Tick { at: at });
+        }
+
+        message
+      }
+    | Resizes { resized: _ } => {
+        Option.None
+      }
+  };
+
+  return found;
+}
+
+// The messages each `Resizes` of `subscriptions` gives for `size`.
+let resized<Msg>(subscriptions: Subscription<Msg>, size: Size, mut out: Vec<Msg>): unit {
+  match (subscriptions) {
+    | Nothing => {}
+    | Batch { subscriptions: inner } => {
+        for (let each in inner) {
+          resized(each, size, mut out);
+        }
+      }
+    | Every { id: _, interval: _, tick: _ } => {}
+    | Resizes { resized: handler } => {
+        let message = handler.call(Resized { size: size });
+
+        if (Option.isSome(message)) {
+          Vec.push(mut out, Option.unwrap(move message));
+        }
+      }
+  };
 }
