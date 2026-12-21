@@ -1,4 +1,5 @@
-import lsp(finishRun, quickDiagnostics, refreshRequests);
+import lsp(finishRun, keepSavedFiles, quickDiagnostics, refreshRequests, savedFileOf);
+import lsp:cache(decodeCache, encodeCache);
 import lsp:position(positionOf);
 import lsp:test_helpers(ask, changeText, documentJson, documentParams, itemsOf, lspProject, mainUri, notify, openText, positionParams, resultOf, succeeded);
 import sai:handlers(checkWithOverlays);
@@ -337,4 +338,69 @@ test "acceptsKeywordsBeforeTheFirstCheck" {
   }
 
   assert(found);
+}
+
+// After a restart, before the first check ends, the saved check's tokens and
+// names answer, carried across an edit made since it was saved (05
+// §14.01.06 "Saved check").
+test "acceptsSavedTokensAndNamesBeforeTheFirstCheck" {
+  let (server, root) = uncheckedServer("lsp-last-saved", helperSource());
+  let mut client = server;
+  let uri = mainUri(root);
+  let session = client.sessionOf(root);
+  let shared = Option.unwrap(client.shared.clone());
+  let .Ok(found) = checkWithOverlays(session, Vec.new()) else { panic("the project checks"); };
+
+  let (checked, snapshot) = found;
+  let texts = client.openIn(root).texts.clone();
+
+  let last = LastCheck {
+    checked: checked;
+    snapshot: snapshot.clone();
+    texts: texts.clone();
+    folders: Vec.new();
+  };
+
+  let file = Option.unwrap(savedFileOf(shared, root, last, "src/main.sr"));
+  assert(Vec.len(file.tokens) > 0);
+  let mut saved: OrderedMap<String, SavedFile> = OrderedMap.new();
+  OrderedMap.insert(mut saved, String.from("src/main.sr"), move file);
+
+  let cache = LspCache {
+    snapshot: snapshot.clone();
+    texts: texts.clone();
+    files: Vec.new();
+    diagnostics: Vec.new();
+    answers: OrderedMap.new();
+    complete: OrderedSet.new();
+    saved: saved;
+  };
+
+  let encoded = Result.expect(encodeCache(cache).write(), "the cache writes");
+  let back = Option.unwrap(decodeCache(encoded, snapshot, texts));
+  assert(OrderedMap.len(back.saved) == 1);
+  let before = tokensOf(mut client, uri, 1);
+  assert(Vec.len(before) == 0);
+  keepSavedFiles(shared, root, back.saved.clone());
+  let restored = tokensOf(mut client, uri, 2);
+  assert(Vec.len(restored) > 5);
+
+  let edited = "// a line typed since the save\n{helperSource()}";
+  changeText(mut client, uri, 2, edited);
+  let after = tokensOf(mut client, uri, 3);
+  assert(Vec.len(after) == Vec.len(restored));
+  assert(written(after[0]) == "{Result.unwrap(i64.parse(written(restored[0]))) + 1}");
+
+  let response = ask(mut client, 4, "textDocument/completion", positionParams(uri, at(edited, "return total", 0)));
+  let items = itemsOf(jsonField(resultOf(response), "items"));
+  let mut helper = false;
+  let mut keyword = false;
+
+  for (let item in items) {
+    helper = helper || textAt(item, "label") == "helper";
+    keyword = keyword || textAt(item, "label") == "match";
+  }
+
+  assert(helper);
+  assert(keyword);
 }

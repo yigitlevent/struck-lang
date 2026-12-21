@@ -7,7 +7,7 @@ import sai:at(wordAt);
 import sai:helpers(textFingerprint);
 
 
-let formatVersion(): u64 { return 1; }
+let formatVersion(): u64 { return 2; }
 
 // How many diagnostics a saved check keeps, as many as one check shows.
 export let savedDiagnostics(): usize { return 2000; }
@@ -199,7 +199,113 @@ export let encodeCache(cache: LspCache): Json {
   lspPut(mut fields, "diagnostics", lspArray(move diagnostics));
   lspPut(mut fields, "complete", lspArray(move complete));
   lspPut(mut fields, "answers", lspArray(move answers));
+  let mut saved: Vec<Json> = Vec.new();
+
+  for (let entry in OrderedMap.entries(cache.saved)) {
+    Vec.push(mut saved, encodeSaved(entry.key, entry.value));
+  }
+
+  lspPut(mut fields, "saved", lspArray(move saved));
   return lspObject(move fields);
+}
+
+let encodeSaved(path: str, file: SavedFile): Json {
+  let mut tokens: Vec<Json> = Vec.new();
+
+  for (let token in file.tokens) {
+    Vec.push(mut tokens, token.toJson());
+  }
+
+  let mut hints: Vec<Json> = Vec.new();
+
+  for (let hint in file.hints) {
+    Vec.push(mut hints, hint.toJson());
+  }
+
+  let mut names: Vec<Json> = Vec.new();
+
+  for (let name in file.names) {
+    Vec.push(mut names, name.toJson());
+  }
+
+  let mut fields: Vec<JsonField> = Vec.new();
+  lspPut(mut fields, "path", lspText(path));
+  lspPut(mut fields, "text", lspText(file.text));
+  lspPut(mut fields, "tokens", lspArray(move tokens));
+  lspPut(mut fields, "hints", lspArray(move hints));
+  lspPut(mut fields, "names", lspArray(move names));
+  return lspObject(move fields);
+}
+
+// The saved files of the cache JSON `parsed`.
+let decodeSaved(parsed: Json): OrderedMap<String, SavedFile> {
+  let mut saved: OrderedMap<String, SavedFile> = OrderedMap.new();
+  let .Some(list) = parsed.get("saved") else { return saved; };
+
+  let mut index: usize = 0;
+
+  while (Option.isSome(list.at(index))) {
+    let item = Option.unwrap(list.at(index));
+
+    if (decodeSavedFile(item) is .Some(pair)) {
+      if (pair is (path, file)) {
+        OrderedMap.insert(mut saved, path.clone(), file.clone());
+      }
+    }
+
+    index = index + 1;
+  }
+
+  return saved;
+}
+
+let decodeSavedFile(value: Json): Option<(String, SavedFile)> {
+  let path = value.get("path") |> try;
+  let pathText = path.asText() |> try;
+  let text = value.get("text") |> try;
+  let textText = text.asText() |> try;
+
+  let mut file = SavedFile {
+    text: String.from(textText);
+    tokens: Vec.new();
+    hints: Vec.new();
+    names: Vec.new();
+  };
+
+  let tokens = value.get("tokens") |> try;
+  let mut index: usize = 0;
+
+  while (Option.isSome(tokens.at(index))) {
+    let item = Option.unwrap(tokens.at(index));
+    let .Ok(token) = ClassifiedToken.fromJson(copyJson(item)) else { return Option.None; };
+
+    Vec.push(mut file.tokens, move token);
+    index = index + 1;
+  }
+
+  let hints = value.get("hints") |> try;
+  index = 0;
+
+  while (Option.isSome(hints.at(index))) {
+    let item = Option.unwrap(hints.at(index));
+    let .Ok(hint) = Hint.fromJson(copyJson(item)) else { return Option.None; };
+
+    Vec.push(mut file.hints, move hint);
+    index = index + 1;
+  }
+
+  let names = value.get("names") |> try;
+  index = 0;
+
+  while (Option.isSome(names.at(index))) {
+    let item = Option.unwrap(names.at(index));
+    let .Ok(name) = ScopeName.fromJson(copyJson(item)) else { return Option.None; };
+
+    Vec.push(mut file.names, move name);
+    index = index + 1;
+  }
+
+  return Option.Some((String.from(pathText), file));
 }
 
 // The texts of the array `key` of `value`.
@@ -348,8 +454,25 @@ export let decodeCache(text: str, snapshot: str, texts: OrderedMap<String, Strin
       diagnostics: diagnostics;
       answers: answers;
       complete: complete;
+      saved: decodeSaved(parsed);
     };
   };
+}
+
+// What the saved check of the project at `root` gave of each open file, when
+// it is of this format, whatever sources it was made of.
+export let loadSavedFiles(root: str): OrderedMap<String, SavedFile> {
+  let .Some(place) = cachePath(root) else { return OrderedMap.new(); };
+  let .Ok(text) = File.readText(place) else { return OrderedMap.new(); };
+  let .Ok(parsed) = Json.parse(text) else { return OrderedMap.new(); };
+
+  let current = parsed.get("version") |> Option.andThen((version) => version.asU64());
+
+  if (current != Option.Some(formatVersion())) {
+    return OrderedMap.new();
+  }
+
+  return decodeSaved(parsed);
 }
 
 // The saved cache of the project at `root`, when it is of `snapshot`.

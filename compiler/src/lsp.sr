@@ -5,7 +5,7 @@
 
 import driver(analysisStackBytes, onLargeStack);
 import lexer(lex);
-import lsp:cache(answerKey, cachedAnswer, loadCache, saveCache, savedDiagnostics, wordStarts);
+import lsp:cache(answerKey, cachedAnswer, loadCache, loadSavedFiles, saveCache, savedDiagnostics, wordStarts);
 import lsp:diagnostics(convert, fileOf, isPreludeFolder, preludeParts, preludePlace, projectRoot, watchArea);
 import lsp:inlay_hints(encode as encodeHints);
 import lsp:navigate(definition, hover);
@@ -23,7 +23,7 @@ import sai:handlers(checkWithOverlays, snapshotWithOverlays);
 import sai:hints(hintsIn);
 import sai:outline(outlineOf);
 import sai:rename(invalidName);
-import sai:scope(keywordNamesAt, quickScopeNames);
+import sai:scope(keywordNamesAt, quickScopeNames, typedAfterDotOrBar);
 import sai:signature(signatureFromCheck);
 import sai:tokens(classifiedTokens);
 import workers(checkThreads, inParallel);
@@ -615,10 +615,38 @@ let carriedDiagnostics(last: LastCheck, path: str, shift: TextShift): Vec<Diagno
 // open text, carried across the edits since; those the edits changed are
 // left out.
 let carriedHints(last: LastCheck, shift: TextShift, path: str, range: SourceRange): Vec<Hint> {
-  let mut kept: Vec<Hint> = Vec.new();
-  let .Some(found) = hintsIn(last.checked, path) else { return kept; };
+  let .Some(found) = hintsIn(last.checked, path) else { return Vec.new(); };
 
-  for (let hint in found) {
+  return hintsCarried(found, shift, range);
+}
+
+// `tokens`, of the text `shift` starts from, at their places in the text it
+// ends at; those the edits changed are left out.
+let carriedTokens(tokens: Vec<ClassifiedToken>, shift: TextShift): Vec<ClassifiedToken> {
+  let mut carried: Vec<ClassifiedToken> = Vec.new();
+
+  for (let token in tokens) {
+    let start = usize.fromLossy(token.range.startByte);
+    let end = usize.fromLossy(token.range.endByte);
+
+    if (shift.rangeToNew(start, end) is .Some(moved)) {
+      let (newStart, newEnd) = moved;
+      let mut one = token.clone();
+      one.range.startByte = u32.fromLossy(newStart);
+      one.range.endByte = u32.fromLossy(newEnd);
+      Vec.push(mut carried, move one);
+    }
+  }
+
+  return carried;
+}
+
+// `hints`, of the text `shift` starts from, that end inside `range` of the
+// text it ends at, carried there.
+let hintsCarried(hints: Vec<Hint>, shift: TextShift, range: SourceRange): Vec<Hint> {
+  let mut kept: Vec<Hint> = Vec.new();
+
+  for (let hint in hints) {
     let start = usize.fromLossy(hint.range.startByte);
     let end = usize.fromLossy(hint.range.endByte);
 
@@ -822,6 +850,7 @@ export let finishRun(shared: Arc<CheckShared>, root: str, progress: Arc<CheckPro
       let _ = OrderedMap.remove(mut held.published, String.from(root));
       OrderedMap.insert(mut held.published, String.from(root), now.clone());
       let _ = OrderedMap.remove(mut held.last, String.from(root));
+
       OrderedMap.insert(mut held.last, String.from(root), last.clone());
     }
   }
@@ -947,6 +976,44 @@ let firstTry(shared: Arc<CheckShared>, root: str): bool {
   return true;
 }
 
+// What the check `last` gave of the open file `path`, to save.
+export let savedFileOf(shared: Arc<CheckShared>, root: str, last: LastCheck, path: str): Option<SavedFile> {
+  let text = checkedText(last, path) |> try;
+  let tokens = tokensOf(shared, root, last, path) |> Option.unwrapOr(Vec.new());
+  let hints = hintsIn(last.checked, path) |> Option.unwrapOr(Vec.new());
+  let mut names: Vec<ScopeName> = Vec.new();
+
+  if (quickScopeNames(last.checked, path, text, 0) is .Some(found)) {
+    if (found is (_, listed)) {
+      for (let name in listed) {
+        if (name.kind != SymbolAtKind.Keyword) {
+          Vec.push(mut names, name.clone());
+        }
+      }
+    }
+  }
+
+  return Option.Some(SavedFile { text: text; tokens: tokens; hints: hints; names: names });
+}
+
+// Keeps `files`, what the last process saved of the open files of `root`.
+export let keepSavedFiles(shared: Arc<CheckShared>, root: str, move files: OrderedMap<String, SavedFile>): unit {
+  let mut held = shared.state.lock();
+  let _ = OrderedMap.remove(mut held.savedFiles, String.from(root));
+  OrderedMap.insert(mut held.savedFiles, String.from(root), move files);
+}
+
+// The saved file `path` of the project at `root`, and the shift from its
+// text to the open text, while the project has no finished check.
+let savedFile(shared: Arc<CheckShared>, root: str, path: str, open: OrderedMap<String, String>): Option<(SavedFile, TextShift)> {
+  let held = shared.state.lock();
+  let files = OrderedMap.get(held.savedFiles, String.from(root)) |> try;
+  let file = OrderedMap.get(files, String.from(path)) |> try;
+  let now = OrderedMap.get(open, String.from(path)) |> try;
+  let shift = TextShift.between(file.text, now);
+  return Option.Some((file.clone(), shift));
+}
+
 // Keeps `cache` as the saved check of `root`.
 let keepSaved(shared: Arc<CheckShared>, root: str, move cache: LspCache): unit {
   let mut held = shared.state.lock();
@@ -990,6 +1057,19 @@ let loadSaved(shared: Arc<CheckShared>, job: CheckJob): unit {
   // The prelude's layer files are checked joined, as no project is.
   if (Vec.len(job.open.parts.files()) > 0) {
     return;
+  }
+
+  // What it gave of each open file answers whatever the sources, carried
+  // across the edits since (05 §14.01.06 "Saved check").
+  let files = loadSavedFiles(job.root);
+
+  if (OrderedMap.len(files) > 0) {
+    keepSavedFiles(shared, job.root, move files);
+    let mut requests = refreshRequests(shared);
+
+    for (let request in Vec.drain(mut requests)) {
+      let _ = sendTo(shared.output.clone(), LspMessage.Request { request: request });
+    }
   }
 
   let .Ok(snapshot) = snapshotWithOverlays(job.session.clone(), overlays(job.open.texts)) else {
@@ -1113,6 +1193,14 @@ let saveCheck(shared: Arc<CheckShared>, job: CheckJob, last: LastCheck): unit {
     }
   }
 
+  let mut saved: OrderedMap<String, SavedFile> = OrderedMap.new();
+
+  for (let path in OrderedMap.keys(job.open.texts)) {
+    if (savedFileOf(shared, job.root, last, path) is .Some(file)) {
+      OrderedMap.insert(mut saved, path.clone(), file.clone());
+    }
+  }
+
   let cache = LspCache {
     snapshot: last.snapshot.clone();
     texts: job.open.texts.clone();
@@ -1120,6 +1208,7 @@ let saveCheck(shared: Arc<CheckShared>, job: CheckJob, last: LastCheck): unit {
     diagnostics: diagnostics;
     answers: answers;
     complete: complete;
+    saved: saved;
   };
 
   saveCache(job.root, cache);
@@ -1410,9 +1499,18 @@ impl Server = {
     // With a worker no request waits for a check: the keywords that fit
     // now, from a parse of the file alone, and the client asks again as the
     // word grows (05 §14.01.06 "Completion").
-    if (Option.isSome(this.shared)) {
+    if (this.shared is .Some(shared)) {
       let text = OrderedMap.get(cursor.open, cursor.path.clone()) |> Option.unwrapOr(String.new());
-      let keywords = keywordNamesAt(cursor.path, text, cursor.offset);
+      let mut keywords = keywordNamesAt(cursor.path, text, cursor.offset);
+
+      // Before the first check, the saved names at the top level too (05
+      // §14.01.06 "Saved check").
+      if (!typedAfterDotOrBar(text, cursor.offset) && savedFile(shared, cursor.root, cursor.path, cursor.open) is .Some(found)) {
+        if (found is (file, _)) {
+          Vec.extend(mut keywords, file.names.clone());
+        }
+      }
+
       let mut fields: Vec<JsonField> = Vec.new();
       lspPut(mut fields, "isIncomplete", lspFlag(true));
       lspPut(mut fields, "items", completionItems(keywords));
@@ -1870,6 +1968,11 @@ impl Server = {
         let (last, shift) = Option.unwrap(move held);
         kept = carriedHints(last, shift, written, range);
       }
+      else if (savedFile(shared, root, written, open.texts) is .Some(found)) {
+        if (found is (file, shift)) {
+          kept = hintsCarried(file.hints, shift, range);
+        }
+      }
 
       Vec.sortBy(mut kept, (hint) => (hint.range.endByte, hint.kind == HintKind.Chain));
       let encoded = encodeHints(text, 0, kept, settings, this.encoding);
@@ -1942,18 +2045,12 @@ impl Server = {
         let (last, shift) = Option.unwrap(move held);
 
         if (tokensOf(shared, root, last, written) is .Some(classified)) {
-          for (let token in classified) {
-            let start = usize.fromLossy(token.range.startByte);
-            let end = usize.fromLossy(token.range.endByte);
-
-            if (shift.rangeToNew(start, end) is .Some(moved)) {
-              let (newStart, newEnd) = moved;
-              let mut carried = token.clone();
-              carried.range.startByte = u32.fromLossy(newStart);
-              carried.range.endByte = u32.fromLossy(newEnd);
-              Vec.push(mut tokens, move carried);
-            }
-          }
+          tokens = carriedTokens(classified, shift);
+        }
+      }
+      else if (savedFile(shared, root, written, open.texts) is .Some(found)) {
+        if (found is (file, shift)) {
+          tokens = carriedTokens(file.tokens, shift);
         }
       }
 
@@ -2183,6 +2280,7 @@ impl Server = {
       saved: OrderedMap.new();
       tried: OrderedSet.new();
       classified: OrderedMap.new();
+      savedFiles: OrderedMap.new();
     };
 
     this.shared = Option.Some {
