@@ -1,4 +1,5 @@
 import driver:test_helpers(analyzeResolved);
+import native(Link);
 import project:packages(packageRelative);
 import project:packages:commands(install);
 import project:packages:strings(joinPath, parentPath);
@@ -504,4 +505,25 @@ test "acceptsAPathBetweenWindowsFoldersWithSlashes" {
 // Off Windows, `\` is a character of a file name, not a separator.
 test "acceptsABackslashInANameOffWindows" {
   assert(relativeBetween("/a/repo/odd\\name", "/a/repo", false) == "odd\\name");
+}
+
+// 05 §14.01.08 "Linking C code": a dependency's C files and libraries join
+// the project's link, each once, the dependency's first.
+test "acceptsADependencysCFilesAndLibrariesInTheLink" {
+  let folder = workspace("acceptsADependencysCFilesAndLibrariesInTheLink");
+  library(folder, "wrapped", ", \"links\": [\"m\", \"z\"], \"c_sources\": [\"c/shim.c\"]");
+  write(folder, "wrapped/c/shim.c", "int shim(void) \{ return 1; }\n");
+  let deps = dependenciesField(pathEntry("wrapped", "../wrapped"));
+  write(folder, "app/struck.json", "\{ \"name\": \"app\", \"version\": \"0.1.0\", \"kind\": \"library\", \"links\": [\"m\"], \"c_sources\": [\"own.c\"]{deps} }");
+  write(folder, "app/own.c", "int own(void) \{ return 2; }\n");
+  installed(folder);
+  let project = loadApp(folder);
+  let resolved = resolveProject(project.clone());
+  let link = Link.empty().withManifests(project, resolved.manifest.clone());
+  assert(Vec.len(link.files) == 0 && Vec.len(link.sources) == 2);
+  assert(link.sources[0].path.endsWith("wrapped/c/shim.c") && link.sources[0].package == "wrapped");
+  assert(link.sources[0].folder.endsWith("wrapped"));
+  assert(link.sources[1].path.endsWith("app/own.c") && link.sources[1].package == "app");
+  assert(Vec.len(link.libraries) == 2 && link.libraries[0] == "m" && link.libraries[1] == "z");
+  let _ = Directory.remove(folder);
 }

@@ -11,8 +11,8 @@
 import command_line(projectRoot, usageError, writeStdout);
 import command_line:check(render, summary as checkSummary);
 import driver(onLargeStack);
-import native(buildIr, compileIr);
-import native:runtime_object(clangVersion, hexSixteen);
+import native(buildIr, cSourceFlags, compileIr);
+import native:runtime_object(cSourceDigest, clangVersion, hexSixteen);
 import project:packages(compilerVersion);
 import project:packages:strings(ioMessage, joinPath, joinStrings, textBytes);
 import project:scan(loadProject);
@@ -235,7 +235,12 @@ let buildOn(root: String, move project: Project, request: Request): Outcome {
     NativeOutput.Executable
   };
 
-  options.link = Link { files: request.link.clone(); libraries: request.libraries.clone() };
+  options.link = Link {
+    files: request.link.clone();
+    libraries: request.libraries.clone();
+    sources: Vec.new();
+  } .withManifests(checked.project, written.clone());
+
   options.standalone = true;
   options.parts = emit == Emit.Exe;
 
@@ -318,7 +323,7 @@ let buildOn(root: String, move project: Project, request: Request): Outcome {
   if (compiled is .Err(error)) {
     if (error is .Link { error: failure }) {
       let mut all = diagnostics.clone();
-      let extra = linkDiagnostics(failure);
+      let extra = linkDiagnostics(failure, checked.project, written.clone());
 
       for (let one in extra) {
         Vec.push(mut all, one.clone());
@@ -419,6 +424,14 @@ let stampText(ir: NativeIr, options: BuildOptions, mode: NativeMode, emit: Emit,
     hash.add(libraryBytes);
   }
 
+  // A package's C file by its text after the preprocessor, so an edited
+  // header rebuilds too (05 §14.01.08 "Linking C code").
+  for (let source in options.link.sources) {
+    let digest = Result.unwrapOr(cSourceDigest(source, cSourceFlags(options, source)), String.from(source.path));
+    let digestBytes = textBytes(digest);
+    hash.add(digestBytes);
+  }
+
   let kind = match (emit) {
     | Exe => { "exe" }
     | Obj => { "obj" }
@@ -435,7 +448,7 @@ let stampText(ir: NativeIr, options: BuildOptions, mode: NativeMode, emit: Emit,
 // A failed link as diagnostics: F0001 for each undefined symbol, at the
 // `extern` item importing it when there is one; F0002 for each library the
 // linker didn't find.
-let linkDiagnostics(error: LinkError): Vec<Diagnostic> {
+let linkDiagnostics(error: LinkError, project: Project, manifest: Option<Manifest>): Vec<Diagnostic> {
   let mut diagnostics: Vec<Diagnostic> = Vec.new();
 
   for (let entry in error.missing) {
@@ -452,8 +465,46 @@ let linkDiagnostics(error: LinkError): Vec<Diagnostic> {
   }
 
   for (let library in error.libraries) {
-    Vec.push(mut diagnostics, commandLine("F0002", "the linker didn't find the library `{library}` (`-l {library}`)"));
+    let message = match (libraryOwner(project, manifest, library)) {
+      | Some { value } => {
+          "the linker didn't find the library `{library}`, which {value} links (`-l {library}`)"
+        }
+      | None => {
+          "the linker didn't find the library `{library}` (`-l {library}`)"
+        }
+    };
+
+    Vec.push(mut diagnostics, commandLine("F0002", message));
   }
 
   return diagnostics;
+}
+
+// Who names `library` in a manifest: the first package that links it, as
+// "package `name`", or "the project's manifest"; `None` when only the
+// command line names it.
+let libraryOwner(project: Project, manifest: Option<Manifest>, library: str): Option<String> {
+  for (let package in project.packages.packages) {
+    if (linksLibrary(package.manifest, library)) {
+      return Option.Some { value: "package `{package.name}`" };
+    }
+  }
+
+  if (manifest is .Some(own) && linksLibrary(own, library)) {
+    return Option.Some { value: String.from("the project's manifest") };
+  }
+
+  return Option.None;
+}
+
+let linksLibrary(manifest: Manifest, library: str): bool {
+  for (let entry in manifest.links) {
+    if (entry is (name, _)) {
+      if (name == library) {
+        return true;
+      }
+    }
+  }
+
+  return false;
 }

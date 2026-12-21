@@ -3,7 +3,7 @@ import driver:type_text(debugString);
 import ir:verify(verifyModule);
 import llvm(emitSplit);
 import lower(lowerFrom, lowerTests);
-import native:runtime_object(processId, runtimeObject);
+import native:runtime_object(cSourceObject, processId, runtimeObject);
 import opt(optimize);
 import project:packages:strings(claimFolder, ioMessage, joinPath, stripPrefix, textBytes);
 import project:prelude(preludeModules);
@@ -190,7 +190,21 @@ let lineOf(root: str, range: SourceRange): Option<LineColumn> {
 }
 
 impl Link = {
-  let empty(): Link { return Link { files: Vec.new(); libraries: Vec.new() }; }
+  let empty(): Link { return Link { files: Vec.new(); libraries: Vec.new(); sources: Vec.new() }; }
+
+  let withManifests(this, project, manifest) {
+    let mut link = this.clone();
+
+    for (let package in project.packages.packages) {
+      addManifest(mut link, package.folder, package.manifest);
+    }
+
+    if (manifest is .Some(own)) {
+      addManifest(mut link, project.root, own);
+    }
+
+    return link;
+  }
 }
 
 impl LinkError = {
@@ -872,6 +886,12 @@ let compileIn(dir: Scratch, ir: str, parts: Vec<String>, imports: OrderedMap<Str
 
   if (Vec.len(parts) == 0) {
     inputs = splitAndCompile(dir.path, ir, options, known) |> try;
+  }
+
+  let objects = sourceObjects(options) |> try;
+
+  for (let object in objects) {
+    Vec.push(mut inputs, object.clone());
   }
 
   let builtins = linkBuiltins(options.target);
@@ -2061,4 +2081,185 @@ impl Scratch = {
   let remove(this): unit {
     let removed = Directory.remove(this.path);
   }
+}
+
+// Adds the C files and libraries `manifest` names to `link`, each once; a C
+// file is named by its full path, read from `folder`.
+let addManifest(mut link: Link, folder: str, manifest: Manifest): unit {
+  let base = fullPath(folder);
+
+  for (let entry in manifest.cSources) {
+    if (entry is (path, _)) {
+      let full = fullPath(joinPath(base, path));
+
+      if (!hasSource(link.sources, full)) {
+        Vec.push(mut link.sources, CSource {
+          path: full;
+          folder: base.clone();
+          package: manifest.name.clone();
+        });
+      }
+    }
+  }
+
+  for (let entry in manifest.links) {
+    if (entry is (name, _)) {
+      if (!hasText(link.libraries, name)) {
+        Vec.push(mut link.libraries, name.clone());
+      }
+    }
+  }
+}
+
+// Whether `texts` holds `text`.
+let hasText(texts: Vec<String>, text: str): bool {
+  for (let one in texts) {
+    if (one == text) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// `path` made canonical, or as written when it can't be.
+let fullPath(path: str): String {
+  return match (Path.of(path).canonical()) {
+    | Ok { value }     => { value.text.clone() }
+    | Err { error: _ } => { String.from(path) }
+  };
+}
+
+// Whether `sources` holds the file `path`.
+let hasSource(sources: Vec<CSource>, path: str): bool {
+  for (let source in sources) {
+    if (source.path == path) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The flags a package's C file compiles with (05 §14.01.08 "Linking C
+// code"): the runtime's for the build's level and target, without its own
+// defines, and `-I` for the package's folder.
+export let cSourceFlags(options: BuildOptions, source: CSource): Vec<String> {
+  let mut flags: Vec<String> = Vec.new();
+
+  let base = runtimeFlags(options);
+
+  for (let flag in base) {
+    if (!flag.startsWith("-DSTRUCK_")) {
+      Vec.push(mut flags, flag.clone());
+    }
+  }
+
+  if (options.debugInfo && !hasText(flags, "-g")) {
+    Vec.push(mut flags, String.from("-g"));
+  }
+
+  Vec.push(mut flags, "-I{source.folder}");
+  return flags;
+}
+
+// The objects of the options' package C files, each from the cache when it
+// is there.
+let sourceObjects(options: BuildOptions): Result<Vec<String>, NativeError> {
+  let mut objects: Vec<String> = Vec.new();
+
+  for (let source in options.link.sources) {
+    let object = cSourceObject(source, cSourceFlags(options, source)) |> try;
+    Vec.push(mut objects, move object);
+  }
+
+  return Result.Ok { value: objects };
+}
+
+// The file name of the shared library `stem` for `target`: `libstem.so` on
+// Linux, `libstem.dylib` on macOS, `stem.dll` on Windows.
+export let sharedLibraryFile(target: TargetEntry, stem: str): String {
+  if (windowsTarget(target)) {
+    return "{stem}.dll";
+  }
+
+  if (target.triple.contains("-apple-")) {
+    return "lib{stem}.dylib";
+  }
+
+  return "lib{stem}.so";
+}
+
+// Links the options' C code, the packages' C files and the files and
+// libraries the link names, into the shared library `out` for the options'
+// target, with its C library: what an interpreted run loads to call the C
+// code a native run links (05 §14.01.08 "Linking C code").
+export let linkShared(options: BuildOptions, out: str): Result<unit, NativeError> {
+  let windows = windowsTarget(options.target);
+  let mut objects: Vec<String> = Vec.new();
+
+  for (let source in options.link.sources) {
+    let mut flags = cSourceFlags(options, source);
+
+    if (!windows) {
+      Vec.push(mut flags, String.from("-fPIC"));
+    }
+
+    let object = cSourceObject(source, flags) |> try;
+    Vec.push(mut objects, move object);
+  }
+
+  let known = foreign(options.target) |> try;
+  let mut arguments: Vec<String> = Vec.new();
+  Vec.push(mut arguments, "--target={options.target.triple}");
+  Vec.push(mut arguments, String.from("-shared"));
+  Vec.push(mut arguments, String.from("-w"));
+
+  if (!windows) {
+    Vec.push(mut arguments, String.from("-fPIC"));
+  }
+
+  if (known is .Some(found)) {
+    Vec.push(mut arguments, "--sysroot={found.sysroot}");
+    Vec.push(mut arguments, String.from("-fuse-ld=lld"));
+  }
+
+  Vec.push(mut arguments, String.from("-o"));
+  Vec.push(mut arguments, String.from(out));
+
+  for (let object in objects) {
+    Vec.push(mut arguments, object.clone());
+  }
+
+  for (let file in options.link.files) {
+    Vec.push(mut arguments, file.clone());
+  }
+
+  for (let library in options.link.libraries) {
+    Vec.push(mut arguments, "-l{library}");
+  }
+
+  let mut command = Command.new("clang");
+
+  for (let argument in arguments) {
+    command = command.arg(argument);
+  }
+
+  let result = command.output();
+
+  if (result is .Err(error)) {
+    return Result.Err { error: toolMissing("clang", error) };
+  }
+
+  let finished = Result.expect(move result, "the clang run was checked");
+
+  if (!finished.status.success()) {
+    let report = String.fromUtf8Lossy(finished.stderr);
+
+    return Result.Err {
+      error: NativeError.Tool { message: "linking the shared library `{out}` failed:\n{report}" };
+    };
+  }
+
+  return Result.Ok { value: () };
 }

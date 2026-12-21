@@ -359,3 +359,86 @@ test "rejectsTheSwatchExampleWithoutItsColorDependency" {
   ensureRun(checked.stdout.contains("src/main.sr:3:1: error[R0002]: `color` isn't a dependency here"), "the error is at the import of `color`", checked);
   let _ = Directory.remove(root);
 }
+
+// 05 §14.01.08 "Linking C code": the manifest's `c_sources` and `links`
+// link with no flag.
+test "acceptsAProgramWhoseManifestLinksACFileAndALibrary" {
+  if (!toolRuns("clang")) {
+    return;
+  }
+
+  let root = buildable("build-manifest-link", "binary", "extern \"C\" \{ @effects() import let cRoot(x: f64): i32; }\n@effects(unsafe) let main(): i32 \{ unsafe \{ return cRoot(49.0); } }");
+  writeFile(root, "struck.json", "\{ \"name\": \"demo\", \"version\": \"0.1.0\", \"links\": [\"m\"], \"c_sources\": [\"c/bridge.c\"] }\n");
+  writeFile(root, "c/bridge.c", "#include <math.h>\n#include <stdint.h>\nint32_t cRoot(double x) \{ return (int32_t)sqrt(x); }\n");
+  let run = struckIn(root, "build");
+  ensureRun(exitedWith(run, 0), "the build links", run);
+  let ran = runProgram(below(root, ".out/{hostTriple()}/debug/demo"), "", Vec.new());
+  ensureRun(exitedWith(ran, 7), "the C function's value", ran);
+  let _ = Directory.remove(root);
+}
+
+// A package's C file includes from the package's folder, and an edited
+// header rebuilds the program.
+test "acceptsACSourceIncludingFromThePackageAndRebuildsOnAHeaderEdit" {
+  if (!toolRuns("clang")) {
+    return;
+  }
+
+  let root = buildable("build-manifest-header", "binary", "extern \"C\" \{ @effects() import let cValue(): i32; }\n@effects(unsafe) let main(): i32 \{ unsafe \{ return cValue(); } }");
+  writeFile(root, "struck.json", "\{ \"name\": \"demo\", \"version\": \"0.1.0\", \"c_sources\": [\"c/value.c\"] }\n");
+  writeFile(root, "config.h", "#define VALUE 3\n");
+  writeFile(root, "c/value.c", "#include \"config.h\"\nint cValue(void) \{ return VALUE; }\n");
+  let run = struckIn(root, "build");
+  ensureRun(exitedWith(run, 0), "the build includes from the package", run);
+  let program = below(root, ".out/{hostTriple()}/debug/demo");
+  let ran = runProgram(program, "", Vec.new());
+  ensureRun(exitedWith(ran, 3), "the header's value", ran);
+  writeFile(root, "config.h", "#define VALUE 5\n");
+  let (code, result) = buildJson(root, "");
+  assert(codeIs(code, 0) && jsonAt(result, "rebuilt") == "true");
+  let again = runProgram(program, "", Vec.new());
+  ensureRun(exitedWith(again, 5), "the edited header's value", again);
+  let _ = Directory.remove(root);
+}
+
+test "rejectsACSourceThatDoesntCompileNamingItsPackage" {
+  if (!toolRuns("clang")) {
+    return;
+  }
+
+  let root = buildable("build-manifest-badc", "binary", "let main() \{ }");
+  writeFile(root, "struck.json", "\{ \"name\": \"demo\", \"version\": \"0.1.0\", \"c_sources\": [\"bad.c\"] }\n");
+  writeFile(root, "bad.c", "int broken(void) \{ return }\n");
+  let run = struckIn(root, "build");
+  ensureRun(exitedWith(run, 1), "the build fails", run);
+  let shown = "{run.stdout}{run.stderr}";
+
+  ensureRun(shown.contains("of package `demo` doesn't compile")
+    && shown.contains("bad.c"), "it names the file and the package", run);
+
+  let _ = Directory.remove(root);
+}
+
+test "rejectsAManifestLibraryTheLinkerCantFindNamingTheManifest" {
+  if (!toolRuns("clang")) {
+    return;
+  }
+
+  let root = buildable("build-manifest-nolib", "binary", "let main() \{ }");
+  writeFile(root, "struck.json", "\{ \"name\": \"demo\", \"version\": \"0.1.0\", \"links\": [\"struck_no_such_library\"] }\n");
+  let (code, result) = buildJson(root, "");
+  assert(codeIs(code, 1));
+  let codes = resultCodes(result);
+  assert(Vec.len(codes) == 1 && codes[0] == "F0002");
+  assert(textAt(result, "diagnostics.0.message").contains("the project's manifest"));
+  let _ = Directory.remove(root);
+}
+
+test "rejectsACSourceThatNamesNoFile" {
+  let root = buildable("build-manifest-nofile", "binary", "let main() \{ }");
+  writeFile(root, "struck.json", "\{ \"name\": \"demo\", \"version\": \"0.1.0\", \"c_sources\": [\"c/missing.c\"] }\n");
+  let run = struckIn(root, "check");
+  ensureRun(exitedWith(run, 1), "the check fails", run);
+  ensureRun(run.stdout.contains("error[M0022]"), "it names the missing file", run);
+  let _ = Directory.remove(root);
+}

@@ -1,0 +1,62 @@
+import driver:test_helpers(freshRoot, writeFile);
+import native(Link, cSourceFlags, clangAvailable, linkShared, sharedLibraryFile);
+import native:runtime_object(cSourceObject);
+import project:scan(loadProject);
+import resolver(resolveProject);
+import target(hostTarget);
+
+
+// A package's C files (05 §14.01.08 "Linking C code").
+
+// A project whose manifest names `c/shim.c`, defining `struckShimValue`, and
+// links `m`; its link from the manifest.
+let shimProject(label: str): (String, Link) {
+  let root = freshRoot("native-c-sources-{label}");
+  writeFile(root, "struck.json", "\{ \"name\": \"shim\", \"version\": \"0.1.0\", \"kind\": \"library\", \"links\": [\"m\"], \"c_sources\": [\"c/shim.c\"] }");
+  writeFile(root, "src/main.sr", "export let one(): i32 \{ return 1; }\n");
+  writeFile(root, "c/shim.c", "#include <math.h>\nint struckShimValue(double x) \{ return (int)sqrt(x); }\n");
+  let project = Result.expect(loadProject(root), "the project loads");
+  let resolved = resolveProject(project.clone());
+  return (root, Link.empty().withManifests(project, resolved.manifest.clone()));
+}
+
+let hostOptions(link: Link): BuildOptions {
+  let mut options = BuildOptions.standard();
+  options.target = hostTarget();
+  options.link = link.clone();
+  return options;
+}
+
+// The shared library an interpreted run loads holds the package's symbol.
+test "acceptsASharedLibraryHoldingThePackagesCFunction" {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  let (root, link) = shimProject("shared");
+  let options = hostOptions(link);
+  let out = Path.of(root).join(sharedLibraryFile(options.target, "shim")).text.clone();
+  Result.expect(linkShared(options, out), "the shared library links");
+  let bytes = Result.expect(File.readBytes(out), "the library reads");
+  assert(String.fromUtf8Lossy(bytes).contains("struckShimValue"));
+  let _ = Directory.remove(root);
+}
+
+// A C file compiles once: the second build takes its object from the cache.
+test "acceptsACSourceCompiledOnceAndKept" {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  let (root, link) = shimProject("kept");
+  let options = hostOptions(link.clone());
+  let source = link.sources[0].clone();
+  let flags = cSourceFlags(options, source.clone());
+  let first = Result.expect(cSourceObject(source.clone(), flags.clone()), "the file compiles");
+  let second = Result.expect(cSourceObject(source.clone(), flags.clone()), "the object is kept");
+  assert(first == second && File.exists(first));
+  writeFile(root, "c/shim.c", "int struckShimValue(double x) \{ return 2; }\n");
+  let edited = Result.expect(cSourceObject(source, flags), "the edited file compiles");
+  assert(edited != first);
+  let _ = Directory.remove(root);
+}

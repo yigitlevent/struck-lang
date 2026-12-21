@@ -186,3 +186,90 @@ export let runtimeObject(text: str, flags: Vec<String>): Result<(String, bool), 
 
   return Result.Ok { value: (object, true) };
 }
+
+// The folder of the kept objects of packages' C files, beside the runtime's.
+let sourcesFolder(): String { return joinPath(userCache(), "c"); }
+
+// `clang -c` or `clang -E` of `source` with `flags`, writing `-o out`.
+let clangOn(mode: str, source: str, flags: Vec<String>, out: str): Result<Output, NativeError> {
+  let mut command = Command.new("clang").arg(mode);
+
+  for (let flag in flags) {
+    command = command.arg(flag);
+  }
+
+  let output = command.arg("-o").arg(out).arg(source).output();
+
+  if (output is .Err(error)) {
+    return Result.Err {
+      error: toolFailure("couldn't run `clang` ({ioMessage(error)}); install clang and put it on PATH");
+    };
+  }
+
+  return Result.Ok { value: Result.expect(move output, "the clang run was checked") };
+}
+
+// The hash a package's C file is kept under (05 §14.01.08 "Linking C
+// code"): its text after the preprocessor, so an included header's edit
+// counts, with its path, `clang`'s version and `flags`.
+export let cSourceDigest(source: CSource, flags: Vec<String>): Result<String, NativeError> {
+  let output = clangOn("-E", source.path, flags, "-") |> try;
+
+  if (!output.status.success()) {
+    let report = String.fromUtf8Lossy(output.stderr);
+
+    return Result.Err {
+      error: toolFailure("the C file `{source.path}` of package `{source.package}` doesn't compile:\n{report}");
+    };
+  }
+
+  let mut hash = Fnv.new();
+  let preprocessed = output.stdout.clone();
+  hash.add(preprocessed);
+  let pathBytes = textBytes(source.path);
+  hash.add(pathBytes);
+  let versionBytes = textBytes(clangVersion());
+  hash.add(versionBytes);
+
+  for (let flag in flags) {
+    let flagBytes = textBytes(flag);
+    hash.add(flagBytes);
+  }
+
+  return Result.Ok { value: hexSixteen(hash.value) };
+}
+
+// The object of a package's C file compiled with `flags`, from the cache
+// when it is there, else compiled into it; renamed into place, as the
+// runtime's object is, so another process never sees half of it.
+export let cSourceObject(source: CSource, flags: Vec<String>): Result<String, NativeError> {
+  let digest = cSourceDigest(source, flags) |> try;
+  let folder = sourcesFolder();
+  let object = joinPath(folder, "{digest}.o");
+
+  if (File.exists(object)) {
+    return Result.Ok { value: object };
+  }
+
+  if (Directory.create(folder) is .Err(error)) {
+    return Result.Err { error: toolFailure("couldn't make {folder}: {ioMessage(error)}") };
+  }
+
+  let partial = joinPath(folder, "{processId()}-{digest}.o.partial");
+  let finished = clangOn("-c", source.path, flags, partial) |> try;
+
+  if (!finished.status.success()) {
+    let removedPartial = File.remove(partial);
+    let report = String.fromUtf8Lossy(finished.stderr);
+
+    return Result.Err {
+      error: toolFailure("the C file `{source.path}` of package `{source.package}` doesn't compile:\n{report}");
+    };
+  }
+
+  if (File.rename(partial, object) is .Err(error)) {
+    return Result.Err { error: toolFailure("couldn't keep {object}: {ioMessage(error)}") };
+  }
+
+  return Result.Ok { value: object };
+}

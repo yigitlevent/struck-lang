@@ -63,7 +63,7 @@ impl PackageFacts = {
   let toJson(this): Json { return factsJson(this, true); }
 
   let fromJson(value: Json): Result<PackageFacts, String> {
-    jsonCheckObject(value, "PackageFacts", "name version kind target stl dependencies dev_dependencies") |> try;
+    jsonCheckObject(value, "PackageFacts", "name version kind target stl dependencies dev_dependencies links c_sources") |> try;
 
     return Result.Ok(PackageFacts {
       name: jsonReadText(value, "name") |> try;
@@ -73,6 +73,8 @@ impl PackageFacts = {
       stl: jsonReadTexts(value, "stl") |> try;
       dependencies: readDependencies(value, "dependencies") |> try;
       devDependencies: readDependencies(value, "dev_dependencies") |> try;
+      links: readOptionalTexts(value, "links") |> try;
+      cSources: readOptionalTexts(value, "c_sources") |> try;
     });
   }
 }
@@ -196,7 +198,9 @@ export let projectDescribe(session: SaiSession, move params: ProjectDescribePara
 
   // From 1.47.0 a dependency gives where it comes from (05 §14.01.09).
   if (checked.resolved.manifest is .Some(manifest)) {
-    facts = factsJson(packageFacts(manifest), session.atLeast("1.47.0"));
+    // From 1.51.0 it gives what the manifest links (05 §14.01.08 "Linking C
+    // code").
+    facts = factsJson(packageFacts(manifest, session.atLeast("1.51.0")), session.atLeast("1.47.0"));
   }
 
   let mut moduleItems: Vec<Json> = Vec.new();
@@ -216,7 +220,15 @@ export let projectDescribe(session: SaiSession, move params: ProjectDescribePara
   return decodeResult(ProjectDescribeResult.fromJson(page));
 }
 
-let packageFacts(manifest: Manifest): PackageFacts {
+let packageFacts(manifest: Manifest, linking: bool): PackageFacts {
+  let mut links: Option<Vec<String>> = Option.None;
+  let mut cSources: Option<Vec<String>> = Option.None;
+
+  if (linking) {
+    links = Option.Some(manifestTexts(manifest.links));
+    cSources = Option.Some(manifestTexts(manifest.cSources));
+  }
+
   let mut stl: Vec<String> = Vec.new();
   Vec.push(mut stl, String.from(preludeModule()));
 
@@ -239,7 +251,31 @@ let packageFacts(manifest: Manifest): PackageFacts {
     stl: stl;
     dependencies: dependenciesOf(manifest.dependencies);
     devDependencies: dependenciesOf(manifest.devDependencies);
+    links: links;
+    cSources: cSources;
   };
+}
+
+// The texts of a manifest's ranged entries, in its order.
+export let manifestTexts(entries: Vec<(String, SourceRange)>): Vec<String> {
+  let mut texts: Vec<String> = Vec.new();
+
+  for (let entry in entries) {
+    if (entry is (text, _)) {
+      Vec.push(mut texts, text.clone());
+    }
+  }
+
+  return texts;
+}
+
+// The texts under `key`, `None` when the field is absent.
+let readOptionalTexts(value: Json, key: str): Result<Option<Vec<String>>, String> {
+  if (value.get(key) is .Some(_)) {
+    return Result.Ok(Option.Some(jsonReadTexts(value, key) |> try));
+  }
+
+  return Result.Ok(Option.None);
 }
 
 // The project's own modules, the prelude's left out.
@@ -407,6 +443,14 @@ let factsJson(facts: PackageFacts, full: bool): Json {
   }
 
   jsonPut(mut fields, "dev_dependencies", jsonArray(move devDependencies));
+
+  if (facts.links is .Some(links)) {
+    jsonPut(mut fields, "links", jsonTexts(links));
+  }
+
+  if (facts.cSources is .Some(sources)) {
+    jsonPut(mut fields, "c_sources", jsonTexts(sources));
+  }
 
   return jsonObject(move fields);
 }

@@ -24,6 +24,8 @@ export let manifestFields(): Vec<String> {
   Vec.push(mut names, String.from("dependencies"));
   Vec.push(mut names, String.from("dev_dependencies"));
   Vec.push(mut names, String.from("scripts"));
+  Vec.push(mut names, String.from("links"));
+  Vec.push(mut names, String.from("c_sources"));
   return names;
 }
 
@@ -469,6 +471,18 @@ impl Checker = {
       scripts = this.scriptTable(members[at].value, "scripts");
     }
 
+    let mut links: Vec<(String, SourceRange)> = Vec.new();
+
+    if (memberIndex(members, "links") is .Some(at)) {
+      links = this.links(members[at].value);
+    }
+
+    let mut cSources: Vec<(String, SourceRange)> = Vec.new();
+
+    if (memberIndex(members, "c_sources") is .Some(at)) {
+      cSources = this.cSources(members[at].value);
+    }
+
     if (Option.isNone(name) || Option.isNone(version) || Option.isNone(kind) || Option.isNone(targetTriple)) {
       return Option.None;
     }
@@ -487,8 +501,92 @@ impl Checker = {
         dependencies: dependencies;
         devDependencies: devDependencies;
         scripts: scripts;
+        links: links;
+        cSources: cSources;
       };
     };
+  }
+
+  // `links`: the system libraries the package links (05 §14.01.08 "Linking
+  // C code"), each a name as `-l` takes it.
+  let links(mut this, node: JsonNode): Vec<(String, SourceRange)> {
+    let mut found: Vec<(String, SourceRange)> = Vec.new();
+    let value: View<ManifestJson> = node.value;
+
+    let .Array { items: items } = value else {
+      this.invalid(node, "`links` must be a list of library names, not {value.kind()}");
+      return found;
+    };
+
+    for (let item in items) {
+      this.link(item, mut found);
+    }
+
+    return found;
+  }
+
+  let link(mut this, item: JsonNode, mut found: Vec<(String, SourceRange)>): unit {
+    let text = this.string(item, "links");
+
+    if (Option.isNone(text)) {
+      return;
+    }
+
+    let name = Option.unwrap(move text);
+
+    if (!libraryName(name)) {
+      this.invalid(item, "`{name}` isn't a library name: write the name `-l` takes, such as `sqlite3` or `m`");
+    }
+    else if (entryListed(found, name)) {
+      this.invalid(item, "`{name}` is listed twice");
+    }
+    else {
+      Vec.push(mut found, (name, nodeRange(item)));
+    }
+  }
+
+  // `c_sources`: C files below the package's folder. A path that leaves it
+  // is M0022; whether the file is there is the resolver's check.
+  let cSources(mut this, node: JsonNode): Vec<(String, SourceRange)> {
+    let mut found: Vec<(String, SourceRange)> = Vec.new();
+    let value: View<ManifestJson> = node.value;
+
+    let .Array { items: items } = value else {
+      this.invalid(node, "`c_sources` must be a list of C files, not {value.kind()}");
+      return found;
+    };
+
+    for (let item in items) {
+      this.cSource(item, mut found);
+    }
+
+    return found;
+  }
+
+  let cSource(mut this, item: JsonNode, mut found: Vec<(String, SourceRange)>): unit {
+    let text = this.string(item, "c_sources");
+
+    if (Option.isNone(text)) {
+      return;
+    }
+
+    let path = Option.unwrap(move text);
+
+    if (String.len(path.trim()) == 0) {
+      this.invalid(item, String.from("a `c_sources` entry is empty"));
+    }
+    else if (assetLeaves(path)) {
+      this.error("M0022", "the C file `{path}` is outside the package's folder: write a path below it, such as `c/shim.c`", nodeRange(item));
+    }
+    else if (!path.endsWith(".c")) {
+      this.invalid(item, "`{path}` isn't a C file: a `c_sources` entry ends in `.c`");
+    }
+    else if (entryListed(found, path)) {
+      this.invalid(item, "`{path}` is listed twice");
+    }
+    else {
+      Vec.push(mut found, (path, nodeRange(item)));
+    }
   }
 
   // The index of the member `name`, or M0003 when the manifest has none.
@@ -1059,4 +1157,33 @@ let preReleaseValid(pre: str): bool {
   }
 
   return true;
+}
+
+// Whether `name` is a library name as `-l` takes it: letters, digits, `_`,
+// `-`, `.` and `+`, not starting with `-`.
+let libraryName(name: str): bool {
+  if (String.len(name) == 0 || String.byteAt(name, 0) == b'-') {
+    return false;
+  }
+
+  for (let byte in String.bytes(name)) {
+    if (!(isAlpha(byte) || isDigit(byte) || byte == b'_' || byte == b'-' || byte == b'.' || byte == b'+')) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+// Whether `entries` holds `text`.
+let entryListed(entries: Vec<(String, SourceRange)>, text: str): bool {
+  for (let entry in entries) {
+    if (entry is (written, _)) {
+      if (written == text) {
+        return true;
+      }
+    }
+  }
+
+  return false;
 }
