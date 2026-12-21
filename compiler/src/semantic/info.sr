@@ -399,10 +399,14 @@ let isOnName(predicate: WherePredicate, name: str): bool {
   return Vec.len(predicate.ty.path) == 1 && predicate.ty.path[0] == name;
 }
 
-// The bounds of `parameters` and the `where` predicates, as written.
+// The bounds of `parameters` and the `where` predicates, as written; a
+// constant parameter is `const N: usize` (1.53.0, 01 §05.06.06).
 let addBounds(resolved: ResolvedProject, module: ResolvedModule, parameters: Vec<TypeParameter>, whereClause: Vec<WherePredicate>, mut constraints: Vec<String>): unit {
   for (let parameter in parameters) {
-    if (NodeMap.get(resolved.typeParameters, module.key(parameter.id)) is .Some(info)) {
+    if (parameter.constant) {
+      Vec.push(mut constraints, "const {parameter.name}: usize");
+    }
+    else if (NodeMap.get(resolved.typeParameters, module.key(parameter.id)) is .Some(info)) {
       // Written order: the parameter's list, then `where`.
       let mut seen: Vec<String> = Vec.new();
       addWritten(parameter.bounds, info, mut seen);
@@ -767,6 +771,7 @@ export let bareTypeInfo(module: str, name: str, kind: TypeDefinitionKind): TypeI
   return TypeInfo {
     typeName: TypeRef { module: String.from(module); name: String.from(name) };
     typeParameters: Vec.new();
+    constantParameters: Vec.new();
     kind: kind;
     fields: Vec.new();
     variants: Vec.new();
@@ -789,6 +794,19 @@ let parameterNames(parameters: Vec<TypeParameter>): Vec<String> {
   return names;
 }
 
+// The names of the constant parameters among `parameters` (01 §05.06.06).
+let constantNames(parameters: Vec<TypeParameter>): Vec<String> {
+  let mut names: Vec<String> = Vec.new();
+
+  for (let parameter in parameters) {
+    if (parameter.constant) {
+      Vec.push(mut names, parameter.name.clone());
+    }
+  }
+
+  return names;
+}
+
 export let typeInfosForModule(resolved: ResolvedProject, module: ResolvedModule): Vec<TypeInfo> {
   let mut infos: Vec<TypeInfo> = Vec.new();
 
@@ -806,6 +824,7 @@ export let typeInfosForModule(resolved: ResolvedProject, module: ResolvedModule)
     if (kind is .Trait { declaration: declaredTrait }) {
       let mut info = bareTypeInfo(path, declaredTrait.name, TypeDefinitionKind.Trait);
       info.typeParameters = parameterNames(declaredTrait.typeParameters);
+      info.constantParameters = constantNames(declaredTrait.typeParameters);
 
       for (let associated in declaredTrait.associatedTypes) {
         Vec.push(mut info.associatedTypes, associated.name.clone());
@@ -824,6 +843,7 @@ export let typeInfosForModule(resolved: ResolvedProject, module: ResolvedModule)
 let typeInfo(resolved: ResolvedProject, module: ResolvedModule, path: str, declared: TypeDeclaration): TypeInfo {
   let mut info = bareTypeInfo(path, declared.name, TypeDefinitionKind.Record);
   info.typeParameters = parameterNames(declared.typeParameters);
+  info.constantParameters = constantNames(declared.typeParameters);
   let definition: View<TypeDefinition> = declared.definition;
 
   if (definition is .Record { fields }) {

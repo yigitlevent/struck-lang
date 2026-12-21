@@ -350,11 +350,16 @@ impl TypeChecker = {
   let namedTypeFromExpression(mut this, project: ResolvedProject, module: ResolvedModule, expression: TypeExpression, key: SymbolKey): Type {
     // `Box<dyn Fn(A) -> R>` and `Box<dyn Trait>` own a value of any size.
     let boxed = isBox(key.clone());
-    // `Array<T, N>`'s `N` is a literal, and only it takes one (02 §07.03).
-    let array = isPreludeType(key.clone(), "Array");
+    let given = Vec.len(expression.arguments);
+    let none: (usize, Vec<TypeParameter>) = (0, Vec.new());
+    let found = Option.unwrapOr(this.typeGenerics(project, key.clone()), move none);
+    let (declaredIn, parameters) = found;
 
-    if (array && Vec.len(expression.arguments) == 1) {
-      this.error("T0062", String.from("`Array<T, N>` needs its length, a `usize` literal: `Array<f32, 4>`"), module.source.range(expression.span));
+    // `Array<i32>`: a constant parameter left without its number
+    // (01 §05.06.06).
+    if (given < Vec.len(parameters) && parameters[given].constant) {
+      let missing = parameters[given].name.clone();
+      this.error("T0102", "`{key.name}`'s `{missing}` is a number, and none is given, as in `Array<f32, 4>`", module.source.range(expression.span));
       return Type.Error;
     }
 
@@ -362,14 +367,16 @@ impl TypeChecker = {
     let mut index: usize = 0;
 
     for (let argument in expression.arguments) {
-      Vec.push(mut written, this.writtenArgument(project, module, argument, index, boxed, array));
+      let mut constant: Option<String> = Option.None;
+
+      if (index < Vec.len(parameters) && parameters[index].constant) {
+        constant = Option.Some { value: "`{key.name}`'s `{parameters[index].name}`" };
+      }
+
+      Vec.push(mut written, this.writtenArgument(project, module, argument, index, boxed, constant));
       index = index + 1;
     }
 
-    let given = Vec.len(expression.arguments);
-    let none: (usize, Vec<TypeParameter>) = (0, Vec.new());
-    let found = Option.unwrapOr(this.typeGenerics(project, key.clone()), move none);
-    let (declaredIn, parameters) = found;
     let completed = this.completeArguments(project, declaredIn, parameters, move written, Option.None);
 
     if (Option.isNone(completed)) {
@@ -415,23 +422,11 @@ impl TypeChecker = {
   }
 
   // The type of the argument at `index` of a written named type. Only the
-  // boxed value may be a `dyn`; `A` is a plain type. An `Array`'s second
-  // argument is its length, a literal.
-  let writtenArgument(mut this, project: ResolvedProject, module: ResolvedModule, argument: TypeExpression, index: usize, boxed: bool, array: bool): Type {
-    let callable = Option.isSome(argument.callable);
-
-    if (!callable && array && index == 1) {
-      if (argument.constant is Some { value: length }) {
-        return Type.Length { value: length };
-      }
-
-      // The prelude's own impls name the length `N`.
-      if (isPreludeModule(module.modulePath)) {
-        return this.typeFromExpression(project, module, argument);
-      }
-
-      this.error("T0062", String.from("an `Array`'s length is a `usize` literal, as in `Array<f32, 4>`"), module.source.range(argument.span));
-      return Type.Error;
+  // boxed value may be a `dyn`; `A` is a plain type. The argument of a
+  // constant parameter, `constant` naming it, is a number.
+  let writtenArgument(mut this, project: ResolvedProject, module: ResolvedModule, argument: TypeExpression, index: usize, boxed: bool, constant: Option<String>): Type {
+    if (constant is Some { value: what }) {
+      return this.constantArgument(project, module, argument, what);
     }
 
     if (boxed && index == 0) {
@@ -445,6 +440,42 @@ impl TypeChecker = {
     }
 
     return this.typeFromExpression(project, module, argument);
+  }
+
+  // The argument of the constant parameter `what` names (01 §05.06.06): a
+  // literal, a constant parameter in scope, or a module-level `usize`
+  // constant whose value is a literal. Anything else is T0102.
+  let constantArgument(mut this, project: ResolvedProject, module: ResolvedModule, argument: TypeExpression, what: str): Type {
+    if (argument.constant is Some { value: length }) {
+      return Type.Length { value: length };
+    }
+
+    let plain =
+      Vec.len(argument.path) == 1
+      && Vec.len(argument.arguments) == 0
+      && Vec.len(argument.references) == 0
+      && Option.isNone(argument.callable)
+      && !argument.tuple
+      && !argument.dynamic;
+
+    if (plain) {
+      if (this.references.get(project.referenceIndex, module.key(argument.id)) is .Some(target)) {
+        if (target is .Local { name: _, declaration: _, node }) {
+          if (isConstantParameter(project, node)) {
+            return this.parameterType(project, node);
+          }
+        }
+
+        if (target is .Global { key }) {
+          if (OrderedMap.get(this.declarations.constantValues, key.clone()) is .Some(value)) {
+            return Type.Length { value: value };
+          }
+        }
+      }
+    }
+
+    this.error("T0102", "{what} is a number: a `usize` literal, a constant parameter or a module-level `usize` constant, as in `Array<f32, 4>`", module.source.range(argument.span));
+    return Type.Error;
   }
 
   let completeArguments(mut this, project: ResolvedProject, declaredIn: usize, parameters: Vec<TypeParameter>, move written: Vec<Type>, thisType: Option<(NodeKey, Type)>): Option<Vec<Type>> {
@@ -507,8 +538,18 @@ impl TypeChecker = {
       let module = project.modules[explicitModule];
       let mut converted: Vec<Type> = Vec.new();
 
+      let mut index: usize = 0;
+
       for (let argument in written) {
-        Vec.push(mut converted, this.typeFromExpression(project, module, argument));
+        if (index < Vec.len(parameters) && parameters[index].constant) {
+          let what = "`{name}`'s `{parameters[index].name}`";
+          Vec.push(mut converted, this.constantArgument(project, module, argument, what));
+        }
+        else {
+          Vec.push(mut converted, this.typeFromExpression(project, module, argument));
+        }
+
+        index = index + 1;
       }
 
       let count = Vec.len(converted);
@@ -1413,4 +1454,14 @@ export let genericArityMessage(name: String, parameters: Vec<TypeParameter>, giv
   }
 
   return "`{name}` takes {expected}, but {given} were given";
+}
+
+// Whether the type parameter declared at `node` is a constant parameter,
+// `const N: usize` (01 §05.06.06).
+export let isConstantParameter(project: ResolvedProject, node: NodeKey): bool {
+  if (NodeMap.get(project.typeParameters, node) is Some { value: info }) {
+    return info.constant;
+  }
+
+  return false;
 }

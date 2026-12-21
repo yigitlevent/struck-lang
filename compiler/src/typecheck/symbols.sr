@@ -520,6 +520,7 @@ impl TypeChecker = {
     // Looked up once per symbol: a walk of every module for each would be
     // quadratic in the project.
     let sites = functionSites(project);
+    this.declareConstants(project);
 
     for (let symbol in project.symbols) {
       let key = symbol.key.clone();
@@ -594,6 +595,29 @@ impl TypeChecker = {
     }
 
     this.declareMethods(project);
+  }
+
+  // Each module-level `let N: usize = 4;`, before any signature names one
+  // as a constant argument (01 §05.06.06).
+  let declareConstants(mut this, project: ResolvedProject): unit {
+    for (let module in project.modules) {
+      for (let declaration in module.ast.declarations) {
+        let kind: View<DeclarationKind> = declaration.kind;
+
+        if (kind is .Binding { binding: binding }) {
+          if (constantValue(binding) is .Some(value)) {
+            let key = SymbolKey {
+              module: module.modulePath.clone();
+              name: binding.name.clone();
+              kind: SymbolKind.Value;
+            };
+
+            let declared = this.declared();
+            let _ = OrderedMap.insert(mut declared.constantValues, move key, value);
+          }
+        }
+      }
+    }
   }
 
   // A method signature is public: each `.srd` impl or trait method declares
@@ -958,6 +982,30 @@ let functionAt(project: ResolvedProject, sites: OrderedMap<(Vec<String>, String)
 
   if (kind is .Function { function: function }) {
     return Option.Some { value: (moduleIndex, function.clone(), declaration.exported) };
+  }
+
+  return Option.None;
+}
+
+// The value of `let N: usize = 4;`, a module-level constant a constant
+// parameter may take (01 §05.06.06): no `mut`, written `usize`, and a
+// literal.
+let constantValue(binding: Binding): Option<u64> {
+  if (binding.mutable) {
+    return Option.None;
+  }
+
+  let written: View<Option<TypeExpression>> = binding.annotation;
+  let .Some(annotation) = written else { return Option.None; };
+
+  if (Vec.len(annotation.path) != 1 || annotation.path[0] != "usize" || Vec.len(annotation.references) > 0) {
+    return Option.None;
+  }
+
+  let kind: View<ExpressionKind> = binding.value.kind;
+
+  if (kind is .Literal { literal: .Integer { text } }) {
+    return Result.ok(u64.parse(text));
   }
 
   return Option.None;

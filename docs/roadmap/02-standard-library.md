@@ -6,7 +6,7 @@
 
 | # | Item | Preq. | Work | Estimate | Complexity | Impact | Why it matters |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| <a id="row-141"></a>141 | Matrices | — | `Matrix2`, `Matrix3` and `Matrix4`: identity, multiplication with a matrix and with a vector, transpose, determinant, inverse (an `Option`), and the 4×4 builders (translation, rotation, scale, perspective, look-at). Column major, each column a vector. No general `Matrix<T, R, C>`: a program that needs one writes it with constant parameters (row 238). | 3–4 days | Medium | Medium | Transforms in graphics and small linear systems. |
+| <a id="row-141"></a>141 | Matrices | — | `Matrix2`, `Matrix3` and `Matrix4`: identity, multiplication with a matrix and with a vector, transpose, determinant, inverse (an `Option`), and the 4×4 builders (translation, rotation, scale, perspective, look-at). Column major, each column a vector. No general `Matrix<T, R, C>`: a program that needs one writes it with constant parameters (01 §05.06.06). | 3–4 days | Medium | Medium | Transforms in graphics and small linear systems. |
 | <a id="row-171"></a>171 | Quaternions and geometry | [141](#row-141) | `Quaternion<T>`: from an axis and an angle, from and to a rotation matrix (row 141), multiplication, rotating a vector, `slerp`. Shapes over `Vector2D` and `Vector3D`: `Rect`, `Box3D` (axis-aligned), `Circle`, `Sphere`, `Ray`, `Plane`, with contains, intersects, a ray's hit distance, and union. | 1 week | Medium | Medium | Rotations in 3D need quaternions, and every game and editor tests boxes against rays. |
 
 ## Text and data formats

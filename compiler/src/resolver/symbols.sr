@@ -567,6 +567,7 @@ impl ModuleResolver = {
         OrderedMap.insert(mut this.typeParameterInfo, keyOf(module, item.id), TypeParameterInfo {
           name: "Self.{item.name}";
           bounds: Vec.new();
+          constant: false;
         });
 
         for (let bound in item.bounds) {
@@ -578,6 +579,7 @@ impl ModuleResolver = {
     OrderedMap.insert(mut this.typeParameterInfo, keyOf(module, traitDeclaration.id), TypeParameterInfo {
       name: String.from("Self");
       bounds: Vec.new();
+      constant: false;
     });
 
     this.traitSelf = Option.Some { value: traitDeclaration.id };
@@ -680,7 +682,13 @@ impl ModuleResolver = {
       depth = depth - 1;
 
       if (OrderedMap.get(this.typeParameters[depth], String.from(name)) is .Some(slot)) {
-        return Option.Some { value: ParameterSlot { node: slot.node; range: slot.range.clone() } };
+        return Option.Some {
+          value: ParameterSlot {
+            node: slot.node;
+            range: slot.range.clone();
+            constant: slot.constant;
+          };
+        };
       }
     }
 
@@ -740,12 +748,14 @@ impl ModuleResolver = {
           OrderedMap.insert(mut this.typeParameters[last], parameter.name.clone(), ParameterSlot {
             node: parameter.id;
             range: range;
+            constant: parameter.constant;
           });
         }
 
         OrderedMap.insert(mut this.typeParameterInfo, keyOf(module, parameter.id), TypeParameterInfo {
           name: parameter.name.clone();
           bounds: Vec.new();
+          constant: parameter.constant;
         });
       }
     }
@@ -1474,9 +1484,22 @@ impl ModuleResolver = {
 
     let resolved = resolveTypeKey(module.modulePath, path, symbols, imports, packageScope);
 
+    // `SIZE` in `Array<i32, SIZE>`: a module-level constant names a value,
+    // which the checker takes only as a constant argument (01 §05.06.06).
+    let mut constant: Option<SymbolKey> = Option.None;
+
+    if (Option.isNone(resolved) && Vec.len(path) == 1) {
+      constant = moduleValueKey(module, path[0], symbols, imports);
+    }
+
     if (resolved is .Some(symbol)) {
       this.addReference(joined.clone(), module.source.range(span), reference, ReferenceTarget.Global {
         key: symbol.clone();
+      });
+    }
+    else if (constant is .Some(value)) {
+      this.addReference(joined.clone(), module.source.range(span), reference, ReferenceTarget.Global {
+        key: value.clone();
       });
     }
     else {
@@ -1686,6 +1709,20 @@ impl ModuleResolver = {
 
       this.captureLocal(name, scopeDepth, range, reference, declaration, localKind, module);
       return true;
+    }
+
+    // `N` in `0..N`: a constant parameter is a value (01 §05.06.06). It is
+    // known when the body is compiled, so no closure captures it.
+    if (this.findTypeParameter(name) is .Some(slot)) {
+      if (slot.constant) {
+        this.addReference(String.from(name), range.clone(), reference, ReferenceTarget.Local {
+          name: String.from(name);
+          declaration: slot.range.clone();
+          node: keyOf(module, slot.node);
+        });
+
+        return true;
+      }
     }
 
     let current = moduleId(module.modulePath);
@@ -1950,4 +1987,24 @@ impl ModuleResolver = {
       });
     }
   }
+}
+
+// The module-level `let` named `name` the module declares or imports, if
+// any: not a function.
+let moduleValueKey(module: ResolvedModule, name: str, symbols: SymbolIndex, imports: ModuleImports): Option<SymbolKey> {
+  if (OrderedMap.get(symbols, (moduleId(module.modulePath), Namespace.Value, String.from(name))) is .Some(symbol)) {
+    if (symbol.key.kind is .Value) {
+      return Option.Some { value: symbol.key.clone() };
+    }
+  }
+
+  if (OrderedMap.get(imports, (Namespace.Value, String.from(name))) is .Some(importKey)) {
+    if (OrderedMap.get(symbols, (moduleId(importKey.module), Namespace.Value, importKey.name.clone())) is .Some(symbol)) {
+      if (symbol.key.kind is .Value) {
+        return Option.Some { value: symbol.key.clone() };
+      }
+    }
+  }
+
+  return Option.None;
 }

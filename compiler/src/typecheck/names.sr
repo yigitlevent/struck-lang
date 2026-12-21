@@ -2,7 +2,7 @@ import project:known(chainRole, laterLayerMembers, layerMessage, memberLayer);
 import project:prelude(preludeModule);
 import typecheck(displayType, floatSuffix, integerSuffix, isBox, isFloat, isPreludeType, primitiveType, unwrapReferenceType);
 import typecheck:generic_impls(matchPattern);
-import typecheck:generics(genericArityMessage, substitute);
+import typecheck:generics(genericArityMessage, isConstantParameter, substitute);
 import typecheck:tables(tableView);
 import typecheck:traits(compatible);
 
@@ -840,7 +840,9 @@ impl TypeChecker = {
         }
 
         if (target is .Local { name: _, declaration: _, node: node }) {
-          return NodeMap.contains(project.typeParameters, node);
+          return
+            NodeMap.contains(project.typeParameters, node)
+            && !isConstantParameter(project, node);
         }
       }
 
@@ -901,6 +903,11 @@ impl TypeChecker = {
     }
 
     if (target is .Local { name: _, declaration: _, node: local }) {
+      // `N` in a body is the `usize` it is instantiated with (01 §05.06.06).
+      if (isConstantParameter(project, local)) {
+        return Type.Usize;
+      }
+
       // `T` in `T.make(x)`: the type parameter.
       if (NodeMap.contains(project.typeParameters, local)) {
         return this.parameterType(project, local);
@@ -943,8 +950,8 @@ impl TypeChecker = {
 
     let constant: View<Option<u64>> = expression.constant;
 
-    if (Option.isSome(constant)) {
-      this.error("T0062", String.from("only `Array` takes a constant argument, its length: `Array<f32, 4>`"), module.source.range(expression.span));
+    if (constant is .Some(number)) {
+      this.error("T0062", "`{number}` is a number, where a type is wanted; a constant parameter takes one (01 §05.06.06)", module.source.range(expression.span));
       return Type.Error;
     }
 
@@ -1009,11 +1016,23 @@ impl TypeChecker = {
         return Type.Error;
       }
 
+      // `SIZE`, a module-level constant, stands only for a constant
+      // parameter (01 §05.06.06).
+      if (key.kind is .Value) {
+        this.error("T0062", "`{key.name}` is a value, where a type is wanted; a constant parameter takes one (01 §05.06.06)", module.source.range(expression.span));
+        return Type.Error;
+      }
+
       return globalTypeFromExpression(mut this, project, module, expression, key.clone(), implTarget);
     }
 
     // A type parameter (01 §05.05).
     if (reference is .Local { name: name, declaration: _, node: parameter }) {
+      if (isConstantParameter(project, parameter)) {
+        this.error("T0062", "`{name}` is a constant parameter, a number, where a type is wanted (01 §05.06.06)", module.source.range(expression.span));
+        return Type.Error;
+      }
+
       if (Vec.len(expression.arguments) > 0) {
         this.error("T0035", "type parameter `{name}` takes no type arguments", module.source.range(expression.span));
         return Type.Error;
