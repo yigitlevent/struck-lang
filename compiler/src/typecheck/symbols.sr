@@ -517,6 +517,10 @@ let findExternData(project: ResolvedProject, key: SymbolKey): Option<(usize, Typ
 
 impl TypeChecker = {
   let declareSymbols(mut this, project: ResolvedProject): unit {
+    // Looked up once per symbol: a walk of every module for each would be
+    // quadratic in the project.
+    let sites = functionSites(project);
+
     for (let symbol in project.symbols) {
       let key = symbol.key.clone();
       let kind = key.kind;
@@ -553,7 +557,7 @@ impl TypeChecker = {
         }
       }
       else if (kind is .Function) {
-        let site = this.findFunction(project, key.clone(), false);
+        let site = functionAt(project, sites, key);
 
         if (Option.isSome(site)) {
           let (moduleIndex, function, siteExported) = Option.unwrap(move site);
@@ -911,4 +915,50 @@ impl TypeChecker = {
     let ty = this.typeFromExpression(project, project.modules[moduleIndex], written);
     return Option.Some { value: (ty, mutable) };
   }
+}
+
+// Where each function is declared, by module path and name: the first
+// declaration, in module order, as `findFunction` finds it.
+let functionSites(project: ResolvedProject): OrderedMap<(Vec<String>, String), (usize, usize)> {
+  let mut sites: OrderedMap<(Vec<String>, String), (usize, usize)> = OrderedMap.new();
+  let mut moduleIndex: usize = 0;
+
+  for (let module in project.modules) {
+    let mut at: usize = 0;
+
+    for (let declaration in module.ast.declarations) {
+      let kind: View<DeclarationKind> = declaration.kind;
+
+      if (kind is .Function { function: function }) {
+        let key = (module.modulePath.clone(), function.name.clone());
+
+        if (!OrderedMap.contains(sites, key)) {
+          OrderedMap.insert(mut sites, move key, (moduleIndex, at));
+        }
+      }
+
+      at = at + 1;
+    }
+
+    moduleIndex = moduleIndex + 1;
+  }
+
+  return sites;
+}
+
+// `findFunction` for a function, from `sites`.
+let functionAt(project: ResolvedProject, sites: OrderedMap<(Vec<String>, String), (usize, usize)>, key: SymbolKey): Option<(usize, Function, bool)> {
+  let .Some(found) = OrderedMap.get(sites, (key.module.clone(), key.name.clone())) else {
+    return Option.None;
+  };
+
+  let (moduleIndex, at) = found;
+  let declaration: View<Declaration> = project.modules[moduleIndex].ast.declarations[at];
+  let kind: View<DeclarationKind> = declaration.kind;
+
+  if (kind is .Function { function: function }) {
+    return Option.Some { value: (moduleIndex, function.clone(), declaration.exported) };
+  }
+
+  return Option.None;
 }

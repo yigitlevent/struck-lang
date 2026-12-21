@@ -1,4 +1,4 @@
-import project:known(layerMessage, layerOf);
+import project:known(layerMessage, layerOf, layers);
 import project:manifest(assetsFolder, manifestFile, parseManifest);
 import project:packages(compilerLine, compilerVersion);
 import project:packages:strings(joinPath);
@@ -119,11 +119,24 @@ export let checkLayers(mut output: ResolvedProject): unit {
   }
 
   let mut diagnostics: Vec<Diagnostic> = Vec.new();
+  // The prelude names of the layers left out, read once: every reference is
+  // looked up.
+  let mut missing: OrderedMap<String, StlLayer> = OrderedMap.new();
+  let entries = layers();
+
+  let mut seen: OrderedSet<String> = OrderedSet.new();
+
+  // A name's layer is its first entry's, as `layerOf` reads it.
+  for (let entry in entries) {
+    if (OrderedSet.insert(mut seen, entry.name.clone()) && !Slice.contains(stl, entry.layer)) {
+      OrderedMap.insert(mut missing, entry.name.clone(), entry.layer);
+    }
+  }
 
   for (let reference in output.references) {
     let target: View<ReferenceTarget> = reference.target;
 
-    if (target is Global { key: key }) {
+    if (OrderedMap.len(missing) > 0 && target is Global { key: key }) {
       if (isPreludeModule(key.module.clone()) && !reference.range.path.startsWith("<")) {
         // A method's key is `Type.method`; its layer is its type's.
         let mut owner = key.name.clone();
@@ -133,7 +146,8 @@ export let checkLayers(mut output: ResolvedProject): unit {
           owner = ownerName.clone();
         }
 
-        if (layerOf(owner) is .Some(layer) && !Slice.contains(stl, layer)) {
+        if (OrderedMap.get(missing, owner) is .Some(found)) {
+          let layer = found;
           let message = layerMessage(owner, layer);
 
           // A string literal with parts names `String` once per piece, all
