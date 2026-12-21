@@ -562,7 +562,13 @@ impl FnLowerer = {
     }
 
     if (kind is .Field { value, name }) {
-      return this.placeOfField(checked, mut cx, expression, value, name);
+      // `name.text` of a field loop is a value, not a place (01 §05.10).
+      if (Option.isSome(this.loopFieldText(checked, expression))) {
+        return Result.Ok { value: Option.None };
+      }
+
+      let member = this.loopFieldName(checked, expression, name);
+      return this.placeOfField(checked, mut cx, expression, value, member);
     }
 
     if (kind is .Unary { operator, operand }) {
@@ -820,12 +826,24 @@ impl FnLowerer = {
     // view the temporary may be.
     let kind: View<ExpressionKind> = expression.kind;
 
+    // So is an element of a collection a call gives (`items(v)[0].size()`),
+    // the collection held in a temporary.
+    if (kind is .Index { value, index }) {
+      let element = this.indexPlace(checked, mut cx, expression, value, index, true) |> try;
+
+      if (Option.isSome(element)) {
+        return Result.Ok { value: element };
+      }
+    }
+
     if (kind is .Field { value, name }) {
       let named = this.namedType(checked, cx, value);
       let parameter = this.parameterType(checked, cx, value);
+      let text = Option.isSome(this.loopFieldText(checked, expression));
 
-      if (!Option.isSome(named) && !Option.isSome(parameter)) {
-        return this.temporaryFieldPlace(checked, mut cx, expression, value, name, loc);
+      if (!Option.isSome(named) && !Option.isSome(parameter) && !text) {
+        let member = this.loopFieldName(checked, expression, name);
+        return this.temporaryFieldPlace(checked, mut cx, expression, value, member, loc);
       }
     }
 

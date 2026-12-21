@@ -1854,15 +1854,15 @@ impl TypeDefinitionKind = {
   }
 }
 
-impl FieldInfo = {
+impl SemanticFieldInfo = {
   let toJson(this): Json { return fieldInfoJson(this); }
 
-  let fromJson(value: Json): Result<FieldInfo, String> {
+  let fromJson(value: Json): Result<SemanticFieldInfo, String> {
     checkStruct(value, "struct FieldInfo", Vec.from(["name", "type", "flatten"])) |> try;
     let readType = TypeExpr.fromJson;
 
     return Result.Ok {
-      value: FieldInfo {
+      value: SemanticFieldInfo {
         name: textAt(value, "name") |> try;
         typeName: itemOrNoneAt(value, "type", readType) |> try;
         flatten: boolOrFalseAt(value, "flatten") |> try;
@@ -1871,10 +1871,10 @@ impl FieldInfo = {
   }
 }
 
-impl VariantInfo = {
+impl SemanticVariantInfo = {
   let toJson(this): Json { return variantJson(this); }
 
-  let fromJson(value: Json): Result<VariantInfo, String> {
+  let fromJson(value: Json): Result<SemanticVariantInfo, String> {
     checkStruct(value, "struct VariantInfo", Vec.from([
       "name",
       "payload_kind",
@@ -1884,11 +1884,11 @@ impl VariantInfo = {
     ])) |> try;
 
     let readKind = payloadKindFromJson;
-    let readField = FieldInfo.fromJson;
+    let readField = SemanticFieldInfo.fromJson;
     let readLiteral = literalFromJson;
 
     return Result.Ok {
-      value: VariantInfo {
+      value: SemanticVariantInfo {
         name: textAt(value, "name") |> try;
         payloadKind: itemAt(value, "payload_kind", readKind) |> try;
         fields: listAt(value, "fields", readField) |> try;
@@ -2393,7 +2393,7 @@ impl TestResult = {
   }
 }
 
-impl TypeInfo = {
+impl SemanticTypeInfo = {
   let toJson(this): Json { return typeInfoJson(this); }
 }
 
@@ -2422,4 +2422,102 @@ impl LayoutField = {
 
     return objectOf(move fields);
   }
+}
+
+// A type's descriptor and a function's field loops (1.55.0, 01 §05.09 and
+// §05.10).
+impl DescriptorInfo = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    Vec.push(mut fields, JsonField { key: String.from("shape"); value: textJson(this.shape) });
+    Vec.push(mut fields, JsonField { key: String.from("fields"); value: textsJson(this.fields) });
+
+    if (Vec.len(this.privateFields) > 0) {
+      Vec.push(mut fields, JsonField {
+        key: String.from("private_fields");
+        value: textsJson(this.privateFields);
+      });
+    }
+
+    if (Vec.len(this.variants) > 0) {
+      Vec.push(mut fields, JsonField {
+        key: String.from("variants");
+        value: textsJson(this.variants);
+      });
+    }
+
+    return Json.Object { fields: fields };
+  }
+
+  let fromJson(value: Json): Result<DescriptorInfo, String> {
+    checkStruct(value, "struct DescriptorInfo", Vec.from([
+      "shape",
+      "fields",
+      "private_fields",
+      "variants",
+    ])) |> try;
+
+    return Result.Ok {
+      value: DescriptorInfo {
+        shape: textAt(value, "shape") |> try;
+        fields: textsAt(value, "fields") |> try;
+        privateFields: textsOrEmptyAt(value, "private_fields") |> try;
+        variants: textsOrEmptyAt(value, "variants") |> try;
+      };
+    };
+  }
+}
+
+impl FieldLoopInfo = {
+  let toJson(this): Json {
+    let mut unrolled: Vec<Json> = Vec.new();
+
+    for (let item in this.unrolled) {
+      let mut written: Vec<JsonField> = Vec.new();
+      Vec.push(mut written, JsonField { key: String.from("type"); value: textJson(item.typeName) });
+
+      Vec.push(mut written, JsonField {
+        key: String.from("fields");
+        value: textsJson(item.fields);
+      });
+
+      Vec.push(mut unrolled, Json.Object { fields: written });
+    }
+
+    let mut fields: Vec<JsonField> = Vec.new();
+    Vec.push(mut fields, JsonField { key: String.from("range"); value: rangeJson(this.range) });
+    Vec.push(mut fields, JsonField { key: String.from("type"); value: textJson(this.typeName) });
+
+    Vec.push(mut fields, JsonField {
+      key: String.from("unrolled");
+      value: Json.Array { items: unrolled };
+    });
+
+    return Json.Object { fields: fields };
+  }
+
+  let fromJson(value: Json): Result<FieldLoopInfo, String> {
+    checkStruct(value, "struct FieldLoopInfo", Vec.from(["range", "type", "unrolled"])) |> try;
+    let readRange = SourceRange.fromJson;
+    let readUnrolled = unrolledFromJson;
+
+    return Result.Ok {
+      value: FieldLoopInfo {
+        range: itemAt(value, "range", readRange) |> try;
+        typeName: textAt(value, "type") |> try;
+        unrolled: listAt(value, "unrolled", readUnrolled) |> try;
+      };
+    };
+  }
+}
+
+let unrolledFromJson(value: Json): Result<UnrolledFields, String> {
+  checkStruct(value, "struct UnrolledFields", Vec.from(["type", "fields"])) |> try;
+
+  return Result.Ok {
+    value: UnrolledFields {
+      typeName: textAt(value, "type") |> try;
+      fields: textsAt(value, "fields") |> try;
+    };
+  };
 }

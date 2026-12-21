@@ -10,7 +10,7 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 
 | Area | What it holds | Rows |
 | --- | --- | --- |
-| [Language](01-language.md) | Type rules and new kinds of type, table columns, the bytes of a record, types keyed by a union, reflection, and cleanup when a program fails. || 8 |
+| [Language](01-language.md) | Type rules and new kinds of type, table columns, the bytes of a record, types keyed by a union, and cleanup when a program fails. || 7 |
 | [Standard library](02-standard-library.md) | Matrices, quaternions and shapes, Unicode, regular expressions, cryptography, OS signals and timers, and non-blocking sockets. | 7 |
 | [Official packages](03-official-packages.md) | Data formats, network and web, databases, the terminal, and graphics and interface packages. | 17 |
 | [Concurrency](04-concurrency.md) | Threads that wait in the interpreter, broadcast channels, waiting on several sources, thread tools and portable closures. | 5 |
@@ -18,7 +18,7 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | [Targets](06-targets.md) | More native targets, WebAssembly, JavaScript interop, the platform layer and shaders. | 10 |
 | [Tooling](07-tooling.md) | The semantic model and agents, testing, commands and distribution, interop, compiler internals, and the editor. | 34 |
 | [Self-hosting](12-self-hosting.md) | Parts of the runtime and the compiler written in Struck. | 2 |
-| **Total** | | **89** |
+| **Total** | | **88** |
 
 ## Columns and rules
 
@@ -28,7 +28,7 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 
 1. A row's number is its ID: it never changes, and a new row takes the next unused number, wherever it is placed. Design documents cite rows by number. A row sits in one table of its area. Prerequisites cross tables: the order of rows is set over all of them, first the rows that need nothing, then the rows that need only those, and so on, and each table keeps that order, so no row needs a row placed after it in its own table. Any row whose prerequisites are done may start; when several in one area can, take the first.
 2. When a row is done, what it decided moves into the design documents, and the row is deleted. A row that links a section of the [drafts](11-drafts.md) also deletes that section and its line in that page's index. An idea with no row is a line of [Maybe](09-maybe.md); when it gets a row, its design is written as a section of the drafts and the row links it. An idea that is turned down becomes a line of [Not planned](10-not-planned.md).
-   A row that adds surface syntax (rows 44, 228 and 363) starts with one decision: can the parser turn the form into syntax-tree forms that exist already? If yes, the row desugars there, keeps the written span, and pins a diagnostic inside the form with a fixture. If no, the work has one step per stage the form reaches (typecheck, ownership, interpreter, lowering, LLVM, SAI). Each stage costs days, so the answer sets the estimate.
+   A row that adds surface syntax (rows 44 and 363) starts with one decision: can the parser turn the form into syntax-tree forms that exist already? If yes, the row desugars there, keeps the written span, and pins a diagnostic inside the form with a fixture. If no, the work has one step per stage the form reaches (typecheck, ownership, interpreter, lowering, LLVM, SAI). Each stage costs days, so the answer sets the estimate.
 3. Work found along the way that a row won't do becomes a new row, in the table it fits, placed by the same sort.
 
 ## Validation and future work

@@ -1,0 +1,60 @@
+import driver:test_helpers(checkRoot, mainRoot);
+import typecheck:fingerprint(shapeOf, shapeText);
+
+
+// A type's shape (01 §05.09 "Shape"): its text, and its fingerprint.
+
+let declared(name: str): Type {
+  return Type.Named {
+    key: SymbolKey {
+      module: Vec.from([String.from("main")]);
+      name: String.from(name);
+      kind: SymbolKind.Type;
+    };
+    arguments: Vec.new();
+  };
+}
+
+let shapes(types: str): TypeCheckOutput {
+  let (_, checked) = checkRoot(mainRoot(types, "let main(): i32 \{ return 0; }"));
+  return checked;
+}
+
+test "acceptsTheShapeTextOfRecordsUnionsAndTypesInsideThemselves" {
+  let checked = shapes("type Point = \{ x: i32; y: i64; } type Order = | Low | Step \{ by: Point; }; type Node = \{ value: i32; next: Option<Box<Node>>; } type Grid = \{ cells: Array<u8, 4>; named: Vec<(str, bool)>; } type Meters = nominal Point;");
+  assert(shapeText(checked, declared("Point")) == "\{x:i32;y:i64;}");
+  assert(shapeText(checked, declared("Order")) == "|Low;Step\{by:\{x:i32;y:i64;};};");
+  assert(shapeText(checked, declared("Node")) == "\{value:i32;next:Option<Box<^0>>;}");
+  assert(shapeText(checked, declared("Grid")) == "\{cells:[u8;4];named:Vec<(str,bool,)>;}");
+  assert(shapeText(checked, declared("Meters")) == shapeText(checked, declared("Point")));
+}
+
+// The first 8 bytes of the SHA-256 of the text, read big-endian.
+test "acceptsTheFingerprintAsTheTextsDigest" {
+  let checked = shapes("type Point = \{ x: i32; y: i64; }");
+
+  let digest = Sha256.of(Vec.from([
+    123u8,
+    120,
+    58,
+    105,
+    51,
+    50,
+    59,
+    121,
+    58,
+    105,
+    54,
+    52,
+    59,
+    125,
+  ]));
+
+  let mut expected: u64 = 0;
+
+  for (let index in 0..8) {
+    expected = (expected << 8) | u64.from(digest[index]);
+  }
+
+  assert(shapeOf(checked, declared("Point")) == expected);
+}

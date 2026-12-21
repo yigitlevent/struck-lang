@@ -1,0 +1,83 @@
+import driver:test_helpers(mainRoot, writeFile);
+import native(programIrFor);
+import native(clangAvailable);
+import native:test_helpers(checkedProject, comparePrinting);
+import opt(Passes);
+import target(supportedTriples, target);
+
+
+// Type descriptors (01 §05.09) as the lowered program holds them.
+
+// The program of `types` and `source`, checked.
+let checked(types: str, source: str): CheckedProject {
+  let root = mainRoot(types, source);
+  return Result.expect(checkedProject(root), "the program checks");
+}
+
+// The LLVM text of the descriptors' globals for the target `triple`.
+let descriptorGlobals(program: CheckedProject, triple: str): String {
+  let chosen = Option.expect(target(triple), "in the table");
+  let built = programIrFor(program, Option.Some(String.from("main")), Passes.none(), chosen, false, false);
+
+  let .Ok(ir) = built else { panic("the program lowers for {triple}"); };
+
+  let mut lines = String.new();
+
+  for (let line in ir.text.lines()) {
+    if (line.startsWith("@\"_S.type.")) {
+      String.push(mut lines, line);
+      String.push(mut lines, "\n");
+    }
+  }
+
+  return lines;
+}
+
+// Every target gets the same descriptors, the shapes among them: they are
+// built from names, types and order, and the table's targets lay these
+// types out alike.
+test "acceptsTheSameDescriptorsOnEveryTarget" {
+  let program = checked("type Node = \{ value: i32; next: Option<Box<Node>>; }", "let main(): u64 \{ return TypeInfo.of::<Node>().shape(); }");
+  let triples = supportedTriples();
+  let first = descriptorGlobals(program, triples[0]);
+  assert(String.len(first) > 0);
+
+  for (let triple in triples) {
+    assert(descriptorGlobals(program, triple) == first);
+  }
+}
+
+// A type nobody names in `TypeInfo.of` has no descriptor, and a program
+// that asks for none has no descriptor data at all.
+test "acceptsNoDescriptorForATypeNobodyAsksAbout" {
+  let types = "type Asked = \{ x: i32; } type Unasked = \{ y: i64; }";
+  let asking = checked(types, "let main(): usize \{ return TypeInfo.of::<Asked>().size(); }");
+  let triples = supportedTriples();
+  let globals = descriptorGlobals(asking, triples[0]);
+  assert(globals.contains("main:Asked"));
+  assert(!globals.contains("Unasked"));
+
+  let silent = checked(types, "let main(): i32 \{ let a = Asked \{ x: 1; }; return a.x; }");
+  assert(descriptorGlobals(silent, triples[0]) == "");
+}
+
+// A module that isn't the type's own sees its `pub` fields only, its true
+// size, and `hidesFields`; its own module sees every field (01 §05.09 rule
+// 7). Natively and interpreted alike.
+test "acceptsPrivateFieldsHiddenFromAnotherModule" {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  let root = mainRoot("type Wrapper = \{\n  pub inner: Secret;\n}\n", "// 01 §05.09 rule 7: a module that isn't `Secret`'s own sees its `pub`\n// fields only, its true size, and `hidesFields`; `Secret`'s own module sees\n// every field. A field's descriptor is asked by the same module.\nimport vault(ownView);\n\nlet list(info: TypeInfo): usize \{\n  let mut names = String.new();\n\n  for (let field in info.fields()) \{\n    String.push(mut names, \" \{field.name()}\");\n  }\n\n  print(\"\{info.name()} size \{info.size()} hides \{info.hidesFields()}:\{names}\");\n  return Slice.len(info.fields());\n}\n\nlet main(): usize \{\n  let outside = list(TypeInfo.of::<Secret>());\n  let inside = list(ownView());\n  let through = list(TypeInfo.of::<Wrapper>().fields()[0].info());\n  return outside * 100 + inside * 10 + through;\n}\n");
+  writeFile(root, "types/vault.srd", "type Secret = \{\n  pub id: i32;\n  key: i64;\n  pub label: String;\n}\n");
+  writeFile(root, "src/vault.sr", "// Its own module lists every field (01 §05.09 rule 7).\nexport let ownView(): TypeInfo \{\n  return TypeInfo.of::<Secret>();\n}\n");
+  let ran = Option.expect(comparePrinting(root, Option.None), "both runs agree");
+  let (did, _, printed) = ran;
+  assert(did == Did.Returned { value: String.from("232") });
+  assert(Vec.len(printed) == 3);
+  assert(printed[0] == "vault:Secret size 40 hides true: id label");
+  assert(printed[1] == "vault:Secret size 40 hides false: id key label");
+  assert(printed[2] == printed[0]);
+  let _ = Directory.remove(root);
+}

@@ -1,0 +1,479 @@
+import project(mirroredModule);
+import typecheck(displayType, unwrapReferenceType);
+import typecheck:bounds(substituteBound);
+import typecheck:fingerprint(joinPath);
+import typecheck:generics(substitute);
+import typecheck:nominals(zipArguments);
+
+
+// Field loops (01 §05.10): `for field (name in T) { … }` is checked once,
+// each field's type a type parameter of the loop with the traits
+// `fields(T): …` gives it; `T: Reflect` and `fields(T)` are checked where
+// `T` is given.
+
+// The fields of `declaration` when it declares the record `name`.
+let recordFieldsOf(declaration: Declaration, name: str): Option<Vec<FieldDeclaration>> {
+  let kind: View<DeclarationKind> = declaration.kind;
+  let .Type { declaration: typeDeclaration } = kind else { return Option.None; };
+
+  if (typeDeclaration.name != name) {
+    return Option.None;
+  }
+
+  let definition: View<TypeDefinition> = typeDeclaration.definition;
+  let .Record { fields } = definition else { return Option.None; };
+  return Option.Some(fields.clone());
+}
+
+// The fields of the record `key` that the module `asking` can't name: its
+// fields without `pub`, unless `asking` is its own module or the test
+// module that mirrors it (05 §13.08).
+export let hiddenFields(project: ResolvedProject, key: SymbolKey, asking: Vec<String>): Vec<String> {
+  let mut hidden: Vec<String> = Vec.new();
+
+  if (key.module == asking) {
+    return hidden;
+  }
+
+  if (mirroredModule(asking.clone()) is .Some(mirror)) {
+    if (key.module == mirror) {
+      return hidden;
+    }
+  }
+
+  for (let module in project.modules) {
+    if (module.modulePath == key.module) {
+      for (let declaration in module.ast.declarations) {
+        privateFieldsOf(declaration, key.name, mut hidden);
+      }
+    }
+  }
+
+  return hidden;
+}
+
+// The names of the private fields of `declaration` when it declares the
+// record `name`, added to `hidden`.
+let privateFieldsOf(declaration: Declaration, name: str, mut hidden: Vec<String>): unit {
+  let .Some(fields) = recordFieldsOf(declaration, name) else { return; };
+
+  for (let field in fields) {
+    if (!field.isPub) {
+      Vec.push(mut hidden, field.name.clone());
+    }
+  }
+}
+
+// Whether `bound` is the marker `Reflect`.
+let isReflect(bound: Bound): bool {
+  return
+    Vec.len(bound.traitKey.module) == 1
+    && bound.traitKey.module[0] == "core"
+    && bound.traitKey.name == "Reflect";
+}
+
+impl TypeChecker = {
+  // Whether the type parameter `node` is bound `Reflect`.
+  let boundReflect(this, node: NodeKey): bool {
+    if (UnorderedMap.get(this.declarations.parameterBounds, node) is .Some(bounds)) {
+      for (let bound in bounds) {
+        if (isReflect(bound)) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  // `ty`'s fields with their types, when it is a record. A nominal type
+  // has none: its base is read through `B.view(x)` (01 §05.07).
+  let recordFieldTypes(this, project: ResolvedProject, ty: Type): Option<Vec<(String, Type)>> {
+    let resolved = this.resolveType(project, ty);
+    let .Named { key, arguments } = resolved else { return Option.None; };
+
+    if (Vec.len(key.module) == 1 && key.module[0] == "core") {
+      return Option.None;
+    }
+
+    if (OrderedMap.contains(this.declarations.nominalBases, key.clone())) {
+      return Option.None;
+    }
+
+    let .Some(shape) = OrderedMap.get(this.declarations.declaredShapes, key.clone()) else {
+      return Option.None;
+    };
+
+    let body: View<ShapeBody> = shape.body;
+    let .Record { fields } = body else { return Option.None; };
+    let map = zipArguments(shape.parameters, arguments);
+    let mut found: Vec<(String, Type)> = Vec.new();
+
+    for (let field in fields) {
+      Vec.push(mut found, (field.name.clone(), substitute(field.ty, map)));
+    }
+
+    return Option.Some(found);
+  }
+
+  // The record `ty` names, for its visibility.
+  let recordKey(this, project: ResolvedProject, ty: Type): Option<SymbolKey> {
+    let resolved = this.resolveType(project, ty);
+    let .Named { key, arguments: _ } = resolved else { return Option.None; };
+    return Option.Some(key.clone());
+  }
+
+  // Why the module `asking` can't loop over `ty`'s fields: T0104 for a type
+  // that isn't a record, T0105 for one with a field `asking` can't name.
+  let reflectProblem(this, project: ResolvedProject, ty: Type, asking: Vec<String>): Option<(String, String)> {
+    let resolved = this.resolveType(project, ty);
+    let shown = displayType(resolved.clone());
+
+    if (resolved is .Parameter { node, name, bounds: _ }) {
+      if (this.boundReflect(node)) {
+        return Option.None;
+      }
+
+      return Option.Some((String.from("T0104"), "a field loop over `{name}` needs the bound `{name}: Reflect`, so that every `{name}` is a record"));
+    }
+
+    if (Option.isNone(this.recordFieldTypes(project, resolved.clone()))) {
+      if (resolved is .Named { key, arguments: _ }) {
+        if (OrderedMap.contains(this.declarations.nominalBases, key.clone())) {
+          return Option.Some((String.from("T0104"), "`{shown}` is a nominal type, which has no fields of its own: loop over its base, read with `B.view(x)`"));
+        }
+      }
+
+      return Option.Some((String.from("T0104"), "`{shown}` is not a record, so it has no fields to loop over"));
+    }
+
+    if (this.recordKey(project, resolved.clone()) is .Some(key)) {
+      let hidden = hiddenFields(project, key, asking);
+
+      if (Vec.len(hidden) > 0) {
+        let path = joinPath(key.module.clone());
+        return Option.Some((String.from("T0105"), "the field `{hidden[0]}` of `{shown}` is private to module `{path}`, so a field loop outside it can't name every field"));
+      }
+    }
+
+    return Option.None;
+  }
+
+  // The module a generic is written in.
+  let genericModule(this, project: ResolvedProject, generic: Generic): Vec<String> {
+    let node = match (generic) {
+      | Symbol { key }  => { return key.module.clone(); }
+      | Local { node }  => { node }
+      | Method { node } => { node }
+    };
+
+    for (let module in project.modules) {
+      if (module.id == node.module) {
+        return module.modulePath.clone();
+      }
+    }
+
+    return Vec.new();
+  }
+
+  // `T: Reflect` where `T` is given (01 §05.10 rule 5).
+  let checkReflectBound(mut this, project: ResolvedProject, pending: PendingInstantiation, name: String, argument: Type): unit {
+    let asking = this.genericModule(project, pending.generic);
+
+    if (this.reflectProblem(project, argument.clone(), asking) is .Some(found)) {
+      let (code, why) = found.clone();
+      let owner = pending.name.clone();
+      this.error(code, "{why}, and `{owner}` loops over the fields of its `{name}`", pending.range.clone());
+    }
+  }
+
+  // The `fields(T): …` predicates of `generic`.
+  let fieldPredicatesOf(this, generic: Generic): Vec<(Type, PredicateBound)> {
+    let mut held = OrderedMap.get(this.addedGenericNodes, generic.clone());
+
+    if (Option.isNone(held)) {
+      held = OrderedMap.get(this.declarations.genericNodes, generic);
+    }
+
+    if (held is .Some(node)) {
+      if (UnorderedMap.get(this.declarations.fieldBounds, node) is .Some(found)) {
+        return found.clone();
+      }
+    }
+
+    return Vec.new();
+  }
+
+  // Each `fields(T): Bound` of a generic, where `T` is given: every field's
+  // type has the bound (T0106), or, given a type parameter, the generic
+  // around the use states the same predicate.
+  let checkFieldPredicates(mut this, project: ResolvedProject, pending: PendingInstantiation, map: UnorderedMap<NodeKey, Type>): unit {
+    let predicates = this.fieldPredicatesOf(pending.generic.clone());
+
+    for (let predicate in predicates) {
+      let (written, predicateBound) = predicate.clone();
+      let actual = this.resolveType(project, substitute(written.clone(), map));
+      let shownWritten = displayType(written.clone());
+
+      if (actual is .Parameter { node: _, name: _, bounds: _ }) {
+        this.checkFieldPredicateOfParameter(project, pending, actual.clone(), predicateBound.clone(), map);
+      }
+      else if (this.recordFieldTypes(project, actual.clone()) is .Some(fields)) {
+        for (let field in fields) {
+          let (fieldName, fieldType) = field.clone();
+          let (holds, text) = this.holdsBound(project, pending, fieldType.clone(), predicateBound.clone(), map);
+
+          if (!holds) {
+            let shown = displayType(actual.clone());
+            let shownField = displayType(this.resolveType(project, fieldType));
+            let owner = pending.name.clone();
+            this.error("T0106", "the field `{fieldName}` of `{shown}` is a `{shownField}`, which doesn't have `{text}`: `fields({shownWritten}): {text}` of `{owner}` needs every field's type to", pending.range.clone());
+          }
+        }
+      }
+    }
+  }
+
+  let checkFieldPredicateOfParameter(mut this, project: ResolvedProject, pending: PendingInstantiation, actual: Type, predicateBound: PredicateBound, map: UnorderedMap<NodeKey, Type>): unit {
+    let .Some(enclosing) = pending.enclosing.clone() else { return; };
+
+    let statedAll = this.fieldPredicatesOf(enclosing);
+
+    for (let stated in statedAll) {
+      let (statedType, statedBound) = stated.clone();
+
+      if (this.resolveType(project, statedType) == actual && statedBound == predicateBound) {
+        return;
+      }
+    }
+
+    let shown = displayType(actual.clone());
+    let owner = pending.name.clone();
+    let (_, text) = this.holdsBound(project, pending, actual.clone(), predicateBound, map);
+    this.error("T0106", "`{owner}` needs `fields({shown}): {text}`; state it on the function around this call too", pending.range.clone());
+  }
+
+  // Whether `ty` has `bound`, and the bound as text.
+  let holdsBound(this, project: ResolvedProject, pending: PendingInstantiation, ty: Type, bound: PredicateBound, map: UnorderedMap<NodeKey, Type>): (bool, String) {
+    let kind: View<PredicateBound> = bound;
+
+    if (kind is .Trait { bound: declared }) {
+      let substituted = substituteBound(declared.clone(), map);
+
+      let holds =
+        this.satisfiesTraitBound(project, ty.clone(), substituted.clone())
+        || this.predicateHolds(project, pending.enclosing.clone(), ty.clone(), substituted.clone());
+
+      return (holds, this.boundText(project, substituted));
+    }
+
+    if (kind is .Builtin { name }) {
+      return (this.satisfiesBuiltinBound(project, ty, name), name.clone());
+    }
+
+    return (true, String.new());
+  }
+
+  // `for field (name in T) { … }`: the body checked once, with each field's
+  // type a parameter of the loop (01 §05.10 rule 3).
+  let checkFieldLoop(mut this, project: ResolvedProject, moduleIndex: usize, bindingId: NodeId, binding: String, ty: TypeExpression, body: Block, span: Span): unit {
+    let module: View<ResolvedModule> = project.modules[moduleIndex];
+    let loopKey = module.key(bindingId);
+    let loopType = this.typeFromExpression(project, module, ty);
+    let owner = this.resolveType(project, loopType);
+    let range = module.source.range(span);
+
+    if (!(owner is .Error)) {
+      if (this.reflectProblem(project, owner.clone(), module.modulePath.clone()) is .Some(found)) {
+        let (code, why) = found.clone();
+        this.error(code, move why, range.clone());
+      }
+    }
+
+    // The traits `fields(T): …` of the function around the loop gives.
+    let mut builtins: Vec<String> = Vec.new();
+    let mut traits: Vec<Bound> = Vec.new();
+    let scopes = Vec.len(this.state.genericScopes);
+
+    if (scopes > 0) {
+      let generic = this.state.genericScopes[scopes - 1].generic.clone();
+
+      let predicates = this.fieldPredicatesOf(generic);
+
+      for (let predicate in predicates) {
+        let (written, bound) = predicate.clone();
+
+        if (this.resolveType(project, written) == owner) {
+          match (bound) {
+            | Trait { bound: declared } => { Vec.push(mut traits, declared.clone()); }
+            | Builtin { name }          => { Vec.push(mut builtins, name.clone()); }
+          };
+        }
+      }
+    }
+
+    Vec.sort(mut builtins);
+    let mut generic: Option<Generic> = Option.None;
+    let mut parameters: Vec<NodeKey> = Vec.new();
+
+    if (scopes > 0) {
+      generic = Option.Some(this.state.genericScopes[scopes - 1].generic.clone());
+
+      for (let parameter in this.state.genericScopes[scopes - 1].parameters) {
+        if (parameter is .Parameter { node, name: _, bounds: _ }) {
+          Vec.push(mut parameters, node);
+        }
+      }
+    }
+
+    let shown = displayType(owner.clone());
+    let field = Type.Parameter { node: loopKey; name: "fields({shown})"; bounds: builtins };
+    let _ = UnorderedMap.insert(mut this.deferred.fieldLoopBounds, loopKey, move traits);
+
+    NodeMap.insert(mut this.output.fieldLoops, loopKey, FieldLoopFact {
+      owner: owner.clone();
+      range: range.clone();
+      generic: generic;
+      parameters: parameters;
+    });
+
+    Vec.push(mut this.state.fieldLoops, FieldLoopScope {
+      binding: loopKey;
+      name: binding.clone();
+      owner: owner;
+      field: field;
+    });
+
+    let _ = this.checkBlock(project, moduleIndex, body);
+    let _ = Vec.remove(mut this.state.fieldLoops, Vec.len(this.state.fieldLoops) - 1);
+  }
+
+  // The loop whose name `node` declares, innermost first.
+  let fieldLoopNamed(this, node: NodeKey): Option<FieldLoopScope> {
+    let mut at = Vec.len(this.state.fieldLoops);
+
+    while (at > 0) {
+      at = at - 1;
+
+      if (this.state.fieldLoops[at].binding == node) {
+        return Option.Some(this.state.fieldLoops[at].clone());
+      }
+    }
+
+    return Option.None;
+  }
+
+  // `name.text` of a field loop's `name`: its field's name (01 §05.10 rule
+  // 2); any other member of it is T0107.
+  let fieldNameAccess(mut this, project: ResolvedProject, moduleIndex: usize, expression: Expression, value: Expression, member: str): Option<Type> {
+    if (Vec.len(this.state.fieldLoops) == 0 && Vec.len(this.state.hiddenFieldLoops) == 0) {
+      return Option.None;
+    }
+
+    let valueKind: View<ExpressionKind> = value.kind;
+    let .Name { name: written } = valueKind else { return Option.None; };
+    let module: View<ResolvedModule> = project.modules[moduleIndex];
+
+    let .Some(target) = this.references.get(project.referenceIndex, module.key(value.id)) else {
+      return Option.None;
+    };
+
+    let .Local { name: _, declaration: _, node: local } = target else { return Option.None; };
+
+    if (this.hiddenLoopNamed(local)) {
+      this.error("T0107", "`{written}` stands for a field of the loop around this lambda, and a lambda can't use it: write the loop's work in the body itself", module.source.range(expression.span));
+      return Option.Some(Type.Error);
+    }
+
+    let .Some(scope) = this.fieldLoopNamed(local) else { return Option.None; };
+
+    if (member == "text") {
+      NodeMap.insert(mut this.output.fieldNames, module.key(expression.id), scope.binding);
+      return Option.Some(Type.Reference { mutable: false; target: Box.new(Type.Str) });
+    }
+
+    this.error("T0107", "`{written}` stands for a field, so it has no `{member}`: `{written}.text` is the field's name, and `x.{written}` the field of a value `x`", module.source.range(expression.span));
+    return Option.Some(Type.Error);
+  }
+
+  // `x.name`, `x` of the loop's type and `name` a field loop's: the field,
+  // of the loop's field type (01 §05.10 rule 2).
+  let fieldLoopField(mut this, project: ResolvedProject, moduleIndex: usize, expression: Expression, receiver: Type, member: str): Option<Type> {
+    for (let hidden in this.state.hiddenFieldLoops) {
+      if (hidden.name == member && unwrapReferenceType(this.resolveType(project, receiver.clone())) == hidden.owner) {
+        let module: View<ResolvedModule> = project.modules[moduleIndex];
+        this.error("T0107", "`.{member}` is the field of the loop around this lambda, and a lambda can't use it: write the loop's work in the body itself", module.source.range(expression.span));
+        return Option.Some(Type.Error);
+      }
+    }
+
+    let mut at = Vec.len(this.state.fieldLoops);
+
+    while (at > 0) {
+      at = at - 1;
+      let scope = this.state.fieldLoops[at].clone();
+
+      if (scope.name == member) {
+        let target = unwrapReferenceType(this.resolveType(project, receiver.clone()));
+
+        if (target == scope.owner) {
+          let module: View<ResolvedModule> = project.modules[moduleIndex];
+          NodeMap.insert(mut this.output.fieldLoopAccesses, module.key(expression.id), scope.binding);
+          return Option.Some(scope.field.clone());
+        }
+      }
+    }
+
+    return Option.None;
+  }
+
+  // Whether `node` declares the name of a loop around the lambda being
+  // checked.
+  let hiddenLoopNamed(this, node: NodeKey): bool {
+    for (let hidden in this.state.hiddenFieldLoops) {
+      if (hidden.binding == node) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  // A field loop's `name` used as a value (01 §05.10 rule 2).
+  let fieldNameAsValue(mut this, project: ResolvedProject, local: NodeKey, range: SourceRange): bool {
+    if (this.hiddenLoopNamed(local)) {
+      this.error("T0107", String.from("this stands for a field of the loop around this lambda, and a lambda can't use it"), range.clone());
+      return true;
+    }
+
+    let .Some(scope) = this.fieldLoopNamed(local) else { return false; };
+    this.error("T0107", "`{scope.name}` stands for a field and is not a value: write `x.{scope.name}` for the field of a value `x`, or `{scope.name}.text` for its name", range.clone());
+    return true;
+  }
+}
+
+// The fields of the record `ty` with their types, in declaration order
+// (01 §05.10): none for any other type.
+export let recordFieldsIn(types: TypeCheckOutput, ty: Type): Vec<(String, Type)> {
+  let mut found: Vec<(String, Type)> = Vec.new();
+  let .Named { key, arguments } = ty else { return found; };
+
+  if (Vec.len(key.module) == 1 && key.module[0] == "core") {
+    return found;
+  }
+
+  if (OrderedMap.contains(types.copyTypes.nominalBases, key.clone())) {
+    return found;
+  }
+
+  let .Some(shape) = OrderedMap.get(types.declaredShapes, key.clone()) else { return found; };
+  let body: View<ShapeBody> = shape.body;
+  let .Record { fields } = body else { return found; };
+  let map = zipArguments(shape.parameters, arguments);
+
+  for (let field in fields) {
+    Vec.push(mut found, (field.name.clone(), types.instantiate(field.ty, map)));
+  }
+
+  return found;
+}

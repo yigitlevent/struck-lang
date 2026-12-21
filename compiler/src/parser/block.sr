@@ -700,6 +700,21 @@ impl Parser = {
 
   let parseForStatement(mut this): Option<Statement> {
     let start = this.bump().span.start;
+
+    // `field` is a word only here, before `(` (01 §05.10).
+    if (this.atIdentifier("field") && this.peekN(1).kind == TokenKind.Symbol {
+      symbol: Symbol.LeftParen;
+    }) {
+      return this.parseFieldLoop(start);
+    }
+
+    // `for field name in T`, without `(`, is neither loop (06 §15.16).
+    if (this.atIdentifier("field")) {
+      let range = this.source.range(Span { start: start; end: this.current().span.end });
+      this.error("P0039", String.from("a field loop is written `for field (name in T) \{ … }`, `T` a record type"), move range);
+      return Option.None;
+    }
+
     this.expectSymbol(Symbol.LeftParen, "expected `(` after `for`");
 
     if (!this.takeKeyword(Keyword.Let)) {
@@ -745,6 +760,37 @@ impl Parser = {
     }
 
     return this.parseForCRest(start, mutable, move bindingName);
+  }
+
+  // `for field (name in T) { … }` after `for` (01 §05.10).
+  let parseFieldLoop(mut this, start: u32): Option<Statement> {
+    let _ = this.bump();
+    let _ = this.bump();
+    let named = this.expectIdentifier("expected the field's name: `for field (name in T)`");
+
+    if (Option.isNone(named) || !this.takeKeyword(Keyword.In)) {
+      let range = this.source.range(Span { start: start; end: this.current().span.end });
+      this.error("P0039", String.from("a field loop is written `for field (name in T) \{ … }`, `T` a record type"), move range);
+      return Option.None;
+    }
+
+    let (bindingName, bindingSpan) = Option.unwrap(move named);
+    let .Some(ty) = this.parseTypeExpression() else { return Option.None; };
+    this.expectSymbol(Symbol.RightParen, "expected `)` after the field loop's type");
+    let .Some(body) = this.parseBlock(false) else { return Option.None; };
+    let bindingId = this.nodeId();
+    let end = this.previous().span.end;
+
+    return Option.Some {
+      value: Statement.FieldLoop {
+        bindingId: bindingId;
+        binding: bindingName;
+        bindingSpan: bindingSpan;
+        ty: ty;
+        body: Box.new(move body);
+        span: Span { start: start; end: end };
+      };
+    };
   }
 
   // The rest of a C-style `for (let mut i = …; …; …)` after its binding's
