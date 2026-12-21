@@ -77,6 +77,7 @@
       - [§05.06.03 Bounds](design/01-foundation/05.06-type-substitution/05.06.03-bounds.md)
       - [§05.06.04 Projection types](design/01-foundation/05.06-type-substitution/05.06.04-projection-types.md)
       - [§05.06.05 Local inference](design/01-foundation/05.06-type-substitution/05.06.05-local-inference.md)
+      - [§05.06.06 Constant parameters](design/01-foundation/05.06-type-substitution/05.06.06-constant-parameters.md)
     - [§05.07 Nominal types](design/01-foundation/05.07-nominal-types.md)
     - [§05.08 Type aliases](design/01-foundation/05.08-type-aliases.md)
   - [02 Memory, data and the standard library](design/02-memory/index.md)

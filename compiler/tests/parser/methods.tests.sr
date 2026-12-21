@@ -607,6 +607,48 @@ test "acceptsTypeParametersWithBoundsAndDefaults" {
   assert(maybeKind is Type { declaration: maybe } && Vec.len(maybe.typeParameters) == 1);
 }
 
+// Constant parameters (01 §05.06.06): `const N: usize` after the type
+// parameters of a type, a trait, an impl and a function.
+test "acceptsAConstParameterOnEachDeclarationSite" {
+  let output = parseFiles("type Matrix<T, const R: usize, const C: usize> = \{ cells: Array<Array<T, C>, R>; }trait Sized<const N: usize> = \{ let size(this): usize; }impl<T, const R: usize, const C: usize> Matrix<T, R, C> = \{ let transpose(this): Matrix<T, C, R>; }", "let zeros<const N: usize>(): Array<f32, N> \{ return Array.zero(); }let three(): Array<f32, 3> \{ return zeros::<3>(); }");
+
+  assert(clean(output));
+  let printed = tree(output);
+
+  assert(occurrences(printed, "constant=true") == 6);
+  let kind: View<DeclarationKind> = output.tree.declarations[0].kind;
+
+  assert(kind is Type { declaration: matrix }
+    && Vec.len(matrix.typeParameters) == 3
+    && !matrix.typeParameters[0].constant
+    && matrix.typeParameters[1].constant
+    && matrix.typeParameters[2].name == "C"
+    && Vec.len(matrix.typeParameters[2].bounds) == 0);
+}
+
+// Without the form, a type parameter prints as before.
+test "acceptsATypeParameterTreeWithoutConstant" {
+  let printed = tree(parseCode("let first<T: Copy>(a: T): T \{ return a; }"));
+
+  assert(!printed.contains("constant=true"));
+}
+
+test "rejectsAConstParameterOfAnotherType" {
+  assert(onlyCode("let f<const N: u32>(): unit \{ }", "P0036"));
+  assert(onlyCode("let f<const N: Array<usize, 2>>(): unit \{ }", "P0036"));
+  assert(onlyCode("let f<const N>(): unit \{ }", "P0036"));
+}
+
+test "rejectsATypeParameterAfterAConstParameter" {
+  assert(onlyCode("let f<const N: usize, T>(): unit \{ }", "P0037"));
+}
+
+test "rejectsArithmeticInAConstArgument" {
+  assert(onlyCode("let f(a: Array<f32, N + 1>): unit \{ }", "P0038"));
+  assert(onlyCode("let f(a: Array<f32, 2 * 3>): unit \{ }", "P0038"));
+  assert(onlyCode("let f(): unit \{ let a = zeros::<N - 1>(); }", "P0038"));
+}
+
 test "acceptsGenericFunctionsWithWhereClauses" {
   let output = parseCode("let larger<T: Ord, U>(a: T, b: T, extra: U): T where T: Copy, U: Copy + Ord \{ return a; }");
 
