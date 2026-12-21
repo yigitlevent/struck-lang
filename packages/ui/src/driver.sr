@@ -1,0 +1,275 @@
+impl<Model, Msg: Clone> Driver<Model, Msg> = {
+  let new(move model, move program, size) {
+    let tree = program.view(model);
+    return Driver { program: program; model: model; tree: tree; size: size; actions: Vec.new() };
+  }
+
+  let send(mut this, move message) {
+    let action = this.program.update(mut this.model, message);
+
+    if (!action.isNone()) {
+      Vec.push(mut this.actions, move action);
+    }
+
+    this.tree = this.program.view(this.model);
+  }
+
+  let clickKey(mut this, key) {
+    let found = clickOf(this.tree, key);
+
+    if (Option.isNone(found)) {
+      return false;
+    }
+
+    this.send(Option.unwrap(move found));
+    return true;
+  }
+
+  let typeInto(mut this, key, text) {
+    let found = textOf(this.tree, key, String.from(text));
+
+    if (Option.isNone(found)) {
+      return false;
+    }
+
+    this.send(Option.unwrap(move found));
+    return true;
+  }
+
+  let model(this): View<Model> { return this.model; }
+  let tree(this): View<Element<Msg>> { return this.tree; }
+  let actions(this): Slice<Action<Msg>> { return this.actions; }
+
+  let screen(this) {
+    let mut out = String.from("size {units(this.size.width)}x{units(this.size.height)}\n\n");
+    outline(this.tree, 0, mut out);
+    return out;
+  }
+}
+
+// Whether `element` has `key`.
+let hasKey<Msg>(element: Element<Msg>, key: str): bool {
+  return element.key is .Some { value: own } && own == String.from(key);
+}
+
+// The click message of the first element with `key`, depth first.
+let clickOf<Msg: Clone>(element: Element<Msg>, key: str): Option<Msg> {
+  if (hasKey(element, key)) {
+    if (element.handlers.click is .Some { value: message }) {
+      return Option.Some(message.clone());
+    }
+
+    return Option.None;
+  }
+
+  let kind: View<ElementKind<Msg>> = element.kind;
+
+  return match (kind) {
+    | Text { text: _ }    => { Option.None }
+    | Row { children }    => { clickIn(children, key) }
+    | Column { children } => { clickIn(children, key) }
+    | Layers { children } => { clickIn(children, key) }
+    | Scroll { child }    => { clickOf(child, key) }
+    | Spacer              => { Option.None }
+  };
+}
+
+let clickIn<Msg: Clone>(children: Slice<Element<Msg>>, key: str): Option<Msg> {
+  for (let child in children) {
+    let found = clickOf(child, key);
+
+    if (Option.isSome(found)) {
+      return found;
+    }
+  }
+
+  return Option.None;
+}
+
+// The message the first element with `key` gives for `text`, depth first.
+let textOf<Msg>(element: Element<Msg>, key: str, text: String): Option<Msg> {
+  if (hasKey(element, key)) {
+    if (element.handlers.text is .Some { value: handler }) {
+      return handler.call(text);
+    }
+
+    return Option.None;
+  }
+
+  let kind: View<ElementKind<Msg>> = element.kind;
+
+  return match (kind) {
+    | Text { text: _ }    => { Option.None }
+    | Row { children }    => { textIn(children, key, text) }
+    | Column { children } => { textIn(children, key, text) }
+    | Layers { children } => { textIn(children, key, text) }
+    | Scroll { child }    => { textOf(child, key, text.clone()) }
+    | Spacer              => { Option.None }
+  };
+}
+
+let textIn<Msg>(children: Slice<Element<Msg>>, key: str, text: String): Option<Msg> {
+  for (let child in children) {
+    let found = textOf(child, key, text.clone());
+
+    if (Option.isSome(found)) {
+      return found;
+    }
+  }
+
+  return Option.None;
+}
+
+// `n` units as text: a whole number with no fraction.
+let units(n: f32): String {
+  if (Math.round(n) == n) {
+    let whole = i64.fromLossy(n);
+    return "{whole}";
+  }
+
+  return "{n}";
+}
+
+let lengthText(length: Length): String {
+  if (length is .Fixed { value }) {
+    return "fixed({units(value)})";
+  }
+
+  if (length is .Percent { value }) {
+    return "percent({units(value)})";
+  }
+
+  if (length is .Fill { weight }) {
+    return "fill({units(weight)})";
+  }
+
+  return String.from("content");
+}
+
+let mainText(align: MainAlign): str {
+  if (align is .Center) {
+    return "center";
+  }
+
+  if (align is .End) {
+    return "end";
+  }
+
+  if (align is .SpaceBetween) {
+    return "space-between";
+  }
+
+  return "start";
+}
+
+let crossText(align: CrossAlign): str {
+  if (align is .Start) {
+    return "start";
+  }
+
+  if (align is .Center) {
+    return "center";
+  }
+
+  if (align is .End) {
+    return "end";
+  }
+
+  return "stretch";
+}
+
+// ` name=value` for a rule's length and bounds that aren't the default.
+let ruleText(mut out: String, name: str, rule: SizeRule) {
+  if (!(rule.length is .Content)) {
+    let shown = lengthText(rule.length);
+    String.push(mut out, " {name}={shown}");
+  }
+
+  if (rule.min is .Some { value }) {
+    String.push(mut out, " min-{name}={units(value)}");
+  }
+
+  if (rule.max is .Some { value }) {
+    String.push(mut out, " max-{name}={units(value)}");
+  }
+}
+
+// The layout's attributes that aren't the default, each as ` name=value`.
+let layoutText(mut out: String, layout: Layout) {
+  let plain = Layout.default();
+  ruleText(mut out, "width", layout.width);
+  ruleText(mut out, "height", layout.height);
+  let padding = layout.padding;
+
+  if (padding != plain.padding) {
+    if (padding == Edges.all(padding.top)) {
+      String.push(mut out, " padding={units(padding.top)}");
+    }
+    else {
+      String.push(mut out, " padding={units(padding.top)},{units(padding.right)},{units(padding.bottom)},{units(padding.left)}");
+    }
+  }
+
+  if (layout.gap != plain.gap) {
+    String.push(mut out, " gap={units(layout.gap)}");
+  }
+
+  if (layout.main != plain.main) {
+    String.push(mut out, " main={mainText(layout.main)}");
+  }
+
+  if (layout.cross != plain.cross) {
+    String.push(mut out, " cross={crossText(layout.cross)}");
+  }
+}
+
+// `element` and its children, one a line, from `depth`.
+let outline<Msg>(element: Element<Msg>, depth: usize, mut out: String): unit {
+  for (let step in 0..depth) {
+    String.push(mut out, "  ");
+  }
+
+  let kind: View<ElementKind<Msg>> = element.kind;
+
+  let name: String = match (kind) {
+    | Text { text }          => { "text \"{text}\"" }
+    | Row { children: _ }    => { String.from("row") }
+    | Column { children: _ } => { String.from("column") }
+    | Layers { children: _ } => { String.from("layers") }
+    | Scroll { child: _ }    => { String.from("scroll") }
+    | Spacer                 => { String.from("spacer") }
+  };
+
+  String.push(mut out, name);
+
+  if (element.key is .Some { value: key }) {
+    String.push(mut out, " key={key}");
+  }
+
+  layoutText(mut out, element.layout);
+
+  if (Option.isSome(element.handlers.click)) {
+    String.push(mut out, " on-click");
+  }
+
+  if (Option.isSome(element.handlers.text)) {
+    String.push(mut out, " on-text");
+  }
+
+  String.push(mut out, "\n");
+
+  match (kind) {
+    | Text { text: _ }    => {}
+    | Row { children }    => { outlineAll(children, depth + 1, mut out); }
+    | Column { children } => { outlineAll(children, depth + 1, mut out); }
+    | Layers { children } => { outlineAll(children, depth + 1, mut out); }
+    | Scroll { child }    => { outline(child, depth + 1, mut out); }
+    | Spacer              => {}
+  };
+}
+
+let outlineAll<Msg>(children: Slice<Element<Msg>>, depth: usize, mut out: String): unit {
+  for (let child in children) {
+    outline(child, depth, mut out);
+  }
+}

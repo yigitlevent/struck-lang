@@ -43,6 +43,7 @@ A message given to `onClick` is bound to a typed local first: a variant value ty
 | `Length.fixed`, `percent`, `fill`, `content` | How long an element is along one axis |
 | `Program.of(update, view)` | A program's two functions, each boxed: one with an effect other than `alloc` is O0017 |
 | `Action<Msg>` | The work `update` asks for; `Action.none()` and `Action.batch(…)` |
+| `Driver.new(model, program, size)` | A backend with no screen, for tests: `send`, `clickKey`, `typeInto`, then `model()`, `tree()`, `actions()` and `screen()` |
 | `Size`, `Point`, `Rect` | Sizes and places in a backend's units: cells on a terminal, logical pixels elsewhere |
 | `rect.contains(point)` | Whether the point is inside; the top and left edges count, the bottom and right don't |
 
