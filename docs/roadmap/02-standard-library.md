@@ -26,7 +26,7 @@
 
 | # | Item | Preq. | Work | Estimate | Complexity | Impact | Why it matters |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| <a id="row-167"></a>167 | OS signals and timers | [10](04-concurrency.md#row-10) | `OsSignal.listen(.Interrupt)` (also terminate, hang-up, suspend and resume) gives a receiver (row 10) that gets a value when the process is signalled, so a program closes its files before it exits; the handler itself only sets a flag. `Timer.after(duration)` and `Timer.every(duration)` give receivers the same way (`Duration`, 02 §07.06.20). The row settles what a target without signals does (Windows console events, `wasm32`) and how the interpreter scripts a signal (a new field of 04 §11.01.06 "Run inputs"). Named `OsSignal`, not `Signal`, which in interface code means a value that tells its readers when it changes. | 3–4 days | Medium | Medium | Ctrl+C stops a program cleanly, and work runs after a delay or at an interval. |
+| <a id="row-167"></a>167 | OS signals and timers | — | `OsSignal.listen(.Interrupt)` (also terminate, hang-up, suspend and resume) gives a channel's `Receiver` (03 §10.01.07) that gets a value when the process is signalled, so a program closes its files before it exits; the handler itself only sets a flag. `Timer.after(duration)` and `Timer.every(duration)` give receivers the same way (`Duration`, 02 §07.06.20). The row settles what a target without signals does (Windows console events, `wasm32`) and how the interpreter scripts a signal (a new field of 04 §11.01.06 "Run inputs"). Named `OsSignal`, not `Signal`, which in interface code means a value that tells its readers when it changes. | 3–4 days | Medium | Medium | Ctrl+C stops a program cleanly, and work runs after a delay or at an interval. |
 
 ## Network
 

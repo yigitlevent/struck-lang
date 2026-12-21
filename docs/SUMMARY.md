@@ -170,6 +170,7 @@
       - [§10.01.04 Threads](design/03-functional/10.01-concurrency-safety/10.01.04-threads.md)
       - [§10.01.05 `parallel for` shares its body](design/03-functional/10.01-concurrency-safety/10.01.05-parallel-for-shares-its-body.md)
       - [§10.01.06 Scoped threads](design/03-functional/10.01-concurrency-safety/10.01.06-scoped-threads.md)
+      - [§10.01.07 Channels](design/03-functional/10.01-concurrency-safety/10.01.07-channels.md)
     - [§10.02 Data parallelism](design/03-functional/10.02-data-parallelism.md)
     - [§10.03 SIMD](design/03-functional/10.03-simd.md)
     - [§10.04 Tasks and cancellation](design/03-functional/10.04-tasks-and-cancellation.md)

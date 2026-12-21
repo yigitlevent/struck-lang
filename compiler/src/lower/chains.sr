@@ -79,7 +79,8 @@ let isChainNamespace(name: str): bool {
     || name == "Vec"
     || name == "Sequence"
     || name == "String"
-    || name == "Table";
+    || name == "Table"
+    || name == "Receiver";
 }
 
 // The namespace and operation of a call `Ns.op(source, ...)` or
@@ -520,6 +521,13 @@ let remappedSource(source: LowerChainsSource, map: UnorderedMap<u32, u32>): Lowe
     | Count { first, last } => {
         LowerChainsSource.Count { first: mappedLocal(map, first); last: mappedLocal(map, last) }
       }
+    | Received { receiver, next, option } => {
+        LowerChainsSource.Received {
+          receiver: mappedLocal(map, receiver);
+          next: next.clone();
+          option: Box.new(option.clone());
+        }
+      }
     | Unfold { source: origin, state, step, option, byValue } => {
         LowerChainsSource.Unfold {
           source: mappedLocal(map, origin);
@@ -650,6 +658,9 @@ impl LowerChainsPlan = {
           Vec.push(mut out, origin);
           Vec.push(mut out, state);
           Vec.push(mut out, step.local);
+        }
+      | Received { receiver, next: _, option: _ } => {
+          Vec.push(mut out, receiver);
         }
     };
 
@@ -1428,9 +1439,53 @@ impl FnLowerer = {
       return this.drainSource(checked, mut cx, holder, target, span, loc);
     }
 
+    if (owner == "Receiver" && operation == "sequence") {
+      return this.receivedSource(checked, mut cx, stage, holder, span);
+    }
+
     return Result.Err {
       error: this.error(checked, cx, span, String.from("an unknown sequence source"));
     };
+  }
+
+  // `receiver.sequence()`: each pull calls the prelude's `channelNext` for
+  // the element type, which waits for a value (03 §10.01.07).
+  let receivedSource(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, holder: u32, span: Span): Lowered<Option<ChainsMade>> {
+    let element = this.elementOf(checked, mut cx, stage) |> try;
+    let found = this.checkedType(checked, cx, this.key(checked, stage.id));
+
+    let .Some { value: Type.Named { key: _, arguments } } = found else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("a receiver's sequence without its type"));
+      };
+    };
+
+    let key = SymbolKey {
+      module: Vec.from([String.from(preludeModule())]);
+      name: String.from("channelNext");
+      kind: SymbolKind.Function;
+    };
+
+    let next = this.functionSymbolAt(checked, mut cx, key, arguments.clone(), span) |> try;
+
+    let optionType = Type.Named {
+      key: SymbolKey {
+        module: Vec.from([String.from(preludeModule())]);
+        name: String.from("Option");
+        kind: SymbolKind.Type;
+      };
+      arguments: arguments.clone();
+    };
+
+    let option = this.irType(checked, mut cx, optionType, span) |> try;
+
+    let made: ChainsMade = (LowerChainsSource.Received {
+      receiver: holder;
+      next: next;
+      option: Box.new(move option);
+    }, element);
+
+    return Result.Ok { value: Option.Some { value: made } };
   }
 
   let refsSource(this, checked: CheckedProject, cx: Lowerer, link: LowerChainsLink, holder: u32, target: IrType, span: Span): Lowered<Option<ChainsMade>> {
@@ -1768,7 +1823,14 @@ impl FnLowerer = {
     let first = copyPlace(move at);
     let stateType = this.chainLocalType(state);
     let lent = this.temp(cx, IrType.pointer(true, move stateType), refOf(true, placeOf(state)), loc);
-    let got = this.callValue(cx, step, Vec.from([first, lent]), option.clone(), loc);
+    let optionType: View<IrType> = option;
+    let got = this.callValue(cx, step, Vec.from([first, lent]), optionType.clone(), loc);
+    return Result.Ok { value: this.someOrEnd(cx, move got, optionType.clone(), element, end, loc) };
+  }
+
+  // The payload of the `Option` `got`, of type `option`, in a new local, or
+  // a jump to `end` when it is `None`.
+  let someOrEnd(mut this, cx: Lowerer, move got: Operand, option: IrType, element: IrType, end: u32, loc: Loc): u32 {
     let gotPlace = this.operandPlace(move got, option.clone(), loc);
     let some = Option.unwrapOr(cx.variant(option, "Some"), 1u32);
 
@@ -1795,7 +1857,7 @@ impl FnLowerer = {
 
     this.assign(placeOf(value), useOf(move read), loc);
 
-    return Result.Ok { value: value };
+    return value;
   }
 
   // Evaluates `stage`'s arguments and adds it to `plan`. `false` when
@@ -2012,6 +2074,9 @@ impl FnLowerer = {
       | Unfold { source: _, state: _, step: _, option: _, byValue: _ } => {
           useOf(usizeConstant(0))
         }
+      | Received { receiver: _, next: _, option: _ } => {
+          useOf(usizeConstant(0))
+        }
       | Count { first: _, last } => {
           useOf(readLocal(last))
         }
@@ -2070,6 +2135,18 @@ impl FnLowerer = {
 
     if (source is .Unfold { source: _, state: _, step: _, option: _, byValue: _ }) {
       return this.unfoldNext(cx, source.clone(), ty.clone(), end, loc);
+    }
+
+    if (source is .Received { receiver, next, option }) {
+      let optionType: View<IrType> = option;
+
+      let got = this.callDirectCallee(cx, Callee.Direct { symbol: next.clone() }, Vec.from([
+        readLocal(receiver),
+      ]), optionType.clone(), loc);
+
+      return Result.Ok {
+        value: this.someOrEnd(cx, move got, optionType.clone(), ty.clone(), end, loc);
+      };
     }
 
     if (source is .Groups { view: _, key: _, span: _ }) {
@@ -2421,6 +2498,9 @@ impl FnLowerer = {
       | Unfold { source: _, state: _, step: _, option: _, byValue: _ } => {
           panic("an unfolded sequence isn't indexed")
         }
+      | Received { receiver: _, next: _, option: _ } => {
+          panic("a receiver's values aren't indexed")
+        }
       | Count { first: _, last: _ } => {
           useOf(readLocal(index))
         }
@@ -2584,6 +2664,7 @@ impl FnLowerer = {
       | Groups { view: _, key, span: _ } => {
           Vec.push(mut functions, key.function.local);
         }
+      | Received { receiver: _, next: _, option: _ } => {}
       | Refs { view: _, mutable: _ } => {}
       | Chunks { view: _, size: _, mutable: _, windows: _ } => {}
       | Text { text: _, decode: _ } => {}

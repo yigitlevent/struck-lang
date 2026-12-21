@@ -321,6 +321,147 @@ impl Condvar = {
   }
 }
 
+// A channel's lock, taken by trying until it is free: the lock is held only to
+// change the queue, so this never waits on another thread for long, and it
+// is no `block`.
+let channelLock<T>(m: Mutex<T>): MutexGuard<T> {
+  let mut held = m.tryLock();
+
+  while (Option.isNone(held)) {
+    held = m.tryLock();
+  }
+
+  return Option.unwrap(move held);
+}
+
+let channelOpen<T>(capacity: usize): (Sender<T>, Receiver<T>) {
+  let shared = Arc.new(ChannelShared {
+    state: Mutex.new(ChannelState { queue: Deque.new(); capacity: capacity; senders: 1; receiving: true });
+    filled: Condvar.new();
+    emptied: Condvar.new();
+  });
+
+  return (Sender { shared: shared.clone() }, Receiver { shared: shared });
+}
+
+impl Channel = {
+  let bounded<T>(capacity) {
+    if (capacity == 0) {
+      panic("a bounded channel holds at least one value");
+    }
+
+    return channelOpen(capacity);
+  }
+
+  let unbounded<T>() { return channelOpen(0); }
+}
+
+impl<T> Sender<T> = {
+  let send(this, value) {
+    let mut state = this.shared.state.lock();
+
+    while (state.receiving && state.capacity > 0 && Deque.len(state.queue) >= state.capacity) {
+      this.shared.emptied.wait(mut state);
+    }
+
+    if (!state.receiving) {
+      return Result.Err { error: SendError { value: value } };
+    }
+
+    Deque.pushBack(mut state.queue, move value);
+    this.shared.filled.notifyOne();
+    return Result.Ok { value: () };
+  }
+
+  let trySend(this, value) {
+    let mut state = channelLock(this.shared.state);
+
+    if (!state.receiving) {
+      return Result.Err { error: TrySendError.Closed { value: value } };
+    }
+
+    if (state.capacity > 0 && Deque.len(state.queue) >= state.capacity) {
+      return Result.Err { error: TrySendError.Full { value: value } };
+    }
+
+    Deque.pushBack(mut state.queue, move value);
+    this.shared.filled.notifyOne();
+    return Result.Ok { value: () };
+  }
+
+  let close(this) {}
+
+  let clone(this) {
+    let mut state = channelLock(this.shared.state);
+    state.senders = state.senders + 1;
+    return Sender { shared: this.shared.clone() };
+  }
+
+  let drop(mut this) {
+    let mut state = channelLock(this.shared.state);
+    state.senders = state.senders - 1;
+
+    if (state.senders == 0) {
+      this.shared.filled.notifyAll();
+    }
+  }
+}
+
+impl<T> Receiver<T> = {
+  let receive(this) {
+    let mut state = this.shared.state.lock();
+
+    while (Deque.len(state.queue) == 0 && state.senders > 0) {
+      this.shared.filled.wait(mut state);
+    }
+
+    let got = Deque.popFront(mut state.queue);
+
+    if (Option.isSome(got)) {
+      this.shared.emptied.notifyOne();
+    }
+
+    return got;
+  }
+
+  let tryReceive(this) {
+    let mut state = channelLock(this.shared.state);
+    let got = Deque.popFront(mut state.queue);
+
+    if (got is .None) {
+      if (state.senders == 0) {
+        return Result.Err { error: TryReceiveError.Closed };
+      }
+
+      return Result.Err { error: TryReceiveError.Empty };
+    }
+
+    this.shared.emptied.notifyOne();
+    return Result.Ok { value: Option.unwrap(move got) };
+  }
+
+  let sequence(r) { return Receiver.sequence(r); }
+
+  let drop(mut this) {
+    let left = channelLeave(this.shared);
+    this.shared.emptied.notifyAll();
+  }
+}
+
+// A receiver's next value, for `Receiver.sequence`: lowering calls it
+// each time the sequence is pulled (03 §10.01.07).
+let channelNext<T>(r: Receiver<T>): Option<T> {
+  return r.receive();
+}
+
+// The receiver leaves: senders get their values back from now on, and the
+// values left are given back, to be destroyed outside the lock.
+let channelLeave<T>(shared: ChannelShared<T>): Deque<T> {
+  let mut state = channelLock(shared.state);
+  state.receiving = false;
+  return Mem.replace(mut state.queue, Deque.new());
+}
+
 // A read-write lock's word counts its readers, or is `u32`'s largest
 // value while a writer holds it. The last reader and the writer wake
 // every waiting thread when they unlock.
