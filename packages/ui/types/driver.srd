@@ -25,7 +25,38 @@ type Driver<Model, Msg> = {
   // How far each scroll element is scrolled down, by its key or else its
   // path.
   scrolls: Vec<(String, f32)>;
+  // The timers not yet fired, in the order they were set.
+  timers: Vec<Timer<Msg>>;
+  // The file and HTTP actions with no reply yet, each by its path in
+  // `actions`: its index, then its index in each batch.
+  pending: Vec<Vec<usize>>;
+  clipboard: String;
+  // The values `Store` kept, by key.
+  store: Vec<(String, String)>;
+  quitted: bool;
 }
+
+// A message due at a time.
+type Timer<Msg> = {
+  due: Duration;
+  message: Msg;
+}
+
+// What the driver does at once for an action: the timers it sets, the
+// actions that wait for a reply, and the messages that answer now.
+type Started<Msg> = {
+  timers: Vec<Timer<Msg>>;
+  pending: Vec<Vec<usize>>;
+  messages: Vec<Msg>;
+  quit: bool;
+}
+
+// A test's reply to a waiting action.
+type Reply =
+  | Text { text: String }
+  | Done
+  | Response { response: HttpResponse }
+  | Failure { reason: String }
 
 // A primary press not yet released: the path of the element it hit, where
 // it was, and whether it became a drag.
@@ -70,8 +101,26 @@ impl<Model, Msg: Clone> Driver<Model, Msg> = {
   let typeText(mut this, text: str): unit;
   let paste(mut this, text: str): unit;
   let resize(mut this, size: Size): unit;
-  // The time moves on by `by`.
+  // The time moves on by `by`: each timer due by then fires at its time,
+  // the earliest first, the first set first at the same time, and sends
+  // its message.
   let advance(mut this, by: Duration): unit;
+  // The file and HTTP actions waiting for a reply, a line each, oldest
+  // first: `read <path>`, `write <path>` or `request <method> <url>`.
+  let pending(this): String;
+  // Replies to the waiting read at `index` with its text. False when no
+  // read waits there; the others reply the same way to their own kind.
+  let replyText(mut this, index: usize, text: str): bool;
+  let replyDone(mut this, index: usize): bool;
+  let replyResponse(mut this, index: usize, move response: HttpResponse): bool;
+  // Replies to any waiting action at `index` with a failure.
+  let replyFailure(mut this, index: usize, reason: str): bool;
+  // The clipboard's text: what the last `CopyText` put there.
+  let clipboard(this): String;
+  // The value `Store` kept under `key`.
+  let stored(this, key: str): Option<String>;
+  // Whether `update` asked for `Quit`.
+  let quitted(this): bool;
   let pointerMove(mut this, x: f32, y: f32): unit;
   let pointerPress(mut this, x: f32, y: f32): unit;
   let pointerRelease(mut this, x: f32, y: f32): unit;
@@ -98,7 +147,9 @@ impl<Model, Msg: Clone> Driver<Model, Msg> = {
   // The patches from the tree before the last message to the tree now.
   let patches(this): Slice<Patch>;
   // The actions `update` asked for, oldest first, with none that asked
-  // for no work.
+  // for no work. The driver runs each as a backend would: timers on
+  // `advance`, the clipboard and the store at once, files and HTTP when a
+  // test replies.
   let actions(this): Slice<Action<Msg>>;
   // The screen as text: a line with the size, an empty line, the screen's
   // cells in a frame, an empty line, then the tree, one element a line,

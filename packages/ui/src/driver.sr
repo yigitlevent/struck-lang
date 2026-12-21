@@ -22,14 +22,43 @@ impl<Model, Msg: Clone> Driver<Model, Msg> = {
       pressed: Option.None;
       lastClick: Option.None;
       scrolls: Vec.new();
+      timers: Vec.new();
+      pending: Vec.new();
+      clipboard: String.new();
+      store: Vec.new();
+      quitted: false;
     };
   }
 
   let send(mut this, move message) {
     let action = this.program.update(mut this.model, message);
 
+    let mut answers: Vec<Msg> = Vec.new();
+
     if (!action.isNone()) {
       Vec.push(mut this.actions, move action);
+      let index = Vec.len(this.actions) - 1;
+
+      let mut started = Started {
+        timers: Vec.new();
+        pending: Vec.new();
+        messages: Vec.new();
+        quit: false;
+      };
+
+      let mut path: Vec<usize> = Vec.from([index]);
+      startAction(this.actions[index], mut path, this.now, mut this.clipboard, mut this.store, mut started);
+
+      for (let timer in Vec.drain(mut started.timers)) {
+        Vec.push(mut this.timers, move timer);
+      }
+
+      for (let waiting in Vec.drain(mut started.pending)) {
+        Vec.push(mut this.pending, move waiting);
+      }
+
+      answers = started.messages;
+      this.quitted = this.quitted || started.quit;
     }
 
     let fresh = this.program.view(this.model);
@@ -57,6 +86,10 @@ impl<Model, Msg: Clone> Driver<Model, Msg> = {
     }
 
     this.laid = layOut(this.tree, this.size, this.scrolls);
+
+    for (let answer in Vec.drain(mut answers)) {
+      this.send(move answer);
+    }
   }
 
   let clickKey(mut this, key) {
@@ -138,8 +171,83 @@ impl<Model, Msg: Clone> Driver<Model, Msg> = {
   }
 
   let advance(mut this, by) {
-    this.now = this.now + by;
+    let until = this.now + by;
+    let mut more = true;
+
+    while (more) {
+      let mut first: Option<usize> = Option.None;
+      let mut index: usize = 0;
+
+      for (let timer in this.timers) {
+        if (timer.due <= until) {
+          if (first is .Some { value: best }) {
+            if (timer.due < this.timers[best].due) {
+              first = Option.Some(index);
+            }
+          }
+          else {
+            first = Option.Some(index);
+          }
+        }
+
+        index = index + 1;
+      }
+
+      more = Option.isSome(first);
+
+      if (more) {
+        let timer = Vec.remove(mut this.timers, Option.unwrap(move first));
+        this.now = timer.due;
+        this.send(move timer.message);
+      }
+    }
+
+    this.now = until;
   }
+
+  let pending(this) {
+    let mut out = String.new();
+
+    for (let path in this.pending) {
+      if (actionAt(this.actions, path, 0) is .Some { value: action }) {
+        if (String.len(out) > 0) {
+          String.push(mut out, "\n");
+        }
+
+        String.push(mut out, waitingLine(action));
+      }
+    }
+
+    return out;
+  }
+
+  let replyText(mut this, index, text) {
+    return reply(mut this, index, Reply.Text { text: String.from(text) });
+  }
+
+  let replyDone(mut this, index) { return reply(mut this, index, Reply.Done); }
+
+  let replyResponse(mut this, index, move response) {
+    return reply(mut this, index, Reply.Response { response: response });
+  }
+
+  let replyFailure(mut this, index, reason) {
+    return reply(mut this, index, Reply.Failure { reason: String.from(reason) });
+  }
+
+  let clipboard(this) { return this.clipboard.clone(); }
+
+  let stored(this, key) {
+    for (let entry in this.store) {
+      if (entry is (name, value) && name == String.from(key)) {
+        return Option.Some(value.clone());
+      }
+    }
+
+    return Option.None;
+  }
+
+  let quitted(this) { return this.quitted; }
 
   let pointerMove(mut this, x, y) {
     this.event(Event.Pointer { input: PointerInput.Move { at: Point.of(x, y) }; at: this.now });
@@ -1316,4 +1424,183 @@ let wheeled<Model, Msg: Clone>(mut app: Driver<Model, Msg>, at: Point, dy: f32):
   Vec.push(mut kept, (id, offset));
   app.scrolls = kept;
   app.laid = layOut(app.tree, app.size, app.scrolls);
+}
+
+// What the driver does at once for `action`, at `path` in its actions: a
+// timer is set, a file or HTTP action waits, the clipboard and the store
+// answer, `Quit` is kept.
+let startAction<Msg: Clone>(action: Action<Msg>, mut path: Vec<usize>, now: Duration, mut clipboard: String, mut store: Vec<(String, String)>, mut started: Started<Msg>): unit {
+  match (action) {
+    | Nothing => {}
+    | Batch { actions } => {
+        let mut index: usize = 0;
+
+        for (let inner in actions) {
+          Vec.push(mut path, index);
+          startAction(inner, mut path, now, mut clipboard, mut store, mut started);
+          let last = Vec.len(path) - 1;
+          let gone = Vec.remove(mut path, last);
+          index = index + 1;
+        }
+      }
+    | After { delay, message } => {
+        Vec.push(mut started.timers, Timer { due: now + delay; message: message.clone() });
+      }
+    | ReadFile { path: _, done: _ } => {
+        Vec.push(mut started.pending, path.clone());
+      }
+    | WriteFile { path: _, text: _, done: _ } => {
+        Vec.push(mut started.pending, path.clone());
+      }
+    | Request { request: _, done: _ } => {
+        Vec.push(mut started.pending, path.clone());
+      }
+    | CopyText { text } => {
+        clipboard = text.clone();
+      }
+    | ReadClipboard { done } => {
+        let answer = done.call(clipboard.clone());
+
+        if (Option.isSome(answer)) {
+          Vec.push(mut started.messages, Option.unwrap(move answer));
+        }
+      }
+    | Store { key, value } => {
+        let mut kept: Vec<(String, String)> = Vec.new();
+
+        for (let entry in store) {
+          if (entry is (name, old) && name != key) {
+            Vec.push(mut kept, (name.clone(), old.clone()));
+          }
+        }
+
+        Vec.push(mut kept, (key.clone(), value.clone()));
+        store = kept;
+      }
+    | Load { key, done } => {
+        let mut found: Option<String> = Option.None;
+
+        for (let entry in store) {
+          if (entry is (name, value) && name == key) {
+            found = Option.Some(value.clone());
+          }
+        }
+
+        let answer = done.call(found);
+
+        if (Option.isSome(answer)) {
+          Vec.push(mut started.messages, Option.unwrap(move answer));
+        }
+      }
+    | Quit => {
+        started.quit = true;
+      }
+  };
+}
+
+// The action at `path` in `actions`: an index, then an index in each batch.
+let actionAt<Msg>(actions: Slice<Action<Msg>>, path: Slice<usize>, depth: usize): Option<View<Action<Msg>>> {
+  if (depth >= Slice.len(path) || path[depth] >= Slice.len(actions)) {
+    return Option.None;
+  }
+
+  let action: View<Action<Msg>> = actions[path[depth]];
+
+  if (depth + 1 == Slice.len(path)) {
+    return Option.Some(action);
+  }
+
+  if (action is .Batch { actions: inner }) {
+    return actionAt(inner, path, depth + 1);
+  }
+
+  return Option.None;
+}
+
+// The line `pending` shows for a waiting action.
+let waitingLine<Msg>(action: Action<Msg>): String {
+  let mut line = String.new();
+
+  match (action) {
+    | ReadFile { path, done: _ }           => { line = "read {path}"; }
+    | WriteFile { path, text: _, done: _ } => { line = "write {path}"; }
+    | Request { request, done: _ }         => { line = "request {request.method} {request.url}"; }
+    | Nothing                              => {}
+    | Batch { actions: _ }                 => {}
+    | After { delay: _, message: _ }       => {}
+    | CopyText { text: _ }                 => {}
+    | ReadClipboard { done: _ }            => {}
+    | Store { key: _, value: _ }           => {}
+    | Load { key: _, done: _ }             => {}
+    | Quit                                 => {}
+  };
+
+  return line;
+}
+
+// Gives `answer` to the waiting action at `index` and sends the message it
+// returns. False when nothing waits there or `answer` is not its kind.
+let reply<Model, Msg: Clone>(mut app: Driver<Model, Msg>, index: usize, move answer: Reply): bool {
+  if (index >= Vec.len(app.pending)) {
+    return false;
+  }
+
+  let path = app.pending[index].clone();
+  let mut fits = false;
+  let mut message: Option<Msg> = Option.None;
+
+  if (actionAt(app.actions, path, 0) is .Some { value: action }) {
+    match (action) {
+      | ReadFile { path: _, done } => {
+          if (answer is .Text { text }) {
+            fits = true;
+            message = done.call(Result.Ok(text.clone()));
+          }
+          else if (answer is .Failure { reason }) {
+            fits = true;
+            message = done.call(Result.Err(reason.clone()));
+          }
+        }
+      | WriteFile { path: _, text: _, done } => {
+          if (answer is .Done) {
+            fits = true;
+            message = done.call(Result.Ok(()));
+          }
+          else if (answer is .Failure { reason }) {
+            fits = true;
+            message = done.call(Result.Err(reason.clone()));
+          }
+        }
+      | Request { request: _, done } => {
+          if (answer is .Response { response }) {
+            fits = true;
+            message = done.call(Result.Ok(response.clone()));
+          }
+          else if (answer is .Failure { reason }) {
+            fits = true;
+            message = done.call(Result.Err(reason.clone()));
+          }
+        }
+      | Nothing => {}
+      | Batch { actions: _ } => {}
+      | After { delay: _, message: _ } => {}
+      | CopyText { text: _ } => {}
+      | ReadClipboard { done: _ } => {}
+      | Store { key: _, value: _ } => {}
+      | Load { key: _, done: _ } => {}
+      | Quit => {}
+    };
+  }
+
+  if (!fits) {
+    return false;
+  }
+
+  let gone = Vec.remove(mut app.pending, index);
+
+  if (Option.isSome(message)) {
+    app.send(Option.unwrap(move message));
+  }
+
+  return true;
 }
