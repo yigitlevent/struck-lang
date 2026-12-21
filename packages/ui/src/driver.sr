@@ -1,4 +1,5 @@
 import cells(wrap);
+import focus(followPatches);
 
 
 impl<Model, Msg: Clone> Driver<Model, Msg> = {
@@ -14,6 +15,9 @@ impl<Model, Msg: Clone> Driver<Model, Msg> = {
       size: size;
       actions: Vec.new();
       patches: Vec.new();
+      focus: Option.None;
+      windowFocused: true;
+      now: Duration.zero();
     };
   }
 
@@ -27,6 +31,8 @@ impl<Model, Msg: Clone> Driver<Model, Msg> = {
     let fresh = this.program.view(this.model);
     let old = Mem.replace(mut this.tree, move fresh);
     this.patches = Patch.between(old, this.tree);
+    let focus = Mem.replace(mut this.focus, Option.None);
+    this.focus = followPatches(move focus, this.patches);
     this.laid = layOut(this.tree, this.size);
   }
 
@@ -52,6 +58,84 @@ impl<Model, Msg: Clone> Driver<Model, Msg> = {
     return true;
   }
 
+  let event(mut this, move event) {
+    match (event) {
+      | Press { press, at: _ } => {
+          let mut path: Vec<usize> = Vec.new();
+
+          if (this.focus is .Some { value: focused }) {
+            path = focused.clone();
+          }
+
+          deliver(mut this, path, Input.Pressed { press: press.clone() });
+        }
+      | Text { text, at: _ } => {
+          if (this.focus is .Some { value: focused }) {
+            let path = focused.clone();
+            deliver(mut this, path, Input.Typed { text: text.clone() });
+          }
+        }
+      | Paste { text, at: _ } => {
+          if (this.focus is .Some { value: focused }) {
+            let path = focused.clone();
+            deliver(mut this, path, Input.Pasted { text: text.clone() });
+          }
+        }
+      | Focus { gained, at: _ } => {
+          this.windowFocused = gained;
+        }
+      | Resize { size, at: _ } => {
+          this.size = size;
+          this.laid = layOut(this.tree, this.size);
+        }
+    };
+  }
+
+  let press(mut this, key) {
+    this.event(Event.Press { press: KeyPress.of(key); at: this.now });
+  }
+
+  let pressWith(mut this, key, modifiers) {
+    this.event(Event.Press { press: KeyPress.with(key, modifiers); at: this.now });
+  }
+
+  let typeText(mut this, text) {
+    this.event(Event.Text { text: String.from(text); at: this.now });
+  }
+
+  let paste(mut this, text) {
+    this.event(Event.Paste { text: String.from(text); at: this.now });
+  }
+
+  let resize(mut this, size) {
+    this.event(Event.Resize { size: size; at: this.now });
+  }
+
+  let advance(mut this, by) {
+    this.now = this.now + by;
+  }
+
+  let focusKey(mut this, key) {
+    let found = pathOfKey(this.tree, key);
+
+    if (Option.isNone(found)) {
+      return false;
+    }
+
+    this.focus = found;
+    return true;
+  }
+
+  let focusedKey(this) {
+    if (this.focus is .Some { value: path }) {
+      return keyAt(this.tree, path, 0);
+    }
+
+    return Option.None;
+  }
+
+  let focusPath(this) { return this.focus.clone(); }
+  let windowFocused(this) { return this.windowFocused; }
   let model(this): View<Model> { return this.model; }
   let tree(this): View<Element<Msg>> { return this.tree; }
   let laid(this): View<Laid> { return this.laid; }
@@ -276,6 +360,14 @@ let outline<Msg>(element: Element<Msg>, laid: Laid, depth: usize, mut out: Strin
     String.push(mut out, " on-text");
   }
 
+  if (Option.isSome(element.handlers.key)) {
+    String.push(mut out, " on-key");
+  }
+
+  if (Option.isSome(element.handlers.paste)) {
+    String.push(mut out, " on-paste");
+  }
+
   let rect = laid.rect;
   String.push(mut out, " @{units(rect.x)},{units(rect.y)} {units(rect.width)}x{units(rect.height)}");
 
@@ -416,5 +508,163 @@ impl Clip = {
 
   let holds(this, column, row) {
     return column >= this.left && column < this.right && row >= this.top && row < this.bottom;
+  }
+}
+
+// The message the element at `path` below `element`, or the nearest of its
+// parents, gives for `input`; `element` is at `depth` steps of the path.
+let bubble<Msg>(element: Element<Msg>, path: Slice<usize>, depth: usize, input: Input): Option<Msg> {
+  if (depth < Slice.len(path)) {
+    let index = path[depth];
+    let kind: View<ElementKind<Msg>> = element.kind;
+
+    let deeper: Option<Msg> = match (kind) {
+      | Text { text: _ }    => { Option.None }
+      | Row { children }    => { bubbleIn(children, index, path, depth, input) }
+      | Column { children } => { bubbleIn(children, index, path, depth, input) }
+      | Layers { children } => { bubbleIn(children, index, path, depth, input) }
+      | Scroll { child }    => { bubble(child, path, depth + 1, input) }
+      | Spacer              => { Option.None }
+    };
+
+    if (Option.isSome(deeper)) {
+      return deeper;
+    }
+  }
+
+  let handlers: View<Handlers<Msg>> = element.handlers;
+
+  let got: Option<Msg> = match (input) {
+    | Pressed { press } => {
+        let mut out: Option<Msg> = Option.None;
+
+        if (handlers.key is .Some { value: handler }) {
+          out = handler.call(press.clone());
+        }
+
+        out
+      }
+    | Typed { text } => {
+        let mut out: Option<Msg> = Option.None;
+
+        if (handlers.text is .Some { value: handler }) {
+          out = handler.call(text.clone());
+        }
+
+        out
+      }
+    | Pasted { text } => {
+        let mut out: Option<Msg> = Option.None;
+
+        if (handlers.paste is .Some { value: handler }) {
+          out = handler.call(text.clone());
+        }
+        else if (handlers.text is .Some { value: handler }) {
+          out = handler.call(text.clone());
+        }
+
+        out
+      }
+  };
+
+  return got;
+}
+
+let bubbleIn<Msg>(children: Slice<Element<Msg>>, index: usize, path: Slice<usize>, depth: usize, input: Input): Option<Msg> {
+  if (index < Slice.len(children)) {
+    return bubble(children[index], path, depth + 1, input);
+  }
+
+  return Option.None;
+}
+
+// The path of the first element with `key`, depth first.
+let pathOfKey<Msg>(element: Element<Msg>, key: str): Option<Vec<usize>> {
+  if (hasKey(element, key)) {
+    return Option.Some(Vec.new());
+  }
+
+  let kind: View<ElementKind<Msg>> = element.kind;
+
+  let found: Option<Vec<usize>> = match (kind) {
+    | Text { text: _ }    => { Option.None }
+    | Row { children }    => { pathIn(children, key) }
+    | Column { children } => { pathIn(children, key) }
+    | Layers { children } => { pathIn(children, key) }
+    | Scroll { child }    => { prefixed(0, pathOfKey(child, key)) }
+    | Spacer              => { Option.None }
+  };
+
+  return found;
+}
+
+let pathIn<Msg>(children: Slice<Element<Msg>>, key: str): Option<Vec<usize>> {
+  let mut index: usize = 0;
+
+  for (let child in children) {
+    let found = pathOfKey(child, key);
+
+    if (Option.isSome(found)) {
+      return prefixed(index, move found);
+    }
+
+    index = index + 1;
+  }
+
+  return Option.None;
+}
+
+// `index` and then `rest`, when there is a rest.
+let prefixed(index: usize, move rest: Option<Vec<usize>>): Option<Vec<usize>> {
+  if (Option.isNone(rest)) {
+    return Option.None;
+  }
+
+  let mut out: Vec<usize> = Vec.from([index]);
+  let mut steps = Option.unwrap(move rest);
+
+  for (let step in Vec.drain(mut steps)) {
+    Vec.push(mut out, step);
+  }
+
+  return Option.Some(out);
+}
+
+// The key of the element at `path` below `element`.
+let keyAt<Msg>(element: Element<Msg>, path: Slice<usize>, depth: usize): Option<String> {
+  if (depth == Slice.len(path)) {
+    return element.key.clone();
+  }
+
+  let index = path[depth];
+  let kind: View<ElementKind<Msg>> = element.kind;
+
+  let found: Option<String> = match (kind) {
+    | Text { text: _ }    => { Option.None }
+    | Row { children }    => { keyIn(children, index, path, depth) }
+    | Column { children } => { keyIn(children, index, path, depth) }
+    | Layers { children } => { keyIn(children, index, path, depth) }
+    | Scroll { child }    => { keyAt(child, path, depth + 1) }
+    | Spacer              => { Option.None }
+  };
+
+  return found;
+}
+
+let keyIn<Msg>(children: Slice<Element<Msg>>, index: usize, path: Slice<usize>, depth: usize): Option<String> {
+  if (index < Slice.len(children)) {
+    return keyAt(children[index], path, depth + 1);
+  }
+
+  return Option.None;
+}
+
+// Sends the message the element at `path`, or else the nearest parent of
+// it, gives for `input`.
+let deliver<Model, Msg: Clone>(mut app: Driver<Model, Msg>, path: Vec<usize>, move input: Input): unit {
+  let found = bubble(app.tree, path, 0, input);
+
+  if (Option.isSome(found)) {
+    app.send(Option.unwrap(move found));
   }
 }
