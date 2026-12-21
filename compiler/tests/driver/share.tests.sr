@@ -248,6 +248,36 @@ test "acceptsABodyEditThatAddsAndRemovesATypeErrorLikeAFreshCheck" {
   assert(checksEachLikeAFreshCheck(root, loaded, edits));
 }
 
+// The effects pass after a body edit walks the edited modules alone and
+// takes the other modules' facts from the kept check (04 §11.01.03
+// "Incremental checking").
+
+let effectFiles(): (String, Project) {
+  let root = freshRoot("effects after a body edit");
+  writeFile(root, "src/main.sr", "import other(apply, helper);\n\nlet quiet(): i32 \{ return 2; }\n\nlet main(): i32 \{ let f = (k: i32) => k + 1; return helper(1) + apply(f); }\n");
+  writeFile(root, "src/other.sr", "export let helper(n: i32): i32 \{ let g = (y: i32) => y * 2; return g(n); }\n\nexport let apply<F: Fn(i32) -> i32>(f: F): i32 \{ let h = (y: i32) => f(y); return h(1); }\n");
+  let loaded = Result.unwrap(loadProject(root));
+  return (root, loaded);
+}
+
+test "acceptsBodyEditsThatChangeEffectsAndClosuresLikeAFreshCheck" {
+  let (root, loaded) = effectFiles();
+
+  let edits: Vec<(str, str, str)> = Vec.from([
+    ("src/main.sr", "return 2;", "let two = 2; return two;"),
+    // A body gains `io`, and so does its caller.
+    ("src/main.sr", "let two = 2; return two;", "print(\"two\"); return 2;"),
+    // A lambda added before the others.
+    ("src/main.sr", "let f = (k: i32) => k + 1;", "let e = (j: i32) => j; let f = (k: i32) => e(k) + 1;"),
+    // A lambda passed to another module's generic gains `io`.
+    ("src/main.sr", "let f = (k: i32) => e(k) + 1;", "let f = (k: i32) => e(k) + quiet();"),
+    // And loses it.
+    ("src/main.sr", "print(\"two\"); return 2;", "return 2;"),
+  ]);
+
+  assert(checksEachLikeAFreshCheck(root, loaded, edits));
+}
+
 // Ownership after a body edit checks the edited modules alone while the
 // facts other modules read (each method's fields, each result's sources)
 // stay as they were (04 §11.01.03 "Incremental checking").

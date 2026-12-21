@@ -1,3 +1,4 @@
+import effects:drops(inModules);
 import effects:members(foreignItems, membersOf, nestedFunctions, referencedKey, statedEffects);
 import ownership:build(isPreludeModule);
 import project:known(isPlaceholderBody, knownQualified, knownTable);
@@ -57,6 +58,7 @@ let emptyFacts(project: ResolvedProject, types: TypeCheckOutput): EffectsFacts {
     functionIds: OrderedMap.new();
     functions: Vec.new();
     destructorCount: 0;
+    declaredCount: 0;
     closureIds: OrderedMap.new();
     closures: Vec.new();
     closureOrder: Vec.new();
@@ -84,7 +86,7 @@ let emptyFacts(project: ResolvedProject, types: TypeCheckOutput): EffectsFacts {
 }
 
 impl EffectsFacts = {
-  let collect(lookups, project, types, drops) {
+  let collect(lookups, project, types, drops, reuse) {
     let mut facts = emptyFacts(project, types);
 
     // The destructors come first, so their indexes are in the order of their
@@ -127,20 +129,32 @@ impl EffectsFacts = {
       facts.state(method.key, effects);
     }
 
-    facts.walkBodies(lookups, project, types, members);
-    facts.addDrops(project, types, drops);
+    facts.declaredCount = Vec.len(facts.functions);
+
+    if (reuse is .Some(found) && reusable(facts, project, types, found)) {
+      facts.reuseWalk(lookups, project, types, members, drops, found.clone());
+    }
+    else {
+      facts.walkBodies(lookups, project, types, members, Option.None);
+      facts.addDrops(project, types, drops, Option.None);
+    }
+
     facts.collectDerived(types);
     return facts;
   }
 
-  let walkBodies(mut this, lookups, project, types, members) {
+  let walkBodies(mut this, lookups, project, types, members, modules) {
     let mut at: usize = 0;
 
     for (let member in members) {
       let module = member.module(project);
       let function = member.function(project);
+      let walked = inModules(modules, NodeKey { module: module.id; node: function.id });
 
-      if (function.body is .Some { value: body }) {
+      if (!walked && Option.isSome(function.body)) {
+        at = at + 1;
+      }
+      else if (function.body is .Some { value: body }) {
         this.instantiations = Vec.new();
         this.bounded = Vec.new();
         this.named = Vec.new();
@@ -172,6 +186,74 @@ impl EffectsFacts = {
         this.bodies[at].bounded = bounded;
         this.bodies[at].skipped = lookups.skips(project, types, module.id, function.span.start);
         at = at + 1;
+      }
+    }
+  }
+
+  let reuseWalk(mut this, lookups, project, types, members, drops, reuse) {
+    let kept: View<EffectsFacts> = reuse.kept;
+    let modules = reuse.modules.clone();
+
+    // The functions the kept walk added, in its order; the edited bodies'
+    // walk adds any new one after them.
+    for (let at in this.declaredCount..Vec.len(kept.functions)) {
+      let _ = this.functionId(kept.functions[at].key);
+    }
+
+    this.closureIds = kept.closureIds.clone();
+    this.closures = kept.closures.clone();
+
+    // An edited module's closures are found again by its walk; one its
+    // edit removed stays unreached, as one only a type names.
+    for (let at in 0..Vec.len(this.closures)) {
+      if (inModules(Option.Some(modules.clone()), this.closures[at].node)) {
+        this.closures[at].span = Span { start: 0; end: 0 };
+        this.closures[at].found = false;
+        this.closures[at].lambda = false;
+        this.closures[at].skipped = false;
+        this.closures[at].facts = Vec.new();
+      }
+    }
+
+    // A type's drops depend on the declarations alone.
+    this.typeIds = kept.typeIds.clone();
+    this.drops = kept.drops.clone();
+
+    for (let entry in OrderedMap.entries(kept.bindings)) {
+      if (!OrderedSet.contains(modules, usize.fromLossy(u32.from(entry.key.module)))) {
+        OrderedMap.insert(mut this.bindings, entry.key, entry.value.clone());
+      }
+    }
+
+    for (let entry in OrderedMap.entries(kept.coercions)) {
+      if (!OrderedSet.contains(modules, usize.fromLossy(u32.from(entry.key.module)))) {
+        OrderedMap.insert(mut this.coercions, entry.key, entry.value.clone());
+      }
+    }
+
+    for (let at in 0..Vec.len(this.bodies)) {
+      if (!OrderedSet.contains(modules, this.bodies[at].member.moduleIndex)) {
+        let body: View<EffectsBody> = kept.bodies[at];
+        this.bodies[at].facts = body.facts.clone();
+        this.bodies[at].instantiations = body.instantiations.clone();
+        this.bodies[at].bounded = body.bounded.clone();
+        this.bodies[at].skipped = body.skipped;
+      }
+    }
+
+    this.walkBodies(lookups, project, types, members, Option.Some(modules.clone()));
+    this.addDrops(project, types, drops, Option.Some(modules.clone()));
+
+    // The kept chains and reached closures with the fresh ones, in module
+    // order as one walk gives them; the thread sites are sorted later.
+    let chains = Mem.replace(mut this.chains, Vec.new());
+    this.chains = mergedChains(kept.chains, chains, modules);
+    let order = Mem.replace(mut this.closureOrder, Vec.new());
+    this.closureOrder = mergedClosures(this.closures, kept.closureOrder, order, modules);
+
+    for (let site in kept.sites) {
+      if (!editedPath(project, modules, site.range.path)) {
+        Vec.push(mut this.sites, site.clone());
       }
     }
   }
@@ -675,4 +757,117 @@ let partLeaves(types: TypeCheckOutput, ty: Type, method: str, mut seen: OrderedS
       }
     }
   }
+}
+
+// Whether `reuse`'s kept facts can stand for the modules outside its own:
+// the same declarations, and the same code skipped in each of them.
+let reusable(facts: EffectsFacts, project: ResolvedProject, types: TypeCheckOutput, reuse: EffectsReuse): bool {
+  let kept: View<EffectsFacts> = reuse.kept;
+
+  if (kept.declaredCount != facts.declaredCount || kept.destructorCount != facts.destructorCount || Vec.len(kept.bodies) != Vec.len(facts.bodies)) {
+    return false;
+  }
+
+  for (let at in 0..facts.declaredCount) {
+    if (kept.functions[at].key != facts.functions[at].key) {
+      return false;
+    }
+  }
+
+  return
+    sameSkipped(project, reuse.modules, reuse.broken, types.broken)
+    && sameSkipped(project, reuse.modules, types.broken, reuse.broken);
+}
+
+// Whether every file `old` skips whole `new` skips too, and every function
+// `old` skips outside `modules` `new` skips at the same place.
+let sameSkipped(project: ResolvedProject, modules: OrderedSet<usize>, old: Broken, new: Broken): bool {
+  for (let path in OrderedSet.items(old.files)) {
+    if (!OrderedSet.contains(new.files, path)) {
+      return false;
+    }
+  }
+
+  for (let entry in OrderedMap.entries(old.functions)) {
+    if (!editedPath(project, modules, entry.key)) {
+      let mut same = false;
+
+      if (OrderedMap.get(new.functions, entry.key) is .Some(ranges)) {
+        same = ranges == entry.value;
+      }
+
+      if (!same) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+// Whether `path` is the source of one of `modules`.
+let editedPath(project: ResolvedProject, modules: OrderedSet<usize>, path: str): bool {
+  for (let module in OrderedSet.items(modules)) {
+    if (project.modules[module].sourcePath == path) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The module of `node`, as an index of the project's modules.
+let moduleIndex(node: NodeKey): usize { return usize.fromLossy(u32.from(node.module)); }
+
+// `kept`'s chains outside `modules` and `fresh`, the walk of those, in module
+// order.
+let mergedChains(kept: Vec<ChainFact>, fresh: Vec<ChainFact>, modules: OrderedSet<usize>): Vec<ChainFact> {
+  let mut out: Vec<ChainFact> = Vec.new();
+  let mut next: usize = 0;
+
+  for (let chain in kept) {
+    let module = moduleIndex(chain.root);
+
+    if (!OrderedSet.contains(modules, module)) {
+      while (next < Vec.len(fresh) && moduleIndex(fresh[next].root) < module) {
+        Vec.push(mut out, fresh[next].clone());
+        next = next + 1;
+      }
+
+      Vec.push(mut out, chain.clone());
+    }
+  }
+
+  while (next < Vec.len(fresh)) {
+    Vec.push(mut out, fresh[next].clone());
+    next = next + 1;
+  }
+
+  return out;
+}
+
+// `mergedChains` for the closures each walk reached.
+let mergedClosures(closures: Vec<EffectsClosure>, kept: Vec<usize>, fresh: Vec<usize>, modules: OrderedSet<usize>): Vec<usize> {
+  let mut out: Vec<usize> = Vec.new();
+  let mut next: usize = 0;
+
+  for (let id in kept) {
+    let module = moduleIndex(closures[id].node);
+
+    if (!OrderedSet.contains(modules, module)) {
+      while (next < Vec.len(fresh) && moduleIndex(closures[fresh[next]].node) < module) {
+        Vec.push(mut out, fresh[next]);
+        next = next + 1;
+      }
+
+      Vec.push(mut out, id);
+    }
+  }
+
+  while (next < Vec.len(fresh)) {
+    Vec.push(mut out, fresh[next]);
+    next = next + 1;
+  }
+
+  return out;
 }

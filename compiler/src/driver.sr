@@ -8,7 +8,7 @@
 import diagnostic(dropFollowOnErrors, sortDiagnostics);
 import driver:edits(classifyEdit, editShifts);
 import driver:share(shareUnchanged);
-import effects(checkEffects);
+import effects(checkEffectsReusing);
 import ffi(validateFfiWith);
 import layout(typeTable);
 import lexer(lex);
@@ -57,12 +57,12 @@ export let analyzeFor(mut resolved: ResolvedProject, entry: Option<TargetEntry>)
 // `progress` is cancelled, checked before each pass (05 §14.01.06
 // "Stopping a check").
 export let analyzeWith(mut resolved: ResolvedProject, entry: Option<TargetEntry>, progress: Arc<CheckProgress>): Option<DriverAnalysis> {
-  return analyzeReusing(mut resolved, entry, progress, Option.None, Option.None, Option.None, false);
+  return analyzeReusing(mut resolved, entry, progress, Option.None, Option.None, Option.None, Option.None, false);
 }
 
 // `analyzeWith` after a body edit, from the kept runs of `reuse`; with
 // `keeping`, the result keeps its own (04 §11.01.03 "Incremental checking").
-let analyzeReusing(mut resolved: ResolvedProject, entry: Option<TargetEntry>, progress: Arc<CheckProgress>, reuse: Option<BodyReuse>, safetyReuse: Option<SafetyReuse>, elaborationReuse: Option<ElaborationReuse>, keeping: bool): Option<DriverAnalysis> {
+let analyzeReusing(mut resolved: ResolvedProject, entry: Option<TargetEntry>, progress: Arc<CheckProgress>, reuse: Option<BodyReuse>, safetyReuse: Option<SafetyReuse>, elaborationReuse: Option<ElaborationReuse>, effectsReuse: Option<EffectsReuse>, keeping: bool): Option<DriverAnalysis> {
   progress.begin(phaseTypes(), 0);
   let mut types = checkTypesReusing(resolved, progress.clone(), reuse, keeping);
 
@@ -88,7 +88,7 @@ let analyzeReusing(mut resolved: ResolvedProject, entry: Option<TargetEntry>, pr
 
   progress.begin(phaseEffects(), 0);
   progress.mark("effects");
-  let effects = checkEffects(safety.lookups, resolved, types, safety.drops);
+  let (effects, effectsFacts) = checkEffectsReusing(safety.lookups, resolved, types, safety.drops, effectsReuse, keeping);
   progress.mark("ffi and merge");
   let chosen = chosenTarget(resolved, entry);
   let mut declared = typeTable(resolved, types);
@@ -123,6 +123,7 @@ let analyzeReusing(mut resolved: ResolvedProject, entry: Option<TargetEntry>, pr
   return Option.Some(DriverAnalysis {
     safetyRuns: safety.runs;
     elaborations: elaborations;
+    effectsFacts: effectsFacts;
     types: types;
     safetyFacts: safety.facts;
     effects: effects.known;
@@ -240,7 +241,19 @@ export let checkProjectAfter(move project: Project, entry: Option<TargetEntry>, 
     });
   }
 
-  let analysis = analyzeReusing(mut resolved, entry, progress.clone(), reuse, safetyReuse, elaborationReuse, keeping) |> try;
+  let mut effectsReuse: Option<EffectsReuse> = Option.None;
+
+  if (kept is .Some(previous) && previous.analysis.effectsFacts is .Some(facts) && edit is .Some(found)) {
+    let (edited, _) = found.clone();
+
+    effectsReuse = Option.Some(EffectsReuse {
+      kept: facts.clone();
+      modules: withMirrors(resolved, edited);
+      broken: previous.analysis.types.broken.clone();
+    });
+  }
+
+  let analysis = analyzeReusing(mut resolved, entry, progress.clone(), reuse, safetyReuse, elaborationReuse, effectsReuse, keeping) |> try;
 
   if (progress.isCancelled()) {
     return Option.None;
