@@ -53,6 +53,18 @@ A message given to `onClick` is bound to a typed local first: a variant value ty
 | `Size`, `Point`, `Rect` | Sizes and places in a backend's units: cells on a terminal, logical pixels elsewhere |
 | `rect.contains(point)` | Whether the point is inside; the top and left edges count, the bottom and right don't |
 
+## Who gets an event
+
+- **Keys, text and pastes** go to the focused element, then to each parent up to the root until a handler gives a message. At each element a paste takes its `onPaste`, else its `onText`. A key with no element focused goes to the root; text and a paste go to none.
+- **The focus** is a path that follows its element through the patches, so a keyed element keeps it when its list is reordered. It is dropped when the element or a parent of it is removed or replaced. The window's focus (`Event.Focus`) leaves the element's unchanged.
+- **The pointer** reaches the topmost element under it: the last of `layers`, then the deepest. Hover gives `onPointer` `Enter` and `Leave`, the outer element first in and last out, and `Moved` at a place from the element's top left corner, to the nearest element with a pointer handler.
+- **A click** is a primary press and release on the same element with `onClick`. A second click there within 500 ms and a unit is also a double click. A press focuses the deepest element under it that takes keys or text, or none.
+- **A drag** is a press that moves more than a unit before its release: it goes to the nearest element of the press with `onDrag` as one `Start`, its `Move`s and one `End`, and is no click.
+- **The wheel** scrolls the deepest scroll under the pointer, from 0 to as far as its content is longer than it. The offset is kept by the scroll's key, or by its path when it has none. Only the vertical wheel scrolls.
+- **A resize** lays the tree out again at the new size; the root fills the screen.
+
+`KeyPress` is not `Copy`: a handler reads it as it reads a `String` ([#114](https://github.com/yigitlevent/struck-lang/issues/114)).
+
 `snapshots/` is a test project beside the package: the texts it pins are what every backend is checked against.
 
 Releases are tagged `ui-v<version>`. Before 1.0, a new minor version may break a project that uses this package.
