@@ -849,7 +849,12 @@ export let finishRun(shared: Arc<CheckShared>, root: str, progress: Arc<CheckPro
     if (found is (now, last)) {
       let _ = OrderedMap.remove(mut held.published, String.from(root));
       OrderedMap.insert(mut held.published, String.from(root), now.clone());
-      let _ = OrderedMap.remove(mut held.last, String.from(root));
+
+      // The check this one replaces is freed off the lock (04 §11.01.03
+      // "Incremental checking").
+      if (OrderedMap.remove(mut held.last, String.from(root)) is .Some(replaced)) {
+        Vec.push(mut held.retired, replaced.checked.clone());
+      }
 
       OrderedMap.insert(mut held.last, String.from(root), last.clone());
     }
@@ -1264,6 +1269,20 @@ let runJob(shared: Arc<CheckShared>, job: CheckJob): unit {
       saveCheck(shared, job, last.clone());
     }
   }
+
+  // The checks this one replaced are freed now that its results are out,
+  // off the lock and before the next check (04 §11.01.03 "Incremental
+  // checking").
+  let mut retired = takeRetired(shared);
+  Vec.clear(mut retired);
+  job.session.cache.release();
+}
+
+// The checks `finishRun` replaced, taken out of the shared state so they are
+// freed with no lock held.
+let takeRetired(shared: Arc<CheckShared>): Vec<Arc<CheckedProject>> {
+  let mut held = shared.state.lock();
+  return Mem.replace(mut held.retired, Vec.new());
 }
 
 // The classified names of `path` in the check `last` of the project at
@@ -2281,6 +2300,7 @@ impl Server = {
       tried: OrderedSet.new();
       classified: OrderedMap.new();
       savedFiles: OrderedMap.new();
+      retired: Vec.new();
     };
 
     this.shared = Option.Some {

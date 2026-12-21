@@ -347,7 +347,12 @@ let checkCacheSize(): usize { return 1; }
 
 impl CheckCache = {
   let new(): CheckCache {
-    return CheckCache { recent: Mutex.new(Vec.new()); progress: Arc.new(CheckProgress.new()) };
+    return CheckCache {
+      recent: Mutex.new(Vec.new());
+      retired: Mutex.new(Vec.new());
+      replacedParts: Mutex.new(Vec.new());
+      progress: Arc.new(CheckProgress.new());
+    };
   }
 
   let kept(this, project: Project): Option<(Arc<CheckedProject>, String)> {
@@ -355,6 +360,21 @@ impl CheckCache = {
   }
 
   let newest(this): Option<Arc<CheckedProject>> { return newestKept(this.recent); }
+
+  let retire(this, move checked: Option<Arc<CheckedProject>>): unit {
+    if (Option.isSome(checked)) {
+      let mut held = Mutex.lock(this.retired);
+      Vec.push(mut held, Option.unwrap(move checked));
+    }
+  }
+
+  let release(this): unit {
+    // Taken out under the lock, freed with none held.
+    let mut taken = takenFrom(this.retired);
+    Vec.clear(mut taken);
+    let mut parts = partsFrom(this.replacedParts);
+    Vec.clear(mut parts);
+  }
 
   let checkWith(this, move project: Project, snapshot: String, work: dyn Fn(move Project, Option<Arc<CheckedProject>>) -> Option<CheckedProject> @effects(alloc, io, panic, block)): Option<Arc<CheckedProject>> {
     if (keptFor(this.recent, project) is .Some(found)) {
@@ -367,11 +387,22 @@ impl CheckCache = {
     let mut fresh = work(move project, previous.clone()) |> try;
 
     if (previous is .Some(kept)) {
-      shareAfterBodyEdit(mut fresh, kept);
+      this.progress.mark("sharing");
+      let replaced = shareAfterBodyEdit(mut fresh, kept);
+
+      if (Option.isSome(replaced)) {
+        let mut held = Mutex.lock(this.replacedParts);
+        Vec.push(mut held, Option.unwrap(move replaced));
+      }
     }
 
     let checked = Arc.new(move fresh);
-    keep(this.recent, checked.clone(), snapshot);
+    let evicted = keep(this.recent, checked.clone(), snapshot);
+    // The check past the cache's size may hold the last reference to a
+    // whole project: it is freed when the caller releases it, after the
+    // result is out.
+    this.retire(move evicted);
+    this.retire(move previous);
     return Option.Some(checked);
   }
 
@@ -388,13 +419,46 @@ impl CheckCache = {
     let mut fresh = work(move project) |> try;
 
     if (previous is .Some(kept)) {
-      shareAfterBodyEdit(mut fresh, kept);
+      this.progress.mark("sharing");
+      let replaced = shareAfterBodyEdit(mut fresh, kept);
+
+      if (Option.isSome(replaced)) {
+        let mut held = Mutex.lock(this.replacedParts);
+        Vec.push(mut held, Option.unwrap(move replaced));
+      }
     }
 
     let checked = Arc.new(move fresh);
-    keep(this.recent, checked.clone(), snapshot);
+    let evicted = keep(this.recent, checked.clone(), snapshot);
+    // The check past the cache's size may hold the last reference to a
+    // whole project: it is freed when the caller releases it, after the
+    // result is out.
+    this.retire(move evicted);
+    this.retire(move previous);
     return Option.Some(checked);
   }
+}
+
+let takenFrom(retired: Mutex<Vec<Arc<CheckedProject>>>): Vec<Arc<CheckedProject>> {
+  let mut held = Mutex.lock(retired);
+  let mut taken: Vec<Arc<CheckedProject>> = Vec.new();
+
+  for (let checked in Vec.drain(mut held)) {
+    Vec.push(mut taken, move checked);
+  }
+
+  return taken;
+}
+
+let partsFrom(replaced: Mutex<Vec<ReplacedParts>>): Vec<ReplacedParts> {
+  let mut held = Mutex.lock(replaced);
+  let mut taken: Vec<ReplacedParts> = Vec.new();
+
+  for (let parts in Vec.drain(mut held)) {
+    Vec.push(mut taken, move parts);
+  }
+
+  return taken;
 }
 
 let newestKept(recent: Mutex<Vec<(Arc<CheckedProject>, String)>>): Option<Arc<CheckedProject>> {
@@ -416,7 +480,7 @@ let newestOf(recent: Vec<(Arc<CheckedProject>, String)>): Option<Arc<CheckedProj
 
 // After a body edit, `fresh` takes the parts of `kept` of the modules the
 // edit didn't change (04 §11.01.03 "Incremental checking").
-export let shareAfterBodyEdit(mut fresh: CheckedProject, kept: CheckedProject): unit {
+export let shareAfterBodyEdit(mut fresh: CheckedProject, kept: CheckedProject): Option<ReplacedParts> {
   if (classifyEdit(kept.project, fresh.project) is .Body { modules }) {
     let mut edited: Vec<usize> = Vec.new();
 
@@ -424,8 +488,10 @@ export let shareAfterBodyEdit(mut fresh: CheckedProject, kept: CheckedProject): 
       Vec.push(mut edited, module.module);
     }
 
-    shareUnchanged(mut fresh, kept, edited);
+    return Option.Some(shareUnchanged(mut fresh, kept, edited));
   }
+
+  return Option.None;
 }
 
 // The kept result for `project`, with its snapshot, made the most recent.
@@ -441,14 +507,18 @@ let keptFor(recent: Mutex<Vec<(Arc<CheckedProject>, String)>>, project: Project)
   return Option.None;
 }
 
-let keep(recent: Mutex<Vec<(Arc<CheckedProject>, String)>>, checked: Arc<CheckedProject>, snapshot: String): unit {
+// Keeps `checked`; the kept check it pushes past the cache's size.
+let keep(recent: Mutex<Vec<(Arc<CheckedProject>, String)>>, checked: Arc<CheckedProject>, snapshot: String): Option<Arc<CheckedProject>> {
   let mut held = Mutex.lock(recent);
+  let mut evicted: Option<Arc<CheckedProject>> = Option.None;
 
   if (Vec.len(held) == checkCacheSize()) {
-    let _ = Vec.remove(mut held, 0);
+    let (oldest, _) = Vec.remove(mut held, 0);
+    evicted = Option.Some(oldest);
   }
 
   Vec.push(mut held, (checked.clone(), snapshot.clone()));
+  return evicted;
 }
 
 let keptPosition(recent: Vec<(Arc<CheckedProject>, String)>, project: Project): Option<usize> {
