@@ -324,3 +324,86 @@ impl RawThread<unit> = {
   @effects(io)
   let cores(): usize;
 }
+
+// Tasks (03 §10.04). A `ThreadPool` runs closures on at most a stated
+// number of worker threads, from one queue: `execute` queues a closure and
+// starts a worker when fewer are running, and a worker takes closures
+// until the queue is empty, then ends. `join` waits until the queue is
+// empty and no closure runs. A pool destroyed without `join` leaves its
+// workers to finish the queue on their own, while the program runs.
+type ThreadPool = {
+  shared: Arc<PoolShared>;
+}
+
+// What a pool's workers share: the queue and the count of workers
+// running, under one lock, and the signal the last worker to end gives.
+type PoolShared = {
+  state: Mutex<PoolState>;
+  idle: Condvar;
+}
+
+type PoolState = {
+  jobs: Deque<Box<dyn Fn() -> unit + Send @effects(alloc, io, panic, block)>>;
+  running: usize;
+  workers: usize;
+  // Each worker started and not yet joined, with the flag it sets as it
+  // ends: a thread nobody joins keeps its stack, so the next worker to
+  // start, and `join`, join the ended ones.
+  started: Vec<(JoinHandle<i32>, Arc<AtomicBool>)>;
+}
+
+impl ThreadPool = {
+  // A pool of at most `workers` threads, at least 1; it starts none yet.
+  let new(workers: usize): ThreadPool;
+  // Queues `work`, and starts a worker for it when fewer than the pool's
+  // number run. `alloc`: it never waits.
+  let execute<F: Send + Fn() -> unit @effects(alloc, io, panic, block)>(this, move work: F): unit;
+  // Waits until every closure queued has run.
+  let join(move this): unit;
+}
+
+// A task's request to stop (03 §10.04): set by `Task.cancel`, read by the
+// task's work where it can stop. `Send` and `Sync`.
+type CancelToken = {
+  flag: Arc<AtomicBool>;
+}
+
+impl CancelToken = {
+  let isCancelled(this): bool;
+  let clone(this): CancelToken;
+}
+
+// A task's result to come. A `Task` dropped without `join` is detached:
+// its work still runs, and its result is destroyed.
+type Task<T> = {
+  result: Receiver<T>;
+  token: CancelToken;
+}
+
+impl<T> Task<T> = {
+  // Waits for the work's result. A failure is the work's own `T`, a
+  // `Result` it built; a panic in the work aborts the program.
+  let join(move this): T;
+  // Asks the work to stop: its token reads as cancelled from now on.
+  let cancel(this): unit;
+}
+
+// Tasks on a pool: `spawn` gives each closure a token and a `Task` for its
+// result. There is no global executor: a program that makes none starts no
+// thread (02 §08.01).
+type Executor = {
+  pool: ThreadPool;
+}
+
+impl Executor = {
+  // An executor on at most `threads` threads, at least 1.
+  let new(threads: usize): Executor;
+  // Queues `work`, which takes the task's token and returns its result.
+  let spawn<T: Send, F: Send + Fn(CancelToken) -> T @effects(alloc, io, panic, block)>(this, move work: F): Task<T>;
+  // Waits until every task spawned has run.
+  let join(move this): unit;
+  // Runs `f` with a scope, as `Thread.scope` does: work spawned in it may
+  // borrow what outlives the call, runs on a thread of its own, and is
+  // joined before `scope` returns.
+  let scope<F: Fn(mut Scope) -> unit @effects(alloc, io, panic, block)>(this, move f: F): unit;
+}

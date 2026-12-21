@@ -32,5 +32,5 @@
 
 | # | Item | Preq. | Work | Estimate | Complexity | Impact | Why it matters |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| <a id="row-149"></a>149 | Non-blocking sockets and a poller | [11](04-concurrency.md#row-11), [#40](https://github.com/yigitlevent/struck-lang/issues/40), [#41](https://github.com/yigitlevent/struck-lang/issues/41) | A readiness poller (epoll on Linux, one interface for the other targets' equivalents) and non-blocking modes for `UdpSocket`, `TcpListener` and `TcpStream`, wired into row 11's executor so a task that waits on a socket gives up its thread. | 1–2 weeks | High | Medium | A server with thousands of connections can't spend a thread on each. |
+| <a id="row-149"></a>149 | Non-blocking sockets and a poller | [#40](https://github.com/yigitlevent/struck-lang/issues/40), [#41](https://github.com/yigitlevent/struck-lang/issues/41) | A readiness poller (epoll on Linux, one interface for the other targets' equivalents) and non-blocking modes for `UdpSocket`, `TcpListener` and `TcpStream`, wired into the executor (03 §10.04) so a task that waits on a socket gives up its thread. | 1–2 weeks | High | Medium | A server with thousands of connections can't spend a thread on each. |
 

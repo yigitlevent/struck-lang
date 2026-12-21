@@ -549,3 +549,170 @@ impl<T> WriteGuard<T> = {
     RawCell.wake(state, all);
   }
 }
+
+impl ThreadPool = {
+  let new(workers) {
+    if (workers == 0) {
+      panic("a thread pool has at least one worker");
+    }
+
+    let shared = Arc.new(PoolShared {
+      state: Mutex.new(PoolState { jobs: Deque.new(); running: 0; workers: workers; started: Vec.new() });
+      idle: Condvar.new();
+    });
+
+    return ThreadPool { shared: shared };
+  }
+
+  let execute<F>(this, work) {
+    let job: Box<dyn Fn() -> unit + Send @effects(alloc, io, panic, block)> = Box.new(move () => {
+      work();
+    });
+
+    // The worker starts after the lock is left: in the interpreter a
+    // thread runs to its end when it is spawned.
+    if (poolQueue(this.shared, move job)) {
+      let shared = this.shared.clone();
+      let ended = Arc.new(AtomicBool.new(false));
+      let flag = ended.clone();
+
+      let handle = Thread.spawn(move () => {
+        poolJoin(poolEnded(shared));
+        poolWork(shared);
+        flag.store(true);
+        return 0;
+      });
+
+      let mut state = channelLock(this.shared.state);
+      Vec.push(mut state.started, (handle, ended));
+    }
+  }
+
+  let join(this) {
+    poolJoin(poolIdle(this.shared));
+  }
+}
+
+// Waits until no worker runs; the workers started, taken out to be joined.
+let poolIdle(shared: PoolShared): Vec<(JoinHandle<i32>, Arc<AtomicBool>)> {
+  let mut state = shared.state.lock();
+
+  while (state.running > 0) {
+    shared.idle.wait(mut state);
+  }
+
+  return Mem.replace(mut state.started, Vec.new());
+}
+
+// The workers that ended, taken out to be joined.
+let poolEnded(shared: PoolShared): Vec<(JoinHandle<i32>, Arc<AtomicBool>)> {
+  let mut state = shared.state.lock();
+  let mut ended: Vec<(JoinHandle<i32>, Arc<AtomicBool>)> = Vec.new();
+  let mut kept: Vec<(JoinHandle<i32>, Arc<AtomicBool>)> = Vec.new();
+
+  for (let entry in Vec.drain(mut state.started)) {
+    let (handle, flag) = entry;
+
+    if (flag.load()) {
+      Vec.push(mut ended, (handle, flag));
+    }
+    else {
+      Vec.push(mut kept, (handle, flag));
+    }
+  }
+
+  state.started = kept;
+  return ended;
+}
+
+let poolJoin(move started: Vec<(JoinHandle<i32>, Arc<AtomicBool>)>): unit {
+  let mut all = started;
+
+  for (let entry in Vec.drain(mut all)) {
+    let (handle, _) = entry;
+    let _ = JoinHandle.join(move handle);
+  }
+}
+
+// Queues `job`; whether a worker is to start for it, counted as running.
+let poolQueue(shared: PoolShared, move job: Box<dyn Fn() -> unit + Send @effects(alloc, io, panic, block)>): bool {
+  let mut state = channelLock(shared.state);
+  Deque.pushBack(mut state.jobs, move job);
+
+  if (state.running < state.workers) {
+    state.running = state.running + 1;
+    return true;
+  }
+
+  return false;
+}
+
+// A worker: the queue's closures, until it is empty.
+let poolWork(shared: PoolShared): unit {
+  let mut next = poolNext(shared);
+
+  while (Option.isSome(next)) {
+    let job = Option.unwrap(move next);
+    job();
+    next = poolNext(shared);
+  }
+}
+
+// The queue's next closure; `None` when it is empty, and the worker that
+// asked is no longer counted as running.
+let poolNext(shared: PoolShared): Option<Box<dyn Fn() -> unit + Send @effects(alloc, io, panic, block)>> {
+  let mut state = shared.state.lock();
+  let next = Deque.popFront(mut state.jobs);
+
+  if (Option.isNone(next)) {
+    state.running = state.running - 1;
+
+    if (state.running == 0) {
+      shared.idle.notifyAll();
+    }
+  }
+
+  return next;
+}
+
+impl CancelToken = {
+  let isCancelled(this) { return this.flag.load(); }
+
+  let clone(this) { return CancelToken { flag: this.flag.clone() }; }
+}
+
+impl<T> Task<T> = {
+  let join(this) {
+    let got = this.result.receive();
+    return Option.expect(move got, "a task's work ended without a result");
+  }
+
+  let cancel(this) {
+    this.token.flag.store(true);
+  }
+}
+
+impl Executor = {
+  let new(threads) { return Executor { pool: ThreadPool.new(threads) }; }
+
+  let spawn<T, F>(this, work) {
+    let (sender, receiver) = Channel.bounded::<T>(1);
+    let token = CancelToken { flag: Arc.new(AtomicBool.new(false)) };
+    let given = token.clone();
+
+    this.pool.execute(move () => {
+      let value = work(given.clone());
+      let _ = sender.send(move value);
+    });
+
+    return Task { result: receiver; token: token };
+  }
+
+  let join(this) {
+    ThreadPool.join(move this.pool);
+  }
+
+  let scope<F>(this, f) {
+    Thread.scope(move f);
+  }
+}

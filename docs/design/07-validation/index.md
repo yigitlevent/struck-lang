@@ -11,5 +11,6 @@ The design fixes semantics; it does not guess numbers. Each item below needs mea
 - [§16.03 Dynamic index disjointness](./16.03-dynamic-index-disjointness.md): which pairs of dynamic indexes the borrow checker proves disjoint.
 - [§16.04 Capture-copy warning threshold](./16.04-capture-copy-warning-threshold.md): the size at which copying a closure's captures warns.
 - [§16.05 WebAssembly backend](./16.05-webassembly-backend.md): whether LLVM's WebAssembly backend suffices.
+- [§16.06 Tasks and executors](./16.06-tasks-and-executors.md): whether an executor of tasks is worth keeping, and what it must be.
 
 See also: [Memory and data](../02-memory/index.md) · [Compiler and targets](../04-compiler/index.md) · Previous: [Syntax](../06-syntax/index.md)
