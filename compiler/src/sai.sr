@@ -2,6 +2,7 @@
 // the order its schema states them, snake_case, as serde writes and reads
 // them.
 
+import sai:imports(jsonReadOptionalText);
 import sai:json(copyJson);
 
 
@@ -1121,6 +1122,96 @@ impl SymbolResolveResult = {
   }
 }
 
+impl GlobalInfo = {
+  let of(outcome: GlobalOutcome): GlobalInfo {
+    return match (outcome) {
+      | Computed { image: _, value, blocks: _, size, steps } => {
+          GlobalInfo {
+            status: String.from("computed");
+            value: Option.Some { value: value.clone() };
+            size: Option.Some { value: size };
+            steps: Option.Some { value: steps };
+            reason: Option.None;
+            range: Option.None;
+          }
+        }
+      | OnFirstUse { reason, range } => {
+          GlobalInfo {
+            status: String.from("on_first_use");
+            value: Option.None;
+            size: Option.None;
+            steps: Option.None;
+            reason: Option.Some { value: reason.clone() };
+            range: range.clone();
+          }
+        }
+    };
+  }
+
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "status", jsonText(this.status));
+
+    if (this.value is .Some(text)) {
+      jsonPut(mut fields, "value", jsonText(text));
+    }
+
+    if (this.size is .Some(size)) {
+      jsonPut(mut fields, "size", jsonU64(size));
+    }
+
+    if (this.steps is .Some(steps)) {
+      jsonPut(mut fields, "steps", jsonU64(steps));
+    }
+
+    if (this.reason is .Some(text)) {
+      jsonPut(mut fields, "reason", jsonText(text));
+    }
+
+    if (this.range is .Some(range)) {
+      jsonPut(mut fields, "range", range.toJson());
+    }
+
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<GlobalInfo, String> {
+    jsonCheck(value, "struct GlobalInfo", "status value size steps reason range") |> try;
+    let status = jsonReadText(value, "status") |> try;
+
+    if (status != "computed" && status != "on_first_use") {
+      return Result.Err { error: "unknown global status `{status}`" };
+    }
+
+    let mut size: Option<u64> = Option.None;
+    let mut steps: Option<u64> = Option.None;
+    let mut range: Option<SourceRange> = Option.None;
+
+    if (jsonOptional(value, "size") is .Some(_)) {
+      size = Option.Some { value: jsonReadU64(value, "size") |> try };
+    }
+
+    if (jsonOptional(value, "steps") is .Some(_)) {
+      steps = Option.Some { value: jsonReadU64(value, "steps") |> try };
+    }
+
+    if (jsonOptional(value, "range") is .Some(inner)) {
+      range = Option.Some { value: SourceRange.fromJson(inner) |> try };
+    }
+
+    return Result.Ok {
+      value: GlobalInfo {
+        status: status;
+        value: jsonReadOptionalText(value, "value") |> try;
+        size: size;
+        steps: steps;
+        reason: jsonReadOptionalText(value, "reason") |> try;
+        range: range;
+      };
+    };
+  }
+}
+
 impl SymbolInspectResult = {
   let toJson(this): Json {
     let mut fields: Vec<JsonField> = Vec.new();
@@ -1247,12 +1338,16 @@ impl SymbolInspectResult = {
       jsonPut(mut fields, "usage", usage.toJson());
     }
 
+    if (this.global is .Some(global)) {
+      jsonPut(mut fields, "global", global.toJson());
+    }
+
     jsonPut(mut fields, "meta", this.meta.toJson());
     return jsonObject(move fields);
   }
 
   let fromJson(value: Json): Result<SymbolInspectResult, String> {
-    jsonCheck(value, "struct SymbolInspectResult", "symbol type signature ownership effects effects_declared constraints declaration inherited_from signature_from closures method_calls allocations assets pipelines index_disjointness spawns locks parallel_loops usage meta") |> try;
+    jsonCheck(value, "struct SymbolInspectResult", "symbol type signature ownership effects effects_declared constraints declaration inherited_from signature_from closures method_calls allocations assets pipelines index_disjointness spawns locks parallel_loops usage global meta") |> try;
     let symbolJson = jsonRequired(value, "symbol") |> try;
     let symbol = SymbolRef.fromJson(symbolJson) |> try;
     let typeExpr = readTypeExpr(value, "type") |> try;
@@ -1343,6 +1438,12 @@ impl SymbolInspectResult = {
       usage = Option.Some { value: UsageInfo.fromJson(inner) |> try };
     }
 
+    let mut global: Option<GlobalInfo> = Option.None;
+
+    if (jsonOptional(value, "global") is .Some(inner)) {
+      global = Option.Some { value: GlobalInfo.fromJson(inner) |> try };
+    }
+
     let meta = jsonReadMeta(value) |> try;
 
     return Result.Ok {
@@ -1367,6 +1468,7 @@ impl SymbolInspectResult = {
         locks: locks;
         parallelLoops: parallelLoops;
         usage: usage;
+        global: global;
         meta: meta;
       };
     };

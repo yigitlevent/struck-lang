@@ -10,7 +10,7 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 
 | Area | What it holds | Rows |
 | --- | --- | --- |
-| [Language](01-language.md) | Type rules and new kinds of type, table columns, the bytes of a record, types keyed by a union, compile-time globals, reflection, and cleanup when a program fails. | 9 |
+| [Language](01-language.md) | Type rules and new kinds of type, table columns, the bytes of a record, types keyed by a union, reflection, and cleanup when a program fails. || 8 |
 | [Standard library](02-standard-library.md) | Matrices, quaternions and shapes, Unicode, regular expressions, cryptography, OS signals and timers, and non-blocking sockets. | 7 |
 | [Official packages](03-official-packages.md) | Data formats, network and web, databases, the terminal, and graphics and interface packages. | 17 |
 | [Concurrency](04-concurrency.md) | Threads that wait in the interpreter, tasks, broadcast channels, waiting on several sources, thread tools and portable closures. | 6 |
@@ -18,7 +18,7 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 | [Targets](06-targets.md) | More native targets, WebAssembly, JavaScript interop, the platform layer and shaders. | 10 |
 | [Tooling](07-tooling.md) | The semantic model and agents, testing, commands and distribution, interop, compiler internals, and the editor. | 34 |
 | [Self-hosting](12-self-hosting.md) | Parts of the runtime and the compiler written in Struck. | 2 |
-| **Total** | | **91** |
+| **Total** | | **90** |
 
 ## Columns and rules
 

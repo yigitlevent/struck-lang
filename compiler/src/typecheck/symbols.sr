@@ -599,25 +599,85 @@ impl TypeChecker = {
 
   // Each module-level `let N: usize = 4;`, before any signature names one
   // as a constant argument (01 §05.06.06).
+  // Folds each module-level `usize` constant a constant parameter may take
+  // (01 §05.06.06), again while one more folds: a constant's value may
+  // name another declared after it.
   let declareConstants(mut this, project: ResolvedProject): unit {
-    for (let module in project.modules) {
-      for (let declaration in module.ast.declarations) {
-        let kind: View<DeclarationKind> = declaration.kind;
+    let mut folding = true;
 
-        if (kind is .Binding { binding: binding }) {
-          if (constantValue(binding) is .Some(value)) {
-            let key = SymbolKey {
-              module: module.modulePath.clone();
-              name: binding.name.clone();
-              kind: SymbolKind.Value;
-            };
+    while (folding) {
+      folding = false;
 
-            let declared = this.declared();
-            let _ = OrderedMap.insert(mut declared.constantValues, move key, value);
+      for (let module in project.modules) {
+        for (let declaration in module.ast.declarations) {
+          let kind: View<DeclarationKind> = declaration.kind;
+
+          if (kind is .Binding { binding: binding }) {
+            if (this.declareConstant(project, module, binding)) {
+              folding = true;
+            }
           }
         }
       }
     }
+  }
+
+  // Declares `binding`'s value when it is a constant not declared yet;
+  // whether it was.
+  let declareConstant(mut this, project: ResolvedProject, module: ResolvedModule, binding: Binding): bool {
+    if (!isConstantBinding(binding)) {
+      return false;
+    }
+
+    let key = SymbolKey {
+      module: module.modulePath.clone();
+      name: binding.name.clone();
+      kind: SymbolKind.Value;
+    };
+
+    if (OrderedMap.contains(this.declarations.constantValues, key.clone())) {
+      return false;
+    }
+
+    let .Some(value) = this.foldConstant(project, module, binding.value) else { return false; };
+
+    let declared = this.declared();
+    let _ = OrderedMap.insert(mut declared.constantValues, move key, value);
+    return true;
+  }
+
+  // `expression` as a number: a `usize` literal, a constant declared
+  // already, or integer arithmetic over them that doesn't overflow
+  // (01 §05.06.06).
+  let foldConstant(this, project: ResolvedProject, module: ResolvedModule, expression: Expression): Option<u64> {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is .Binary { operator, left, right }) {
+      let a = this.foldConstant(project, module, left) |> try;
+      let b = this.foldConstant(project, module, right) |> try;
+      return foldOperator(operator, a, b);
+    }
+
+    if (kind is .Literal { literal: .Integer { text } }) {
+      return Result.ok(u64.parse(text));
+    }
+
+    return this.foldName(project, module, expression);
+  }
+
+  // The value of the constant `expression` names, declared already.
+  let foldName(this, project: ResolvedProject, module: ResolvedModule, expression: Expression): Option<u64> {
+    let .Some(target) = this.references.get(project.referenceIndex, module.key(expression.id)) else {
+      return Option.None;
+    };
+
+    let .Global { key } = target else { return Option.None; };
+
+    if (OrderedMap.get(this.declarations.constantValues, key.clone()) is .Some(value)) {
+      return Option.Some { value: value };
+    }
+
+    return Option.None;
   }
 
   // A method signature is public: each `.srd` impl or trait method declares
@@ -987,26 +1047,86 @@ let functionAt(project: ResolvedProject, sites: OrderedMap<(Vec<String>, String)
   return Option.None;
 }
 
-// The value of `let N: usize = 4;`, a module-level constant a constant
-// parameter may take (01 §05.06.06): no `mut`, written `usize`, and a
-// literal.
-let constantValue(binding: Binding): Option<u64> {
+// Whether the global `key` of `project` is written as a constant: no
+// `mut`, and `usize`.
+export let writtenAsConstant(project: ResolvedProject, key: SymbolKey): bool {
+  for (let module in project.modules) {
+    if (module.modulePath == key.module) {
+      for (let declaration in module.ast.declarations) {
+        let kind: View<DeclarationKind> = declaration.kind;
+
+        if (kind is .Binding { binding }) {
+          if (binding.name == key.name) {
+            return isConstantBinding(binding);
+          }
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+// Whether `binding` may be a constant a constant parameter takes (01
+// §05.06.06): no `mut`, and written `usize`.
+export let isConstantBinding(binding: Binding): bool {
   if (binding.mutable) {
-    return Option.None;
+    return false;
   }
 
   let written: View<Option<TypeExpression>> = binding.annotation;
-  let .Some(annotation) = written else { return Option.None; };
+  let .Some(annotation) = written else { return false; };
 
-  if (Vec.len(annotation.path) != 1 || annotation.path[0] != "usize" || Vec.len(annotation.references) > 0) {
+  return
+    Vec.len(annotation.path) == 1
+    && annotation.path[0] == "usize"
+    && Vec.len(annotation.references) == 0;
+}
+
+// `first operator second` over `usize`, `None` past its range or for an
+// operator that isn't integer arithmetic.
+let foldOperator(operator: BinaryOperator, first: u64, second: u64): Option<u64> {
+  return match (operator) {
+    | Add          => { first.checkedAdd(second) }
+    | Subtract     => { first.checkedSub(second) }
+    | Multiply     => { first.checkedMul(second) }
+    | Divide       => { first.checkedDiv(second) }
+    | Remainder    => { first.checkedRem(second) }
+    | BitAnd       => { Option.Some { value: first & second } }
+    | BitOr        => { Option.Some { value: first | second } }
+    | BitXor       => { Option.Some { value: first ^ second } }
+    | ShiftLeft    => { shifted(first, second, true) }
+    | ShiftRight   => { shifted(first, second, false) }
+    | Pipeline     => { Option.None }
+    | Or           => { Option.None }
+    | And          => { Option.None }
+    | Equal        => { Option.None }
+    | NotEqual     => { Option.None }
+    | Less         => { Option.None }
+    | LessEqual    => { Option.None }
+    | Greater      => { Option.None }
+    | GreaterEqual => { Option.None }
+  };
+}
+
+// `first << second` or `first >> second`; `None` when the shift is 64 or
+// more, or a left shift loses bits.
+let shifted(first: u64, second: u64, left: bool): Option<u64> {
+  if (second >= 64) {
     return Option.None;
   }
 
-  let kind: View<ExpressionKind> = binding.value.kind;
+  let by = u32.fromLossy(second);
 
-  if (kind is .Literal { literal: .Integer { text } }) {
-    return Result.ok(u64.parse(text));
+  if (!left) {
+    return Option.Some { value: first >> by };
   }
 
-  return Option.None;
+  let value = first << by;
+
+  if ((value >> by) != first) {
+    return Option.None;
+  }
+
+  return Option.Some { value: value };
 }

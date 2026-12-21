@@ -333,14 +333,33 @@ let placeDebug(place: IrPlace): String {
 
 let constantDebug(constant: Constant): String {
   return match (constant) {
-    | Unit                  => { String.from("Unit") }
-    | Bool { value }        => { "Bool({value})" }
-    | Char { value }        => { "Char('{value}')" }
-    | Int { value, kind }   => { "Int({value}, {variantName(kind.name())})" }
-    | Float { value, kind } => { "Float({value}, {variantName(kind.name())})" }
-    | Str { value }         => { "Str({debugString(value)})" }
-    | Bytes { value }       => { "Bytes({bytesDebug(value)})" }
-    | Function { symbol }   => { "Function({debugString(symbol)})" }
+    | Unit => {
+        String.from("Unit")
+      }
+    | Bool { value } => {
+        "Bool({value})"
+      }
+    | Char { value } => {
+        "Char('{value}')"
+      }
+    | Int { value, kind } => {
+        "Int({value}, {variantName(kind.name())})"
+      }
+    | Float { value, kind } => {
+        "Float({value}, {variantName(kind.name())})"
+      }
+    | Str { value } => {
+        "Str({debugString(value)})"
+      }
+    | Bytes { value } => {
+        "Bytes({bytesDebug(value)})"
+      }
+    | Function { symbol } => {
+        "Function({debugString(symbol)})"
+      }
+    | Image { bytes, relocations } => {
+        "Image({Vec.len(bytes)} bytes, {Vec.len(relocations)} relocations)"
+      }
   };
 }
 
@@ -825,6 +844,14 @@ impl Machine = {
       | Function { symbol } => {
           this.functionType(module, symbol)
         }
+      | Image { bytes, relocations: _ } => {
+          Result.Ok {
+            value: IrType.Array {
+              element: Box.new(IrType.Int { kind: IntKind.U8 });
+              length: u64.fromLossy(Vec.len(bytes));
+            };
+          }
+        }
     };
   }
 
@@ -909,15 +936,60 @@ impl Machine = {
     }
 
     return match (constant) {
-      | Unit                   => { Result.Ok { value: Vec.new() } }
-      | Bool { value }         => { Result.Ok { value: flagBytes(value) } }
-      | Char { value }         => { Result.Ok { value: leBytes(u64.from(u32.from(value)), 4) } }
-      | Int { value, kind }    => { Result.Ok { value: intBytes(value, kind) } }
-      | Float { value, kind }  => { Result.Ok { value: floatBytes(value, kind) } }
-      | Str { value: _ }       => { Result.Ok { value: Vec.new() } }
-      | Bytes { value }        => { Result.Ok { value: value.clone() } }
-      | Function { symbol: _ } => { Result.Ok { value: Vec.new() } }
+      | Unit => {
+          Result.Ok { value: Vec.new() }
+        }
+      | Bool { value } => {
+          Result.Ok { value: flagBytes(value) }
+        }
+      | Char { value } => {
+          Result.Ok { value: leBytes(u64.from(u32.from(value)), 4) }
+        }
+      | Int { value, kind } => {
+          Result.Ok { value: intBytes(value, kind) }
+        }
+      | Float { value, kind } => {
+          Result.Ok { value: floatBytes(value, kind) }
+        }
+      | Str { value: _ } => {
+          Result.Ok { value: Vec.new() }
+        }
+      | Bytes { value } => {
+          Result.Ok { value: value.clone() }
+        }
+      | Function { symbol: _ } => {
+          Result.Ok { value: Vec.new() }
+        }
+      | Image { bytes, relocations } => {
+          this.imageBytes(bytes, relocations)
+        }
     };
+  }
+
+  // An image's bytes with each relocation's address written in: the
+  // globals it names are laid out before it (01 §04.01 "Globals").
+  let imageBytes(this, bytes: Vec<u8>, relocations: Vec<Relocation>): Step<Vec<u8>> {
+    let mut written = bytes.clone();
+
+    for (let relocation in relocations) {
+      let .Some(found) = UnorderedMap.get(this.globals, relocation.symbol.clone()) else {
+        return Result.Err {
+          error: Stop.Fault {
+            what: "an image names `{relocation.symbol}`, which isn't laid out before it";
+          };
+        };
+      };
+
+      let (address, _) = found.clone();
+      let value = leBytes(address + relocation.addend, 8);
+      let at = usize.fromLossy(relocation.offset);
+
+      for (let index in 0..8) {
+        written[at + index] = value[index];
+      }
+    }
+
+    return Result.Ok { value: written };
   }
 
   // Writes `bytes` at a place.
@@ -1653,6 +1725,11 @@ impl Machine = {
         if (info.library) {
           this.allocSite = this.allocationSite(module, frame, loc);
         }
+      }
+      else if (this.sealed) {
+        // An extern a sealed run may refuse names this call's place in
+        // the program (01 §04.01 "Globals").
+        this.allocSite = this.allocationSite(module, frame, loc);
       }
 
       let signature = this.signature(module, symbol) |> try;

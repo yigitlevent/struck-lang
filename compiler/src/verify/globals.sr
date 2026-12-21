@@ -1,0 +1,777 @@
+import diagnostic(sortDiagnostics);
+import driver(checkProject as checkDriver);
+import interp:ir(entries, entriesOf);
+// Globals computed during compilation (01 §04.01 "Globals"). After a check
+// with no error, each immutable global whose value isn't a constant runs
+// its initializer in a sealed interpreter: a runtime function that reaches
+// the host, or math whose last bit may differ from the target's, stops it.
+// A value that ran to its end becomes an image: its bytes, and a block of
+// its own for each address it holds. A value that can change while the
+// program runs (a cell, a shared count, a buffer only a map or a queue
+// knows the use of), one with a destructor of the program's own, and one
+// that holds a function or a `dyn` value stay initialized on first use.
+import ir:layout(irLayout);
+import lower(lowerGlobals);
+import project(testModule);
+import project:prelude(preludeModule);
+import runtime(abortBoundary, abortBounds, abortDivideByZero, abortOutOfMemory, abortOverflow, abortPanic, abortUnreachable, entryResult);
+import verify(depth, stepsPerProject, stepsPerTest);
+
+
+// The address bits of a function, an extern or a vtable's empty drop: none
+// of them is a block of memory.
+let firstCodeAddress(): u64 { return 0xD000_0000_0000_0000; }
+
+// The driver's check of `project`, its globals computed: what a program
+// lowered from it is built from (01 §04.01 "Globals").
+export let checkProgram(move project: Project): CheckedProject {
+  let mut checked = checkDriver(move project);
+  computeGlobals(mut checked);
+  return checked;
+}
+
+// Computes the project's globals, when it checked with no error, onto
+// `checked.globals`; a panic is a warning (W0010).
+export let computeGlobals(mut checked: CheckedProject): unit {
+  for (let diagnostic in checked.analysis.diagnostics) {
+    if (diagnostic.severity == Severity.Error) {
+      return;
+    }
+  }
+
+  let candidates = candidateGlobals(checked);
+
+  if (Vec.len(candidates) == 0) {
+    return;
+  }
+
+  let mut keys: Vec<SymbolKey> = Vec.new();
+
+  for (let candidate in candidates) {
+    let (key, _) = candidate.clone();
+    Vec.push(mut keys, move key);
+  }
+
+  let lowered = lowerGlobals(checked, keys);
+
+  let .Ok(program) = lowered else { return; };
+
+  let mut machine = Machine.new(program.module, Limits.none(), Inputs.new(RunInputs.empty()), checked.programName());
+  machine.sealed = true;
+
+  if (machine.layOutStatics(program.module) is .Err(_)) {
+    return;
+  }
+
+  let map = Result.ok(checked.project.sourceMap());
+  let mut left = stepsPerProject();
+  let mut warnings: Vec<Diagnostic> = Vec.new();
+
+  for (let entry in program.globals) {
+    let (key, reference) = entry.clone();
+
+    // A global with no `init` is a constant: static data already (04
+    // §11.02.06 "Globals").
+    if (reference.init is .Some(init)) {
+      let granted = least(stepsPerTest(), left);
+
+      if (granted == 0) {
+        OrderedMap.insert(mut checked.globals, key.clone(), GlobalOutcome.OnFirstUse {
+          reason: String.from("the steps a check gives its globals are used up");
+          range: Option.None;
+        });
+      }
+      else {
+        machine.stepsLeft = Option.Some { value: granted };
+        machine.depth = 0;
+        machine.depthLimit = Option.Some { value: depth() };
+        let outcome = computeOne(mut machine, program.module, reference.symbol, init, granted, map);
+        left = left - least(left, stepsUsed(machine, granted));
+
+        record(mut checked, mut warnings, candidates, key, outcome);
+      }
+    }
+  }
+
+  addWarnings(mut checked, warnings);
+}
+
+// Records what computing `key` found; a panic adds W0010 to `warnings`.
+let record(mut checked: CheckedProject, mut warnings: Vec<Diagnostic>, candidates: Vec<(SymbolKey, SourceRange)>, key: SymbolKey, outcome: Result<GlobalOutcome, (String, Option<SourceRange>, bool)>): unit {
+  if (outcome is .Ok(computed)) {
+    OrderedMap.insert(mut checked.globals, key.clone(), computed.clone());
+    return;
+  }
+
+  let .Err(stopped) = outcome else { return; };
+
+  let (reason, range, aborted) = stopped.clone();
+
+  if (aborted && declaredRange(candidates, key) is .Some(at)) {
+    Vec.push(mut warnings, panicWarning(key.name, reason, at.clone(), range.clone()));
+  }
+
+  OrderedMap.insert(mut checked.globals, key.clone(), GlobalOutcome.OnFirstUse {
+    reason: reason;
+    range: range;
+  });
+}
+
+let least(a: u64, b: u64): u64 {
+  if (a < b) {
+    return a;
+  }
+
+  return b;
+}
+
+// The steps a run granted `granted` took.
+let stepsUsed(machine: Machine, granted: u64): u64 {
+  if (machine.stepsLeft is .Some(remaining)) {
+    return granted - least(granted, remaining);
+  }
+
+  return granted;
+}
+
+// Each immutable module-level `let` of the program, outside the prelude
+// and the tests, with its range.
+let candidateGlobals(checked: CheckedProject): Vec<(SymbolKey, SourceRange)> {
+  let mut found: Vec<(SymbolKey, SourceRange)> = Vec.new();
+
+  for (let module in checked.resolved.modules) {
+    let mut skipped = Vec.len(module.modulePath) == 0;
+
+    if (!skipped) {
+      skipped = module.modulePath[0] == preludeModule() || module.modulePath[0] == testModule();
+    }
+
+    if (!skipped && module.kind == ModuleKind.Code) {
+      for (let declaration in module.ast.declarations) {
+        let kind: View<DeclarationKind> = declaration.kind;
+
+        if (kind is .Binding { binding }) {
+          if (!binding.mutable && binding.mode == BindingMode.Value) {
+            let key = SymbolKey {
+              module: module.modulePath.clone();
+              name: binding.name.clone();
+              kind: SymbolKind.Value;
+            };
+
+            Vec.push(mut found, (key, module.source.range(binding.span)));
+          }
+        }
+      }
+    }
+  }
+
+  return found;
+}
+
+// The range `key` is declared at.
+let declaredRange(candidates: Vec<(SymbolKey, SourceRange)>, key: SymbolKey): Option<SourceRange> {
+  for (let candidate in candidates) {
+    let (found, range) = candidate.clone();
+
+    if (found == key) {
+      return Option.Some { value: range };
+    }
+  }
+
+  return Option.None;
+}
+
+// Runs the `init` of the global `symbol` and makes its value's image; or
+// why it stays initialized on first use, the range of the call that
+// stopped it, and whether it panicked.
+let computeOne(mut machine: Machine, module: IrModule, symbol: str, init: str, granted: u64, map: Option<SourceMap>): Result<GlobalOutcome, (String, Option<SourceRange>, bool)> {
+  let .Some(index) = UnorderedMap.get(machine.functions, String.from(init)) else {
+    return Result.Err {
+      error: (String.from("its initializer wasn't lowered"), Option.None, false);
+    };
+  };
+
+  let ran = machine.callFunction(module, index, Vec.new());
+
+  if (ran is .Err(stop)) {
+    return Result.Err { error: stopReason(machine, module, stop, map) };
+  }
+
+  let .Some(found) = UnorderedMap.get(machine.globals, String.from(symbol)) else {
+    return Result.Err { error: (String.from("its value has no place"), Option.None, false) };
+  };
+
+  let (address, ty) = found.clone();
+
+  let .Ok(layout) = irLayout(module, ty) else {
+    return Result.Err { error: (String.from("its type has no layout"), Option.None, false) };
+  };
+
+  let .Ok(bytes) = machine.memory.read(address, layout.size) else {
+    return Result.Err { error: (String.from("its value can't be read"), Option.None, false) };
+  };
+
+  let mut maker = ImageMaker.new(String.from(symbol));
+  let mut relocations: Vec<Relocation> = Vec.new();
+  let walked = maker.value(mut machine.memory, module, ty, address, 0, mut relocations);
+
+  if (walked is .Err(why)) {
+    return Result.Err { error: (why.clone(), Option.None, false) };
+  }
+
+  let mut written = bytes;
+  clearAddresses(mut written, relocations, layout.size);
+  let shown = shownValue(mut machine, module, ty, address);
+
+  return Result.Ok {
+    value: GlobalOutcome.Computed {
+      image: Constant.Image { bytes: written; relocations: relocations };
+      value: shown;
+      blocks: maker.blocks.clone();
+      size: layout.size + maker.size;
+      steps: stepsUsed(machine, granted);
+    };
+  };
+}
+
+// The value at `address` as a run's result is shown, its first
+// `shownLimit()` characters; `?` when the interpreter can't show it.
+let shownValue(mut machine: Machine, module: IrModule, ty: IrType, address: u64): String {
+  let mark = Vec.len(machine.out);
+  machine.begin(entryResult());
+  let showed = machine.show(module, ty, address);
+  machine.end();
+  let written: Slice<u8> = machine.out[mark..Vec.len(machine.out)];
+  let mut found = entriesOf(entries(written), entryResult());
+
+  while (Vec.len(machine.out) > mark) {
+    let _ = Vec.remove(mut machine.out, Vec.len(machine.out) - 1);
+  }
+
+  if (showed is .Err(_) || Vec.len(found) == 0) {
+    return String.from("?");
+  }
+
+  let text = Vec.remove(mut found, 0);
+  let mut cut = String.new();
+  let mut count: usize = 0;
+
+  for (let c in String.chars(text)) {
+    if (count < shownLimit()) {
+      String.push(mut cut, "{c}");
+    }
+
+    count = count + 1;
+  }
+
+  if (count > shownLimit()) {
+    String.push(mut cut, "…");
+  }
+
+  return cut;
+}
+
+// The most characters of a computed value SAI and hover show.
+let shownLimit(): usize { return 200; }
+
+// Why a run stopped, where, and whether it panicked.
+let stopReason(machine: Machine, module: IrModule, stop: Stop, map: Option<SourceMap>): (String, Option<SourceRange>, bool) {
+  return match (stop) {
+    | Refused { what, site } => {
+        let (_, range) = machine.siteText(module, site, map);
+        (what.clone(), Option.Some { value: range }, false)
+      }
+    | Abort { kind, site, message, index: _, length: _ } => {
+        let (_, range) = machine.siteText(module, site, map);
+        let text = abortText(kind, String.fromUtf8Lossy(message));
+        ("it panics: {text}", Option.Some { value: range }, true)
+      }
+    | Limit { limit } => {
+        (limitText(limit), Option.None, false)
+      }
+    | Exit { code } => {
+        ("it exits the program with {code}", Option.None, false)
+      }
+    | Unsupported { what } => {
+        ("the interpreter can't run it: {what}", Option.None, false)
+      }
+    | Fault { what } => {
+        ("the interpreter can't run it: {what}", Option.None, false)
+      }
+    | Full => {
+        (String.from("it holds more memory than a check gives it"), Option.None, false)
+      }
+  };
+}
+
+let limitText(limit: Limit): String {
+  if (limit == Limit.Steps) {
+    return String.from("it takes more steps than a check gives one global");
+  }
+
+  return String.from("it passes a limit of the check");
+}
+
+// What an abort of `kind` says.
+let abortText(kind: u32, move message: String): String {
+  if (kind == abortOverflow()) {
+    return String.from("overflow");
+  }
+
+  if (kind == abortDivideByZero()) {
+    return String.from("division by zero");
+  }
+
+  if (kind == abortBounds()) {
+    return String.from("index out of bounds");
+  }
+
+  if (kind == abortUnreachable()) {
+    return String.from("unreachable");
+  }
+
+  if (kind == abortOutOfMemory()) {
+    return String.from("out of memory");
+  }
+
+  if (kind == abortBoundary()) {
+    return String.from("not on a character boundary");
+  }
+
+  return message;
+}
+
+// W0010: computing `name` panics, so it is initialized on first use and
+// panics there.
+let panicWarning(name: str, reason: str, move declared: SourceRange, at: Option<SourceRange>): Diagnostic {
+  let mut diagnostic = Diagnostic.error("W0010", "computing `{name}` during compilation stops: {reason}; it is initialized when the program first uses it, and stops there", move declared);
+  diagnostic.severity = Severity.Warning;
+
+  if (at is .Some(range)) {
+    Vec.push(mut diagnostic.related, RelatedLocation {
+      message: String.from("the panic is here");
+      range: range.clone();
+    });
+  }
+
+  return diagnostic;
+}
+
+// Adds `warnings` to the check's diagnostics.
+let addWarnings(mut checked: CheckedProject, warnings: Vec<Diagnostic>): unit {
+  if (Vec.len(warnings) == 0) {
+    return;
+  }
+
+  for (let warning in warnings) {
+    Vec.push(mut checked.analysis.diagnostics, warning.clone());
+    Vec.push(mut checked.model.diagnostics, warning.clone());
+  }
+
+  sortDiagnostics(mut checked.analysis.diagnostics);
+  sortDiagnostics(mut checked.model.diagnostics);
+}
+
+// Whether `word` is the address of a live block of `memory`.
+let inBlock(memory: Memory, word: u64): bool {
+  let first: u64 = 1 << 32;
+
+  if (word < first || word >= firstCodeAddress()) {
+    return false;
+  }
+
+  let index = usize.fromLossy(word >> 32) - 1;
+  return index < Vec.len(memory.blocks) && Option.isSome(memory.blocks[index]);
+}
+
+// Zeroes the 8 bytes of each relocation, which held the interpreter's
+// address, and every byte from `used`: an image holds no address of the
+// run that computed it.
+let clearAddresses(mut bytes: Vec<u8>, relocations: Vec<Relocation>, used: u64): unit {
+  for (let relocation in relocations) {
+    let at = usize.fromLossy(relocation.offset);
+
+    for (let index in at..at + 8) {
+      bytes[index] = 0;
+    }
+  }
+
+  for (let index in usize.fromLossy(used)..Vec.len(bytes)) {
+    bytes[index] = 0;
+  }
+}
+
+// The size of `ty`, 0 when it has no layout.
+let sizeOf(module: IrModule, ty: IrType): u64 {
+  if (irLayout(module, ty) is .Ok(layout)) {
+    return layout.size;
+  }
+
+  return 0;
+}
+
+let faulted(result: Result<u64, Fault>, what: str): Result<u64, String> {
+  if (result is .Ok(value)) {
+    return Result.Ok { value: value };
+  }
+
+  return Result.Err { error: String.from(what) };
+}
+
+// A block of `size` bytes holding `element`s, as words of their alignment:
+// a type of the program lowered from the same project numbers its types
+// otherwise.
+let blockType(module: IrModule, element: IrType, size: u64): IrType {
+  let mut align: u64 = 1;
+
+  if (irLayout(module, element) is .Ok(layout)) {
+    align = layout.align;
+  }
+
+  let mut kind: IntKind = IntKind.U8;
+  let mut width: u64 = 1;
+
+  if (align >= 16 && size % 16 == 0) {
+    kind = IntKind.U128;
+    width = 16;
+  }
+  else if (align >= 8 && size % 8 == 0) {
+    kind = IntKind.U64;
+    width = 8;
+  }
+  else if (align >= 4 && size % 4 == 0) {
+    kind = IntKind.U32;
+    width = 4;
+  }
+  else if (align >= 2 && size % 2 == 0) {
+    kind = IntKind.U16;
+    width = 2;
+  }
+
+  return IrType.Array { element: Box.new(IrType.Int { kind: kind }); length: size / width };
+}
+
+let none(): Result<unit, String> { return Result.Ok { value: () }; }
+
+impl ImageMaker = {
+  let new(move symbol: String): ImageMaker {
+    return ImageMaker { symbol: symbol; blocks: Vec.new(); copied: UnorderedMap.new(); size: 0 };
+  }
+
+  let value(mut this, mut memory: Memory, module: IrModule, ty: IrType, address: u64, at: u64, mut relocations: Vec<Relocation>): Result<unit, String> {
+    return match (ty) {
+      | Unit => {
+          none()
+        }
+      | Never => {
+          none()
+        }
+      | Bool => {
+          none()
+        }
+      | Char => {
+          none()
+        }
+      | Int { kind: _ } => {
+          none()
+        }
+      | Float { kind: _ } => {
+          none()
+        }
+      | Str => {
+          none()
+        }
+      | Slice { element: _ } => {
+          none()
+        }
+      | Dyn { index: _ } => {
+          none()
+        }
+      | Array { element, length } => {
+          let size = sizeOf(module, element);
+
+          for (let index in 0..usize.fromLossy(length)) {
+            let slot = u64.fromLossy(index);
+
+            this.value(mut memory, module, element, address + slot * size, at
+              + slot * size, mut relocations) |> try;
+          }
+
+          none()
+        }
+      | Tuple { elements } => {
+          let .Ok(layout) = irLayout(module, ty) else {
+            return Result.Err { error: String.from("a tuple in it has no layout") };
+          };
+
+          let shape: View<LayoutShape> = layout.shape;
+
+          if (shape is .Fields { offsets }) {
+            for (let index in 0..Vec.len(elements)) {
+              this.value(mut memory, module, elements[index], address + offsets[index], at
+                + offsets[index], mut relocations) |> try;
+            }
+          }
+
+          none()
+        }
+      | Named { index } => {
+          this.namedValue(mut memory, module, ty, usize.fromLossy(index), address, at, mut relocations)
+        }
+      | Ptr { mutable: _, target } => {
+          let pointee: View<IrType> = target;
+
+          if (pointee is .Str) {
+            return this.pointer(mut memory, module, IrType.Int { kind: IntKind.U8 }, Option.Some {
+              value: 0;
+            }, address, at, mut relocations);
+          }
+
+          if (pointee is .Dyn { index: _ }) {
+            return Result.Err { error: String.from("it holds a `dyn` value") };
+          }
+
+          Result.Err { error: String.from("it holds a reference") }
+        }
+      | Box { value } => {
+          this.pointer(mut memory, module, value, Option.Some {
+            value: 1;
+          }, address, at, mut relocations)
+        }
+      | Fn { signature: _ } => {
+          Result.Err { error: String.from("it holds a function value") }
+        }
+      | Buffer { element: _ } => {
+          Result.Err {
+            error: String.from("it holds memory the program may change, as an `Rc`, an `Arc`, a map or a queue does");
+          }
+        }
+      | ArenaBox { value: _ } => {
+          Result.Err { error: String.from("it holds memory of an arena") }
+        }
+      | ArenaBuffer { element: _ } => {
+          Result.Err { error: String.from("it holds memory of an arena") }
+        }
+    };
+  }
+
+  let namedValue(mut this, mut memory: Memory, module: IrModule, ty: IrType, index: usize, address: u64, at: u64, mut relocations: Vec<Relocation>): Result<unit, String> {
+    let definition: View<TypeDef> = module.types[index];
+
+    let .Ok(layout) = irLayout(module, ty) else {
+      return Result.Err { error: "`{definition.name}` has no layout" };
+    };
+
+    let collection: View<Option<Collection>> = definition.collection;
+    let mut listed = false;
+
+    if (collection is .Some(known)) {
+      if (known is .Cell) {
+        return Result.Err {
+          error: "it holds a cell, `{definition.name}`, which can change while the program runs";
+        };
+      }
+
+      if (!(known is .List) && !(known is .Text)) {
+        return Result.Err { error: "it holds a `{definition.name}`" };
+      }
+
+      listed = true;
+    }
+
+    if (Option.isSome(definition.drop) && !definition.name.startsWith("core.")) {
+      return Result.Err {
+        error: "its type `{definition.name}` has a destructor of the program's own";
+      };
+    }
+
+    let kind: View<TypeDefKind> = definition.kind;
+    let shape: View<LayoutShape> = layout.shape;
+
+    if (kind is .Record { fields }) {
+      if (shape is .Fields { offsets }) {
+        if (listed) {
+          return this.collectionValue(mut memory, module, fields, offsets, address, at, mut relocations);
+        }
+
+        for (let field in 0..Vec.len(fields)) {
+          this.value(mut memory, module, fields[field].ty, address + offsets[field], at
+            + offsets[field], mut relocations) |> try;
+        }
+      }
+    }
+    else if (kind is .Union { variants }) {
+      if (shape is .Union { layout: laid }) {
+        return this.unionValue(mut memory, module, variants, laid, address, at, mut relocations);
+      }
+    }
+
+    return none();
+  }
+
+  let unionValue(mut this, mut memory: Memory, module: IrModule, variants: Vec<Variant>, layout: UnionLayout, address: u64, at: u64, mut relocations: Vec<Relocation>): Result<unit, String> {
+    if (Vec.len(variants) == 0) {
+      return none();
+    }
+
+    let mut held: usize = 0;
+    let tag: View<Tag> = layout.tag;
+
+    if (tag is .Int { kind, codes }) {
+      let width = sizeOf(module, IrType.Int { kind: kind });
+
+      let .Ok(bytes) = memory.read(address, width) else {
+        return Result.Err { error: String.from("its tag can't be read") };
+      };
+
+      let mut raw: u64 = 0;
+
+      for (let index in 0..Vec.len(bytes)) {
+        raw = raw | (u64.from(bytes[index]) << u32.fromLossy(8 * index));
+      }
+
+      if (codes is .Some(listed)) {
+        let mut mask: u64 = 0;
+
+        for (let index in 0..usize.fromLossy(width)) {
+          let byte: u64 = 0xff;
+          mask = mask | (byte << u32.fromLossy(8 * index));
+        }
+
+        for (let index in 0..Vec.len(listed)) {
+          if ((u64.fromLossy(listed[index]) & mask) == raw) {
+            held = index;
+          }
+        }
+      }
+      else {
+        held = usize.fromLossy(raw);
+      }
+    }
+    else if (tag is .Niche { offset, empty, full }) {
+      let word = faulted(memory.word(address + offset), "its niche can't be read") |> try;
+      held = usize.fromLossy(full);
+
+      if (word == 0) {
+        held = usize.fromLossy(empty);
+      }
+    }
+
+    if (held >= Vec.len(variants) || held >= Vec.len(layout.variants)) {
+      return Result.Err { error: String.from("it holds a variant the interpreter doesn't know") };
+    }
+
+    let fields: View<Vec<Field>> = variants[held].fields;
+    let offsets: View<Vec<u64>> = layout.variants[held];
+
+    for (let field in 0..Vec.len(fields)) {
+      let offset = layout.payloadOffset + offsets[field];
+
+      this.value(mut memory, module, fields[field].ty, address + offset, at
+        + offset, mut relocations) |> try;
+    }
+
+    return none();
+  }
+
+  let collectionValue(mut this, mut memory: Memory, module: IrModule, fields: Vec<Field>, offsets: Vec<u64>, address: u64, at: u64, mut relocations: Vec<Relocation>): Result<unit, String> {
+    // A buffer, the count of slots in use and the capacity (04 §11.02).
+    if (Vec.len(fields) < 2 || Vec.len(offsets) < 2) {
+      return Result.Err {
+        error: String.from("it holds a collection the interpreter doesn't know");
+      };
+    }
+
+    let first: View<IrType> = fields[0].ty;
+
+    let .Buffer { element } = first else {
+      return Result.Err {
+        error: String.from("it holds a collection the interpreter doesn't know");
+      };
+    };
+
+    let count = faulted(memory.word(address + offsets[1]), "its count can't be read") |> try;
+
+    return this.pointer(mut memory, module, element, Option.Some { value: count }, address
+      + offsets[0], at + offsets[0], mut relocations);
+  }
+
+  let pointer(mut this, mut memory: Memory, module: IrModule, element: IrType, walked: Option<u64>, address: u64, at: u64, mut relocations: Vec<Relocation>): Result<unit, String> {
+    let word = faulted(memory.word(address), "an address in it can't be read") |> try;
+
+    // No block: an empty collection's address, which nothing reads; it is
+    // written as it is.
+    if (!inBlock(memory, word)) {
+      return none();
+    }
+
+    let (symbol, addend) = this.block(mut memory, module, element, walked, word) |> try;
+    Vec.push(mut relocations, Relocation { offset: at; symbol: symbol; addend: addend });
+    return none();
+  }
+
+  let block(mut this, mut memory: Memory, module: IrModule, element: IrType, walked: Option<u64>, address: u64): Result<(String, u64), String> {
+    let index = usize.fromLossy(address >> 32) - 1;
+    let offset = address & 0xffff_ffff;
+
+    if (UnorderedMap.get(this.copied, index) is .Some(known)) {
+      return Result.Ok { value: (known.clone(), offset) };
+    }
+
+    let start = address - offset;
+    let mut size: u64 = 0;
+    let held: View<Option<InterpBlock>> = memory.blocks[index];
+
+    if (held is .Some(found)) {
+      size = found.size;
+    }
+
+    let .Ok(read) = memory.read(start, size) else {
+      return Result.Err { error: String.from("a block it points into can't be read") };
+    };
+
+    let mut bytes = read;
+
+    let slotSize = sizeOf(module, element);
+    let mut relocations: Vec<Relocation> = Vec.new();
+    let mut slots: u64 = 0;
+
+    if (slotSize > 0) {
+      slots = size / slotSize;
+
+      if (walked is .Some(count)) {
+        slots = least(count, slots);
+      }
+    }
+
+    for (let place in 0..usize.fromLossy(slots)) {
+      let slot = u64.fromLossy(place);
+
+      this.value(mut memory, module, element, start + slot * slotSize, slot
+        * slotSize, mut relocations) |> try;
+    }
+
+    // The slots past those in use hold nothing the program reads.
+    let mut used = size;
+
+    if (walked is .Some(_)) {
+      used = slots * slotSize;
+    }
+
+    clearAddresses(mut bytes, relocations, used);
+    let symbol = "{this.symbol}.{Vec.len(this.blocks)}";
+    let ty = blockType(module, element, size);
+
+    Vec.push(mut this.blocks, IrGlobal {
+      symbol: symbol.clone();
+      ty: ty;
+      mutable: false;
+      linkage: Linkage.Internal;
+      init: Option.Some { value: Constant.Image { bytes: bytes; relocations: relocations } };
+    });
+
+    UnorderedMap.insert(mut this.copied, index, symbol.clone());
+    this.size = this.size + size;
+    return Result.Ok { value: (symbol, offset) };
+  }
+}

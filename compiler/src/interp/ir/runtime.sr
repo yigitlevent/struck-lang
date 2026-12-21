@@ -313,6 +313,78 @@ let mathDouble(name: str, x: f64, y: Option<f64>): Option<f64> {
 
 // A C math function of `<math.h>` (02 §07.06.12), by its name: the `f`
 // forms compute in single precision.
+// The runtime functions a sealed run calls (01 §04.01 "Globals"): those that
+// only compute, with exact math (IEEE 754 rounds each of these exactly).
+let sealedAllows(symbol: str): bool {
+  let pure: Array<str, 7> = [
+    panicValue(),
+    "struck_panic_value",
+    "struck_uncounted",
+    "struck_text_part",
+    "struck_text_line",
+    floatText(),
+    fixedText(),
+  ];
+
+  let exact: Array<str, 6> = ["sqrt", "floor", "ceil", "trunc", "round", "fabs"];
+
+  for (let name in pure) {
+    if (symbol == name) {
+      return true;
+    }
+  }
+
+  for (let name in exact) {
+    if (symbol == name || symbol == "{name}f") {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Why a sealed run stopped at the runtime function `symbol`.
+let refusedText(symbol: str): String {
+  if (isMathName(symbol)) {
+    return "it calls `{symbol}`, whose last bit may differ between this compiler and the target";
+  }
+
+  return "it calls `{symbol}`, which reaches the host";
+}
+
+// Whether `symbol` is a math function of the C library the runtime knows.
+let isMathName(symbol: str): bool {
+  let names: Array<str, 19> = [
+    "acos",
+    "asin",
+    "atan",
+    "atan2",
+    "ceil",
+    "cos",
+    "exp",
+    "fabs",
+    "floor",
+    "hypot",
+    "log",
+    "log10",
+    "log2",
+    "pow",
+    "round",
+    "sin",
+    "sqrt",
+    "tan",
+    "trunc",
+  ];
+
+  for (let name in names) {
+    if (symbol == name || symbol == "{name}f") {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 let math(symbol: str, params: Vec<IrType>, args: Vec<Vec<u8>>): Option<f64> {
   if (Vec.len(params) == 0 || Vec.len(args) == 0) {
     return Option.None;
@@ -1006,6 +1078,13 @@ impl Machine = {
     this.step() |> try;
     let item: View<Extern> = module.externs[index];
     let symbol = item.symbol.clone();
+
+    if (this.sealed && !sealedAllows(symbol)) {
+      return Result.Err {
+        error: Stop.Refused { what: refusedText(symbol); site: this.allocSite.clone() };
+      };
+    }
+
     let params: View<Vec<IrType>> = item.signature.params;
     let result: View<IrType> = item.signature.result;
     let mut value: i128 = 0;

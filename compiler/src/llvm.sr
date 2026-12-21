@@ -269,6 +269,49 @@ let emitVtable(mut emitter: Emitter, module: IrModule, index: usize, mut body: S
   return Result.Ok { value: () };
 }
 
+// An image as the fields of a packed struct: runs of bytes, and a `ptr`
+// for each relocation, its global plus the addend. The types, then the
+// values.
+let imageParts(bytes: Vec<u8>, relocations: Vec<Relocation>): (String, String) {
+  let mut sorted = relocations.clone();
+  Vec.sortBy(mut sorted, (relocation) => relocation.offset);
+  let mut types: Vec<String> = Vec.new();
+  let mut values: Vec<String> = Vec.new();
+  let mut at: usize = 0;
+
+  for (let relocation in sorted) {
+    let start = usize.fromLossy(relocation.offset);
+
+    if (start > at) {
+      let run: Slice<u8> = bytes[at..start];
+      Vec.push(mut types, "[{start - at} x i8]");
+      Vec.push(mut values, "[{start - at} x i8] {bytesText(run)}");
+    }
+
+    let target = quote(relocation.symbol);
+    Vec.push(mut types, String.from("ptr"));
+
+    if (relocation.addend == 0) {
+      Vec.push(mut values, "ptr @{target}");
+    }
+    else {
+      Vec.push(mut values, "ptr getelementptr (i8, ptr @{target}, i64 {relocation.addend})");
+    }
+
+    at = start + 8;
+  }
+
+  let total = Vec.len(bytes);
+
+  if (total > at) {
+    let run: Slice<u8> = bytes[at..total];
+    Vec.push(mut types, "[{total - at} x i8]");
+    Vec.push(mut values, "[{total - at} x i8] {bytesText(run)}");
+  }
+
+  return (joinTexts(types, ", "), joinTexts(values, ", "));
+}
+
 // A global's definition or declaration.
 let emitGlobal(mut emitter: Emitter, module: IrModule, global: IrGlobal, mut body: String): Result<unit, String> {
   let mut kind = String.from("constant");
@@ -281,6 +324,16 @@ let emitGlobal(mut emitter: Emitter, module: IrModule, global: IrGlobal, mut bod
 
   // An asset's bytes (02 §08.02.03), read-only for the whole run.
   if (init is .Some(constant)) {
+    // A computed global (01 §04.01 "Globals"): its bytes, each address in
+    // them the global it points into.
+    if (constant is .Image { bytes, relocations }) {
+      let layout = emitter.layout(module, global.ty) |> try;
+      let symbol = quote(global.symbol);
+      let (types, values) = imageParts(bytes, relocations);
+      pushGlobal(mut emitter, mut body, symbol, true, "constant <\{ {types} }>", " <\{ {values} }>, align {layout.align}");
+      return Result.Ok { value: () };
+    }
+
     if (constant is .Bytes { value }) {
       let symbol = quote(global.symbol);
       let length = Vec.len(value);

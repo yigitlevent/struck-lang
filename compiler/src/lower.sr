@@ -57,12 +57,19 @@ export let lower(checked: CheckedProject, entry: str): Lowered<Program> {
 // `lower`, or without an entry the exported items alone (an object file that
 // C code calls into).
 export let lowerFrom(checked: CheckedProject, entry: Option<String>): Lowered<Program> {
-  return lowerRoots(checked, entry, Vec.new());
+  return lowerRoots(checked, entry, Vec.new(), Vec.new());
 }
 
 // The program of `tests` (05 §13.08), which runs the one it is asked for.
 export let lowerTests(checked: CheckedProject, tests: Vec<SymbolKey>): Lowered<Program> {
-  return lowerRoots(checked, Option.None, tests);
+  return lowerRoots(checked, Option.None, tests, Vec.new());
+}
+
+// The program of the globals `keys`, each with its value's global and its
+// `init` when its value isn't a constant: what computing them during
+// compilation runs (01 §04.01 "Globals").
+export let lowerGlobals(checked: CheckedProject, keys: Vec<SymbolKey>): Lowered<Program> {
+  return lowerRoots(checked, Option.None, Vec.new(), keys);
 }
 
 // The module a declaration site is in.
@@ -181,13 +188,20 @@ let withoutSuffix(text: String, suffix: str): String {
   return rest.clone();
 }
 
-let lowerRoots(checked: CheckedProject, entry: Option<String>, tests: Vec<SymbolKey>): Lowered<Program> {
+let lowerRoots(checked: CheckedProject, entry: Option<String>, tests: Vec<SymbolKey>, globals: Vec<SymbolKey>): Lowered<Program> {
   let mut cx = Lowerer.new(checked);
   let mut testSymbols: Vec<String> = Vec.new();
 
   for (let key in tests) {
     let symbol = cx.functionSymbol(checked, key.clone(), Vec.new()) |> try;
     Vec.push(mut testSymbols, move symbol);
+  }
+
+  let mut globalRefs: Vec<(SymbolKey, GlobalRef)> = Vec.new();
+
+  for (let key in globals) {
+    let reference = cx.globalSymbol(checked, key.clone()) |> try;
+    Vec.push(mut globalRefs, (key.clone(), reference));
   }
 
   let mut entrySymbol: Option<String> = Option.None;
@@ -302,6 +316,7 @@ let lowerRoots(checked: CheckedProject, entry: Option<String>, tests: Vec<Symbol
       module: Mem.replace(mut cx.module, IrModule.empty());
       entry: entrySymbol;
       tests: testSymbols;
+      globals: globalRefs;
       imports: Mem.replace(mut cx.imports, OrderedMap.new());
       localDrops: Mem.replace(mut cx.localDrops, Vec.new());
     };
@@ -901,6 +916,31 @@ impl Lowerer = {
           message: "the exported value `{key.name}` needs a constant initializer";
         };
       };
+    }
+
+    // Computed during compilation (01 §04.01 "Globals"): its image, after
+    // the blocks the image points into.
+    if (Option.isNone(folded) && Option.isNone(exported)) {
+      if (OrderedMap.get(checked.globals, key.clone()) is .Some(outcome)) {
+        if (outcome is .Computed { image, value: _, blocks, size: _, steps: _ }) {
+          let global = GlobalRef { symbol: symbol.clone(); init: Option.None };
+          OrderedMap.insert(mut this.globalSymbols, key.clone(), global.clone());
+
+          for (let block in blocks) {
+            Vec.push(mut this.module.globals, block.clone());
+          }
+
+          Vec.push(mut this.module.globals, IrGlobal {
+            symbol: symbol.clone();
+            ty: ty;
+            mutable: false;
+            linkage: Linkage.Internal;
+            init: Option.Some { value: image.clone() };
+          });
+
+          return Result.Ok { value: global };
+        }
+      }
     }
 
     let .Some(init) = folded else {

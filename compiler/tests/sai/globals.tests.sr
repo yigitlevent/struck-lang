@@ -1,0 +1,46 @@
+import sai:test_helpers(at, call, initializeAt, saiAt, saiProject, textAt);
+
+
+// `symbol.inspect` of a global whose value isn't a constant (01 §04.01
+// "Globals", 1.54.0): computed during compilation, or on first use.
+
+let inspectGlobal(source: str, name: str): Json { return inspectGlobalAt(source, name, "1.54.0"); }
+
+// `inspectGlobal` in a session of schema `version`.
+let inspectGlobalAt(source: str, name: str, version: str): Json {
+  let sai = saiAt(saiProject("", source));
+  let _ = initializeAt(sai, version);
+  return call(sai, "symbol.inspect", "\{\"symbol\": \{\"module\": \"main\", \"name\": \"{name}\", \"kind\": \"value\"}}");
+}
+
+test "acceptsAComputedGlobalWithItsValueSizeAndSteps" {
+  let source = "let SQUARES: Vec<u32> = build();\n\nlet build(): Vec<u32> \{\n  let mut built: Vec<u32> = Vec.new();\n\n  for (let i in 0..4) \{\n    Vec.push(mut built, u32.fromLossy(i * i));\n  }\n\n  return built;\n}\n\nlet main(): u32 \{\n  return SQUARES[1];\n}\n";
+  let result = inspectGlobal(source, "SQUARES");
+  let global = at(result, "global");
+  assert(textAt(global, "status") == "computed");
+  assert(textAt(global, "value") == "[0, 1, 4, 9]");
+  assert(Option.isSome(global.get("size")));
+  assert(Option.isSome(global.get("steps")));
+  assert(Option.isNone(global.get("reason")));
+}
+
+test "acceptsAGlobalOnFirstUseWithItsReasonAndCall" {
+  let source = "let HOME: String = Env.get(\"HOME\") |> Option.unwrapOr($, String.new());\n\nlet main(): usize \{\n  return String.len(HOME);\n}\n";
+  let result = inspectGlobal(source, "HOME");
+  let global = at(result, "global");
+  assert(textAt(global, "status") == "on_first_use");
+  assert(textAt(global, "reason").contains("reaches the host"));
+  assert(textAt(global, "range.path") == "src/main.sr");
+  assert(Option.isNone(global.get("value")));
+}
+
+test "acceptsAConstantGlobalWithoutAGlobalField" {
+  let result = inspectGlobal("let LIMIT: u32 = 4;\n", "LIMIT");
+  assert(Option.isNone(result.get("global")));
+}
+
+test "acceptsAGlobalWithoutTheFieldBefore1_54" {
+  let source = "let SQUARES: Vec<u32> = Vec.from([1u32]);\n";
+  let result = inspectGlobalAt(source, "SQUARES", "1.53.0");
+  assert(Option.isNone(result.get("global")));
+}
