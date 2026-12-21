@@ -1,4 +1,4 @@
-import command_line:test_helpers(below, buildJson, buildable, copyTree, ensureRun, exitedWith, holdsBytes, hostTriple, repoPath, resultCodes, runProgram, struck, struckIn, textOf, toolRuns, words);
+import command_line:test_helpers(below, buildJson, buildable, copyTree, ensureRun, exitedWith, holdsBytes, hostProgram, hostTriple, repoPath, resultCodes, runProgram, struck, struckIn, textOf, toolRuns, words);
 import driver:test_helpers(freshRoot, writeFile);
 import sai:test_helpers(jsonAt, textAt);
 
@@ -58,7 +58,7 @@ test "acceptsACleanBuildThenAnIncrementalOne" {
   let root = buildable("build-clean", "binary", "let main(): i32 \{ return 3; }");
   let run = struckIn(root, "build");
   ensureRun(exitedWith(run, 0), "the build succeeds", run);
-  let exe = below(root, ".out/{hostTriple()}/debug/demo");
+  let exe = hostProgram(root, "debug", "demo");
   ensureRun(run.stdout.contains("built "), "it says it built", run);
   let first = runProgram(exe, "", Vec.new());
   ensureRun(exitedWith(first, 3), "main's value is the exit code", first);
@@ -75,7 +75,7 @@ test "acceptsACleanBuildThenAnIncrementalOne" {
 
   let (releaseCode, release) = buildJson(root, "--mode release");
   assert(jsonAt(release, "rebuilt") == "true");
-  assert(File.exists(below(root, ".out/{hostTriple()}/release/demo")));
+  assert(File.exists(hostProgram(root, "release", "demo")));
 
   writeFile(root, ".out/stray", "x");
   let (cleaned, wiped) = buildJson(root, "--clean");
@@ -127,7 +127,7 @@ test "acceptsEachBuildModeWithTheSameOutput" {
     for (let mode in names) {
       let (code, result) = buildJson(root, "--mode {mode}");
       assert(codeIs(code, 0));
-      let ran = runProgram(below(root, ".out/{hostTriple()}/{mode}/demo"), "", Vec.new());
+      let ran = runProgram(hostProgram(root, mode, "demo"), "", Vec.new());
       let report = checkReport(index);
 
       ensureRun(!exitedWith(ran, 0)
@@ -146,10 +146,10 @@ test "acceptsTheSmallModeWritingToItsOwnFolder" {
   let root = buildable("build-mode-small", "binary", "let main(): i32 \{ return 5; }");
   let (code, result) = buildJson(root, "--mode small");
   assert(codeIs(code, 0));
-  let exe = below(root, ".out/{hostTriple()}/small/demo");
+  let exe = hostProgram(root, "small", "demo");
   assert(textAt(result, "artifact") == exe);
   assert(exitedWith(runProgram(exe, "", Vec.new()), 5));
-  let stamp = textOf(below(root, ".out/{hostTriple()}/small/demo.stamp"));
+  let stamp = textOf("{exe}.stamp");
   assert(stamp.contains("mode small"));
   let _ = Directory.remove(root);
 }
@@ -165,7 +165,7 @@ test "acceptsDebugInformationOnlyInTheDebugMode" {
   for (let mode in names) {
     let (code, result) = buildJson(root, "--mode {mode}");
     assert(codeIs(code, 0));
-    let exe = Result.expect(File.readBytes(below(root, ".out/{hostTriple()}/{mode}/demo")), "the program reads");
+    let exe = Result.expect(File.readBytes(hostProgram(root, mode, "demo")), "the program reads");
     assert(holdsBytes(exe, ".debug_info") == (mode == "debug"));
   }
 
@@ -185,7 +185,8 @@ test "acceptsARebuildAfterTheCompilerVersionOrTargetChanges" {
   let root = buildable("build-stamp", "binary", "let main() \{ }");
   let (firstCode, first) = buildJson(root, "");
   assert(jsonAt(first, "rebuilt") == "true");
-  let stamp = below(root, ".out/{hostTriple()}/debug/demo.stamp");
+  let program = hostProgram(root, "debug", "demo");
+  let stamp = "{program}.stamp";
   let original = textOf(stamp);
   let prefixes: Array<str, 3> = ["compiler ", "clang ", "target "];
   let others: Array<str, 3> = ["compiler 0.0.0-other", "clang 0.0-other", "target other"];
@@ -258,7 +259,7 @@ test "acceptsAProgramWithACFileAndALibrary" {
   writeFile(root, "bridge.c", "#include <math.h>\n#include <stdint.h>\nint32_t cRoot(double x) \{ return (int32_t)sqrt(x); }\n");
   let run = struckIn(root, "build --link bridge.c -l m");
   ensureRun(exitedWith(run, 0), "the build links", run);
-  let ran = runProgram(below(root, ".out/{hostTriple()}/debug/demo"), "", Vec.new());
+  let ran = runProgram(hostProgram(root, "debug", "demo"), "", Vec.new());
   ensureRun(exitedWith(ran, 7), "the C function's value", ran);
   let _ = Directory.remove(root);
 }
@@ -372,7 +373,7 @@ test "acceptsAProgramWhoseManifestLinksACFileAndALibrary" {
   writeFile(root, "c/bridge.c", "#include <math.h>\n#include <stdint.h>\nint32_t cRoot(double x) \{ return (int32_t)sqrt(x); }\n");
   let run = struckIn(root, "build");
   ensureRun(exitedWith(run, 0), "the build links", run);
-  let ran = runProgram(below(root, ".out/{hostTriple()}/debug/demo"), "", Vec.new());
+  let ran = runProgram(hostProgram(root, "debug", "demo"), "", Vec.new());
   ensureRun(exitedWith(ran, 7), "the C function's value", ran);
   let _ = Directory.remove(root);
 }
@@ -390,7 +391,7 @@ test "acceptsACSourceIncludingFromThePackageAndRebuildsOnAHeaderEdit" {
   writeFile(root, "c/value.c", "#include \"config.h\"\nint cValue(void) \{ return VALUE; }\n");
   let run = struckIn(root, "build");
   ensureRun(exitedWith(run, 0), "the build includes from the package", run);
-  let program = below(root, ".out/{hostTriple()}/debug/demo");
+  let program = hostProgram(root, "debug", "demo");
   let ran = runProgram(program, "", Vec.new());
   ensureRun(exitedWith(ran, 3), "the header's value", ran);
   writeFile(root, "config.h", "#define VALUE 5\n");

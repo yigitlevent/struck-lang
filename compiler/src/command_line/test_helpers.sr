@@ -1,4 +1,5 @@
 import driver:test_helpers(freshRoot, writeFile);
+import target(hostTarget);
 
 
 // What the command line's tests share: projects for `struck test` and
@@ -109,12 +110,12 @@ export let runProgram(program: str, folder: str, arguments: Vec<String>): CliRun
 // `struck` with the arguments of `arguments` (split at spaces), run in the
 // folder the tests run in.
 export let struck(arguments: str): CliRun {
-  return runProgram(struckBinary(), "", words(arguments));
+  return runProgram(struckBinary(), "", forHost(words(arguments)));
 }
 
 // `struck` run in `folder`.
 export let struckIn(folder: str, arguments: str): CliRun {
-  return runProgram(struckBinary(), folder, words(arguments));
+  return runProgram(struckBinary(), folder, forHost(words(arguments)));
 }
 
 // `struck` run in `folder` with the variable `name` set to `value`.
@@ -141,7 +142,7 @@ export let struckWithVariable(folder: str, arguments: str, name: str, value: str
 
 // `struck` run in `folder` with arguments that may hold spaces or be empty.
 export let struckWith(folder: str, arguments: Vec<String>): CliRun {
-  return runProgram(struckBinary(), folder, arguments);
+  return runProgram(struckBinary(), folder, forHost(arguments));
 }
 
 let feedChild(move mut pipe: Pipe, bytes: Vec<u8>): unit {
@@ -301,8 +302,58 @@ export let buildable(label: str, kind: str, source: str): String {
   return root;
 }
 
-// The target triple the tests build for.
-export let hostTriple(): str { return "x86_64-unknown-linux-gnu"; }
+// The target triple the tests build for: this machine's.
+export let hostTriple(): String { return hostTarget().triple.clone(); }
+
+// The program `struck build` writes for `name` in `mode` under `root` for
+// this machine, `<name>.exe` on Windows (05 §14.01.05).
+export let hostProgram(root: str, mode: str, name: str): String {
+  let triple = hostTriple();
+  let mut file = String.from(name);
+
+  if (Env.os() == "windows") {
+    file = "{name}.exe";
+  }
+
+  return below(root, ".out/{triple}/{mode}/{file}");
+}
+
+// `arguments` with `--target <host>` after a `build` that names no target,
+// on Windows: a manifest without a target, as the tests' and the examples'
+// are, builds for Linux x86-64 (05 §14.01.08), and a test's build runs on the
+// machine that built it.
+let onHost(arguments: Vec<String>, host: str, windows: bool): Vec<String> {
+  let mut named = false;
+
+  for (let argument in arguments) {
+    if (argument == "--target") {
+      named = true;
+    }
+  }
+
+  if (!windows || named || Vec.len(arguments) == 0 || arguments[0] != "build") {
+    return arguments.clone();
+  }
+
+  let mut given: Vec<String> = Vec.new();
+  Vec.push(mut given, String.from("build"));
+  Vec.push(mut given, String.from("--target"));
+  Vec.push(mut given, String.from(host));
+  let mut index: usize = 1;
+
+  while (index < Vec.len(arguments)) {
+    Vec.push(mut given, arguments[index].clone());
+    index = index + 1;
+  }
+
+  return given;
+}
+
+// `onHost` for this machine.
+let forHost(arguments: Vec<String>): Vec<String> {
+  let host = hostTriple();
+  return onHost(arguments, host, Env.os() == "windows");
+}
 
 // `struck build --json` with `arguments` in the project at `root`: its
 // exit code and the JSON it printed.
