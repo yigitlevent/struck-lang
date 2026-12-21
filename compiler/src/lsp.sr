@@ -449,6 +449,21 @@ let checkedFiles(checked: CheckedProject): Vec<String> {
   return files;
 }
 
+// The notification `struck/runCycle` for one `run.watch` cycle of `root`:
+// its result, or `{ "error" }` when the cycle failed.
+let runCycleNote(root: String, move request: Json): LspNotification {
+  let sai = Sai.newest(root.clone());
+  let mut fields: Vec<JsonField> = Vec.new();
+  lspPut(mut fields, "root", lspText(root));
+
+  match (sai.dispatch("run.watch", move request)) {
+    | Ok { value }  => { lspPut(mut fields, "result", move value); }
+    | Err { error } => { lspPut(mut fields, "error", lspText(saiError(error))); }
+  };
+
+  return LspNotification.new(String.from("struck/runCycle"), lspObject(move fields));
+}
+
 // One `publishDiagnostics` per file of `files` and of the prelude's layer
 // files, with the first `shown` of `diagnostics`, and one clearing each URI
 // of `previous` that no longer has any; the URIs published to.
@@ -1400,6 +1415,7 @@ impl Server = {
       inbox: Vec.new();
       parked: Vec.new();
       dropped: Vec.new();
+      runOnSave: OrderedMap.new();
     };
   }
 
@@ -1440,6 +1456,9 @@ impl Server = {
     }
     else if (method == "textDocument/completion") {
       this.completion(move params)
+    }
+    else if (method == "struck/runOnSave") {
+      this.switchRunOnSave(move params)
     }
     else if (method == "textDocument/signatureHelp") {
       this.signatureHelp(move params)
@@ -2575,6 +2594,7 @@ impl Server = {
       if (LspDocumentParams.fromJson(params) is .Ok(saved)) {
         let place = placeOf(saved.uri);
         this.mark(place);
+        this.savedRun(place);
       }
     }
     else if (method == "textDocument/didClose") {
@@ -2608,6 +2628,91 @@ impl Server = {
         || this.hintSettings.chains != before.chains;
 
       this.hintsChanged = this.hintsChanged || changed;
+    }
+  }
+
+  // `struck/runOnSave` (05 §14.01.06 "Run on save"): `{ "uri", "enabled" }`
+  // turns running on each save on or off for the project of `uri`; turning
+  // it on runs the first cycle. The answer is `{ "root", "enabled" }`.
+  let switchRunOnSave(mut this, move params: Json): Result<Json, String> {
+    let uri = match (params.get("uri")) {
+      | Some { value } => { String.from(Option.unwrapOr(value.asText(), "")) }
+      | None           => { String.new() }
+    };
+
+    let enabled = match (params.get("enabled")) {
+      | Some { value } => { Option.unwrapOr(value.asBool(), true) }
+      | None           => { true }
+    };
+
+    let .Some((root, _)) = placeOf(uri) else {
+      return Result.Err { error: "`{uri}` is in no project" };
+    };
+
+    if (enabled) {
+      OrderedMap.insert(mut this.runOnSave, root.clone(), FileWatch.new(root));
+      this.runCycle(root, Vec.new());
+    }
+    else {
+      let _ = OrderedMap.remove(mut this.runOnSave, root.clone());
+    }
+
+    let mut fields: Vec<JsonField> = Vec.new();
+    lspPut(mut fields, "root", lspText(root));
+    lspPut(mut fields, "enabled", lspFlag(enabled));
+    return Result.Ok { value: lspObject(move fields) };
+  }
+
+  // A save in a project that runs on save: a cycle for what changed.
+  let savedRun(mut this, place: Option<(String, String)>): unit {
+    let .Some((root, _)) = place else { return; };
+    let mut changes: Vec<WatchChange> = Vec.new();
+
+    if (OrderedMap.getMut(mut this.runOnSave, root.clone()) is .Some(watch)) {
+      changes = watch.poll();
+    }
+
+    if (Vec.len(changes) > 0) {
+      this.runCycle(root, changes);
+    }
+  }
+
+  // One SAI `run.watch` cycle of `root`, sent as the notification
+  // `struck/runCycle` `{ "root", "result" }`: on a thread when the server
+  // has a worker, else at once.
+  let runCycle(mut this, root: str, changes: Vec<WatchChange>): unit {
+    let mut changed: Vec<WatchedFile> = Vec.new();
+
+    for (let change in changes) {
+      Vec.push(mut changed, WatchedFile {
+        path: change.path.clone();
+        previous: change.previous.clone();
+      });
+    }
+
+    let params = RunWatchParams {
+      arguments: Vec.new();
+      changed: changed;
+      sources: Option.None;
+      timeoutMs: Option.None;
+      expectedSnapshot: Option.None;
+    };
+
+    let folder = String.from(root);
+
+    if (this.shared is .Some(shared)) {
+      let output = shared.output.clone();
+      let request = params.toJson();
+
+      let _ = Thread.spawnWithStack(move () => {
+        let note = runCycleNote(folder.clone(), copyJson(request));
+        let _ = sendTo(output.clone(), LspMessage.Notification { notification: note });
+      }, analysisStackBytes());
+    }
+    else {
+      let request = params.toJson();
+      let note = onLargeStack(move () => runCycleNote(folder.clone(), copyJson(request)));
+      Vec.push(mut this.logs, move note);
     }
   }
 

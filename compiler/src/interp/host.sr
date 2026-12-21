@@ -132,6 +132,10 @@ impl HostIo = {
       folder: Option.None;
       children: Vec.new();
       pipes: Vec.new();
+      capture: false;
+      cancel: Option.None;
+      limit: Option.None;
+      ticks: 0;
     };
   }
 
@@ -190,6 +194,12 @@ impl HostIo = {
   let writeOut(mut this, byte) {
     let mut output = Console.output();
     let _ = output.write(Vec.from([byte]));
+
+    // A watched run's output is read as it is written (05 §14.01.04
+    // "Watching"), a line at a time.
+    if (Option.isSome(this.cancel) && byte == b'\n') {
+      let _ = output.flush();
+    }
   }
 
   let flushOut(mut this) {
@@ -922,6 +932,49 @@ impl HostIo = {
   }
 
   let sleep(this, nanos) {
-    Thread.sleep(Duration.fromNanos(nanos));
+    if (this.cancel is .Some(flag)) {
+      // A watched run sleeps 50 ms at a time, so a save stops it soon.
+      let slice: i64 = 50_000_000;
+      let mut left = nanos;
+
+      while (left > 0 && !flag.load()) {
+        let now = if (left < slice) {
+          left
+        }
+        else {
+          slice
+        };
+
+        Thread.sleep(Duration.fromNanos(now));
+        left = left - now;
+      }
+    }
+    else {
+      Thread.sleep(Duration.fromNanos(nanos));
+    }
+  }
+
+  let stopped(mut this) {
+    this.ticks = this.ticks + 1;
+
+    if (this.ticks < 1024) {
+      return false;
+    }
+
+    this.ticks = 0;
+
+    if (this.cancel is .Some(flag)) {
+      if (flag.load()) {
+        return true;
+      }
+    }
+
+    if (this.limit is .Some(most)) {
+      if (this.origin is .Some(origin)) {
+        return origin.elapsed().asNanos() > most;
+      }
+    }
+
+    return false;
   }
 }

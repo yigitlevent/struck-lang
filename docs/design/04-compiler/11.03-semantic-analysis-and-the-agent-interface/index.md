@@ -32,3 +32,4 @@ The compiler is the source of truth for AI agents, not merely a binary producer.
 24. [Schema: `context.render`](./11.03.24-schema-context-render.md): the declarations of a path, module, symbol or change, with the facts they don't write.
 25. [Schema: `signature.change`](./11.03.25-schema-signature-change.md): changing a function's parameters and every call of it.
 26. [`symbol.inspect` usage](./11.03.26-symbol-inspect-usage.md): a checked usage example, the mistakes a call can make and the related symbols.
+27. [Schema: `run.watch`](./11.03.27-schema-run-watch.md): one cycle of the watch loop: check, run `main`, run the tests a change reaches.

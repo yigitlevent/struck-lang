@@ -1,4 +1,4 @@
-import command_line:test_helpers(below, buildJson, buildable, cliProject, ensureRun, exitedWith, runWithInput, struckBinary, struckIn, struckWith, toolRuns);
+import command_line:test_helpers(below, buildJson, buildable, cliProject, ensureRun, exitedWith, runWithInput, struckBinary, struckIn, struckWatching, struckWith, toolRuns);
 import driver:test_helpers(writeFile);
 import sai:test_helpers(textAt);
 
@@ -193,4 +193,34 @@ test "rejectsAnInterpretedRunOfAProjectWithErrorsOrALibrary" {
 
   let _ = Directory.remove(broken);
   let _ = Directory.remove(library);
+}
+
+// 05 §14.01.04 "Watching": a save during a run stops it and starts over;
+// a save with errors prints them and runs nothing; a fixed save runs
+// `main`, then the tests that reach the change.
+test "acceptsAWatchedRunThatRestartsOnEachSave" {
+  let looping = "export let value(): i32 \{ return 1; }\n\nlet main(): i32 \{\n  print(\"first \{value()}\");\n  while (true) \{ Thread.sleep(Duration.fromMillis(20)); }\n  return 0;\n}\n";
+  let root = buildable("run-watch", "binary", looping);
+  writeFile(root, "tests/main.tests.sr", "import main(value);\n\ntest \"valueIsOne\" \{ assert(value() == 1); }\n");
+  let again = String.from(looping.replace("first", "again"));
+  let broken = "export let value(): i32 \{ return 1 +; }\n\nlet main(): i32 \{ return 0; }\n";
+  let fixed = "export let value(): i32 \{ return 2; }\n\nlet main(): i32 \{\n  print(\"second \{value()}\");\n  return 3;\n}\n";
+
+  let saves: Vec<(String, String, String)> = Vec.from([
+    (String.from("first 1"), String.from("src/main.sr"), again),
+    (String.from("again 1"), String.from("src/main.sr"), String.from(broken)),
+    (String.from("has errors"), String.from("src/main.sr"), String.from(fixed)),
+  ]);
+
+  let run = struckWatching(root, saves, "tests: ran");
+  let output = run.stdout.clone();
+
+  ensureRun(output.contains("first 1\n── restarted: `src/main.sr` changed ──\nagain 1"), "a save stops the run and starts over", run.clone());
+
+  ensureRun(output.contains("── not run: the project has errors ──")
+    && run.stderr.contains("error[P0001]"), "an error runs nothing", run.clone());
+
+  ensureRun(output.contains("second 2\n── exited with 3 ──\ntests: ran 1 · failed 1"), "a fixed save runs `main` and the test that reaches `value`", run.clone());
+  ensureRun(run.stderr.contains("FAIL valueIsOne"), "the failed test is named", run);
+  let _ = Directory.remove(root);
 }

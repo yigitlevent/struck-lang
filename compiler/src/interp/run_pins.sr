@@ -1,5 +1,4 @@
 import project:packages:strings(textBytes);
-import sai:test_helpers(at, hasField, textAt);
 
 
 // The pins of the runs the interpreter's tests make and of the conformance
@@ -61,8 +60,9 @@ export let endedText(run: Run): String {
 
 let limitText(limit: Limit): str {
   return match (limit) {
-    | Steps => { "Steps" }
-    | Depth => { "Depth" }
+    | Steps   => { "Steps" }
+    | Depth   => { "Depth" }
+    | Stopped => { "Stopped" }
   };
 }
 
@@ -374,15 +374,15 @@ export let runPinProblem(id: str, pin: Json): Option<String> {
 export let endingsPinned(pin: Json): usize {
   let mut count: usize = 0;
 
-  if (hasField(pin, "", "returns")) {
+  if (Option.isSome(pin.get("returns"))) {
     count = count + 1;
   }
 
-  if (hasField(pin, "", "aborts")) {
+  if (Option.isSome(pin.get("aborts"))) {
     count = count + 1;
   }
 
-  if (hasField(pin, "", "exits")) {
+  if (Option.isSome(pin.get("exits"))) {
     count = count + 1;
   }
 
@@ -409,10 +409,38 @@ let exitedCode(run: Run): Option<i32> {
   return Option.None;
 }
 
+// The field `key` of `pin` written as `canonical` writes it; `null` when
+// there is none.
+let pinText(pin: Json, key: str): String {
+  return match (pin.get(key)) {
+    | Some(found) => { canonical(found) }
+    | None        => { String.from("null") }
+  };
+}
+
+// The string field `key` of `pin`; empty when it is no string.
+let pinString(pin: Json, key: str): String {
+  if (pin.get(key) is .Some(found)) {
+    if (found.asText() is .Some(text)) {
+      return String.from(text);
+    }
+  }
+
+  return String.new();
+}
+
+// The integer field `key` of `pin`.
+let pinNumber(pin: Json, key: str): Option<i64> {
+  return match (pin.get(key)) {
+    | Some(found) => { found.asI64() }
+    | None        => { Option.None }
+  };
+}
+
 // A list the pin leaves out is empty.
 let listPin(pin: Json, key: str): String {
-  if (hasField(pin, "", key)) {
-    return canonical(at(pin, key));
+  if (Option.isSome(pin.get(key))) {
+    return pinText(pin, key);
   }
 
   return String.from("[]");
@@ -421,8 +449,8 @@ let listPin(pin: Json, key: str): String {
 // Whether `run` is what the fixture `id` pins: its return or abort report,
 // its destruction log and what it printed. `None` when it is; else why not.
 export let checkPinnedRun(id: str, pin: Json, run: Run): Option<String> {
-  if (hasField(pin, "", "returns")) {
-    let value = textAt(pin, "returns");
+  if (Option.isSome(pin.get("returns"))) {
+    let value = pinString(pin, "returns");
     let got = returnedValue(run);
 
     if (!(got == Option.Some { value: value.clone() })) {
@@ -431,8 +459,8 @@ export let checkPinnedRun(id: str, pin: Json, run: Run): Option<String> {
     }
   }
 
-  if (hasField(pin, "", "aborts")) {
-    let report = textAt(pin, "aborts");
+  if (Option.isSome(pin.get("aborts"))) {
+    let report = pinString(pin, "aborts");
     let got: Option<String> = run.report.clone();
 
     if (!(got == Option.Some { value: report.clone() })) {
@@ -441,12 +469,11 @@ export let checkPinnedRun(id: str, pin: Json, run: Run): Option<String> {
     }
   }
 
-  if (hasField(pin, "", "exits")) {
-    let wanted = at(pin, "exits");
+  if (Option.isSome(pin.get("exits"))) {
     let code = exitedCode(run);
     let mut same = false;
 
-    let number = wanted.asI64();
+    let number = pinNumber(pin, "exits");
 
     if (number is .Some(expectedCode)) {
       if (code is .Some(got)) {
@@ -456,7 +483,8 @@ export let checkPinnedRun(id: str, pin: Json, run: Run): Option<String> {
 
     if (!same) {
       let shown = endedText(run);
-      return Option.Some { value: "{id}: exit: expected {canonical(wanted)}, got {shown}" };
+      let expected = pinText(pin, "exits");
+      return Option.Some { value: "{id}: exit: expected {expected}, got {shown}" };
     }
   }
 
@@ -476,8 +504,8 @@ export let checkPinnedRun(id: str, pin: Json, run: Run): Option<String> {
 
   let output = canonical(textJson(run.output));
 
-  let wantedOutput = if (hasField(pin, "", "output")) {
-    canonical(at(pin, "output"))
+  let wantedOutput = if (Option.isSome(pin.get("output"))) {
+    pinText(pin, "output")
   }
   else {
     canonical(textJson(""))
@@ -504,8 +532,8 @@ export let checkPinnedRun(id: str, pin: Json, run: Run): Option<String> {
 
   let changedText = canonical(objectJson(move changed));
 
-  let wantedChanged = if (hasField(pin, "", "changed_files")) {
-    canonical(at(pin, "changed_files"))
+  let wantedChanged = if (Option.isSome(pin.get("changed_files"))) {
+    pinText(pin, "changed_files")
   }
   else {
     String.from("\{}")

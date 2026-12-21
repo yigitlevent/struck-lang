@@ -7,6 +7,7 @@ import * as path from "path";
 import * as vscode from "vscode";
 import { extendMarkdownIt } from "./markdown";
 import { registerMirror } from "./mirror";
+import { listenForCycles, registerRunOnSave } from "./runOnSave";
 import { registerTasks } from "./tasks";
 import { registerTests } from "./testing";
 import {
@@ -44,6 +45,7 @@ export async function activate(
   registerTests(context, server);
   registerTasks(context, server);
   registerMirror(context);
+  registerRunOnSave(context, () => client);
   await startServer();
   return { extendMarkdownIt };
 }
@@ -86,6 +88,7 @@ async function startServer(): Promise<boolean> {
     return false;
   }
   client = started;
+  listenForCycles(started);
   return true;
 }
 

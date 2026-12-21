@@ -1,11 +1,12 @@
 // `struck run`: a script from the nearest `struck.json`.
 
-import command_line(projectRoot);
+import command_line(projectRoot, writeLine);
 import command_line:check(render);
-import driver(checkProject, onLargeStack);
-import interp(runOnHost);
+import driver(analysisStackBytes, checkProject, onLargeStack);
+import interp(runOnHost, runOnHostWith, runStatus);
 import project:manifest(manifestFile, parseManifest);
 import project:scan(loadProject);
+import sai:run_watch(mergeRuns, testsLine, watchCause, watchRequests, watchSelection);
 
 
 export let runScript(script: str, arguments: Vec<String>): i32 {
@@ -218,45 +219,176 @@ let runChecked(folder: String, arguments: Vec<String>): i32 {
 
 // The status of an interpreted run, its report written first.
 let statusOf(run: Run): i32 {
-  let ended: View<InterpOutcome> = run.outcome;
+  let (status, message) = runStatus(run);
 
-  return match (ended) {
-    | Returned { value } => {
-        match (i64.parse(value)) {
-          | Ok { value: number } => { i32.fromLossy(number) }
-          | Err { error: _ }     => { 0 }
-        }
-      }
-    | Exited { code } => {
-        code
-      }
-    | Aborted { abort } => {
-        let report = Option.unwrapOr(run.report.clone(), abort.describe());
-        Console.error(report);
-        101
-      }
-    | Unsupported { what } => {
-        Console.error(unsupported(what));
-        1
-      }
-    | Fault { what } => {
-        Console.error("struck run: the interpreter stopped at a state the checker rules out: {what}");
-        1
-      }
-    | Limit { limit: _ } => {
-        Console.error("struck run: the run went past a limit");
-        1
-      }
-  };
-}
-
-// The message for what the interpreter can't run: a C function names the
-// call and says to build natively (05 §14.01.04).
-let unsupported(what: str): String {
-  if (what.startsWith("function `") && !what.startsWith("function `struck_")) {
-    let name = Option.unwrapOr(what.slice(10, String.len(what) - 1), String.from(what));
-    return "struck run: the program calls the C function `{name}`, which an interpreted run can't call; build it with `struck build` and run that";
+  if (message is .Some(text)) {
+    Console.error(text);
   }
 
-  return "struck run: the interpreter can't run {what}";
+  return status;
+}
+
+// `struck run --interpreted --watch` (05 §14.01.04 "Watching"): a cycle,
+// then on each save a new one; a save during a run stops it first. It ends
+// when the process is stopped.
+export let runWatching(root: Option<String>, arguments: Vec<String>): i32 {
+  let folder = match (projectRoot(root, "run")) {
+    | Ok { value }  => { value }
+    | Err { error } => { return error; }
+  };
+
+  let mut watch = FileWatch.new(folder);
+  let mut changes: Vec<WatchChange> = Vec.new();
+
+  while (true) {
+    let cancel = Arc.new(AtomicBool.new(false));
+    let flag = cancel.clone();
+    let given = arguments.clone();
+    let here = folder.clone();
+    let cycle = Mem.replace(mut changes, Vec.new());
+    let worker = Thread.spawnWithStack(move () => watchCycle(here.clone(), given.clone(), cycle.clone(), flag.clone()), analysisStackBytes());
+    let mut waiting = true;
+
+    while (waiting) {
+      Thread.sleep(Duration.fromMillis(100));
+      let seen = watch.poll();
+
+      if (Vec.len(seen) > 0) {
+        cancel.store(true);
+        changes = seen;
+        waiting = false;
+      }
+    }
+
+    JoinHandle.join(move worker);
+  }
+
+  return 0;
+}
+
+// One cycle of the loop: check, run `main` unless the check has errors,
+// then the tests that reach what `changes` changed.
+let watchCycle(folder: String, arguments: Vec<String>, changes: Vec<WatchChange>, cancel: Arc<AtomicBool>): unit {
+  let mut paths: Vec<String> = Vec.new();
+  let mut files: Vec<WatchedFile> = Vec.new();
+
+  for (let change in changes) {
+    Vec.push(mut paths, change.path.clone());
+
+    Vec.push(mut files, WatchedFile {
+      path: change.path.clone();
+      previous: change.previous.clone();
+    });
+  }
+
+  let first = Vec.len(changes) == 0;
+
+  if (!first) {
+    watchLine("── restarted: {watchCause(paths)} ──");
+  }
+
+  let project = match (loadProject(folder)) {
+    | Ok { value } => {
+        value
+      }
+    | Err { error } => {
+        Console.error("struck run: {error.message()}");
+        return;
+      }
+  };
+
+  let checked = checkProject(move project);
+  let mut failed = false;
+
+  for (let diagnostic in checked.analysis.diagnostics) {
+    if (diagnostic.severity == Severity.Error) {
+      Console.error(render(folder, diagnostic));
+      failed = true;
+    }
+  }
+
+  if (failed) {
+    watchLine("── not run: the project has errors ──");
+    return;
+  }
+
+  let mut library = false;
+
+  if (checked.resolved.manifest is .Some(manifest)) {
+    library = manifest.kind == ProjectKind.Library;
+  }
+
+  if (!library) {
+    let options = HostOptions {
+      capture: false;
+      cancel: Option.Some { value: cancel.clone() };
+      millis: Option.None;
+    };
+
+    let run = runOnHostWith(checked, arguments, options);
+
+    if (run.outcome == InterpOutcome.Limit { limit: Limit.Stopped }) {
+      return;
+    }
+
+    let (status, message) = runStatus(run);
+
+    if (message is .Some(text)) {
+      Console.error(text);
+    }
+
+    watchLine("── exited with {status} ──");
+  }
+
+  if (!first) {
+    watchTests(folder, checked, files);
+  }
+}
+
+// The tests that reach a symbol `files` changed, and the tests they
+// changed, through SAI `test.run`, then the line `tests: ran N · failed M`.
+let watchTests(folder: String, checked: CheckedProject, files: Vec<WatchedFile>): unit {
+  let sai = Sai.newest(folder.clone());
+  let mut runs: Vec<TestRunResult> = Vec.new();
+
+  let requests = watchRequests(watchSelection(checked, files), Option.None);
+
+  for (let request in requests) {
+    let answer = match (sai.dispatch("test.run", request.toJson())) {
+      | Ok { value } => {
+          value
+        }
+      | Err { error: _ } => {
+          Console.error("struck run: the tests couldn't be selected");
+          return;
+        }
+    };
+
+    let .Ok(result) = TestRunResult.fromJson(answer) else {
+      Console.error("struck run: the tests couldn't be read");
+      return;
+    };
+
+    Vec.push(mut runs, move result);
+  }
+
+  let .Some(result) = mergeRuns(move runs) else {
+    watchLine(testsLine(0, 0));
+    return;
+  };
+
+  for (let ran in result.tests) {
+    if (ran.outcome is .Failed { report, left: _, right: _, printed: _, assert: _ }) {
+      Console.error("FAIL {ran.name} ({ran.path}:{ran.line}): {report}");
+    }
+  }
+
+  watchLine(testsLine(result.ran, result.failed));
+}
+
+// A line of the loop's own, written and flushed at once.
+let watchLine(text: str): unit {
+  writeLine(text);
+  let mut output = Console.output();
+  let _ = output.flush();
 }

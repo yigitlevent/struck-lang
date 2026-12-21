@@ -231,6 +231,7 @@
       - [§11.03.24 Schema: `context.render`](design/04-compiler/11.03-semantic-analysis-and-the-agent-interface/11.03.24-schema-context-render.md)
       - [§11.03.25 Schema: `signature.change`](design/04-compiler/11.03-semantic-analysis-and-the-agent-interface/11.03.25-schema-signature-change.md)
       - [§11.03.26 `symbol.inspect` usage](design/04-compiler/11.03-semantic-analysis-and-the-agent-interface/11.03.26-symbol-inspect-usage.md)
+      - [§11.03.27 Schema: `run.watch`](design/04-compiler/11.03-semantic-analysis-and-the-agent-interface/11.03.27-schema-run-watch.md)
     - [§11.04 Optimization priorities](design/04-compiler/11.04-optimization-priorities/index.md)
       - [§11.04.01 How the passes run](design/04-compiler/11.04-optimization-priorities/11.04.01-how-the-passes-run.md)
       - [§11.04.02 Constant folding and propagation](design/04-compiler/11.04-optimization-priorities/11.04.02-constant-folding-and-propagation.md)

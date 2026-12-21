@@ -503,3 +503,103 @@ export let copyTree(source: str, destination: str): unit {
 export let occurrences(text: str, needle: str): usize {
   return Sequence.count(str.split(text, needle)) - 1;
 }
+
+// `struck run --interpreted --watch` in `folder`, driven by `saves`: each
+// waits for its text to appear once more on standard output, then writes
+// its file (a path below `folder`). After the last, it waits for `until`
+// and stops the loop. A watchdog stops it after 120 s, so a missing text
+// ends the run instead of hanging it.
+export let struckWatching(folder: str, saves: Vec<(String, String, String)>, until: str): CliRun {
+  let command = Command.new(struckBinary()).folder(workingFolder(folder)).arg("run").arg("--interpreted").arg("--watch");
+
+  let mut child = match (command.spawn()) {
+    | Ok { value }     => { value }
+    | Err { error: _ } => { panic("couldn't start struck") }
+  };
+
+  let mut outPipe = Option.unwrap(child.takeOutput());
+  let errPipe = Option.unwrap(child.takeErrors());
+  let failing = Thread.spawn(() => { return drainChild(move errPipe); });
+  let running = Arc.new(Mutex.new(child));
+  let done = Arc.new(AtomicBool.new(false));
+  let watched = running.clone();
+  let finished = done.clone();
+
+  let watchdog = Thread.spawn(() => {
+    let mut waited = 0;
+
+    while (waited < 1200 && !finished.load()) {
+      Thread.sleep(Duration.fromMillis(100));
+      waited = waited + 1;
+    }
+
+    if (!finished.load()) {
+      let mut guard = watched.lock();
+      let _ = guard.kill();
+    }
+  });
+
+  let mut seen: Vec<u8> = Vec.new();
+  let mut start: usize = 0;
+
+  for (let save in saves) {
+    let (marker, path, text) = save.clone();
+
+    match (readUntil(mut outPipe, mut seen, start, marker)) {
+      | Some { value } => {
+          start = value;
+          writeFile(folder, path, text);
+        }
+      | None => {}
+    };
+  }
+
+  let _ = readUntil(mut outPipe, mut seen, start, String.from(until));
+  done.store(true);
+  JoinHandle.join(move watchdog);
+  let mut guard = running.lock();
+  let _ = guard.kill();
+  let _ = guard.wait();
+  let stderr = JoinHandle.join(move failing);
+
+  return CliRun {
+    code: Option.None;
+    stdout: String.fromUtf8Lossy(seen);
+    stderr: String.fromUtf8Lossy(stderr);
+  };
+}
+
+// Reads `pipe` into `seen` until `marker` stands after byte `from`; where
+// it ends, or `None` when the output ends first.
+let readUntil(mut pipe: Pipe, mut seen: Vec<u8>, start: usize, marker: String): Option<usize> {
+  let mut chunk: Vec<u8> = Vec.new();
+
+  for (let unused in 0..4096) {
+    Vec.push(mut chunk, 0);
+  }
+
+  while (true) {
+    let text = String.fromUtf8Lossy(seen.clone());
+
+    if (text.slice(start, String.len(text)) is .Some(rest)) {
+      if (rest.find(marker) is .Some(at)) {
+        return Option.Some { value: start + at + String.len(marker) };
+      }
+    }
+
+    let count = match (pipe.read(mut chunk)) {
+      | Ok { value }     => { value }
+      | Err { error: _ } => { 0 }
+    };
+
+    if (count == 0) {
+      return Option.None;
+    }
+
+    for (let index in 0..count) {
+      Vec.push(mut seen, chunk[index]);
+    }
+  }
+
+  return Option.None;
+}
