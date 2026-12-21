@@ -7,6 +7,7 @@ import sai:at(named, symbolAtKind, wordAt);
 import sai:handlers(applyOverlays);
 import sai:helpers(projectError);
 import sai:imports(jsonArray, jsonCheckObject, jsonInvalidType, jsonNumber, jsonObject, jsonOptional, jsonPut, jsonPutText, jsonReadItems, jsonReadOptionalText, jsonReadOverlays, jsonReadText, jsonReadU32, jsonRequired, jsonText);
+import sai:keywords(keywordsAt);
 import semantic(typeExprText);
 import semantic:info(typeExprFromType);
 
@@ -906,7 +907,12 @@ export let scopeNames(session: SaiSession, move params: ScopeNamesParams): Resul
   };
 
   let checkedModule: View<ResolvedModule> = checked.resolved.modules[checkedIndex];
-  let (context, names) = lookup.namesAt(checked, checkedModule.ast, checkedModule.source, word);
+  let (context, answered) = lookup.namesAt(checked, checkedModule.ast, checkedModule.source, word);
+  let mut names = answered;
+
+  if (context == ScopeContext.Scope && session.atLeast("1.50.0")) {
+    Vec.extend(mut names, keywordNamesAt(path, text, usize.fromLossy(params.offset)));
+  }
 
   return Result.Ok(ScopeNamesResult {
     context: context;
@@ -935,13 +941,31 @@ export let quickScopeNames(checked: CheckedProject, path: str, text: str, offset
   // read; its names come from the check.
   let module = ModuleSource.new(normal, blanked(text, word, " ")) |> Result.ok() |> try;
   let parsed = parse(module.source, lex(module.source));
-  let (context, names) = lookup.namesAt(checked, parsed.tree, module.source, word);
+  let (context, found) = lookup.namesAt(checked, parsed.tree, module.source, word);
 
-  if (Vec.len(names) == 0) {
+  if (Vec.len(found) == 0) {
     return Option.None;
   }
 
+  let mut names = found;
+
+  if (context == ScopeContext.Scope) {
+    Vec.extend(mut names, keywordNamesAt(normal, text, offset));
+  }
+
   return Option.Some((context, sortedUnique(move names)));
+}
+
+// The keywords the word being typed at `offset` of `text`, the file at
+// `path`, can be: none after a `.` or an arm's `|` (04 §11.03.11).
+export let keywordNamesAt(path: str, text: str, offset: usize): Vec<ScopeName> {
+  let word = typedWordAt(text, offset);
+
+  if (Option.isSome(word.dot) || Option.isSome(word.bar)) {
+    return Vec.new();
+  }
+
+  return keywordsAt(path, text, word.start, word.end);
 }
 
 // The word being typed at `offset` (a character's start), the `.` before

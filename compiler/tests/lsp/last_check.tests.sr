@@ -94,16 +94,21 @@ let uncheckedServer(label: str, source: str): (Server, String) {
   return (server, root);
 }
 
-// With no check to answer from, completion answers at once with no items,
-// marked incomplete so the client asks again as the word grows.
-test "acceptsCompletionWithNoItemsBeforeTheFirstCheck" {
+// With no check to answer from, completion answers at once with keywords
+// alone, marked incomplete so the client asks again as the word grows.
+test "acceptsCompletionWithOnlyKeywordsBeforeTheFirstCheck" {
   let (server, root) = uncheckedServer("lsp-last-completion", helperSource());
   let mut client = server;
   let uri = mainUri(root);
   let response = ask(mut client, 1, "textDocument/completion", positionParams(uri, at(helperSource(), "total;", 3)));
   assert(succeeded(response));
   assert(jsonAt(resultOf(response), "isIncomplete") == "true");
-  assert(jsonAt(resultOf(response), "items") == "[]");
+  let items = itemsOf(jsonField(resultOf(response), "items"));
+  assert(Vec.len(items) > 0);
+
+  for (let item in items) {
+    assert(jsonAt(item, "kind") == "14");
+  }
 }
 
 // A call typed since the last check names its callee's parameters, from the
@@ -312,4 +317,24 @@ test "acceptsCancellingAParkedRequest" {
   assert(Vec.len(answers) == 1);
   assert(answers[0].outcome is .Err(error) && error.code == -32800);
   assert(Vec.len(client.parked) == 0);
+}
+
+// Before the first check, completion offers the keywords that fit, from a
+// parse of the file alone (05 §14.01.06 "Completion").
+test "acceptsKeywordsBeforeTheFirstCheck" {
+  let source = "let main(): i32 \{\n  mat\n  return 1;\n}\n";
+  let (server, root) = uncheckedServer("lsp-last-keywords", source);
+  let mut client = server;
+  let response = ask(mut client, 1, "textDocument/completion", positionParams(mainUri(root), at(source, "mat", 3)));
+  assert(succeeded(response));
+  let items = itemsOf(jsonField(resultOf(response), "items"));
+  let mut found = false;
+
+  for (let item in items) {
+    if (textAt(item, "label") == "match") {
+      found = jsonAt(item, "kind") == "14";
+    }
+  }
+
+  assert(found);
 }
