@@ -790,6 +790,9 @@ export let clangArguments(options: BuildOptions, known: Option<Foreign>, runtime
       // No time stamp in the executable, so the same input links to the
       // same bytes (04 §11.01.01).
       Vec.push(mut arguments, String.from("-Wl,/Brepro"));
+      // The main thread's stack is 8 MiB, as Linux gives it, not Windows'
+      // 1 MiB, so a program nests as deep on both (04 §12.04).
+      Vec.push(mut arguments, String.from("-Wl,/STACK:8388608"));
     }
     else {
       Vec.push(mut arguments, String.from("-lm"));
@@ -1363,6 +1366,44 @@ let absoluteExe(exe: str): Result<String, NativeError> {
   };
 }
 
+// How a program that ended with exit code `code` crashed, as a test report
+// names it: on Windows a crash ends the process with its exception code,
+// not a signal, so a stack overflow is named as one and the other common
+// codes as the signal Linux gives (05 §14.01.03). `None` for an ordinary
+// exit code, and for every code off Windows.
+export let crashOf(code: i32, windows: bool): Option<String> {
+  if (!windows) {
+    return Option.None;
+  }
+
+  // 0xC00000FD.
+  if (code == -1073741571) {
+    return Option.Some { value: String.from("stack overflow") };
+  }
+
+  // 0xC0000005 access violation.
+  if (code == -1073741819) {
+    return Option.Some { value: String.from("signal 11") };
+  }
+
+  // 0xC000001D illegal instruction, 0xC0000096 privileged instruction.
+  if (code == -1073741795 || code == -1073741674) {
+    return Option.Some { value: String.from("signal 4") };
+  }
+
+  // 0xC0000094 integer division by zero.
+  if (code == -1073741676) {
+    return Option.Some { value: String.from("signal 8") };
+  }
+
+  // 0xC0000409 a fast fail, which `abort` raises.
+  if (code == -1073740791) {
+    return Option.Some { value: String.from("signal 6") };
+  }
+
+  return Option.None;
+}
+
 // The arguments of the `timeout` that runs the program: `env -i` clears the
 // variables, with `NAME=value` arguments for the given ones, and
 // `--argv0=<name>` sets the program's first argument; the emulator runs a
@@ -1416,6 +1457,50 @@ let timeoutArguments(exe: str, budget: Option<usize>, workers: Option<usize>, in
   }
 
   return arguments;
+}
+
+// The command that runs `exe` on Windows, which has no `timeout` or `env`:
+// the program itself, with the given variables over the caller's and no
+// time limit (04 §11.01.06 "Run inputs"). Windows has no separate first
+// argument, so the program's name is not passed.
+let windowsCommand(exe: str, folder: str, budget: Option<usize>, workers: Option<usize>, inputs: ProcessInputs): Command {
+  let mut command = Command.new(exe).folder(folder);
+
+  for (let argument in inputs.arguments) {
+    command = command.arg(argument);
+  }
+
+  let variables = windowsVariables(budget, workers, inputs);
+
+  for (let entry in variables) {
+    if (entry is (name, value)) {
+      command = command.env(name, value);
+    }
+  }
+
+  return command;
+}
+
+// The variables a Windows run sets: the given ones, then the budget and the
+// workers, as `timeoutArguments` passes them to `env`.
+let windowsVariables(budget: Option<usize>, workers: Option<usize>, inputs: ProcessInputs): Vec<(String, String)> {
+  let mut variables: Vec<(String, String)> = Vec.new();
+
+  for (let entry in inputs.environment) {
+    if (entry is (name, value)) {
+      Vec.push(mut variables, (name.clone(), value.clone()));
+    }
+  }
+
+  if (budget is .Some(limit)) {
+    Vec.push(mut variables, (String.from("STRUCK_BUDGET"), "{limit}"));
+  }
+
+  if (workers is .Some(count)) {
+    Vec.push(mut variables, (String.from("STRUCK_WORKERS"), "{count}"));
+  }
+
+  return variables;
 }
 
 // The target's foreign facts when `inputs` name a target.
@@ -1481,17 +1566,28 @@ let runGivenIn(folder: Scratch, exe: str, budget: Option<usize>, workers: Option
   placeFiles(folder, inputs) |> try;
   let path = absoluteExe(exe) |> try;
   let known = foreignOf(inputs) |> try;
-  let arguments = timeoutArguments(path, budget, workers, inputs, known);
+  // A program of another target runs through its emulator, which only
+  // Linux has.
+  let windows = Env.os() == "windows" && Option.isNone(known);
   let mut command = Command.new("timeout").folder(folder.path);
+  let mut tool = String.from("timeout");
 
-  for (let argument in arguments) {
-    command = command.arg(argument);
+  if (windows) {
+    command = windowsCommand(path, folder.path, budget, workers, inputs);
+    tool = path.clone();
+  }
+  else {
+    let arguments = timeoutArguments(path, budget, workers, inputs, known);
+
+    for (let argument in arguments) {
+      command = command.arg(argument);
+    }
   }
 
   let started = command.spawn();
 
   if (started is .Err(error)) {
-    return Result.Err { error: toolMissing("timeout", error) };
+    return Result.Err { error: toolMissing(tool, error) };
   }
 
   let mut child = Result.expect(move started, "the spawn was checked");
@@ -1518,13 +1614,17 @@ let runGivenIn(folder: Scratch, exe: str, budget: Option<usize>, workers: Option
 
   match (ended) {
     | Exited { code } => {
-        if (code == 124) {
+        if (!windows && code == 124) {
           return Result.Err {
             error: NativeError.Tool { message: "{path} ran longer than {timeLimit()}s" };
           };
         }
 
-        status = Option.Some { value: code };
+        // A Windows crash is an exit code; it ended with no status, as a
+        // signal does.
+        if (Option.isNone(crashOf(code, windows))) {
+          status = Option.Some { value: code };
+        }
       }
     | Signaled { signal: _ } => {}
   };

@@ -1,5 +1,5 @@
 import llvm(emitTests);
-import native(compile, locator, prepareTests);
+import native(compile, crashOf, locator, prepareTests);
 import project:packages:strings(ioMessage);
 import target(hostTarget);
 
@@ -34,7 +34,7 @@ impl TestProgram = {
   // Runs test `index`, the order `build` was given, in the folder `root`
   // with the caller's environment; with the signal that stopped it, if one
   // did.
-  let run(this, index: usize, root: str): Result<(NativeRun, Option<i32>), NativeError> {
+  let run(this, index: usize, root: str): Result<(NativeRun, Option<String>), NativeError> {
     let mut command = Command.new(this.exe).folder(root).env("STRUCK_TEST", "{index}");
 
     // 04 §11.01.03 "Parallel checking": tests already run side by side, so
@@ -73,22 +73,23 @@ let testProgramOptions(host: TargetEntry, link: Link): BuildOptions {
   return options;
 }
 
-// What a finished test run did, and the signal that stopped it, if one did.
-let finishedRun(output: Output): Result<(NativeRun, Option<i32>), NativeError> {
+// What a finished test run did, and how it crashed, if it did: `signal N`,
+// or a Windows crash as `crashOf` names it.
+let finishedRun(output: Output): Result<(NativeRun, Option<String>), NativeError> {
   let mut status: Option<i32> = Option.None;
-  let mut signal: Option<i32> = Option.None;
+  let mut crash: Option<String> = Option.None;
   let ended: View<ExitStatus> = output.status;
 
   match (ended) {
     | Exited { code } => {
-        signal = crashSignal(code, Env.os() == "windows");
+        crash = crashOf(code, Env.os() == "windows");
 
-        if (Option.isNone(signal)) {
+        if (Option.isNone(crash)) {
           status = Option.Some { value: code };
         }
       }
     | Signaled { signal: stopped } => {
-        signal = Option.Some { value: stopped };
+        crash = Option.Some { value: "signal {stopped}" };
       }
   };
 
@@ -99,36 +100,5 @@ let finishedRun(output: Output): Result<(NativeRun, Option<i32>), NativeError> {
     changedFiles: Vec.new();
   };
 
-  return Result.Ok { value: (finished, signal) };
-}
-
-// The signal a Windows exit code stands for: a crash there ends the process
-// with its exception code, not a signal, so the common ones are reported as
-// the signal Linux gives (05 §14.01.03). `None` for an ordinary exit code.
-let crashSignal(code: i32, windows: bool): Option<i32> {
-  if (!windows) {
-    return Option.None;
-  }
-
-  // 0xC0000005 access violation, 0xC00000FD stack overflow.
-  if (code == -1073741819 || code == -1073741571) {
-    return Option.Some { value: 11 };
-  }
-
-  // 0xC000001D illegal instruction, 0xC0000096 privileged instruction.
-  if (code == -1073741795 || code == -1073741674) {
-    return Option.Some { value: 4 };
-  }
-
-  // 0xC0000094 integer division by zero.
-  if (code == -1073741676) {
-    return Option.Some { value: 8 };
-  }
-
-  // 0xC0000409 a fast fail, which `abort` raises.
-  if (code == -1073740791) {
-    return Option.Some { value: 6 };
-  }
-
-  return Option.None;
+  return Result.Ok { value: (finished, crash) };
 }
