@@ -1,0 +1,356 @@
+impl Patch = {
+  let between<Msg>(old: Element<Msg>, new: Element<Msg>): Vec<Patch> {
+    let mut out: Vec<Patch> = Vec.new();
+    let mut path: Vec<usize> = Vec.new();
+    diffElement(old, new, mut path, mut out);
+    return out;
+  }
+
+  let text(this) {
+    let shown: String = match (this) {
+      | Replace { path }              => { "replace {pathText(path)}" }
+      | SetText { path, text }        => { "text {pathText(path)} \"{text}\"" }
+      | SetLayout { path, layout: _ } => { "layout {pathText(path)}" }
+      | Insert { path }               => { "insert {pathText(path)}" }
+      | Remove { path }               => { "remove {pathText(path)}" }
+      | Move { parent, start, end }   => { "move {pathText(parent)}: {start} -> {end}" }
+    };
+
+    return shown;
+  }
+
+  when Clone {
+    let clone(this) {
+      let copied: Patch = match (this) {
+        | Replace { path } => {
+            Patch.Replace { path: path.clone() }
+          }
+        | SetText { path, text } => {
+            Patch.SetText { path: path.clone(); text: text.clone() }
+          }
+        | SetLayout { path, layout } => {
+            Patch.SetLayout { path: path.clone(); layout: layout }
+          }
+        | Insert { path } => {
+            Patch.Insert { path: path.clone() }
+          }
+        | Remove { path } => {
+            Patch.Remove { path: path.clone() }
+          }
+        | Move { parent, start, end } => {
+            Patch.Move { parent: parent.clone(); start: start; end: end }
+          }
+      };
+
+      return copied;
+    }
+  }
+}
+
+// A path as text: its indexes split by `.`, or `root`.
+let pathText(path: Slice<usize>): String {
+  if (Slice.len(path) == 0) {
+    return String.from("root");
+  }
+
+  let mut out = String.new();
+  let mut first = true;
+
+  for (let index in path) {
+    if (!first) {
+      String.push(mut out, ".");
+    }
+
+    first = false;
+    String.push(mut out, "{index}");
+  }
+
+  return out;
+}
+
+// `path` with `index` after it.
+let below(path: Slice<usize>, index: usize): Vec<usize> {
+  let mut out: Vec<usize> = Vec.new();
+
+  for (let step in path) {
+    Vec.push(mut out, step);
+  }
+
+  Vec.push(mut out, index);
+  return out;
+}
+
+// What an element is, as a word: two elements of one kind may be patched,
+// two of different kinds are replaced.
+let kindName<Msg>(element: Element<Msg>): str {
+  let kind: View<ElementKind<Msg>> = element.kind;
+
+  let name: str = match (kind) {
+    | Text { text: _ }       => { "text" }
+    | Row { children: _ }    => { "row" }
+    | Column { children: _ } => { "column" }
+    | Layers { children: _ } => { "layers" }
+    | Scroll { child: _ }    => { "scroll" }
+    | Spacer                 => { "spacer" }
+  };
+
+  return name;
+}
+
+// The patches from `old` to `new` at `path`, which is left as it was.
+let diffElement<Msg>(old: Element<Msg>, new: Element<Msg>, mut path: Vec<usize>, mut out: Vec<Patch>): unit {
+  if (kindName(old) != kindName(new) || old.key != new.key) {
+    Vec.push(mut out, Patch.Replace { path: path.clone() });
+    return;
+  }
+
+  if (old.kind is .Text { text: before } && new.kind is .Text { text: after }) {
+    if (before != after) {
+      Vec.push(mut out, Patch.SetText { path: path.clone(); text: after.clone() });
+    }
+  }
+
+  if (old.layout != new.layout) {
+    Vec.push(mut out, Patch.SetLayout { path: path.clone(); layout: new.layout });
+  }
+
+  if (old.kind is .Scroll { child: before } && new.kind is .Scroll { child: after }) {
+    diffChild(before, after, 0, mut path, mut out);
+    return;
+  }
+
+  let kind: View<ElementKind<Msg>> = old.kind;
+  let newKind: View<ElementKind<Msg>> = new.kind;
+
+  if (childrenOf(kind) is .Some { value: before } && childrenOf(newKind) is .Some { value: after }) {
+    if (sameKeys(before, after)) {
+      diffByPosition(before, after, mut path, mut out);
+    }
+    else {
+      let oldAt = keyIndex(before);
+
+      if (oldAt is .Some { value: olds } && allKeyed(after)) {
+        let matched = matchKeys(after, olds, Slice.len(before));
+
+        if (matched is .Some { value: was }) {
+          diffKeyed(before, after, was, mut path, mut out);
+        }
+        else {
+          diffByPosition(before, after, mut path, mut out);
+        }
+      }
+      else {
+        diffByPosition(before, after, mut path, mut out);
+      }
+    }
+  }
+}
+
+// The children of a row, a column or layers.
+let childrenOf<Msg>(kind: ElementKind<Msg>): Option<Slice<Element<Msg>>> {
+  if (kind is .Row { children }) {
+    return Option.Some(children);
+  }
+
+  if (kind is .Column { children }) {
+    return Option.Some(children);
+  }
+
+  if (kind is .Layers { children }) {
+    return Option.Some(children);
+  }
+
+  return Option.None;
+}
+
+// The patches from `old` to `new`, the child at `index` of the element at
+// `path`.
+let diffChild<Msg>(old: Element<Msg>, new: Element<Msg>, index: usize, mut path: Vec<usize>, mut out: Vec<Patch>): unit {
+  Vec.push(mut path, index);
+  diffElement(old, new, mut path, mut out);
+  let last = Vec.len(path) - 1;
+  let gone = Vec.remove(mut path, last);
+}
+
+// Whether both lists have the same keys in the same places, or none: then
+// matching by position is matching by key.
+let sameKeys<Msg>(before: Slice<Element<Msg>>, after: Slice<Element<Msg>>): bool {
+  if (Slice.len(before) != Slice.len(after)) {
+    return false;
+  }
+
+  let mut index: usize = 0;
+
+  while (index < Slice.len(before)) {
+    if (before[index].key != after[index].key) {
+      return false;
+    }
+
+    index = index + 1;
+  }
+
+  return true;
+}
+
+// The index of each child by its key; `None` when a child has no key or
+// two share one.
+let keyIndex<Msg>(children: Slice<Element<Msg>>): Option<UnorderedMap<str, usize>> {
+  let mut out: UnorderedMap<str, usize> = UnorderedMap.new();
+  let mut index: usize = 0;
+
+  for (let child in children) {
+    if (child.key is .Some { value: key }) {
+      let name: str = key;
+
+      if (Option.isSome(UnorderedMap.insert(mut out, name, index))) {
+        return Option.None;
+      }
+    }
+    else {
+      return Option.None;
+    }
+
+    index = index + 1;
+  }
+
+  return Option.Some(out);
+}
+
+// Children matched by position: the shared ones patched, the new ones past
+// the end inserted, the old ones past the end removed from the last.
+let diffByPosition<Msg>(before: Slice<Element<Msg>>, after: Slice<Element<Msg>>, mut path: Vec<usize>, mut out: Vec<Patch>): unit {
+  let old = Slice.len(before);
+  let new = Slice.len(after);
+  let mut index: usize = 0;
+
+  while (index < old && index < new) {
+    diffChild(before[index], after[index], index, mut path, mut out);
+    index = index + 1;
+  }
+
+  while (index < new) {
+    Vec.push(mut out, Patch.Insert { path: below(path, index) });
+    index = index + 1;
+  }
+
+  let mut last = old;
+
+  while (last > new) {
+    last = last - 1;
+    Vec.push(mut out, Patch.Remove { path: below(path, last) });
+  }
+}
+
+// Whether every child has a key.
+let allKeyed<Msg>(children: Slice<Element<Msg>>): bool {
+  for (let child in children) {
+    if (Option.isNone(child.key)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+// The old index of each new child, `count` (no old index) for a key the
+// old children don't have; `None` when two new children have one old key.
+let matchKeys<Msg>(after: Slice<Element<Msg>>, olds: UnorderedMap<str, usize>, count: usize): Option<Vec<usize>> {
+  let mut seen: Vec<bool> = Vec.new();
+
+  for (let index in 0..count) {
+    Vec.push(mut seen, false);
+  }
+
+  let mut out: Vec<usize> = Vec.new();
+
+  for (let child in after) {
+    let mut was = count;
+
+    if (child.key is .Some { value: key }) {
+      if (UnorderedMap.get(olds, key) is .Some { value: index }) {
+        was = index;
+      }
+    }
+
+    if (was < count) {
+      if (seen[was]) {
+        return Option.None;
+      }
+
+      seen[was] = true;
+    }
+
+    Vec.push(mut out, was);
+  }
+
+  return Option.Some(out);
+}
+
+// Children matched by key: the old ones whose key is gone removed, from the
+// last; then each new child in order, moved to its place from where it is,
+// or inserted there, and patched. `was` gives each new child's old index,
+// `Slice.len(before)` for none.
+let diffKeyed<Msg>(before: Slice<Element<Msg>>, after: Slice<Element<Msg>>, was: Slice<usize>, mut path: Vec<usize>, mut out: Vec<Patch>): unit {
+  let count = Slice.len(before);
+  // The old index of each child, in the order the patches so far leave
+  // them; an inserted child is `count`, no old index.
+  let mut current: Vec<usize> = Vec.new();
+  let mut kept: Vec<bool> = Vec.new();
+
+  for (let index in 0..count) {
+    Vec.push(mut current, index);
+    Vec.push(mut kept, false);
+  }
+
+  for (let index in was) {
+    if (index < count) {
+      kept[index] = true;
+    }
+  }
+
+  let mut last = count;
+
+  while (last > 0) {
+    last = last - 1;
+
+    if (!kept[last]) {
+      Vec.push(mut out, Patch.Remove { path: below(path, last) });
+      let gone = Vec.remove(mut current, last);
+    }
+  }
+
+  let mut target: usize = 0;
+
+  for (let child in after) {
+    let index = was[target];
+
+    if (index < count) {
+      let start = position(current, index, target);
+
+      if (start != target) {
+        Vec.push(mut out, Patch.Move { parent: path.clone(); start: start; end: target });
+        let moved = Vec.remove(mut current, start);
+        Vec.insert(mut current, target, moved);
+      }
+
+      diffChild(before[index], child, target, mut path, mut out);
+    }
+    else {
+      Vec.push(mut out, Patch.Insert { path: below(path, target) });
+      Vec.insert(mut current, target, count);
+    }
+
+    target = target + 1;
+  }
+}
+
+// Where `index` is in `current`, looked for from `start`; it is there.
+let position(current: Slice<usize>, index: usize, start: usize): usize {
+  let mut at = start;
+
+  while (current[at] != index) {
+    at = at + 1;
+  }
+
+  return at;
+}

@@ -1,0 +1,195 @@
+import ui(Element, ElementKind, Length, Patch);
+
+
+// A number below `n`.
+let below(mut random: Random, n: u64): u64 { return random.next() % n; }
+
+// A random tree at most `depth` deep: texts, spacers, rows, columns, layers
+// and scrolls, its children all keyed from a small set or none keyed, its
+// texts and layouts from small sets, so two trees share parts.
+let tree(mut random: Random, depth: u64): Element<i32> {
+  let pick = below(mut random, 6);
+  let mut made: Element<i32> = Element.spacer();
+
+  if (depth == 0 || pick == 0) {
+    let words: Array<str, 4> = ["a", "b", "c", "d"];
+    made = Element.text(words[usize.fromLossy(below(mut random, 4))]);
+  }
+  else if (pick == 1) {
+    made = Element.spacer();
+  }
+  else if (pick == 5) {
+    made = Element.scroll(tree(mut random, depth - 1));
+  }
+  else {
+    let children = list(mut random, depth - 1);
+
+    if (pick == 2) {
+      made = Element.row(move children);
+    }
+    else if (pick == 3) {
+      made = Element.column(move children);
+    }
+    else {
+      made = Element.layers(move children);
+    }
+  }
+
+  if (below(mut random, 4) == 0) {
+    made = made.gap(1.0);
+  }
+
+  if (below(mut random, 5) == 0) {
+    made = made.width(Length.fill(2.0));
+  }
+
+  return made;
+}
+
+// Up to five children, keyed from `k0` to `k6` with no key twice, or none
+// keyed.
+let list(mut random: Random, depth: u64): Vec<Element<i32>> {
+  let count = below(mut random, 6);
+  let keyed = below(mut random, 3) != 0;
+  let mut keys: Vec<u64> = Vec.from([0, 1, 2, 3, 4, 5, 6]);
+  random.shuffle(mut keys);
+  let mut out: Vec<Element<i32>> = Vec.new();
+
+  for (let at in 0..usize.fromLossy(count)) {
+    let child = tree(mut random, depth);
+
+    if (keyed) {
+      let key = keys[at];
+      Vec.push(mut out, child.key("k{key}"));
+    }
+    else {
+      Vec.push(mut out, move child);
+    }
+  }
+
+  return out;
+}
+
+// `old` with random changes: in each list, children dropped, reordered
+// and added, and some texts changed.
+let mutated(mut random: Random, old: Element<i32>): Element<i32> {
+  let kind: View<ElementKind<i32>> = old.kind;
+
+  let mut made: Element<i32> = match (kind) {
+    | Text { text } => {
+        if (below(mut random, 4) == 0) {
+          Element.text("changed")
+        }
+        else {
+          Element.text(text)
+        }
+      }
+    | Row { children } => {
+        Element.row(mutatedList(mut random, children))
+      }
+    | Column { children } => {
+        Element.column(mutatedList(mut random, children))
+      }
+    | Layers { children } => {
+        Element.layers(mutatedList(mut random, children))
+      }
+    | Scroll { child } => {
+        Element.scroll(mutated(mut random, child))
+      }
+    | Spacer => {
+        Element.spacer()
+      }
+  };
+
+  made.layout = old.layout;
+  made.key = old.key.clone();
+  return made;
+}
+
+let mutatedList(mut random: Random, old: Slice<Element<i32>>): Vec<Element<i32>> {
+  let mut out: Vec<Element<i32>> = Vec.new();
+  let mut keys: Vec<String> = Vec.new();
+
+  for (let child in old) {
+    if (below(mut random, 5) != 0) {
+      if (child.key is .Some { value: key }) {
+        Vec.push(mut keys, key.clone());
+      }
+
+      Vec.push(mut out, mutated(mut random, child));
+    }
+  }
+
+  random.shuffle(mut out);
+
+  if (below(mut random, 3) == 0) {
+    let mut fresh = tree(mut random, 1);
+
+    if (Vec.len(out) == Vec.len(keys)) {
+      fresh = fresh.key("new");
+    }
+
+    let at = usize.fromLossy(below(mut random, u64.fromLossy(Vec.len(out) + 1)));
+    Vec.insert(mut out, at, move fresh);
+  }
+
+  return out;
+}
+
+test "the patches turn the old tree's shape into the new tree's" {
+  let mut random = Random.fromSeed(2026);
+  let mut moves: usize = 0;
+  let mut inserts: usize = 0;
+  let mut removes: usize = 0;
+
+  for (let round in 0..400) {
+    let old = tree(mut random, 3);
+    let mut new = tree(mut random, 3);
+
+    if (round % 4 != 0) {
+      new = mutated(mut random, old);
+    }
+
+    let patches = Patch.between(old, new);
+
+    for (let patch in patches) {
+      match (patch) {
+        | Move { parent: _, start: _, end: _ } => { moves = moves + 1; }
+        | Insert { path: _ }                   => { inserts = inserts + 1; }
+        | Remove { path: _ }                   => { removes = removes + 1; }
+        | Replace { path: _ }                  => {}
+        | SetText { path: _, text: _ }         => {}
+        | SetLayout { path: _, layout: _ }     => {}
+      };
+    }
+
+    let mut shape = shapeOf(old);
+    applyAll(mut shape, patches, new);
+    assert(sameShape(shape, shapeOf(new)));
+  }
+
+  // The pairs reach every kind of patch that changes a list.
+  assert(moves > 50 && inserts > 50 && removes > 50);
+}
+
+test "a tree and its copy with one keyed row changed differ by that row" {
+  let mut rows: Vec<Element<i32>> = Vec.new();
+  let mut changed: Vec<Element<i32>> = Vec.new();
+
+  for (let at in 0..200) {
+    Vec.push(mut rows, Element.text("row {at}").key("r{at}"));
+
+    if (at == 120) {
+      Vec.push(mut changed, Element.text("changed").key("r{at}"));
+    }
+    else {
+      Vec.push(mut changed, Element.text("row {at}").key("r{at}"));
+    }
+  }
+
+  let old: Element<i32> = Element.column(move rows);
+  let new: Element<i32> = Element.column(move changed);
+  let patches = Patch.between(old, new);
+  assert(Vec.len(patches) == 1);
+  assert(patches[0].text() == String.from("text 120 \"changed\""));
+}

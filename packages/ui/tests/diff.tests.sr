@@ -1,0 +1,113 @@
+// The patches from `old` to `new`, each as text.
+let patches(old: Element<i32>, new: Element<i32>): Vec<String> {
+  let mut out: Vec<String> = Vec.new();
+  let found = Patch.between(old, new);
+
+  for (let patch in found) {
+    Vec.push(mut out, patch.text());
+  }
+
+  return out;
+}
+
+let texts(words: Slice<str>): Vec<String> {
+  let mut out: Vec<String> = Vec.new();
+
+  for (let word in words) {
+    Vec.push(mut out, String.from(word));
+  }
+
+  return out;
+}
+
+// A column of texts, each keyed by its text.
+let keyedColumn(words: Slice<str>): Element<i32> {
+  let mut children: Vec<Element<i32>> = Vec.new();
+
+  for (let word in words) {
+    Vec.push(mut children, Element.text(word).key(word));
+  }
+
+  return Element.column(move children);
+}
+
+// A column of texts with no keys.
+let plainColumn(words: Slice<str>): Element<i32> {
+  let mut children: Vec<Element<i32>> = Vec.new();
+
+  for (let word in words) {
+    Vec.push(mut children, Element.text(word));
+  }
+
+  return Element.column(move children);
+}
+
+test "the same tree needs no patch" {
+  let words: Array<str, 3> = ["a", "b", "c"];
+  assert(Vec.len(patches(keyedColumn(words), keyedColumn(words))) == 0);
+}
+
+test "changed text is one patch" {
+  let before = Element.column(Vec.from([Element.text("a"), Element.text("b")]));
+  let after = Element.column(Vec.from([Element.text("a"), Element.text("z")]));
+  let wanted: Array<str, 1> = ["text 1 \"z\""];
+  assert(patches(before, after) == texts(wanted));
+}
+
+test "a changed layout is one patch" {
+  let before: Element<i32> = Element.text("a");
+  let after: Element<i32> = Element.text("a").gap(1.0);
+  let wanted: Array<str, 1> = ["layout root"];
+  assert(patches(before, after) == texts(wanted));
+}
+
+test "a kind or a key that changes is a replace" {
+  let before = Element.column(Vec.from([Element.text("a"), Element.spacer()]));
+  let after = Element.column(Vec.from([Element.spacer(), Element.spacer().key("k")]));
+  let wanted: Array<str, 2> = ["replace 0", "replace 1"];
+  assert(patches(before, after) == texts(wanted));
+}
+
+test "a keyed list reversed is moves only" {
+  let before: Array<str, 4> = ["a", "b", "c", "d"];
+  let after: Array<str, 4> = ["d", "c", "b", "a"];
+  let wanted: Array<str, 3> = ["move root: 3 -> 0", "move root: 3 -> 1", "move root: 3 -> 2"];
+  assert(patches(keyedColumn(before), keyedColumn(after)) == texts(wanted));
+}
+
+test "an element inserted in the middle of a keyed list is one insert" {
+  let before: Array<str, 3> = ["a", "b", "c"];
+  let after: Array<str, 4> = ["a", "x", "b", "c"];
+  let wanted: Array<str, 1> = ["insert 1"];
+  assert(patches(keyedColumn(before), keyedColumn(after)) == texts(wanted));
+}
+
+test "a keyed element gone is removed, the last first" {
+  let before: Array<str, 4> = ["a", "b", "c", "d"];
+  let after: Array<str, 2> = ["a", "c"];
+  let wanted: Array<str, 2> = ["remove 3", "remove 1"];
+  assert(patches(keyedColumn(before), keyedColumn(after)) == texts(wanted));
+}
+
+test "an unkeyed list grown at its end is inserts at the end" {
+  let before: Array<str, 2> = ["a", "b"];
+  let after: Array<str, 4> = ["a", "b", "c", "d"];
+  let wanted: Array<str, 2> = ["insert 2", "insert 3"];
+  assert(patches(plainColumn(before), plainColumn(after)) == texts(wanted));
+  let shrunk: Array<str, 2> = ["remove 3", "remove 2"];
+  assert(patches(plainColumn(after), plainColumn(before)) == texts(shrunk));
+}
+
+test "a list with a key missing or shared is matched by position" {
+  let before = Element.column(Vec.from([Element.text("a").key("k"), Element.text("b").key("k")]));
+  let after = Element.column(Vec.from([Element.text("b").key("k"), Element.text("a").key("k")]));
+  let wanted: Array<str, 2> = ["text 0 \"b\"", "text 1 \"a\""];
+  assert(patches(before, after) == texts(wanted));
+}
+
+test "a scroll's child is patched below it" {
+  let before: Element<i32> = Element.scroll(Element.text("a"));
+  let after: Element<i32> = Element.scroll(Element.text("b"));
+  let wanted: Array<str, 1> = ["text 0 \"b\""];
+  assert(patches(before, after) == texts(wanted));
+}

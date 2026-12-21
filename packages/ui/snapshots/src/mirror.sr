@@ -1,0 +1,202 @@
+import ui(Element, ElementKind, Layout, Patch);
+
+
+impl Shape = {
+  when Clone {
+    let clone(this) {
+      let mut children: Vec<Shape> = Vec.new();
+
+      for (let child in this.children) {
+        Vec.push(mut children, child.clone());
+      }
+
+      return Shape {
+        kind: this.kind.clone();
+        text: this.text.clone();
+        key: this.key.clone();
+        layout: this.layout;
+        children: children;
+      };
+    }
+  }
+}
+
+// The shape of `element` and its children.
+export let shapeOf<Msg>(element: Element<Msg>): Shape {
+  let mut children: Vec<Shape> = Vec.new();
+  let kind: View<ElementKind<Msg>> = element.kind;
+  let mut name = String.from("spacer");
+  let mut text = String.new();
+
+  match (kind) {
+    | Text { text: shown } => {
+        name = String.from("text");
+        text = shown.clone();
+      }
+    | Row { children: inner } => {
+        name = String.from("row");
+        shapesOf(inner, mut children);
+      }
+    | Column { children: inner } => {
+        name = String.from("column");
+        shapesOf(inner, mut children);
+      }
+    | Layers { children: inner } => {
+        name = String.from("layers");
+        shapesOf(inner, mut children);
+      }
+    | Scroll { child } => {
+        name = String.from("scroll");
+        Vec.push(mut children, shapeOf(child));
+      }
+    | Spacer => {}
+  };
+
+  return Shape {
+    kind: name;
+    text: text;
+    key: element.key.clone();
+    layout: element.layout;
+    children: children;
+  };
+}
+
+let shapesOf<Msg>(elements: Slice<Element<Msg>>, mut out: Vec<Shape>): unit {
+  for (let element in elements) {
+    Vec.push(mut out, shapeOf(element));
+  }
+}
+
+// The shape of the element of `new` at `path`.
+let shapeAt<Msg>(new: Element<Msg>, path: Slice<usize>, depth: usize): Shape {
+  if (depth == Slice.len(path)) {
+    return shapeOf(new);
+  }
+
+  let kind: View<ElementKind<Msg>> = new.kind;
+  let index = path[depth];
+
+  let found: Shape = match (kind) {
+    | Text { text: _ }    => { panic("a path below a text") }
+    | Row { children }    => { shapeAt(children[index], path, depth + 1) }
+    | Column { children } => { shapeAt(children[index], path, depth + 1) }
+    | Layers { children } => { shapeAt(children[index], path, depth + 1) }
+    | Scroll { child }    => { shapeAt(child, path, depth + 1) }
+    | Spacer              => { panic("a path below a spacer") }
+  };
+
+  return found;
+}
+
+// Whether two shapes are the same, their children too.
+export let sameShape(a: Shape, b: Shape): bool {
+  if (a.kind != b.kind || a.text != b.text || a.key != b.key || a.layout != b.layout) {
+    return false;
+  }
+
+  if (Vec.len(a.children) != Vec.len(b.children)) {
+    return false;
+  }
+
+  let mut index: usize = 0;
+
+  while (index < Vec.len(a.children)) {
+    if (!sameShape(a.children[index], b.children[index])) {
+      return false;
+    }
+
+    index = index + 1;
+  }
+
+  return true;
+}
+
+// `patches` applied to `shape` in order, the new tree `new` giving what an
+// insert or a replace adds.
+export let applyAll<Msg>(mut shape: Shape, patches: Slice<Patch>, new: Element<Msg>): unit {
+  for (let patch in patches) {
+    applyOne(mut shape, patch, new);
+  }
+}
+
+let applyOne<Msg>(mut shape: Shape, patch: Patch, new: Element<Msg>): unit {
+  match (patch) {
+    | Replace { path } => {
+        replaceAt(mut shape, path, 0, shapeAt(new, path, 0));
+      }
+    | SetText { path, text } => {
+        textAt(mut shape, path, 0, text);
+      }
+    | SetLayout { path, layout } => {
+        layoutAt(mut shape, path, 0, layout);
+      }
+    | Insert { path } => {
+        let last = Slice.len(path) - 1;
+        insertAt(mut shape, path, 0, last, shapeAt(new, path, 0));
+      }
+    | Remove { path } => {
+        let last = Slice.len(path) - 1;
+        removeAt(mut shape, path, 0, last);
+      }
+    | Move { parent, start, end } => {
+        moveAt(mut shape, parent, 0, start, end);
+      }
+  };
+}
+
+let replaceAt(mut node: Shape, path: Slice<usize>, depth: usize, move fresh: Shape): unit {
+  if (depth == Slice.len(path)) {
+    node = fresh;
+  }
+  else {
+    replaceAt(mut node.children[path[depth]], path, depth + 1, move fresh);
+  }
+}
+
+let textAt(mut node: Shape, path: Slice<usize>, depth: usize, text: String): unit {
+  if (depth == Slice.len(path)) {
+    node.text = text.clone();
+  }
+  else {
+    textAt(mut node.children[path[depth]], path, depth + 1, text);
+  }
+}
+
+let layoutAt(mut node: Shape, path: Slice<usize>, depth: usize, layout: Layout): unit {
+  if (depth == Slice.len(path)) {
+    node.layout = layout;
+  }
+  else {
+    layoutAt(mut node.children[path[depth]], path, depth + 1, layout);
+  }
+}
+
+// `fresh` inserted at `path[last]` among the children of the node at the
+// path before it.
+let insertAt(mut node: Shape, path: Slice<usize>, depth: usize, last: usize, move fresh: Shape): unit {
+  if (depth == last) {
+    Vec.insert(mut node.children, path[last], move fresh);
+  }
+  else {
+    insertAt(mut node.children[path[depth]], path, depth + 1, last, move fresh);
+  }
+}
+
+let removeAt(mut node: Shape, path: Slice<usize>, depth: usize, last: usize): unit {
+  if (depth == last) {
+    let gone = Vec.remove(mut node.children, path[last]);
+  }
+  else {
+    removeAt(mut node.children[path[depth]], path, depth + 1, last);
+  }
+}
+
+let moveAt(mut node: Shape, parent: Slice<usize>, depth: usize, start: usize, end: usize): unit {
+  if (depth == Slice.len(parent)) {
+    let moved = Vec.remove(mut node.children, start);
+    Vec.insert(mut node.children, end, move moved);
+  }
+  else {
+    moveAt(mut node.children[parent[depth]], parent, depth + 1, start, end);
+  }
+}
