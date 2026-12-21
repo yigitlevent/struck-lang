@@ -5,7 +5,7 @@ import llvm(emitSplit);
 import lower(lowerFrom, lowerTests);
 import native:runtime_object(processId, runtimeObject);
 import opt(optimize);
-import project:packages:strings(ioMessage, joinPath, stripPrefix, textBytes);
+import project:packages:strings(claimFolder, ioMessage, joinPath, stripPrefix, textBytes);
 import project:prelude(preludeModules);
 import runtime(entryAssertLeft, entryAssertRight, entryDrop, entryError, entryOutput, entryPrint, entryResult, runtimeSource);
 import target(hostTarget);
@@ -2033,25 +2033,25 @@ let pushDigits(mut out: Vec<u8>, digits: Vec<u8>, first: usize, last: usize): un
 // A built program's scratch folder.
 impl Scratch = {
   // A folder of its own, `struck-native-<process>-<n>` of the temporary
-  // folder, `n` the first free number.
+  // folder, `n` the first free number. It is claimed, so threads that build
+  // at once, and processes on a system without a process number, never
+  // share one.
   let create(): Result<Scratch, NativeError> {
     let base = Directory.temporary().text;
     let process = processId();
-    let mut number: usize = 0;
-    let mut path = joinPath(base, "struck-native-{process}-{number}");
 
-    while (Directory.exists(path)) {
-      number = number + 1;
-      path = joinPath(base, "struck-native-{process}-{number}");
-    }
-
-    if (Directory.create(path) is .Err(error)) {
-      return Result.Err {
-        error: NativeError.Tool { message: "couldn't make {path}: {ioMessage(error)}" };
-      };
-    }
-
-    return Result.Ok { value: Scratch { path: path } };
+    return match (claimFolder(base, "struck-native-{process}")) {
+      | Ok { value } => {
+          Result.Ok { value: Scratch { path: value } }
+        }
+      | Err { error } => {
+          Result.Err {
+            error: NativeError.Tool {
+              message: "couldn't make a folder in {base}: {ioMessage(error)}";
+            };
+          }
+        }
+    };
   }
 
   // The path of `name` in the folder.

@@ -70,6 +70,43 @@ export let readableName(text: str): String {
 // `base` and `part` with one `/` between, `part` alone when it is absolute.
 export let joinPath(base: str, part: str): String { return Path.join(Path.of(base), part).text; }
 
+// A new folder `<prefix>-<n>` in `base`, `n` the first number no folder
+// has. `Directory.createNew` fails when a folder is there, so two threads or
+// processes that claim at once never get the same one (02 §07.06.23).
+export let claimFolder(base: str, prefix: str): Result<String, IoError> {
+  // Another thread may make `base` between `create`'s look and its making:
+  // the folder being there is what counts.
+  match (Directory.create(base)) {
+    | Ok { value: _ } => {}
+    | Err { error } => {
+        if (!Directory.exists(base)) {
+          return Result.Err { error: error };
+        }
+      }
+  };
+
+  let mut number: usize = 0;
+
+  while (true) {
+    let path = joinPath(base, "{prefix}-{number}");
+
+    match (Directory.createNew(path)) {
+      | Ok { value: _ } => {
+          return Result.Ok { value: path };
+        }
+      | Err { error } => {
+          if (error != IoError.AlreadyExists) {
+            return Result.Err { error: error };
+          }
+        }
+    };
+
+    number = number + 1;
+  }
+
+  return Result.Err { error: IoError.AlreadyExists };
+}
+
 // The folder of a path; the empty text for none.
 export let parentPath(path: str): String {
   return match (Path.parent(Path.of(path))) {

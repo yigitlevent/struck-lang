@@ -1,4 +1,5 @@
 import driver(analyze);
+import project:packages:strings(claimFolder, joinPath);
 import project:scan(loadProject);
 import resolver(resolveProject);
 import typecheck(checkTypes);
@@ -12,19 +13,31 @@ import workers(inParallel, threadsFrom);
 // the thread: tests that run at once, in processes or threads of their own,
 // may check the same text.
 export let freshRoot(text: str): String {
-  let root = Directory.temporary().join("struck-check-{hashText(text)}-{processName()}").text;
+  let temporary = Directory.temporary().text;
+  let name = "struck-check-{hashText(text)}";
+
+  // Without a thread number, as on Windows and macOS, the folder is claimed
+  // with the first free number instead.
+  let thread = threadName();
+
+  if (Option.isNone(thread)) {
+    return Result.expect(claimFolder(temporary, name), "a folder can be made in the temporary folder");
+  }
+
+  let number = Option.unwrap(move thread);
+  let root = joinPath(temporary, "{name}-{number}");
   let _ = Directory.remove(root);
   let _ = Directory.create(root);
   return root;
 }
 
-// The number of this thread, unique across processes, or `0` on a system
-// with no `/proc`: a sweep's threads (`eachInParallel`) may check the same
+// The number of this thread, unique across processes; `None` on a system
+// with no `/proc`. A sweep's threads (`eachInParallel`) may check the same
 // text.
-let processName(): String {
+let threadName(): Option<String> {
   return match (Path.of("/proc/thread-self").canonical()) {
-    | Ok { value }     => { Option.unwrapOr(value.fileName(), String.from("0")) }
-    | Err { error: _ } => { String.from("0") }
+    | Ok { value }     => { value.fileName() }
+    | Err { error: _ } => { Option.None }
   };
 }
 
