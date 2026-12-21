@@ -44,6 +44,9 @@ A message given to `onClick` is bound to a typed local first: a variant value ty
 | `Program.of(update, view)` | A program's two functions, each boxed: one with an effect other than `alloc` is O0017 |
 | `Action<Msg>` | The work `update` asks for; `Action.none()` and `Action.batch(…)` |
 | `Driver.new(model, program, size)` | A backend with no screen, for tests: `send`, `clickKey`, `typeInto`, then `model()`, `tree()`, `actions()` and `screen()` |
+| `Laid.of(element, area, measure)` | The tree laid out: a rectangle for each element. Fixed and percent lengths first, then content, then the fills share the rest by weight within their bounds; a row or column that overflows shrinks its fixed and percent children down to their minimums, and a content length never below its content |
+| `laid.snapped()` | Every edge rounded to a whole unit, so elements that meet still meet |
+| `Measure` | The trait a backend gives the layout to measure text; `CellMeasure` measures one cell a `char`, as a terminal does, and `wrap` gives its lines |
 | `Size`, `Point`, `Rect` | Sizes and places in a backend's units: cells on a terminal, logical pixels elsewhere |
 | `rect.contains(point)` | Whether the point is inside; the top and left edges count, the bottom and right don't |
 

@@ -7,12 +7,19 @@ A test compares a driver's `screen()` with a pinned file: `matchesPin(app.screen
 A pin is the screen as text:
 
 ```text
-size 40x10
+size 20x3
 
-column
-  text "count 2" key=count
-  row gap=1
-    text "add" key=add on-click
++--------------------+
+|count 2             |
+|add reset           |
+|                    |
++--------------------+
+
+column @0,0 20x3
+  text "count 2" key=count @0,0 20x1
+  row gap=1 @0,1 20x1
+    text "add" key=add on-click @0,1 3x1
+    text "reset" key=reset on-click @4,1 5x1
 ```
 
-The first line is the size, then an empty line, then the tree, one element a line: its kind, the text of a text element, its key, each layout attribute that isn't the default, and its handlers. A child is indented two spaces below its parent.
+The first line is the size. Then come the screen's cells in a frame, each element's text drawn inside its rectangle and its parents'. Last is the tree, one element a line: its kind, the text of a text element, its key, each layout attribute that isn't the default, its handlers, its rectangle as `@x,y widthxheight`, and a scroll's `extent` when its content is longer. A child is indented two spaces below its parent.

@@ -1,7 +1,19 @@
+import cells(wrap);
+
+
 impl<Model, Msg: Clone> Driver<Model, Msg> = {
   let new(move model, move program, size) {
     let tree = program.view(model);
-    return Driver { program: program; model: model; tree: tree; size: size; actions: Vec.new() };
+    let laid = layOut(tree, size);
+
+    return Driver {
+      program: program;
+      model: model;
+      tree: tree;
+      laid: laid;
+      size: size;
+      actions: Vec.new();
+    };
   }
 
   let send(mut this, move message) {
@@ -12,6 +24,7 @@ impl<Model, Msg: Clone> Driver<Model, Msg> = {
     }
 
     this.tree = this.program.view(this.model);
+    this.laid = layOut(this.tree, this.size);
   }
 
   let clickKey(mut this, key) {
@@ -38,11 +51,14 @@ impl<Model, Msg: Clone> Driver<Model, Msg> = {
 
   let model(this): View<Model> { return this.model; }
   let tree(this): View<Element<Msg>> { return this.tree; }
+  let laid(this): View<Laid> { return this.laid; }
   let actions(this): Slice<Action<Msg>> { return this.actions; }
 
   let screen(this) {
     let mut out = String.from("size {units(this.size.width)}x{units(this.size.height)}\n\n");
-    outline(this.tree, 0, mut out);
+    String.push(mut out, drawn(this.tree, this.laid, this.size));
+    String.push(mut out, "\n");
+    outline(this.tree, this.laid, 0, mut out);
     return out;
   }
 }
@@ -224,7 +240,7 @@ let layoutText(mut out: String, layout: Layout) {
 }
 
 // `element` and its children, one a line, from `depth`.
-let outline<Msg>(element: Element<Msg>, depth: usize, mut out: String): unit {
+let outline<Msg>(element: Element<Msg>, laid: Laid, depth: usize, mut out: String): unit {
   for (let step in 0..depth) {
     String.push(mut out, "  ");
   }
@@ -256,20 +272,145 @@ let outline<Msg>(element: Element<Msg>, depth: usize, mut out: String): unit {
     String.push(mut out, " on-text");
   }
 
+  let rect = laid.rect;
+  String.push(mut out, " @{units(rect.x)},{units(rect.y)} {units(rect.width)}x{units(rect.height)}");
+
+  if (laid.extent != Size.of(rect.width, rect.height)) {
+    String.push(mut out, " extent={units(laid.extent.width)}x{units(laid.extent.height)}");
+  }
+
   String.push(mut out, "\n");
 
   match (kind) {
     | Text { text: _ }    => {}
-    | Row { children }    => { outlineAll(children, depth + 1, mut out); }
-    | Column { children } => { outlineAll(children, depth + 1, mut out); }
-    | Layers { children } => { outlineAll(children, depth + 1, mut out); }
-    | Scroll { child }    => { outline(child, depth + 1, mut out); }
+    | Row { children }    => { outlineAll(children, laid.children, depth + 1, mut out); }
+    | Column { children } => { outlineAll(children, laid.children, depth + 1, mut out); }
+    | Layers { children } => { outlineAll(children, laid.children, depth + 1, mut out); }
+    | Scroll { child }    => { outline(child, laid.children[0], depth + 1, mut out); }
     | Spacer              => {}
   };
 }
 
-let outlineAll<Msg>(children: Slice<Element<Msg>>, depth: usize, mut out: String): unit {
+let outlineAll<Msg>(children: Slice<Element<Msg>>, laid: Slice<Laid>, depth: usize, mut out: String): unit {
+  let mut index: usize = 0;
+
   for (let child in children) {
-    outline(child, depth, mut out);
+    outline(child, laid[index], depth, mut out);
+    index = index + 1;
+  }
+}
+
+// `tree` laid out on a screen of `size`, snapped to whole cells.
+let layOut<Msg>(tree: Element<Msg>, size: Size): Laid {
+  return Laid.of(tree, Rect.of(0.0, 0.0, size.width, size.height), CellMeasure.new()).snapped();
+}
+
+// The cells of a screen in a frame, a `char` each, row after row.
+let drawn<Msg>(tree: Element<Msg>, laid: Laid, size: Size): String {
+  let width = cellsOf(size.width);
+  let height = cellsOf(size.height);
+  let mut cells: Vec<char> = Vec.new();
+
+  for (let at in 0..width * height) {
+    Vec.push(mut cells, ' ');
+  }
+
+  let screen = Clip { left: 0; top: 0; right: i64.fromLossy(width); bottom: i64.fromLossy(height) };
+  draw(tree, laid, screen, width, mut cells);
+  let mut edge = String.from("+");
+
+  for (let at in 0..width) {
+    String.push(mut edge, "-");
+  }
+
+  String.push(mut edge, "+\n");
+  let mut out = edge.clone();
+
+  for (let row in 0..height) {
+    String.push(mut out, "|");
+
+    for (let column in 0..width) {
+      let c = cells[row * width + column];
+      String.push(mut out, "{c}");
+    }
+
+    String.push(mut out, "|\n");
+  }
+
+  String.push(mut out, edge);
+  return out;
+}
+
+// Whole cells of a length, none when it is below one.
+let cellsOf(length: f32): usize {
+  if (length < 1.0) {
+    return 0;
+  }
+
+  return usize.fromLossy(Math.floor(length));
+}
+
+// The cells of `element` and its children, inside `clip`: each element is
+// drawn only inside its own rectangle and its parents'.
+let draw<Msg>(element: Element<Msg>, laid: Laid, clip: Clip, width: usize, mut cells: Vec<char>): unit {
+  let inner = clip.within(laid.rect);
+  let kind: View<ElementKind<Msg>> = element.kind;
+
+  match (kind) {
+    | Text { text }       => { drawText(text, laid.rect, inner, width, mut cells); }
+    | Row { children }    => { drawAll(children, laid.children, inner, width, mut cells); }
+    | Column { children } => { drawAll(children, laid.children, inner, width, mut cells); }
+    | Layers { children } => { drawAll(children, laid.children, inner, width, mut cells); }
+    | Scroll { child }    => { draw(child, laid.children[0], inner, width, mut cells); }
+    | Spacer              => {}
+  };
+}
+
+// `text` wrapped to `rect`'s width, from its top left cell, inside `clip`.
+let drawText(text: str, rect: Rect, clip: Clip, width: usize, mut cells: Vec<char>): unit {
+  let lines = wrap(text, rect.width);
+  let mut row = i64.fromLossy(rect.y);
+
+  for (let line in lines) {
+    let mut column = i64.fromLossy(rect.x);
+
+    for (let c in String.chars(line)) {
+      if (clip.holds(column, row)) {
+        cells[usize.fromLossy(row) * width + usize.fromLossy(column)] = c;
+      }
+
+      column = column + 1;
+    }
+
+    row = row + 1;
+  }
+}
+
+let drawAll<Msg>(children: Slice<Element<Msg>>, laid: Slice<Laid>, clip: Clip, width: usize, mut cells: Vec<char>): unit {
+  let mut index: usize = 0;
+
+  for (let child in children) {
+    draw(child, laid[index], clip, width, mut cells);
+    index = index + 1;
+  }
+}
+
+impl Clip = {
+  let within(this, rect) {
+    let left = i64.fromLossy(rect.x);
+    let top = i64.fromLossy(rect.y);
+    let right = left + i64.fromLossy(rect.width);
+    let bottom = top + i64.fromLossy(rect.height);
+
+    return Clip {
+      left: Math.max(this.left, left);
+      top: Math.max(this.top, top);
+      right: Math.min(this.right, right);
+      bottom: Math.min(this.bottom, bottom);
+    };
+  }
+
+  let holds(this, column, row) {
+    return column >= this.left && column < this.right && row >= this.top && row < this.bottom;
   }
 }

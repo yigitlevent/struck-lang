@@ -115,3 +115,503 @@ impl Layout = {
     }
   }
 }
+
+impl Laid = {
+  let of<Msg, T: Measure>(element: Element<Msg>, area: Rect, measure: T): Laid {
+    return place(element, area, measure);
+  }
+
+  let snapped(this) {
+    let left = Math.round(this.rect.x);
+    let top = Math.round(this.rect.y);
+    let right = Math.round(this.rect.x + this.rect.width);
+    let bottom = Math.round(this.rect.y + this.rect.height);
+    let mut children: Vec<Laid> = Vec.new();
+
+    for (let child in this.children) {
+      Vec.push(mut children, child.snapped());
+    }
+
+    return Laid {
+      rect: Rect.of(left, top, right - left, bottom - top);
+      extent: snappedExtent(this, right - left, bottom - top);
+      children: children;
+    };
+  }
+
+  when Clone {
+    let clone(this) {
+      let mut children: Vec<Laid> = Vec.new();
+
+      for (let child in this.children) {
+        Vec.push(mut children, child.clone());
+      }
+
+      return Laid { rect: this.rect; extent: this.extent; children: children };
+    }
+  }
+}
+
+let least(a: f32, b: f32): f32 {
+  if (a < b) {
+    return a;
+  }
+
+  return b;
+}
+
+let most(a: f32, b: f32): f32 {
+  if (a > b) {
+    return a;
+  }
+
+  return b;
+}
+
+// `value` within the rule's bounds; the minimum wins over the maximum.
+let bounded(value: f32, rule: SizeRule): f32 {
+  let mut out = value;
+
+  if (rule.max is .Some { value: high }) {
+    out = least(out, high);
+  }
+
+  if (rule.min is .Some { value: low }) {
+    out = most(out, low);
+  }
+
+  return out;
+}
+
+// The rule of `layout` along an axis: its width, or its height.
+let ruleAlong(layout: Layout, horizontal: bool): SizeRule {
+  if (horizontal) {
+    return layout.width;
+  }
+
+  return layout.height;
+}
+
+// The size `element` asks for when it may be at most `maxWidth` wide: its
+// content and padding, its fixed lengths, within its bounds. A percent or a
+// fill counts as its content here: the parent decides it.
+let intrinsic<Msg, T: Measure>(element: Element<Msg>, maxWidth: f32, measure: T): Size {
+  let layout = element.layout;
+  let padding = layout.padding;
+  let across = padding.left + padding.right;
+  let down = padding.top + padding.bottom;
+  let mut outerMax = maxWidth;
+
+  if (layout.width.length is .Fixed { value }) {
+    outerMax = bounded(value, layout.width);
+  }
+
+  let innerMax = most(outerMax - across, 0.0);
+  let kind: View<ElementKind<Msg>> = element.kind;
+
+  let content: Size = match (kind) {
+    | Text { text }       => { measure.measure(text, innerMax) }
+    | Row { children }    => { lineContent(children, innerMax, true, layout.gap, measure) }
+    | Column { children } => { lineContent(children, innerMax, false, layout.gap, measure) }
+    | Layers { children } => { layersContent(children, innerMax, measure) }
+    | Scroll { child }    => { intrinsic(child, innerMax, measure) }
+    | Spacer              => { Size.of(0.0, 0.0) }
+  };
+
+  let mut width = content.width + across;
+  let mut height = content.height + down;
+
+  if (layout.width.length is .Fixed { value }) {
+    width = value;
+  }
+
+  if (layout.height.length is .Fixed { value }) {
+    height = value;
+  }
+
+  return Size.of(bounded(width, layout.width), bounded(height, layout.height));
+}
+
+// The content size of a row (`horizontal`) or a column of `children`.
+let lineContent<Msg, T: Measure>(children: Slice<Element<Msg>>, innerMax: f32, horizontal: bool, gap: f32, measure: T): Size {
+  let mut along: f32 = 0.0;
+  let mut across: f32 = 0.0;
+  let mut first = true;
+
+  for (let child in children) {
+    let size = intrinsic(child, innerMax, measure);
+
+    if (!first) {
+      along = along + gap;
+    }
+
+    first = false;
+
+    if (horizontal) {
+      along = along + size.width;
+      across = most(across, size.height);
+    }
+    else {
+      along = along + size.height;
+      across = most(across, size.width);
+    }
+  }
+
+  if (horizontal) {
+    return Size.of(along, across);
+  }
+
+  return Size.of(across, along);
+}
+
+// The content size of layers: the largest child on each axis.
+let layersContent<Msg, T: Measure>(children: Slice<Element<Msg>>, innerMax: f32, measure: T): Size {
+  let mut width: f32 = 0.0;
+  let mut height: f32 = 0.0;
+
+  for (let child in children) {
+    let size = intrinsic(child, innerMax, measure);
+    width = most(width, size.width);
+    height = most(height, size.height);
+  }
+
+  return Size.of(width, height);
+}
+
+// `rect` less `padding`, never less than nothing.
+let inside(rect: Rect, padding: Edges): Rect {
+  let width = most(rect.width - padding.left - padding.right, 0.0);
+  let height = most(rect.height - padding.top - padding.bottom, 0.0);
+  return Rect.of(rect.x + padding.left, rect.y + padding.top, width, height);
+}
+
+// `element` laid out in `rect`, which it fills.
+let place<Msg, T: Measure>(element: Element<Msg>, rect: Rect, measure: T): Laid {
+  let layout = element.layout;
+  let inner = inside(rect, layout.padding);
+  let kind: View<ElementKind<Msg>> = element.kind;
+  let mut extent = Size.of(rect.width, rect.height);
+
+  let children: Vec<Laid> = match (kind) {
+    | Text { text: _ } => {
+        Vec.new()
+      }
+    | Row { children } => {
+        placeLine(children, inner, true, layout, measure)
+      }
+    | Column { children } => {
+        placeLine(children, inner, false, layout, measure)
+      }
+    | Layers { children } => {
+        placeLayers(children, inner, layout, measure)
+      }
+    | Scroll { child } => {
+        let size = intrinsic(child, inner.width, measure);
+        let mut width = inner.width;
+
+        if (child.layout.width.length is .Fixed { value }) {
+          width = bounded(value, child.layout.width);
+        }
+
+        let height = most(size.height, inner.height);
+
+        extent = Size.of(width + layout.padding.left + layout.padding.right, height
+          + layout.padding.top
+          + layout.padding.bottom);
+
+        Vec.from([place(child, Rect.of(inner.x, inner.y, width, height), measure)])
+      }
+    | Spacer => {
+        Vec.new()
+      }
+  };
+
+  return Laid { rect: rect; extent: extent; children: children };
+}
+
+// A child's length across a row or a column whose inner cross length is
+// `room`, with `along` its length on the main axis.
+let crossLength<Msg, T: Measure>(child: Element<Msg>, room: f32, along: f32, horizontal: bool, cross: CrossAlign, measure: T): f32 {
+  let rule = ruleAlong(child.layout, !horizontal);
+
+  if (rule.length is .Fixed { value }) {
+    return bounded(value, rule);
+  }
+
+  if (rule.length is .Percent { value }) {
+    return bounded(room * value / 100.0, rule);
+  }
+
+  if (rule.length is .Fill { weight: _ }) {
+    return bounded(room, rule);
+  }
+
+  if (cross is .Stretch) {
+    return bounded(room, rule);
+  }
+
+  if (horizontal) {
+    return bounded(intrinsic(child, along, measure).height, rule);
+  }
+
+  return bounded(intrinsic(child, room, measure).width, rule);
+}
+
+// Where a child of length `length` starts across `room`.
+let crossOffset(cross: CrossAlign, room: f32, length: f32): f32 {
+  if (cross is .Center) {
+    return (room - length) / 2.0;
+  }
+
+  if (cross is .End) {
+    return room - length;
+  }
+
+  return 0.0;
+}
+
+// The children of a row (`horizontal`) or a column, laid out in `inner`.
+let placeLine<Msg, T: Measure>(children: Slice<Element<Msg>>, inner: Rect, horizontal: bool, layout: Layout, measure: T): Vec<Laid> {
+  let count = Slice.len(children);
+  let mut out: Vec<Laid> = Vec.new();
+
+  if (count == 0) {
+    return out;
+  }
+
+  let mut room = inner.height;
+  let mut crossRoom = inner.width;
+
+  if (horizontal) {
+    room = inner.width;
+    crossRoom = inner.height;
+  }
+
+  let gaps = layout.gap * f32.fromLossy(count - 1);
+  let available = most(room - gaps, 0.0);
+  let lengths = mainLengths(children, room, available, crossRoom, horizontal, layout.cross, measure);
+  let mut used: f32 = 0.0;
+
+  for (let length in lengths) {
+    used = used + length;
+  }
+
+  let free = most(available - used, 0.0);
+  let mut at: f32 = 0.0;
+  let mut between: f32 = layout.gap;
+
+  match (layout.main) {
+    | Start => {}
+    | Center => {
+        at = free / 2.0;
+      }
+    | End => {
+        at = free;
+      }
+    | SpaceBetween => {
+        if (count > 1) {
+          between = layout.gap + free / f32.fromLossy(count - 1);
+        }
+      }
+  };
+
+  let mut index: usize = 0;
+
+  for (let child in children) {
+    let along = lengths[index];
+    let across = crossLength(child, crossRoom, along, horizontal, layout.cross, measure);
+    let offset = crossOffset(layout.cross, crossRoom, across);
+    let mut rect = Rect.of(inner.x + offset, inner.y + at, across, along);
+
+    if (horizontal) {
+      rect = Rect.of(inner.x + at, inner.y + offset, along, across);
+    }
+
+    Vec.push(mut out, place(child, rect, measure));
+    at = at + along + between;
+    index = index + 1;
+  }
+
+  return out;
+}
+
+// Each child's length along a row (`horizontal`) or a column: fixed,
+// percent and content lengths first, then the fills share what is left by
+// weight, a fill its bounds hold at a length out of the sharing; then, when
+// the lengths overflow `available`, each shrinks in proportion to its
+// length, down to its minimum.
+let mainLengths<Msg, T: Measure>(children: Slice<Element<Msg>>, room: f32, available: f32, crossRoom: f32, horizontal: bool, cross: CrossAlign, measure: T): Vec<f32> {
+  let mut lengths: Vec<f32> = Vec.new();
+  let mut sharing: Vec<bool> = Vec.new();
+
+  for (let child in children) {
+    let rule = ruleAlong(child.layout, horizontal);
+    let mut length: f32 = 0.0;
+    let mut fill = false;
+
+    match (rule.length) {
+      | Fixed { value } => {
+          length = bounded(value, rule);
+        }
+      | Percent { value } => {
+          length = bounded(room * value / 100.0, rule);
+        }
+      | Fill { weight: _ } => {
+          fill = true;
+        }
+      | Content => {
+          if (horizontal) {
+            length = bounded(intrinsic(child, available, measure).width, rule);
+          }
+          else {
+            let width = crossLength(child, crossRoom, 0.0, false, cross, measure);
+            length = bounded(intrinsic(child, width, measure).height, rule);
+          }
+        }
+    };
+
+    Vec.push(mut lengths, length);
+    Vec.push(mut sharing, fill);
+  }
+
+  shareFills(children, available, horizontal, mut lengths, mut sharing);
+  shrink(children, available, horizontal, mut lengths);
+  return lengths;
+}
+
+// The fills' shares of what the other lengths leave of `available`.
+let shareFills<Msg>(children: Slice<Element<Msg>>, available: f32, horizontal: bool, mut lengths: Vec<f32>, mut sharing: Vec<bool>): unit {
+  let mut more = true;
+
+  while (more) {
+    more = false;
+    let mut taken: f32 = 0.0;
+    let mut weights: f32 = 0.0;
+    let mut index: usize = 0;
+
+    for (let child in children) {
+      if (sharing[index]) {
+        let rule = ruleAlong(child.layout, horizontal);
+
+        if (rule.length is .Fill { weight }) {
+          weights = weights + weight;
+        }
+      }
+      else {
+        taken = taken + lengths[index];
+      }
+
+      index = index + 1;
+    }
+
+    let left = most(available - taken, 0.0);
+    index = 0;
+
+    for (let child in children) {
+      if (sharing[index] && weights > 0.0) {
+        let rule = ruleAlong(child.layout, horizontal);
+        let mut share: f32 = 0.0;
+
+        if (rule.length is .Fill { weight }) {
+          share = left * weight / weights;
+        }
+
+        let held = bounded(share, rule);
+        lengths[index] = held;
+
+        if (held != share) {
+          sharing[index] = false;
+          more = true;
+        }
+      }
+
+      index = index + 1;
+    }
+  }
+}
+
+// Lengths that overflow `available` made shorter, each in proportion to
+// its length, none below its minimum and no content length below its
+// content: what is still too long overflows, and is clipped where it is
+// drawn.
+let shrink<Msg>(children: Slice<Element<Msg>>, available: f32, horizontal: bool, mut lengths: Vec<f32>): unit {
+  let mut more = true;
+
+  while (more) {
+    let mut total: f32 = 0.0;
+    let mut shrinkable: f32 = 0.0;
+    let mut index: usize = 0;
+
+    for (let child in children) {
+      total = total + lengths[index];
+
+      if (lengths[index] > floorOf(ruleAlong(child.layout, horizontal), lengths[index])) {
+        shrinkable = shrinkable + lengths[index];
+      }
+
+      index = index + 1;
+    }
+
+    let over = total - available;
+    more = over > 0.001 && shrinkable > 0.0;
+
+    if (more) {
+      index = 0;
+
+      for (let child in children) {
+        let low = floorOf(ruleAlong(child.layout, horizontal), lengths[index]);
+
+        if (lengths[index] > low) {
+          lengths[index] = most(lengths[index] - over * lengths[index] / shrinkable, low);
+        }
+
+        index = index + 1;
+      }
+    }
+  }
+}
+
+// How short shrinking may make a child of `length`: a content length not
+// below its content, another not below its minimum.
+let floorOf(rule: SizeRule, length: f32): f32 {
+  if (rule.length is .Content) {
+    return length;
+  }
+
+  return minimum(rule);
+}
+
+// The rule's minimum, or nothing.
+let minimum(rule: SizeRule): f32 {
+  if (rule.min is .Some { value }) {
+    return value;
+  }
+
+  return 0.0;
+}
+
+// The children of layers, each laid out in `inner`: sized by its rules
+// against it, and placed by the parent's cross alignment on both axes.
+let placeLayers<Msg, T: Measure>(children: Slice<Element<Msg>>, inner: Rect, layout: Layout, measure: T): Vec<Laid> {
+  let mut out: Vec<Laid> = Vec.new();
+
+  for (let child in children) {
+    let width = crossLength(child, inner.width, 0.0, false, layout.cross, measure);
+    let height = crossLength(child, inner.height, width, true, layout.cross, measure);
+    let x = crossOffset(layout.cross, inner.width, width);
+    let y = crossOffset(layout.cross, inner.height, height);
+    Vec.push(mut out, place(child, Rect.of(inner.x + x, inner.y + y, width, height), measure));
+  }
+
+  return out;
+}
+
+// The extent of `laid` snapped: the snapped size `width` by `height` when
+// it is the element's own size, else rounded.
+let snappedExtent(laid: Laid, width: f32, height: f32): Size {
+  if (laid.extent == Size.of(laid.rect.width, laid.rect.height)) {
+    return Size.of(width, height);
+  }
+
+  return Size.of(Math.round(laid.extent.width), Math.round(laid.extent.height));
+}
