@@ -38,6 +38,7 @@ let main(): i32 {
 | `Thread.scope`'s `s` | Starts threads that borrow from the frame | [Scoped threads](./10.01.06-scoped-threads.md) |
 | `Mutex<T>`, `MutexGuard<T>` | A lock and the guard `lock` gives | [`Send` and `Sync`](./10.01.01-send-and-sync.md) |
 | `RwLock<T>`, `ReadGuard<T>`, `WriteGuard<T>` | A readers-writer lock and its guards | [`Send` and `Sync`](./10.01.01-send-and-sync.md) |
+| `Condvar` | A thread waits with a mutex's guard until another notifies | [02 §06.04.03 "Condition variables"](../../02-memory/06.04-shared-ownership/06.04.03-atomics-and-locks.md#condition-variables) |
 | `AtomicBool`, `AtomicI32` and the other atomics | Values changed by one atomic instruction | [`Send` and `Sync`](./10.01.01-send-and-sync.md) |
 | `Arc<T>`, `WeakArc<T>` | Shared ownership with atomic counts | [`Send` and `Sync`](./10.01.01-send-and-sync.md) |
 

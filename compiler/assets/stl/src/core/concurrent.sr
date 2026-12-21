@@ -287,6 +287,40 @@ impl<T> MutexGuard<T> = {
   }
 }
 
+// A condition variable's word counts its notifies. A waiter reads it, then
+// unlocks and sleeps while it still holds that count, so a notify between
+// the unlock and the sleep isn't lost. It locks again as contended: another
+// waiter may sleep on the mutex.
+impl Condvar = {
+  let new() { return Condvar { state: RawCell.new(0) }; }
+
+  let wait<T>(this, mut guard) {
+    let seen = RawCell.load(this.state);
+    let lock = RawCell.through(guard.state);
+
+    if (RawCell.swap(lock, 0) == 2) {
+      RawCell.wake(lock, 1);
+    }
+
+    RawCell.wait(this.state, seen);
+
+    while (RawCell.swap(lock, 2) != 0) {
+      RawCell.wait(lock, 2);
+    }
+  }
+
+  let notifyOne(this) {
+    let _ = RawCell.fetchAdd(this.state, 1);
+    RawCell.wake(this.state, 1);
+  }
+
+  let notifyAll(this) {
+    let all: u32 = 4294967295;
+    let _ = RawCell.fetchAdd(this.state, 1);
+    RawCell.wake(this.state, all);
+  }
+}
+
 // A read-write lock's word counts its readers, or is `u32`'s largest
 // value while a writer holds it. The last reader and the writer wake
 // every waiting thread when they unlock.

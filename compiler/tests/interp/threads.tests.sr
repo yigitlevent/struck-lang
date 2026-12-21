@@ -25,7 +25,22 @@ test "rejectsALockAnotherThreadHoldsAsAnInterpreterFault" {
   let outcome: View<InterpOutcome> = run.outcome;
 
   if (outcome is .Fault(what)) {
-    assert(what.contains("another thread holds"));
+    assert(what.contains("waits for another thread, to unlock a lock"));
+  }
+  else {
+    panic("expected the interpreter fault, got {outcomeText(run)}");
+  }
+}
+
+// A thread waits on a `Condvar` before `main` sets its flag: the waiter
+// runs to its end when it is spawned, so the wait is a fault (02 §06.04.03
+// "Condition variables").
+test "rejectsACondvarWaitNoThreadNotifiesAsAnInterpreterFault" {
+  let run = runMain("type Flag = \{ ready: bool; value: i32; }", "let main(): i32 \{  let lock = Arc.new(Mutex.new(Flag \{ ready: false; value: 0 }));  let signal = Arc.new(Condvar.new());  let lockThere = lock.clone();  let signalThere = signal.clone();  let waiters = Thread.spawn(move () => \{    let mut flag = lockThere.lock();    while (!flag.ready) \{      signalThere.wait(mut flag);    }    return flag.value;  });  Thread.sleep(Duration.fromMillis(5));  let value = set(lock, signal);  return value + JoinHandle.join(move waiters);}let set(lock: Arc<Mutex<Flag>>, signal: Arc<Condvar>): i32 \{  let mut flag = lock.lock();  flag.ready = true;  flag.value = 7;  signal.notifyAll();  return flag.value;}");
+  let outcome: View<InterpOutcome> = run.outcome;
+
+  if (outcome is .Fault(what)) {
+    assert(what.contains("or to notify"));
   }
   else {
     panic("expected the interpreter fault, got {outcomeText(run)}");

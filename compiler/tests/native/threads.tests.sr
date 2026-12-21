@@ -225,3 +225,35 @@ test "rejectsRecursionPastTheStackWithAStackOverflowReport" {
 
   assert(Vec.len(failures) == 0);
 }
+
+// 02 §06.04.03 "Condition variables": the setter runs first in the
+// interpreter, so the flag is set when `main` looks; natively `main` may
+// wait for it.
+test "acceptsACondvarHandshake" {
+  returnsProject("type Flag = \{ ready: bool; value: i32; }", "let main(): i32 \{  let lock = Arc.new(Mutex.new(Flag \{ ready: false; value: 0 }));  let signal = Arc.new(Condvar.new());  let lockThere = lock.clone();  let signalThere = signal.clone();  let setter = Thread.spawn(move () => \{    let mut flag = lockThere.lock();    flag.ready = true;    flag.value = 42;    signalThere.notifyOne();    return 0;  });  let mut flag = lock.lock();  while (!flag.ready) \{    signal.wait(mut flag);  }  let value = flag.value;  return value + JoinHandle.join(move setter);}", "42");
+}
+
+// A spawned thread waits until `main` sets the flag and wakes it with
+// `notifyAll`. The interpreter can't run it: the waiter runs to its end
+// when it is spawned, and no thread is left to wake it.
+test "acceptsAWaiterThatANotifyWakesNatively" {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  let root = mainRoot("type Flag = \{ ready: bool; value: i32; }", "let main(): i32 \{  let lock = Arc.new(Mutex.new(Flag \{ ready: false; value: 0 }));  let signal = Arc.new(Condvar.new());  let lockThere = lock.clone();  let signalThere = signal.clone();  let waiters = Thread.spawn(move () => \{    let mut flag = lockThere.lock();    while (!flag.ready) \{      signalThere.wait(mut flag);    }    return flag.value;  });  Thread.sleep(Duration.fromMillis(5));  let value = set(lock, signal);  return value + JoinHandle.join(move waiters);}let set(lock: Arc<Mutex<Flag>>, signal: Arc<Condvar>): i32 \{  let mut flag = lock.lock();  flag.ready = true;  flag.value = 7;  signal.notifyAll();  return flag.value;}");
+  let checked = checkedAt(root);
+
+  for (let attempt in 0..20) {
+    let run = buildAndRun(checked, "main", "-O0", Option.None);
+
+    if (run is .Ok(native)) {
+      assert(native.returned() == Option.Some(String.from("14")));
+    }
+    else {
+      panic("the program builds and runs");
+    }
+  }
+
+  let _ = Directory.remove(root);
+}
