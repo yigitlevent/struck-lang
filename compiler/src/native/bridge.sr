@@ -1,0 +1,380 @@
+// The helper an interpreted run calls C through (04 §12.05 "C calls from
+// the interpreter"): a stub per C function and a forwarding definition per
+// Struck `export` function, written with the native backend's own C words
+// (`cParams`, `cResult`), so every call has the native build's ABI; the
+// runtime `struck_bridge.c`; the project's C code. Built once per text,
+// `clang` and C code, and kept in the per-user cache.
+
+import llvm:types(cParams, cResult, quote);
+import native(sourceObjects, windowsTarget);
+import native:runtime_object(clangVersion, hexSixteen, processId);
+import project:packages(userCache);
+import project:packages:strings(ioMessage, joinPath, textBytes);
+
+
+// What an interpreted run of `module` reaches C through: the C functions
+// the program imports (`imports`, from lowering) and its `export`
+// functions.
+export let bridgePlan(module: IrModule, imports: OrderedMap<String, SourceRange>): BridgePlan {
+  let mut called: Vec<String> = Vec.new();
+
+  for (let item in module.externs) {
+    if (OrderedMap.contains(imports, item.symbol.clone()) && !item.symbol.startsWith("struck_")) {
+      Vec.push(mut called, item.symbol.clone());
+    }
+  }
+
+  let mut exported: Vec<String> = Vec.new();
+
+  for (let function in module.functions) {
+    if (function.abi == Abi.C && function.linkage == Linkage.Export && !function.symbol.startsWith("struck_")) {
+      Vec.push(mut exported, function.symbol.clone());
+    }
+  }
+
+  return BridgePlan { imports: called; exports: exported };
+}
+
+// The words of a C parameter of type `ty`: two for `str`, else one.
+let paramWords(ty: IrType, module: IrModule, extends: bool): Result<Vec<BridgeWord>, String> {
+  let mut words: Vec<BridgeWord> = Vec.new();
+  let written = cParams(ty, module, extends) |> try;
+
+  for (let text in written) {
+    let bare = match (text.find(" ")) {
+      | Some(space) => { String.from(Option.unwrapOr(text.slice(0, space), "")) }
+      | None        => { text.clone() }
+    };
+
+    Vec.push(mut words, BridgeWord { ty: bare; written: text.clone() });
+  }
+
+  return Result.Ok { value: words };
+}
+
+// A parameter's kind letter: `p` when its first word is a pointer.
+let kindOf(words: Vec<BridgeWord>): str {
+  if (Vec.len(words) > 0 && words[0].ty == "ptr") {
+    return "p";
+  }
+
+  return "v";
+}
+
+// The result's LLVM type, `void` for none, and its kind letter.
+let resultOf(ty: IrType, module: IrModule, extends: bool): Result<(String, String, str), String> {
+  let written = cResult(ty, module, extends) |> try;
+  let mut bare = String.from(written);
+
+  for (let part in written.split(" ")) {
+    bare = String.from(part);
+  }
+
+  let kind = if (bare == "void") {
+    "u"
+  }
+  else if (bare == "ptr") {
+    "p"
+  }
+  else {
+    "v"
+  };
+
+  return Result.Ok { value: (written, bare, kind) };
+}
+
+// A private constant of `text` and a NUL, named `name`.
+let constantText(name: str, text: str): String {
+  let length = String.len(text) + 1;
+  return "@{name} = private constant [{length} x i8] c\"{text}\\00\"\n";
+}
+
+// The stub of the C function `item`, the `index`th: `void (ptr slots, ptr
+// result)` loads each word from its 16-byte slot, calls, stores the result.
+let importStub(item: Extern, index: usize, module: IrModule, extends: bool, mut out: String, mut kinds: String): Result<unit, String> {
+  let mut declared: Vec<String> = Vec.new();
+  let mut loads = String.new();
+  let mut arguments: Vec<String> = Vec.new();
+
+  for (let position in 0..Vec.len(item.signature.params)) {
+    let words = paramWords(item.signature.params[position], module, extends) |> try;
+    String.push(mut kinds, kindOf(words));
+
+    for (let part in 0..Vec.len(words)) {
+      let word = words[part].clone();
+      let offset = position * 16 + part * 8;
+      Vec.push(mut declared, word.written.clone());
+      String.push(mut loads, "  %p{position}.{part} = getelementptr i8, ptr %s, i64 {offset}\n");
+      String.push(mut loads, "  %v{position}.{part} = load {word.ty}, ptr %p{position}.{part}, align 1\n");
+      Vec.push(mut arguments, "{word.written} %v{position}.{part}");
+    }
+  }
+
+  let (result, bare, kind) = resultOf(item.signature.result, module, extends) |> try;
+  String.push(mut kinds, ">");
+  String.push(mut kinds, kind);
+  let symbol = quote(item.symbol);
+  let parameters = joinWords(declared);
+  let passed = joinWords(arguments);
+  String.push(mut out, "declare {result} @{symbol}({parameters})\n\n");
+  String.push(mut out, "define void @struck_bridge_stub_{index}(ptr %s, ptr %r) \{\n{loads}");
+
+  if (bare == "void") {
+    String.push(mut out, "  call void @{symbol}({passed})\n");
+  }
+  else {
+    String.push(mut out, "  %res = call {result} @{symbol}({passed})\n  store {bare} %res, ptr %r, align 1\n");
+  }
+
+  String.push(mut out, "  ret void\n}\n\n");
+  return Result.Ok { value: () };
+}
+
+// The forwarding definition of the Struck `export` function `function`,
+// the `index`th: it puts each word in a slot and calls into the
+// interpreter.
+let exportStub(function: IrFunction, index: usize, module: IrModule, extends: bool, mut out: String, mut kinds: String): Result<unit, String> {
+  let count = usize.fromLossy(function.params);
+  let mut declared: Vec<String> = Vec.new();
+  let mut stores = String.new();
+
+  for (let position in 0..count) {
+    let words = paramWords(function.locals[position].ty, module, extends) |> try;
+    String.push(mut kinds, kindOf(words));
+
+    for (let part in 0..Vec.len(words)) {
+      let word = words[part].clone();
+      let offset = position * 16 + part * 8;
+      Vec.push(mut declared, "{word.written} %a{position}.{part}");
+      String.push(mut stores, "  %p{position}.{part} = getelementptr i8, ptr %s, i64 {offset}\n");
+      String.push(mut stores, "  store {word.ty} %a{position}.{part}, ptr %p{position}.{part}, align 1\n");
+    }
+  }
+
+  let (result, bare, kind) = resultOf(function.result, module, extends) |> try;
+  String.push(mut kinds, ">");
+  String.push(mut kinds, kind);
+  let size = Math.max(count, 1) * 16;
+  let symbol = quote(function.symbol);
+  let parameters = joinWords(declared);
+  String.push(mut out, "define {result} @{symbol}({parameters}) \{\n");
+  String.push(mut out, "  %s = alloca [{size} x i8], align 16\n");
+  String.push(mut out, "  call void @llvm.memset.p0.i64(ptr %s, i8 0, i64 {size}, i1 false)\n{stores}");
+  String.push(mut out, "  %r = alloca [16 x i8], align 16\n");
+  String.push(mut out, "  call void @llvm.memset.p0.i64(ptr %r, i8 0, i64 16, i1 false)\n");
+  String.push(mut out, "  call void @struck_bridge_callback(i32 {index}, ptr %s, ptr %r)\n");
+
+  if (bare == "void") {
+    String.push(mut out, "  ret void\n}\n\n");
+  }
+  else {
+    String.push(mut out, "  %res = load {bare}, ptr %r, align 1\n  ret {bare} %res\n}\n\n");
+  }
+
+  return Result.Ok { value: () };
+}
+
+let joinWords(words: Vec<String>): String {
+  let mut joined = String.new();
+
+  for (let word in words) {
+    if (String.len(joined) > 0) {
+      String.push(mut joined, ", ");
+    }
+
+    String.push(mut joined, word);
+  }
+
+  return joined;
+}
+
+// A table `name` of `entries`, each a `ptr`.
+let pointerTable(name: str, entries: Vec<String>): String {
+  let count = Vec.len(entries);
+
+  if (count == 0) {
+    return "@{name} = constant [1 x ptr] [ptr null]\n";
+  }
+
+  let mut items: Vec<String> = Vec.new();
+
+  for (let entry in entries) {
+    Vec.push(mut items, "ptr {entry}");
+  }
+
+  let joined = joinWords(items);
+  return "@{name} = constant [{count} x ptr] [{joined}]\n";
+}
+
+// The LLVM text of the helper's stubs and tables for `plan`.
+export let bridgeText(module: IrModule, plan: BridgePlan, extends: bool): Result<String, String> {
+  let mut out = String.from("declare void @struck_bridge_callback(i32, ptr, ptr)\ndeclare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n\n");
+  let mut stubs: Vec<String> = Vec.new();
+  let mut importKinds: Vec<String> = Vec.new();
+  let mut exportKinds: Vec<String> = Vec.new();
+  let mut constants = String.new();
+
+  for (let index in 0..Vec.len(plan.imports)) {
+    let symbol = plan.imports[index].clone();
+    let mut found = false;
+
+    for (let item in module.externs) {
+      if (!found && item.symbol == symbol) {
+        let mut kinds = String.new();
+        importStub(item, index, module, extends, mut out, mut kinds) |> try;
+        String.push(mut constants, constantText("struck_bridge_ik_{index}", kinds));
+        found = true;
+      }
+    }
+
+    if (!found) {
+      return Result.Err { error: "no C function `{symbol}` in the program" };
+    }
+
+    Vec.push(mut stubs, "@struck_bridge_stub_{index}");
+    Vec.push(mut importKinds, "@struck_bridge_ik_{index}");
+  }
+
+  for (let index in 0..Vec.len(plan.exports)) {
+    let symbol = plan.exports[index].clone();
+    let mut found = false;
+
+    for (let function in module.functions) {
+      if (!found && function.symbol == symbol) {
+        let mut kinds = String.new();
+        exportStub(function, index, module, extends, mut out, mut kinds) |> try;
+        String.push(mut constants, constantText("struck_bridge_ek_{index}", kinds));
+        found = true;
+      }
+    }
+
+    if (!found) {
+      return Result.Err { error: "no `export` function `{symbol}` in the program" };
+    }
+
+    Vec.push(mut exportKinds, "@struck_bridge_ek_{index}");
+  }
+
+  String.push(mut out, constants);
+  String.push(mut out, "@struck_bridge_import_count = constant i32 {Vec.len(plan.imports)}\n");
+  String.push(mut out, pointerTable("struck_bridge_imports", stubs));
+  String.push(mut out, pointerTable("struck_bridge_import_kinds", importKinds));
+  String.push(mut out, pointerTable("struck_bridge_export_kinds", exportKinds));
+  return Result.Ok { value: out };
+}
+
+// The helper program for `plan`, from the cache when it is there, else
+// built with `clang` from its stubs, the runtime and the options' C code
+// and libraries. The options' target is the host's.
+export let buildBridge(module: IrModule, plan: BridgePlan, options: BuildOptions): Result<String, NativeError> {
+  let text = match (bridgeText(module, plan, options.target.cExtendsNarrow)) {
+    | Ok { value }  => { value }
+    | Err { error } => { return Result.Err { error: NativeError.Tool { message: error } }; }
+  };
+
+  let runtime = String.fromUtf8Lossy(Asset.bytes("runtime/struck_bridge.c"));
+  let objects = sourceObjects(options) |> try;
+  let mut hash = Fnv.new();
+  hash.add(textBytes(text));
+  hash.add(textBytes(runtime));
+  hash.add(textBytes(clangVersion()));
+
+  for (let object in objects) {
+    hash.add(textBytes(object));
+  }
+
+  for (let file in options.link.files) {
+    hash.add(textBytes(file));
+  }
+
+  for (let library in options.link.libraries) {
+    hash.add(textBytes(library));
+  }
+
+  let digest = hexSixteen(hash.value);
+  let folder = joinPath(userCache(), "bridge");
+
+  let suffix = if (windowsTarget(options.target)) {
+    ".exe"
+  }
+  else {
+    ""
+  };
+
+  let program = joinPath(folder, "{digest}{suffix}");
+
+  if (File.exists(program)) {
+    return Result.Ok { value: program };
+  }
+
+  if (Directory.create(folder) is .Err(error)) {
+    return Result.Err {
+      error: NativeError.Tool { message: "couldn't make {folder}: {ioMessage(error)}" };
+    };
+  }
+
+  let stem = joinPath(folder, "{processId()}-{digest}");
+  let stubs = "{stem}.ll";
+  let source = "{stem}.c";
+  let partial = "{stem}{suffix}.partial";
+
+  if (File.writeText(stubs, text) is .Err(error)) {
+    return Result.Err {
+      error: NativeError.Tool { message: "couldn't write {stubs}: {ioMessage(error)}" };
+    };
+  }
+
+  if (File.writeText(source, runtime) is .Err(error)) {
+    return Result.Err {
+      error: NativeError.Tool { message: "couldn't write {source}: {ioMessage(error)}" };
+    };
+  }
+
+  let mut command = Command.new("clang").arg("-O1").arg("-w").arg("-o").arg(partial).arg(stubs).arg(source);
+
+  for (let object in objects) {
+    command = command.arg(object);
+  }
+
+  for (let file in options.link.files) {
+    command = command.arg(file);
+  }
+
+  for (let library in options.link.libraries) {
+    command = command.arg("-l{library}");
+  }
+
+  let output = command.output();
+  let _ = File.remove(stubs);
+  let _ = File.remove(source);
+
+  let finished = match (output) {
+    | Ok { value } => {
+        value
+      }
+    | Err { error } => {
+        return Result.Err {
+          error: NativeError.Tool {
+            message: "couldn't run `clang` ({ioMessage(error)}); an interpreted run calls C through a helper `clang` builds";
+          };
+        };
+      }
+  };
+
+  if (!finished.status.success()) {
+    let _ = File.remove(partial);
+    let report = String.fromUtf8Lossy(finished.stderr);
+
+    return Result.Err {
+      error: NativeError.Tool { message: "building the helper that calls C failed:\n{report}" };
+    };
+  }
+
+  if (File.rename(partial, program) is .Err(error)) {
+    return Result.Err {
+      error: NativeError.Tool { message: "couldn't keep {program}: {ioMessage(error)}" };
+    };
+  }
+
+  return Result.Ok { value: program };
+}

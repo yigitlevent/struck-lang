@@ -1,4 +1,4 @@
-import command_line:test_helpers(below, buildJson, buildable, cliProject, ensureRun, exitedWith, runWithInput, struckBinary, struckIn, struckWatching, struckWith, toolRuns);
+import command_line:test_helpers(below, buildJson, buildable, cliProject, ensureRun, exitedWith, runWithInput, struckBinary, struckIn, struckWatching, struckWith, struckWithVariable, toolRuns);
 import driver:test_helpers(writeFile);
 import sai:test_helpers(textAt);
 
@@ -161,15 +161,95 @@ test "acceptsAnInterpretedRunThatExitsOrAborts" {
 }
 
 // A C function ends an interpreted run with an error naming the call.
-test "rejectsAnInterpretedRunThatCallsC" {
+// 04 §12.05 "C calls from the interpreter": a C function no C code
+// defines leaves the helper unbuilt, and the call says so.
+test "rejectsAnInterpretedRunThatCallsCNoCodeDefines" {
+  if (!toolRuns("clang")) {
+    return;
+  }
+
   let root = buildable("run-interpreted-c", "binary", "extern \"C\" \{ @effects() import let cRoot(x: f64): i32; }\n@effects(unsafe) let main(): i32 \{ unsafe \{ return cRoot(49.0); } }\n");
   let run = struckIn(root, "run --interpreted");
   ensureRun(exitedWith(run, 1), "the run fails", run);
 
   ensureRun(run.stderr.contains("the C function `cRoot`")
-    && run.stderr.contains("struck build"), "it names the call", run);
+    && run.stderr.contains("cRoot")
+    && run.stderr.contains("helper"), "it names the call and the failed build", run);
 
   let _ = Directory.remove(root);
+}
+
+// Without `clang` no helper is built, and a C call ends the run saying
+// `clang` is needed.
+test "rejectsAnInterpretedCCallWithoutClang" {
+  let root = cShapeProject("run-c-no-clang", "int add(int a, int b) \{ return a + b; }\n", "", "extern \"C\" \{ @effects() import let add(a: i32, b: i32): i32; }\n@effects(unsafe) let main(): i32 \{ unsafe \{ return add(2, 3); } }\n");
+  let empty = below(root, "no-tools");
+  let _ = Directory.create(empty);
+  let run = struckWithVariable(root, "run --interpreted", "PATH", empty);
+  ensureRun(exitedWith(run, 1), "the run fails", run);
+
+  ensureRun(run.stderr.contains("the C function `add`")
+    && run.stderr.contains("clang"), "it names the call and `clang`", run);
+
+  let _ = Directory.remove(root);
+}
+
+// A project whose manifest links `c/shapes.c`, of `c`, with `types` (none
+// when empty) and `source`.
+let cShapeProject(label: str, c: str, types: str, source: str): String {
+  let root = cliProject(label, types, source);
+  writeFile(root, "c/shapes.c", c);
+  writeFile(root, "struck.json", "\{\n  \"name\": \"demo\",\n  \"version\": \"0.1.0\",\n  \"kind\": \"binary\",\n  \"c_sources\": [\"c/shapes.c\"]\n}\n");
+  return root;
+}
+
+// The project of `cShapeProject` built and run natively and interpreted:
+// the same output, errors and status (04 §12.05 "C calls from the
+// interpreter"). Nothing without `clang`.
+let sameThroughC(label: str, c: str, types: str, source: str): unit {
+  if (!toolRuns("clang")) {
+    return;
+  }
+
+  let root = cShapeProject(label, c, types, source);
+  let (code, result) = buildJson(root, "");
+  assert(code == Option.Some { value: 0 });
+  let native = runWithInput(textAt(result, "artifact"), root, noArguments(), "");
+  let interpreted = struckIn(root, "run --interpreted");
+
+  ensureRun(interpreted.code
+    == native.code, "the native status {native.code}", interpreted.clone());
+
+  ensureRun(interpreted.stdout
+    == native.stdout, "the output `{native.stdout}`", interpreted.clone());
+
+  ensureRun(interpreted.stderr == native.stderr, "the errors `{native.stderr}`", interpreted);
+  let _ = Directory.remove(root);
+}
+
+test "acceptsInterpretedCCallsOfScalars" {
+  let c = "#include <stdint.h>\nint32_t add(int32_t a, int32_t b) \{ return a + b; }\nint64_t widen(int8_t a, uint16_t b) \{ return (int64_t)a * 1000 + b; }\ndouble scale(double v, float f) \{ return v * f; }\n_Bool odd(uint64_t v) \{ return v & 1; }\n";
+  let source = "extern \"C\" \{\n  @effects() import let add(a: i32, b: i32): i32;\n  @effects() import let widen(a: i8, b: u16): i64;\n  @effects() import let scale(v: f64, f: f32): f64;\n  @effects() import let odd(v: u64): bool;\n}\n\n@effects(io, unsafe)\nlet main(): i32 \{\n  unsafe \{\n    print(\"\{add(2, -9)} \{widen(-3, 65535)} \{scale(1.5, 2.0)} \{odd(7)}\");\n    return add(40, 2);\n  }\n}\n";
+  sameThroughC("run-c-scalars", c, "", source);
+}
+
+test "acceptsInterpretedCCallsOfRecordsAndText" {
+  let c = "#include <stdint.h>\n#include <stddef.h>\ntypedef struct \{ int32_t x; int32_t y; } Point;\nint32_t norm(const Point *p) \{ return p->x * p->x + p->y * p->y; }\nvoid fill(Point *p) \{ p->x = 7; p->y = 9; }\nint64_t total(const uint8_t *p, size_t n) \{ int64_t s = 0; for (size_t i = 0; i < n; i++) s += p[i]; return s; }\n";
+  let types = "@repr(C)\ntype Point = \{ x: i32; y: i32; }\n";
+  let source = "extern \"C\" \{\n  @effects() import let norm(p: Point): i32;\n  @effects() import let fill(mut p: Point): unit;\n  @effects() import let total(t: str): i64;\n}\n\n@effects(io, unsafe)\nlet main(): i32 \{\n  unsafe \{\n    let mut p = Point \{ x: 3; y: 4 };\n    let before = norm(p);\n    fill(mut p);\n    let text = \"abc\";\n    print(\"\{before} \{p.x} \{p.y} \{total(text)}\");\n  }\n  return 0;\n}\n";
+  sameThroughC("run-c-records", c, types, source);
+}
+
+test "acceptsInterpretedCCallsThroughAPointerCKeeps" {
+  let c = "#include <stdint.h>\nstatic uint8_t *kept;\nvoid keep(uint8_t *b) \{ kept = b; }\nvoid poke(uint8_t v) \{ kept[1] = v; }\nuint8_t peek(void) \{ return kept[0]; }\n";
+  let source = "extern \"C\" \{\n  @effects() import let keep(b: PointerMut<u8>): unit;\n  @effects() import let poke(v: u8): unit;\n  @effects() import let peek(): u8;\n}\n\n@effects(io, unsafe)\nlet main(): i32 \{\n  unsafe \{\n    let mut buffer: Array<u8, 4> = [5, 0, 0, 0];\n    keep(PointerMut.of(mut buffer[0]));\n    poke(42);\n    buffer[0] = 6;\n    print(\"\{buffer[1]} \{peek()}\");\n  }\n  return 0;\n}\n";
+  sameThroughC("run-c-kept", c, "", source);
+}
+
+test "acceptsInterpretedCCallsThatCallStruckBack" {
+  let c = "#include <stdint.h>\n#include <stdio.h>\nint32_t twice(int32_t v);\nint32_t viaStruck(int32_t v) \{ printf(\"in C\\n\"); fflush(stdout); return twice(v) + 1; }\n";
+  let source = "extern \"C\" \{\n  @effects() import let viaStruck(v: i32): i32;\n  export let twice(v: i32): i32;\n}\n\nlet twice(v: i32): i32 \{ return v * 2; }\n\n@effects(io, unsafe)\nlet main(): i32 \{\n  print(\"before\");\n  unsafe \{\n    print(\"via \{viaStruck(20)}\");\n  }\n  return 0;\n}\n";
+  sameThroughC("run-c-callback", c, "", source);
 }
 
 test "rejectsAnInterpretedRunOfAProjectWithErrorsOrALibrary" {
@@ -222,5 +302,25 @@ test "acceptsAWatchedRunThatRestartsOnEachSave" {
 
   ensureRun(output.contains("second 2\n── exited with 3 ──\ntests: ran 1 · failed 1"), "a fixed save runs `main` and the test that reaches `value`", run.clone());
   ensureRun(run.stderr.contains("FAIL valueIsOne"), "the failed test is named", run);
+  let _ = Directory.remove(root);
+}
+
+// Memory C allocated goes back to C as it came, and reading it from the
+// interpreter ends the run saying so (04 §12.05 "C calls from the
+// interpreter").
+test "acceptsCMemoryPassedBackButRejectsReadingIt" {
+  if (!toolRuns("clang")) {
+    return;
+  }
+
+  let c = "#include <stdint.h>\n#include <stdlib.h>\nuint8_t *made(void) \{ uint8_t *p = malloc(4); p[0] = 9; return p; }\nuint8_t first(uint8_t *p) \{ return p[0]; }\n";
+  let source = "extern \"C\" \{\n  @effects() import let made(): PointerMut<u8>;\n  @effects() import let first(p: PointerMut<u8>): u8;\n}\n\n@effects(io, unsafe)\nlet main(): i32 \{\n  unsafe \{\n    let p = made();\n    print(\"first \{first(p)}\");\n    print(\"read \{PointerMut.read(p)}\");\n  }\n  return 0;\n}\n";
+  let root = cShapeProject("run-c-memory", c, "", source);
+  let run = struckIn(root, "run --interpreted");
+  ensureRun(run.stdout == "first 9\n", "C reads its own memory", run.clone());
+
+  ensureRun(exitedWith(run, 1)
+    && run.stderr.contains("memory C allocated"), "reading it stops the run", run);
+
   let _ = Directory.remove(root);
 }

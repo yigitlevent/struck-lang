@@ -3,10 +3,13 @@
 import command_line(projectRoot, writeLine);
 import command_line:check(render);
 import driver(analysisStackBytes, checkProject, onLargeStack);
-import interp(runOnHost, runOnHostWith, runStatus);
+import interp(runOnHostWith, runProgramOnHost, runStatus);
+import lower(lowerFrom);
+import native:bridge(bridgePlan, buildBridge);
 import project:manifest(manifestFile, parseManifest);
 import project:scan(loadProject);
 import sai:run_watch(mergeRuns, testsLine, watchCause, watchRequests, watchSelection);
+import target(hostTarget);
 
 
 export let runScript(script: str, arguments: Vec<String>): i32 {
@@ -211,7 +214,7 @@ let runChecked(folder: String, arguments: Vec<String>): i32 {
     }
   }
 
-  let run = runOnHost(checked, arguments);
+  let run = hostRun(checked, arguments, Option.None);
   let mut output = Console.output();
   let _ = output.flush();
   return statusOf(run);
@@ -319,13 +322,7 @@ let watchCycle(folder: String, arguments: Vec<String>, changes: Vec<WatchChange>
   }
 
   if (!library) {
-    let options = HostOptions {
-      capture: false;
-      cancel: Option.Some { value: cancel.clone() };
-      millis: Option.None;
-    };
-
-    let run = runOnHostWith(checked, arguments, options);
+    let run = hostRun(checked, arguments, Option.Some { value: cancel.clone() });
 
     if (run.outcome == InterpOutcome.Limit { limit: Limit.Stopped }) {
       return;
@@ -391,4 +388,47 @@ let watchLine(text: str): unit {
   writeLine(text);
   let mut output = Console.output();
   let _ = output.flush();
+}
+
+// `main` of `checked` run on the host, stopped by `cancel` if it is set.
+// A program that calls C gets the helper that calls it, built first (04
+// §12.05 "C calls from the interpreter"); without `clang`, or when the
+// build fails, a C call ends the run saying why.
+let hostRun(checked: CheckedProject, arguments: Vec<String>, cancel: Option<Arc<AtomicBool>>): Run {
+  let mut options = HostOptions {
+    capture: false;
+    cancel: cancel.clone();
+    millis: Option.None;
+    bridgeProgram: Option.None;
+    bridgeImports: Vec.new();
+    bridgeExports: Vec.new();
+    bridgeError: Option.None;
+  };
+
+  let lowered = lowerFrom(checked, Option.Some { value: String.from("main") });
+
+  let .Ok(program) = lowered else { return runOnHostWith(checked, arguments, options); };
+
+  let plan = bridgePlan(program.module, program.imports);
+
+  if (Vec.len(plan.imports) > 0) {
+    let mut build = BuildOptions.forMode(NativeMode.Debug);
+    build.target = hostTarget();
+
+    build.link = Link {
+      files: Vec.new();
+      libraries: Vec.new();
+      sources: Vec.new();
+    } .withManifests(checked.project, checked.resolved.manifest.clone());
+
+    match (buildBridge(program.module, plan, build)) {
+      | Ok { value }  => { options.bridgeProgram = Option.Some { value: value }; }
+      | Err { error } => { options.bridgeError = Option.Some { value: error.text() }; }
+    };
+
+    options.bridgeImports = plan.imports.clone();
+    options.bridgeExports = plan.exports.clone();
+  }
+
+  return runProgramOnHost(checked, program, arguments, options);
 }

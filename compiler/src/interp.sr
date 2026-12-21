@@ -4,7 +4,7 @@
 // result, abort report and destruction order with what they expect, and the
 // native backend's tests compare native code with it.
 
-import interp:ir(runMain, runMainWith);
+import interp:ir(runMain, runMainWith, runProgramWith);
 
 
 // Runs the function `entry` of the project's code modules with no
@@ -29,6 +29,13 @@ export let runOnHost(checked: CheckedProject, arguments: Vec<String>): Run {
 // and a time limit that stop it (05 §14.01.04 "Watching").
 export let runOnHostWith(checked: CheckedProject, arguments: Vec<String>, options: HostOptions): Run {
   return runMainWith(checked, "main", Limits.none(), Inputs.hostWith(arguments, options));
+}
+
+// `runOnHostWith` of `program`, lowered from `checked` already: the run
+// that may call C through a helper (04 §12.05 "C calls from the
+// interpreter").
+export let runProgramOnHost(checked: CheckedProject, program: Program, arguments: Vec<String>, options: HostOptions): Run {
+  return runProgramWith(checked, program, Inputs.hostWith(arguments, options));
 }
 
 // A host run's status, as a native build's (05 §14.01.04): `main`'s
@@ -56,9 +63,14 @@ export let runStatus(run: Run): (i32, Option<String>) {
         (1, Option.Some { value: unsupportedText(what) })
       }
     | Fault { what } => {
-        (1, Option.Some {
-          value: "struck run: the interpreter stopped at a state the checker rules out: {what}";
-        })
+        if (what.startsWith("C: ")) {
+          (1, Option.Some { value: unsupportedText(what) })
+        }
+        else {
+          (1, Option.Some {
+            value: "struck run: the interpreter stopped at a state the checker rules out: {what}";
+          })
+        }
       }
     | Limit { limit } => {
         if (limit == Limit.Stopped) {
@@ -74,6 +86,11 @@ export let runStatus(run: Run): (i32, Option<String>) {
 // The message for what the interpreter can't run: a C function names the
 // call and says to build natively (05 §14.01.04).
 let unsupportedText(what: str): String {
+  if (what.startsWith("C: ")) {
+    let rest = Option.unwrapOr(what.slice(3, String.len(what)), "");
+    return "struck run: {rest}";
+  }
+
   if (what.startsWith("function `") && !what.startsWith("function `struck_")) {
     let name = Option.unwrapOr(what.slice(10, String.len(what) - 1), String.from(what));
     return "struck run: the program calls the C function `{name}`, which an interpreted run can't call; build it with `struck build` and run that";

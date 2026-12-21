@@ -1,0 +1,423 @@
+// C calls from the interpreter (04 §12.05 "C calls from the interpreter"):
+// the run talks to the helper over its pipes, as `struck_bridge.c` says.
+// An address is a block's number plus one, shifted 32 bits, plus the
+// offset; the helper keeps a copy of each block C was given, and both
+// sides send every mirror's bytes around each call and callback.
+
+// The bytes of `value`, little-endian.
+let putU32(mut message: Vec<u8>, value: u32): unit {
+  for (let shift in 0..4) {
+    Vec.push(mut message, u8.fromLossy((value >> (u32.fromLossy(shift) * 8)) & 255));
+  }
+}
+
+let putU64(mut message: Vec<u8>, value: u64): unit {
+  for (let shift in 0..8) {
+    Vec.push(mut message, u8.fromLossy((value >> (u32.fromLossy(shift) * 8)) & 255));
+  }
+}
+
+let readU32(bytes: Vec<u8>): u32 {
+  let mut value: u32 = 0;
+
+  for (let index in 0..4) {
+    value = value | (u32.from(bytes[index]) << (u32.fromLossy(index) * 8));
+  }
+
+  return value;
+}
+
+let readU64(bytes: Vec<u8>): u64 {
+  let mut value: u64 = 0;
+
+  for (let index in 0..8) {
+    value = value | (u64.from(bytes[index]) << (u32.fromLossy(index) * 8));
+  }
+
+  return value;
+}
+
+// The 16-byte slot of an argument or result: its first 16 bytes, zeros
+// past its end.
+let slotOf(bytes: Vec<u8>): Vec<u8> {
+  let mut slot: Vec<u8> = Vec.new();
+
+  for (let index in 0..16) {
+    Vec.push(mut slot, if (index < Vec.len(bytes)) {
+      bytes[index]
+    }
+    else {
+      0
+    });
+  }
+
+  return slot;
+}
+
+let indexOf(names: Vec<String>, name: str): Option<usize> {
+  for (let index in 0..Vec.len(names)) {
+    if (names[index] == name) {
+      return Option.Some { value: index };
+    }
+  }
+
+  return Option.None;
+}
+
+let bridgeStop<T>(symbol: str, why: str): Step<T> {
+  return Result.Err {
+    error: Stop.Unsupported { what: "C: the C function `{symbol}` couldn't be called: {why}" };
+  };
+}
+
+impl Machine = {
+  let bridges(this, symbol) {
+    return this.inputs.host && Option.isSome(indexOf(this.inputs.hosted.bridgeImports, symbol));
+  }
+
+  let startBridge(mut this, symbol) {
+    if (Option.isSome(this.inputs.hosted.bridge)) {
+      return Result.Ok { value: () };
+    }
+
+    if (this.inputs.hosted.bridgeError is .Some(why)) {
+      return Result.Err {
+        error: Stop.Unsupported {
+          what: "C: the program calls the C function `{symbol}`, which an interpreted run calls through a helper it builds with `clang`; {why}";
+        };
+      };
+    }
+
+    let .Some(program) = this.inputs.hosted.bridgeProgram.clone() else {
+      return bridgeStop(symbol, "no helper was built");
+    };
+
+    let mut child = match (Command.new(program).spawn()) {
+      | Ok { value }  => { value }
+      | Err { error } => { return bridgeStop(symbol, "the helper didn't start: {error}"); }
+    };
+
+    let input = Option.unwrap(child.takeInput());
+    let output = Option.unwrap(child.takeOutput());
+    let errors = Option.unwrap(child.takeErrors());
+
+    this.inputs.hosted.bridge = Option.Some {
+      value: CBridge {
+        child: child;
+        input: input;
+        output: output;
+        errors: errors;
+        mirrored: OrderedSet.new();
+      };
+    };
+
+    return Result.Ok { value: () };
+  }
+
+  let bridgeSend(mut this, bytes, symbol) {
+    let mut bridge = match (Mem.replace(mut this.inputs.hosted.bridge, Option.None)) {
+      | Some { value } => { value }
+      | None           => { return bridgeStop(symbol, "the helper isn't running"); }
+    };
+
+    let written = bridge.input.writeAll(bytes);
+    this.inputs.hosted.bridge = Option.Some { value: bridge };
+
+    if (written is .Err(error)) {
+      return bridgeStop(symbol, "the helper ended: {error}");
+    }
+
+    return Result.Ok { value: () };
+  }
+
+  let bridgeRead(mut this, count, symbol) {
+    let mut bytes: Vec<u8> = Vec.new();
+
+    for (let unused in 0..count) {
+      Vec.push(mut bytes, 0);
+    }
+
+    let mut bridge = match (Mem.replace(mut this.inputs.hosted.bridge, Option.None)) {
+      | Some { value } => { value }
+      | None           => { return bridgeStop(symbol, "the helper isn't running"); }
+    };
+
+    let ended = bridge.output.readExact(mut bytes) is .Err(_);
+
+    if (ended) {
+      // What the helper said on its way out, if anything.
+      let mut said: Vec<u8> = Vec.new();
+      let _ = bridge.errors.readAll(mut said);
+
+      let text = String.fromUtf8Lossy(said);
+      let report = String.from(text.trim());
+
+      let why = if (String.len(report) > 0) {
+        "the helper ended: {report}"
+      }
+      else {
+        String.from("the helper ended during the call")
+      };
+
+      return bridgeStop(symbol, why);
+    }
+
+    this.inputs.hosted.bridge = Option.Some { value: bridge };
+
+    return Result.Ok { value: bytes };
+  }
+
+  let bridgeU32(mut this, symbol) {
+    let bytes = this.bridgeRead(4, symbol) |> try;
+    return Result.Ok { value: readU32(bytes) };
+  }
+
+  let bridgeU64(mut this, symbol) {
+    let bytes = this.bridgeRead(8, symbol) |> try;
+    return Result.Ok { value: readU64(bytes) };
+  }
+
+  let syncOut(mut this, mut message) {
+    let mut ids: Vec<u32> = Vec.new();
+
+    if (this.inputs.hosted.bridge is .Some(bridge)) {
+      for (let id in OrderedSet.items(bridge.mirrored)) {
+        Vec.push(mut ids, id);
+      }
+    }
+
+    putU32(mut message, u32.fromLossy(Vec.len(ids)));
+
+    for (let id in ids) {
+      let index = usize.fromLossy(id);
+      let mut size: Option<u64> = Option.None;
+
+      if (Vec.get(this.memory.blocks, index) is .Some(entry)) {
+        if (entry is .Some(block)) {
+          size = Option.Some { value: block.size };
+        }
+      }
+
+      putU32(mut message, id);
+
+      if (size is .Some(length)) {
+        putU64(mut message, length);
+        let address = (u64.from(id) + 1) << 32;
+        let bytes = memoryStepOf(this.memory.read(address, length)) |> try;
+        Vec.extend(mut message, move bytes);
+      }
+      else {
+        putU64(mut message, 0xffffffffffffffffu64);
+
+        match (Mem.replace(mut this.inputs.hosted.bridge, Option.None)) {
+          | Some { value } => {
+              let mut bridge = value;
+              let _ = OrderedSet.remove(mut bridge.mirrored, id);
+              this.inputs.hosted.bridge = Option.Some { value: bridge };
+            }
+          | None => {}
+        };
+      }
+    }
+
+    return Result.Ok { value: () };
+  }
+
+  let syncIn(mut this, symbol) {
+    let count = this.bridgeU32(symbol) |> try;
+
+    for (let unused in 0..usize.fromLossy(count)) {
+      let id = this.bridgeU32(symbol) |> try;
+      let size = this.bridgeU64(symbol) |> try;
+      let bytes = this.bridgeRead(usize.fromLossy(size), symbol) |> try;
+      let mut same = false;
+
+      if (Vec.get(this.memory.blocks, usize.fromLossy(id)) is .Some(entry)) {
+        if (entry is .Some(block)) {
+          same = block.size == size;
+        }
+      }
+
+      if (same) {
+        let address = (u64.from(id) + 1) << 32;
+        memoryStepOf(this.memory.write(address, bytes)) |> try;
+      }
+    }
+
+    return Result.Ok { value: () };
+  }
+
+  let bridgeOutput(mut this, symbol) {
+    let outLength = this.bridgeU64(symbol) |> try;
+    let out = this.bridgeRead(usize.fromLossy(outLength), symbol) |> try;
+    let errLength = this.bridgeU64(symbol) |> try;
+    let err = this.bridgeRead(usize.fromLossy(errLength), symbol) |> try;
+
+    for (let byte in out) {
+      if (this.inputs.hosted.capture) {
+        this.textOut("\u{2}O{byte}\u{3}");
+      }
+      else {
+        this.inputs.hosted.writeOut(byte);
+      }
+    }
+
+    if (Vec.len(err) > 0) {
+      this.inputs.hosted.flushOut();
+      let text = String.fromUtf8Lossy(err);
+
+      for (let line in text.trimEnd().lines()) {
+        Console.error(line);
+      }
+    }
+
+    return Result.Ok { value: () };
+  }
+
+  let bridgeCall(mut this, module, index, move args) {
+    let item: View<Extern> = module.externs[index];
+    let symbol = item.symbol.clone();
+    this.startBridge(symbol) |> try;
+    let ordinal = Option.unwrap(indexOf(this.inputs.hosted.bridgeImports, symbol));
+    let mut message: Vec<u8> = Vec.from([b'C']);
+    putU32(mut message, u32.fromLossy(ordinal));
+    this.syncOut(mut message) |> try;
+    putU32(mut message, u32.fromLossy(Vec.len(args)));
+
+    for (let arg in args) {
+      Vec.extend(mut message, slotOf(arg));
+    }
+
+    this.bridgeSend(message, symbol) |> try;
+    let slot = this.bridgeServe(module, symbol) |> try;
+    let result: View<IrType> = item.signature.result;
+
+    if (result is .Unit || result is .Never) {
+      return Result.Ok { value: Vec.new() };
+    }
+
+    let layout = this.layout(module, result.clone()) |> try;
+    let mut bytes: Vec<u8> = Vec.new();
+
+    for (let at in 0..usize.fromLossy(layout.size)) {
+      if (at < 16) {
+        Vec.push(mut bytes, slot[at]);
+      }
+    }
+
+    return Result.Ok { value: bytes };
+  }
+
+  let bridgeServe(mut this, module, symbol) {
+    while (true) {
+      let tag = (this.bridgeRead(1, symbol) |> try)[0];
+
+      if (tag == b'G') {
+        let id = this.bridgeU32(symbol) |> try;
+        let mut size: u64 = 0;
+
+        if (Vec.get(this.memory.blocks, usize.fromLossy(id)) is .Some(entry)) {
+          if (entry is .Some(block)) {
+            size = block.size;
+          }
+        }
+
+        let mut reply: Vec<u8> = Vec.from([b'K']);
+        putU32(mut reply, id);
+        putU64(mut reply, size);
+
+        if (size > 0) {
+          let bytes = memoryStepOf(this.memory.read((u64.from(id) + 1) << 32, size)) |> try;
+          Vec.extend(mut reply, move bytes);
+        }
+
+        match (Mem.replace(mut this.inputs.hosted.bridge, Option.None)) {
+          | Some { value } => {
+              let mut bridge = value;
+              let _ = OrderedSet.insert(mut bridge.mirrored, id);
+              this.inputs.hosted.bridge = Option.Some { value: bridge };
+            }
+          | None => {}
+        };
+
+        this.bridgeSend(reply, symbol) |> try;
+      }
+      else if (tag == b'R') {
+        this.syncIn(symbol) |> try;
+        let result = this.bridgeRead(16, symbol) |> try;
+        this.bridgeOutput(symbol) |> try;
+        return Result.Ok { value: result };
+      }
+      else if (tag == b'B') {
+        this.bridgeCallback(module, symbol) |> try;
+      }
+      else {
+        return bridgeStop(symbol, "the helper sent a message the interpreter doesn't know");
+      }
+    }
+
+    return bridgeStop(symbol, "the helper stopped answering");
+  }
+
+  let bridgeCallback(mut this, module, symbol) {
+    let ordinal = usize.fromLossy(this.bridgeU32(symbol) |> try);
+    this.syncIn(symbol) |> try;
+    this.bridgeOutput(symbol) |> try;
+    let count = usize.fromLossy(this.bridgeU32(symbol) |> try);
+    let mut slots: Vec<Vec<u8>> = Vec.new();
+
+    for (let unused in 0..count) {
+      Vec.push(mut slots, this.bridgeRead(16, symbol) |> try);
+    }
+
+    let .Some(name) = Vec.get(this.inputs.hosted.bridgeExports, ordinal) else {
+      return bridgeStop(symbol, "the helper called an `export` function the run doesn't have");
+    };
+
+    let exported = name.clone();
+
+    let function: usize = match (UnorderedMap.get(this.functions, exported.clone())) {
+      | Some(found) => { found }
+      | None        => { return bridgeStop(symbol, "no `export` function `{exported}` to call"); }
+    };
+
+    let mut args: Vec<Vec<u8>> = Vec.new();
+
+    for (let position in 0..usize.fromLossy(module.functions[function].params)) {
+      let layout = this.layout(module, module.functions[function].locals[position].ty.clone()) |> try;
+      let mut bytes: Vec<u8> = Vec.new();
+
+      for (let at in 0..usize.fromLossy(layout.size)) {
+        Vec.push(mut bytes, if (at < 16 && position < Vec.len(slots)) {
+          slots[position][at]
+        }
+        else {
+          0
+        });
+      }
+
+      Vec.push(mut args, move bytes);
+    }
+
+    let result = this.callFunction(module, function, move args) |> try;
+    let mut answer: Vec<u8> = Vec.from([b'A']);
+    this.syncOut(mut answer) |> try;
+    let slot = slotOf(result);
+    Vec.extend(mut answer, move slot);
+    return this.bridgeSend(answer, symbol);
+  }
+}
+
+let memoryStepOf<T>(move result: Result<T, Fault>): Step<T> {
+  return match (result) {
+    | Ok { value } => {
+        Result.Ok { value: value }
+      }
+    | Err { error } => {
+        match (error) {
+          | Bad { why } => { Result.Err { error: Stop.Fault { what: why } } }
+          | Full        => { Result.Err { error: Stop.Full } }
+        }
+      }
+  };
+}
