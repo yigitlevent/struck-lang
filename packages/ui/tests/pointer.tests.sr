@@ -1,0 +1,146 @@
+let record(mut log: String, step: String): Action<String> {
+  String.push(mut log, step);
+  String.push(mut log, ";");
+  return Action.none();
+}
+
+let said(text: str): String { return String.from(text); }
+
+let hover(name: str): Box<dyn Fn(PointerEvent) -> Option<String> @effects(alloc)> {
+  let label = String.from(name);
+
+  return Box.new(move (event: PointerEvent) => {
+    let shown: String = match (event) {
+      | Enter        => { "enter {label}" }
+      | Leave        => { "leave {label}" }
+      | Moved { at } => { "move {label} {at.x},{at.y}" }
+    };
+
+    return Option.Some(shown);
+  });
+}
+
+let dragged(): Box<dyn Fn(Drag) -> Option<String> @effects(alloc)> {
+  return Box.new((drag: Drag) => {
+    let phase: str = match (drag.phase) {
+      | Start => { "start" }
+      | Move  => { "move" }
+      | End   => { "end" }
+    };
+
+    return Option.Some("drag {phase} {drag.at.x},{drag.at.y}");
+  });
+}
+
+let typed(): Box<dyn Fn(String) -> Option<String> @effects(alloc)> {
+  return Box.new((text: String) => Option.Some("typed {text}"));
+}
+
+// Row 0: a button `a` 4 wide beside a button `b`; row 1: layers, a wide
+// `under` with a narrow `top` over it; row 2: a field; rows 3 and 4: a
+// scroll of five lines.
+let screen(log: String): Element<String> {
+  let a = Element.text("a").key("a").width(Length.fixed(4.0)).onClick(said("click a")).onDoubleClick(said("double a")).onPointer(hover("a"));
+  let b = Element.text("b").key("b").width(Length.fixed(4.0)).onClick(said("click b")).onDrag(dragged());
+  let under = Element.text("under").key("under").onClick(said("click under"));
+  let top = Element.text("top").key("top").width(Length.fixed(3.0)).onClick(said("click top"));
+  let field = Element.text("field").key("field").onText(typed());
+
+  let lines: Vec<Element<String>> = Vec.from([
+    Element.text("1"),
+    Element.text("2"),
+    Element.text("3"),
+    Element.text("4"),
+    Element.text("5"),
+  ]);
+
+  let scroll = Element.scroll(Element.column(move lines)).key("log").height(Length.fixed(2.0));
+
+  return Element.column(Vec.from([
+    Element.row(Vec.from([a, b])).key("buttons").onPointer(hover("buttons")),
+    Element.layers(Vec.from([under, top])),
+    field,
+    scroll,
+  ]));
+}
+
+let app(): Driver<String, String> {
+  return Driver.new(String.new(), Program.of(Box.new(record), Box.new(screen)), Size.of(10.0, 5.0));
+}
+
+test "the topmost of two layers gets the click" {
+  let mut driver = app();
+  driver.click(1.0, 1.0);
+  driver.click(5.0, 1.0);
+  assert(driver.model() == String.from("click top;click under;"));
+}
+
+test "a press on one element and a release on another is no click" {
+  let mut driver = app();
+  driver.pointerPress(1.0, 0.0);
+  driver.pointerRelease(5.0, 0.0);
+  assert(driver.model() == String.new());
+}
+
+test "two clicks 400 ms apart are a double click, 600 ms apart two clicks" {
+  let mut driver = app();
+  driver.click(1.0, 0.0);
+  driver.advance(Duration.fromMillis(400));
+  driver.click(1.0, 0.0);
+  assert(driver.model() == String.from("click a;click a;double a;"));
+  let mut slow = app();
+  slow.click(1.0, 0.0);
+  slow.advance(Duration.fromMillis(600));
+  slow.click(1.0, 0.0);
+  assert(slow.model() == String.from("click a;click a;"));
+}
+
+test "a drag gives one start, its moves and one end, and no click" {
+  let mut driver = app();
+  driver.pointerPress(5.0, 0.0);
+  driver.pointerMove(5.5, 0.0);
+  driver.pointerMove(7.0, 0.0);
+  driver.pointerMove(8.0, 0.0);
+  driver.pointerRelease(8.0, 0.0);
+  // The row around the buttons hears the pointer move over it too.
+  let wanted = "enter buttons;move buttons 5.5,0.0;move buttons 7.0,0.0;drag start 5.0,0.0;drag move 7.0,0.0;move buttons 8.0,0.0;drag move 8.0,0.0;drag end 8.0,0.0;";
+  assert(driver.model() == String.from(wanted));
+}
+
+test "hover enters and leaves, the outer element first in and last out" {
+  let mut driver = app();
+  driver.pointerMove(1.0, 0.0);
+  assert(driver.hoveredKey() == Option.Some(said("a")));
+  driver.pointerMove(5.0, 0.0);
+  driver.pointerMove(5.0, 2.0);
+
+  assert(driver.model()
+    == String.from("enter buttons;enter a;move a 1.0,0.0;leave a;move buttons 5.0,0.0;leave buttons;"));
+
+  assert(driver.hoveredKey() == Option.Some(said("field")));
+}
+
+test "a click focuses the element under it that takes text, or none" {
+  let mut driver = app();
+  driver.click(1.0, 2.0);
+  assert(driver.focusedKey() == Option.Some(said("field")));
+  driver.typeText("x");
+  driver.click(1.0, 0.0);
+  assert(Option.isNone(driver.focusPath()));
+  assert(driver.model() == String.from("typed x;click a;"));
+}
+
+test "the wheel scrolls the scroll under the pointer, no further than its content" {
+  let mut driver = app();
+  driver.wheel(1.0, 3.0, 1.0);
+  assert(driver.scrollOffset("log") == 1.0);
+  let laid: View<Laid> = driver.laid();
+  let content: View<Laid> = laid.children[3].children[0];
+  assert(content.rect.y == 2.0);
+  driver.wheel(1.0, 3.0, 10.0);
+  assert(driver.scrollOffset("log") == 3.0);
+  driver.wheel(1.0, 3.0, -10.0);
+  assert(driver.scrollOffset("log") == 0.0);
+  driver.wheel(1.0, 0.0, 1.0);
+  assert(driver.scrollOffset("log") == 0.0);
+}
