@@ -70,7 +70,7 @@ Four options work the same everywhere:
 | `--root DIR` | The project root. The working directory is the default. |
 | `--json` | Print the SAI result as one JSON object, for a program to read. |
 | `--help` | Print the command's options. |
-| `--version` | Print the compiler's version, on `struck` alone. It prints `struck 0.6.0`. <!-- x-release-please-version --> |
+| `--version` | Print the compiler's version, on `struck` alone. It prints `struck 0.7.0`. <!-- x-release-please-version --> |
 
 `struck` with no command prints the help and exits with 2.
 

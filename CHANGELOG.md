@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.7.0](https://github.com/yigitlevent/struck-lang/compare/struck-v0.6.0...struck-v0.7.0) (2026-12-22)
+
+
+### Features
+
+* terminal package, ui widgets, borrow fixes and parallel CI ([ac71549](https://github.com/yigitlevent/struck-lang/commit/ac71549e1fb3f041f1184f2b73c272a89f4879a5))
+
+
+### Bug fixes
+
+* call a C function named struck_ from an interpreted run ([cfb21a7](https://github.com/yigitlevent/struck-lang/commit/cfb21a7c51399c97d6474ea2c964a542bba2c346)), refs [#119](https://github.com/yigitlevent/struck-lang/issues/119)
+* compile the C runtime in a folder of its own, so threads can't share one ([2ddc7dc](https://github.com/yigitlevent/struck-lang/commit/2ddc7dc0e37f63d4ed6019a43fe98f2c32c86e95))
+* don't count what follows a let-else as a nested block ([05b79ab](https://github.com/yigitlevent/struck-lang/commit/05b79ab67f39c6300fd30da0b049d3e6a5a9ba92))
+* let a trait method's result view its receiver and every argument ([93c0c88](https://github.com/yigitlevent/struck-lang/commit/93c0c881cce644ec39279af847ca9442c1ef29b6)), refs [#118](https://github.com/yigitlevent/struck-lang/issues/118)
+* use the type an impl gives Self.Out in its trait's methods ([e3ab126](https://github.com/yigitlevent/struck-lang/commit/e3ab126c80b61ee1a079fb47cb556f8fc3453d2f))
+
 ## [0.6.0](https://github.com/yigitlevent/struck-lang/compare/struck-v0.5.1...struck-v0.6.0) (2026-12-22)
 
 
