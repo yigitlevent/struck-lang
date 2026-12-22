@@ -184,3 +184,146 @@ test "a table sizes each column to its longest cell, under a ruled header" {
   assert(drawn
     == Vec.from([said("Name  Qty"), said("─────────"), said("milk  2  "), said("bread 10 ")]));
 }
+
+test "a field's edits move its cursor a char at a time" {
+  let field = TextField.of("héllo");
+  assert(field.cursor == 5);
+  let left = field.left().left();
+  assert(left.cursor == 3);
+  assert(left.insert("X").text == String.from("hélXlo") && left.insert("X").cursor == 4);
+  assert(left.backspace().text == String.from("hélo") && left.backspace().cursor == 2);
+  assert(left.delete().text == String.from("hélo") && left.delete().cursor == 3);
+  assert(field.home().cursor == 0 && field.home().backspace() == field.home());
+  assert(field.end().delete() == field && field.right() == field);
+}
+
+test "up and down keep the column across lines, as far as a line goes" {
+  let field = TextField.of("abcd\nx\nwxyz");
+  assert(field.cursor == 11);
+  let up = field.up();
+  assert(up.cursor == 6);
+  assert(up.up().cursor == 1);
+  assert(up.up().down().cursor == 6);
+  assert(TextField.of("ab").up().cursor == 0 && TextField.of("ab").home().down().cursor == 2);
+}
+
+let typing(model: String): Element<String> {
+  let field = TextField { text: model.clone(); cursor: String.chars(model) |> Sequence.count() };
+
+  return Element.column(Vec.from([
+    textInput("name", field, Box.new((edited: TextField) => Option.Some(edited.text.clone()))),
+  ]));
+}
+
+test "a text input takes typing, pastes on one line, and its editing keys" {
+  let mut driver = start(Box.new(typing), 12.0, 1.0);
+  assert(driver.focusKey("name"));
+  driver.typeText("ab");
+  driver.typeText("c");
+  assert(driver.model() == String.from("abc"));
+  driver.paste("d\ne");
+  assert(driver.model() == String.from("abcd e"));
+  driver.press(Key.Backspace);
+  assert(driver.model() == String.from("abcd "));
+  driver.press(Key.Enter);
+  assert(driver.model() == String.from("abcd "));
+  assert(driver.screen().contains("caret=5"));
+}
+
+let areaOf(model: String): Element<String> {
+  let field = TextField { text: model.clone(); cursor: String.chars(model) |> Sequence.count() };
+
+  return Element.column(Vec.from([
+    textArea("notes", field, Box.new((edited: TextField) => Option.Some(edited.text.clone()))),
+  ]));
+}
+
+test "a text area takes Enter as a new line and keeps a paste's lines" {
+  let mut driver = start(Box.new(areaOf), 12.0, 3.0);
+  assert(driver.focusKey("notes"));
+  driver.typeText("milk");
+  driver.press(Key.Enter);
+  driver.paste("eggs\nbread");
+  assert(driver.model() == String.from("milk\neggs\nbread"));
+  let shown = rows(driver.screen());
+  assert(shown[1] == String.from("eggs        "));
+}
+
+let picking(model: String): Element<String> {
+  let mut choice = Choice.of(Vec.from([said("red"), said("green"), said("blue")]), 0);
+
+  if (model.contains("open")) {
+    choice.open = true;
+  }
+
+  if (model.contains("marked 1")) {
+    choice.marked = 1;
+  }
+
+  if (model.contains("marked 2")) {
+    choice.marked = 2;
+  }
+
+  if (model.contains("chosen 1")) {
+    choice.chosen = 1;
+    choice.marked = 1;
+  }
+
+  return Element.column(Vec.from([
+    select("colour", choice, Box.new((changed: Choice) => {
+      let mut out = String.new();
+
+      if (changed.open) {
+        String.push(mut out, "open ");
+      }
+
+      String.push(mut out, "marked {changed.marked} chosen {changed.chosen}");
+      return Option.Some(out);
+    })),
+  ]));
+}
+
+test "a select opens, moves its mark, picks, and closes with Escape" {
+  let mut driver = start(Box.new(picking), 10.0, 4.0);
+  assert(rows(driver.screen())[0] == String.from("red ▾     "));
+  assert(driver.focusKey("colour"));
+  driver.press(Key.Enter);
+  assert(driver.model() == String.from("open marked 0 chosen 0"));
+
+  assert(rows(driver.screen())
+    == Vec.from([said("red ▴     "), said("> red     "), said("  green   "), said("  blue    ")]));
+
+  driver.press(Key.Down);
+  driver.press(Key.Down);
+  assert(driver.model() == String.from("open marked 2 chosen 0"));
+  driver.press(Key.Escape);
+  assert(driver.model() == String.from("marked 0 chosen 0"));
+  assert(driver.clickKey("colour"));
+  assert(driver.clickKey("colour.1"));
+  assert(driver.model() == String.from("marked 1 chosen 1"));
+  assert(rows(driver.screen())[0] == String.from("green ▾   "));
+}
+
+let asking(model: String): Element<String> {
+  if (model == String.from("closed")) {
+    return Element.text("done");
+  }
+
+  let body: Element<String> = Element.column(Vec.from([
+    Element.text("Leave?"),
+    button("yes", "Yes", said("closed")),
+  ]));
+
+  return dialog("ask", "Quit", move body, said("closed"));
+}
+
+test "a dialog frames its body under a title and closes with Escape" {
+  let mut driver = start(Box.new(asking), 12.0, 5.0);
+  let shown = rows(driver.screen());
+  assert(shown[0] == String.from("╭Quit──────╮"));
+  assert(shown[1] == String.from("│ Leave?   │"));
+  assert(shown[2] == String.from("│ [ Yes ]  │"));
+  assert(driver.focusKey("yes"));
+  driver.press(Key.Escape);
+  assert(driver.model() == String.from("closed"));
+}

@@ -1,4 +1,4 @@
-// The shared widgets (04 plan decision 6): functions that build elements.
+// The shared widgets: functions that build elements.
 // What changes as the user works is a value in the model the widget is
 // given, and the message its handler gives.
 
@@ -244,4 +244,399 @@ export let dataTable<Msg>(key: str, headers: Slice<str>, rows: Slice<Vec<String>
   }
 
   return Element.column(move lines).key(key);
+}
+
+impl TextField = {
+  let of(text) {
+    return TextField { text: String.from(text); cursor: String.chars(text) |> Sequence.count() };
+  }
+
+  let insert(this, text) {
+    let chars = charsOf(this.text);
+    let added = String.chars(text) |> Sequence.count();
+    let mut out = String.new();
+
+    for (let index in 0..Vec.len(chars)) {
+      if (index == this.cursor) {
+        String.push(mut out, text);
+      }
+
+      String.push(mut out, "{chars[index]}");
+    }
+
+    if (this.cursor >= Vec.len(chars)) {
+      String.push(mut out, text);
+    }
+
+    return TextField { text: out; cursor: this.cursor + added };
+  }
+
+  let backspace(this) {
+    if (this.cursor == 0) {
+      return this.clone();
+    }
+
+    return TextField { text: without(this.text, this.cursor - 1); cursor: this.cursor - 1 };
+  }
+
+  let delete(this) {
+    let length = String.chars(this.text) |> Sequence.count();
+
+    if (this.cursor >= length) {
+      return this.clone();
+    }
+
+    return TextField { text: without(this.text, this.cursor); cursor: this.cursor };
+  }
+
+  let left(this) {
+    if (this.cursor == 0) {
+      return this.clone();
+    }
+
+    return TextField { text: this.text.clone(); cursor: this.cursor - 1 };
+  }
+
+  let right(this) {
+    let length = String.chars(this.text) |> Sequence.count();
+
+    if (this.cursor >= length) {
+      return this.clone();
+    }
+
+    return TextField { text: this.text.clone(); cursor: this.cursor + 1 };
+  }
+
+  let home(this) {
+    let line = lineAt(this.text, this.cursor);
+    return TextField { text: this.text.clone(); cursor: line.start };
+  }
+
+  let end(this) {
+    let line = lineAt(this.text, this.cursor);
+    return TextField { text: this.text.clone(); cursor: line.start + line.length };
+  }
+
+  let up(this) {
+    let line = lineAt(this.text, this.cursor);
+
+    if (line.start == 0) {
+      return TextField { text: this.text.clone(); cursor: 0 };
+    }
+
+    let above = lineAt(this.text, line.start - 1);
+    let column = this.cursor - line.start;
+
+    return TextField {
+      text: this.text.clone();
+      cursor: above.start + Math.min(column, above.length);
+    };
+  }
+
+  let down(this) {
+    let line = lineAt(this.text, this.cursor);
+    let length = String.chars(this.text) |> Sequence.count();
+    let next = line.start + line.length + 1;
+
+    if (next > length) {
+      return TextField { text: this.text.clone(); cursor: length };
+    }
+
+    let below = lineAt(this.text, next);
+    let column = this.cursor - line.start;
+
+    return TextField {
+      text: this.text.clone();
+      cursor: below.start + Math.min(column, below.length);
+    };
+  }
+
+  when Clone {
+    let clone(this) { return TextField { text: this.text.clone(); cursor: this.cursor }; }
+  }
+
+  when Eq {
+    let eq(this, other) { return this.text == other.text && this.cursor == other.cursor; }
+  }
+}
+
+impl Choice = {
+  let of(move options, chosen) {
+    return Choice { options: options; chosen: chosen; open: false; marked: chosen };
+  }
+
+  when Clone {
+    let clone(this) {
+      return Choice {
+        options: this.options.clone();
+        chosen: this.chosen;
+        open: this.open;
+        marked: this.marked;
+      };
+    }
+  }
+
+  when Eq {
+    let eq(this, other) {
+      return
+        this.options == other.options
+        && this.chosen == other.chosen
+        && this.open == other.open
+        && this.marked == other.marked;
+    }
+  }
+}
+
+// The `char`s of `text`.
+let charsOf(text: str): Vec<char> { return String.chars(text) |> Sequence.collect(); }
+
+// `text` with the `char` at `index` taken out.
+let without(text: str, index: usize): String {
+  let mut out = String.new();
+  let mut at: usize = 0;
+
+  for (let c in String.chars(text)) {
+    if (at != index) {
+      String.push(mut out, "{c}");
+    }
+
+    at = at + 1;
+  }
+
+  return out;
+}
+
+// The line of `text` that holds the `char` place `at`: where it starts and
+// how many `char`s it has, its `\n` not counted.
+let lineAt(text: str, at: usize): LineSpan {
+  let chars = charsOf(text);
+  let mut start: usize = 0;
+  let mut index: usize = 0;
+
+  while (index < at && index < Vec.len(chars)) {
+    if (chars[index] == '\n') {
+      start = index + 1;
+    }
+
+    index = index + 1;
+  }
+
+  let mut end = start;
+
+  while (end < Vec.len(chars) && chars[end] != '\n') {
+    end = end + 1;
+  }
+
+  return LineSpan { start: start; length: end - start };
+}
+
+// A line of text: `text` as a field, edited by typing, pasting (its lines
+// joined by spaces), Backspace, Delete, Left, Right, Home and End while it
+// has the focus. Each edit gives what `edited` returns for the field after
+// it; Enter passes on, so a form takes it.
+export let textInput<Msg: Clone>(key: str, field: TextField, move edited: Box<dyn Fn(TextField) -> Option<Msg> @effects(alloc)>): Element<Msg> {
+  return fieldOf(key, field, move edited, false);
+}
+
+// Lines of text, edited as `textInput` is, with Enter giving a new line, a
+// paste keeping its lines, and Up and Down moving between lines.
+export let textArea<Msg: Clone>(key: str, field: TextField, move edited: Box<dyn Fn(TextField) -> Option<Msg> @effects(alloc)>): Element<Msg> {
+  return fieldOf(key, field, move edited, true);
+}
+
+let fieldOf<Msg: Clone>(key: str, field: TextField, move edited: Box<dyn Fn(TextField) -> Option<Msg> @effects(alloc)>, lines: bool): Element<Msg> {
+  let backspace = edited(field.backspace());
+  let delete = edited(field.delete());
+  let left = edited(field.left());
+  let right = edited(field.right());
+  let home = edited(field.home());
+  let end = edited(field.end());
+  let mut newline: Option<Msg> = Option.None;
+  let mut up: Option<Msg> = Option.None;
+  let mut down: Option<Msg> = Option.None;
+
+  if (lines) {
+    newline = edited(field.insert("\n"));
+    up = edited(field.up());
+    down = edited(field.down());
+  }
+
+  let keys: Box<dyn Fn(KeyPress) -> Option<Msg> @effects(alloc)> = Box.new(move (press: KeyPress) => {
+    let found: Option<Msg> = match (press.key) {
+      | Backspace              => { backspace.clone() }
+      | Delete                 => { delete.clone() }
+      | Left                   => { left.clone() }
+      | Right                  => { right.clone() }
+      | Home                   => { home.clone() }
+      | End                    => { end.clone() }
+      | Enter                  => { newline.clone() }
+      | Up                     => { up.clone() }
+      | Down                   => { down.clone() }
+      | Char { value: _ }      => { Option.None }
+      | Escape                 => { Option.None }
+      | Tab                    => { Option.None }
+      | PageUp                 => { Option.None }
+      | PageDown               => { Option.None }
+      | Function { number: _ } => { Option.None }
+    };
+
+    return found;
+  });
+
+  let shared = Rc.new(Edited { call: edited });
+  let forPaste = shared.clone();
+  let typedField = field.clone();
+  let pastedField = field.clone();
+  let typed: Box<dyn Fn(String) -> Option<Msg> @effects(alloc)> = Box.new(move (text: String) => shared.call(typedField.insert(text)));
+
+  let pasted: Box<dyn Fn(String) -> Option<Msg> @effects(alloc)> = Box.new(move (text: String) => {
+    let mut kept = text.clone();
+
+    if (!lines) {
+      kept = text.replace("\n", " ");
+    }
+
+    return forPaste.call(pastedField.insert(kept));
+  });
+
+  return Element.text(field.text).key(key).caret(field.cursor).onKey(move keys).onText(move typed).onPaste(move pasted);
+}
+
+// The chosen option and `▾`; open, `▴` and the options under it, the
+// marked one marked `> `. Closed, a click, Enter or Space opens it; open,
+// Up and Down move the mark, Enter or Space chooses the marked option, a
+// click chooses the option clicked, and Escape or a click on the select
+// closes it unchanged. Each gives what `changed` returns for the choice
+// after it. Option `i` is keyed `key.i`.
+export let select<Msg: Clone>(key: str, choice: Choice, move changed: Box<dyn Fn(Choice) -> Option<Msg> @effects(alloc)>): Element<Msg> {
+  let count = Vec.len(choice.options);
+  let mut current = String.new();
+
+  if (choice.chosen < count) {
+    current = choice.options[choice.chosen].clone();
+  }
+
+  let mut closed = choice.clone();
+  closed.open = false;
+  closed.marked = choice.chosen;
+  let mut opened = choice.clone();
+  opened.open = true;
+  opened.marked = choice.chosen;
+
+  if (!choice.open) {
+    let opening = changed(opened.clone());
+    let enter = opening.clone();
+
+    let keys: Box<dyn Fn(KeyPress) -> Option<Msg> @effects(alloc)> = Box.new(move (press: KeyPress) => {
+      let mut out: Option<Msg> = Option.None;
+
+      if (press.key == Key.Enter || press.key == Key.Char { value: ' ' }) {
+        out = enter.clone();
+      }
+
+      return out;
+    });
+
+    let mut shown = Element.column(Vec.from([
+      Element.text("{current} ▾"),
+    ])).key(key).onKey(move keys);
+
+    if (opening is .Some { value: message }) {
+      shown = shown.onClick(message.clone());
+    }
+
+    return shown;
+  }
+
+  let mut children: Vec<Element<Msg>> = Vec.from([Element.text("{current} ▴")]);
+  let mut index: usize = 0;
+
+  for (let option in choice.options) {
+    let mut line = Element.text("  {option}").key("{key}.{index}");
+
+    if (index == choice.marked) {
+      line = Element.text("> {option}").key("{key}.{index}").foreground(Paint.Tone {
+        tone: Tone.Accent;
+      });
+    }
+
+    let mut picked = closed.clone();
+    picked.chosen = index;
+    picked.marked = index;
+
+    if (changed(picked) is .Some { value: message }) {
+      line = line.onClick(message.clone());
+    }
+
+    Vec.push(mut children, move line);
+    index = index + 1;
+  }
+
+  let mut above = choice.clone();
+
+  if (above.marked > 0) {
+    above.marked = above.marked - 1;
+  }
+
+  let mut below = choice.clone();
+
+  if (below.marked + 1 < count) {
+    below.marked = below.marked + 1;
+  }
+
+  let mut chosen = closed.clone();
+  chosen.chosen = choice.marked;
+  chosen.marked = choice.marked;
+  let up = changed(above);
+  let down = changed(below);
+  let pick = changed(chosen);
+  let escape = changed(closed.clone());
+
+  let keys: Box<dyn Fn(KeyPress) -> Option<Msg> @effects(alloc)> = Box.new(move (press: KeyPress) => {
+    let mut out: Option<Msg> = Option.None;
+
+    if (press.key == Key.Up) {
+      out = up.clone();
+    }
+    else if (press.key == Key.Down) {
+      out = down.clone();
+    }
+    else if (press.key == Key.Enter || press.key == Key.Char { value: ' ' }) {
+      out = pick.clone();
+    }
+    else if (press.key == Key.Escape) {
+      out = escape.clone();
+    }
+
+    return out;
+  });
+
+  let mut shown = Element.column(move children).key(key).onKey(move keys);
+
+  if (changed(closed) is .Some { value: message }) {
+    shown = shown.onClick(message.clone());
+  }
+
+  return shown;
+}
+
+// `body` in a rounded frame titled `title`, a unit of padding at its sides,
+// on the surface tone, so it covers what is under it. Escape anywhere inside
+// gives `closed`, as does Escape on the dialog.
+export let dialog<Msg: Clone>(key: str, title: str, move body: Element<Msg>, move closed: Msg): Element<Msg> {
+  let keys: Box<dyn Fn(KeyPress) -> Option<Msg> @effects(alloc)> = Box.new(move (press: KeyPress) => {
+    let mut out: Option<Msg> = Option.None;
+
+    if (press.key == Key.Escape) {
+      out = Option.Some(closed.clone());
+    }
+
+    return out;
+  });
+
+  return Element.column(Vec.from([
+    body,
+  ])).key(key).border(Border.rounded()).title(title).paddingEdges(Edges.symmetric(0.0, 1.0)).background(Paint.Tone {
+    tone: Tone.Surface;
+  }).onKey(move keys);
 }
