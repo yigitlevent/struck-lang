@@ -1,0 +1,871 @@
+import ast(hex, joinTexts);
+import lexer:helpers(isAlphanumeric);
+
+
+// The IR's text form. `parseModule` reads it back.
+
+// `ty` as the text form writes it, records and unions by name.
+export let typeText(module: IrModule, ty: IrType): String {
+  return match (ty) {
+    | Unit                      => { String.from("unit") }
+    | Never                     => { String.from("never") }
+    | Bool                      => { String.from("bool") }
+    | Char                      => { String.from("char") }
+    | Int { kind }              => { String.from(kind.name()) }
+    | Float { kind }            => { String.from(kind.name()) }
+    | Ptr { mutable, target }   => { "&{mutWord(mutable)}{typeText(module, target)}" }
+    | Array { element, length } => { "[{typeText(module, element)}; {length}]" }
+    | Slice { element }         => { "[{typeText(module, element)}]" }
+    | Str                       => { String.from("str") }
+    | Tuple { elements }        => { tupleText(module, elements) }
+    | Fn { signature }          => { signatureText(module, signature) }
+    | Named { index }           => { typeName(module, index) }
+    | Box { value }             => { "box {typeText(module, value)}" }
+    | Buffer { element }        => { "buffer {typeText(module, element)}" }
+    | ArenaBox { value }        => { "arena_box {typeText(module, value)}" }
+    | ArenaBuffer { element }   => { "arena_buffer {typeText(module, element)}" }
+    | Dyn { index }             => { "dyn {dynName(module, index)}" }
+  };
+}
+
+let mutWord(mutable: bool): str {
+  if (mutable) {
+    return "mut ";
+  }
+
+  return "";
+}
+
+let tupleText(module: IrModule, elements: Vec<IrType>): String {
+  if (Vec.len(elements) == 1) {
+    return "({typeText(module, elements[0])},)";
+  }
+
+  return "({typesText(module, elements)})";
+}
+
+// `types` separated by commas.
+let typesText(module: IrModule, types: Vec<IrType>): String {
+  let mut texts: Vec<String> = Vec.new();
+
+  for (let ty in types) {
+    Vec.push(mut texts, typeText(module, ty));
+  }
+
+  return joinTexts(texts, ", ");
+}
+
+let instanceArgumentsText(module: IrModule, arguments: Vec<InstanceArgument>): String {
+  let mut texts: Vec<String> = Vec.new();
+
+  for (let argument in arguments) {
+    let text = match (argument) {
+      | Type { ty }        => { typeText(module, ty) }
+      | Constant { value } => { String.of(value) }
+    };
+
+    Vec.push(mut texts, move text);
+  }
+
+  return joinTexts(texts, ", ");
+}
+
+let signatureText(module: IrModule, signature: IrSignature): String {
+  return "fn({typesText(module, signature.params)}) -> {typeText(module, signature.result)}";
+}
+
+let typeName(module: IrModule, index: u32): String {
+  if (Vec.get(module.types, usize.fromLossy(index)) is .Some(definition)) {
+    return sigilName("%", definition.name);
+  }
+
+  return "%#{index}";
+}
+
+let dynName(module: IrModule, index: u32): String {
+  if (Vec.get(module.dyns, usize.fromLossy(index)) is .Some(definition)) {
+    return sigilName("!", definition.name);
+  }
+
+  return "!#{index}";
+}
+
+// Prints a module in the IR's text form.
+export let printModule(module: IrModule): String {
+  let mut out = String.new();
+
+  for (let file in module.files) {
+    String.push(mut out, "file {quoteText(file)}\n");
+  }
+
+  for (let definition in module.types) {
+    String.push(mut out, typeDefText(module, definition));
+  }
+
+  for (let definition in module.dyns) {
+    let mut methods: Vec<String> = Vec.new();
+
+    for (let signature in definition.methods) {
+      Vec.push(mut methods, signatureText(module, signature));
+    }
+
+    let joined = joinTexts(methods, ", ");
+    let name = sigilName("!", definition.name);
+    String.push(mut out, "dyn {name} = \{ {joined} }\n");
+  }
+
+  for (let index in 0..Vec.len(module.vtables)) {
+    let vtable: View<Vtable> = module.vtables[index];
+    let methods = joinTexts(symbolNames(vtable.methods), ", ");
+    let name = dynName(module, vtable.dynType);
+    String.push(mut out, "vtable {index} = {name} for {typeText(module, vtable.ty)} \{ {methods} }");
+    String.push(mut out, dropText(vtable.drop));
+    String.push(mut out, "\n");
+  }
+
+  for (let global in module.globals) {
+    String.push(mut out, globalText(module, global));
+  }
+
+  for (let item in module.externs) {
+    let params = typesText(module, item.signature.params);
+    let name = sigilName("@", item.symbol);
+    String.push(mut out, "extern{abiText(item.abi)} {name}({params}) -> {typeText(module, item.signature.result)}\n");
+  }
+
+  for (let function in module.functions) {
+    pushFunction(module, function, mut out);
+  }
+
+  return out;
+}
+
+// Each symbol after its `@`.
+let symbolNames(symbols: Vec<String>): Vec<String> {
+  let mut names: Vec<String> = Vec.new();
+
+  for (let symbol in symbols) {
+    Vec.push(mut names, sigilName("@", symbol));
+  }
+
+  return names;
+}
+
+// ` drop @symbol`, if there is one.
+let dropText(drop: Option<String>): String {
+  if (drop is .Some(symbol)) {
+    let name = sigilName("@", symbol);
+    return " drop {name}";
+  }
+
+  return String.new();
+}
+
+export let globalText(module: IrModule, global: IrGlobal): String {
+  let mut text = String.from("global");
+  String.push(mut text, linkageText(global.linkage));
+
+  if (global.mutable) {
+    String.push(mut text, " mut");
+  }
+
+  let name = sigilName("$", global.symbol);
+  String.push(mut text, " {name}: {typeText(module, global.ty)}");
+  let init: View<Option<Constant>> = global.init;
+
+  if (init is .Some(value)) {
+    String.push(mut text, " = {constantText(value)}");
+  }
+
+  String.push(mut text, "\n");
+  return text;
+}
+
+export let typeDefText(module: IrModule, definition: TypeDef): String {
+  let name = sigilName("%", definition.name);
+  let mut out = "type {name} = ";
+  let kind: View<TypeDefKind> = definition.kind;
+
+  if (kind is .Record { fields }) {
+    String.push(mut out, "record{reprText(definition.repr)}");
+    let align: View<Option<u64>> = definition.align;
+
+    if (align is .Some(bytes)) {
+      String.push(mut out, " align({bytes})");
+    }
+
+    if (Vec.len(definition.flatten) > 0) {
+      let mut names: Vec<String> = Vec.new();
+
+      for (let index in definition.flatten) {
+        Vec.push(mut names, fields[usize.fromLossy(index)].name.clone());
+      }
+
+      let joined = joinTexts(names, ", ");
+      String.push(mut out, " flatten({joined})");
+    }
+
+    String.push(mut out, " {fieldsText(module, fields)}");
+  }
+
+  if (kind is .Union { variants }) {
+    let mut texts: Vec<String> = Vec.new();
+
+    for (let variant in variants) {
+      Vec.push(mut texts, variantText(module, variant));
+    }
+
+    let joined = joinTexts(texts, ", ");
+    String.push(mut out, "union{reprText(definition.repr)} \{ {joined} }");
+  }
+
+  String.push(mut out, collectionText(module, definition.collection));
+  String.push(mut out, dropText(definition.drop));
+  String.push(mut out, "\n");
+  return out;
+}
+
+let variantText(module: IrModule, variant: Variant): String {
+  let mut text = variantName(variant.name);
+
+  if (Vec.len(variant.fields) > 0) {
+    String.push(mut text, " {fieldsText(module, variant.fields)}");
+  }
+
+  let code: View<Option<i128>> = variant.code;
+
+  if (code is .Some(value)) {
+    String.push(mut text, " = {value}");
+  }
+
+  return text;
+}
+
+let collectionText(module: IrModule, collection: Option<Collection>): String {
+  if (collection is .Some(held)) {
+    return match (held) {
+      | List          => { String.from(" collection list") }
+      | Text          => { String.from(" collection text") }
+      | Arena         => { String.from(" collection arena") }
+      | Table { row } => { " collection table {typeName(module, row)}" }
+      | Handle        => { String.from(" collection handle") }
+      | Cell          => { String.from(" collection cell") }
+    };
+  }
+
+  return String.new();
+}
+
+// One function as the text form writes it, types by name.
+export let functionText(module: IrModule, function: IrFunction): String {
+  let mut out = String.new();
+  pushFunction(module, function, mut out);
+  return out;
+}
+
+let pushFunction(module: IrModule, function: IrFunction, mut out: String): unit {
+  let count = Vec.len(function.locals);
+  let mut params = usize.fromLossy(function.params);
+
+  if (params > count) {
+    params = count;
+  }
+
+  let mut texts: Vec<String> = Vec.new();
+
+  for (let index in 0..params) {
+    Vec.push(mut texts, localText(module, index, function.locals[index]));
+  }
+
+  let joined = joinTexts(texts, ", ");
+  let name = sigilName("@", function.symbol);
+  String.push(mut out, "fn{linkageText(function.linkage)}{abiText(function.abi)} {name}({joined}) -> ");
+  String.push(mut out, "{typeText(module, function.result)}{locText(function.loc)}");
+  let instance: View<Option<Instance>> = function.instance;
+
+  if (instance is .Some(held)) {
+    String.push(mut out, " instance {quoteText(held.generic)} [{instanceArgumentsText(module, held.arguments)}]");
+  }
+
+  String.push(mut out, " \{\n");
+
+  for (let index in params..count) {
+    String.push(mut out, "  let {localText(module, index, function.locals[index])}\n");
+  }
+
+  for (let index in 0..Vec.len(function.blocks)) {
+    let block: View<IrBlock> = function.blocks[index];
+    String.push(mut out, "bb{index}:\n");
+
+    for (let statement in block.statements) {
+      String.push(mut out, "  {statementText(module, statement.kind)}{locText(statement.loc)}\n");
+    }
+
+    String.push(mut out, "  {terminatorText(block.terminator.kind)}{locText(block.terminator.loc)}\n");
+  }
+
+  String.push(mut out, "}\n");
+}
+
+let statementText(module: IrModule, kind: StatementKind): String {
+  return match (kind) {
+    | Assign { place, value } => {
+        "{placeText(place)} = {rvalueText(module, value)}"
+      }
+    | Drop { place } => {
+        "drop {placeText(place)}"
+      }
+    | Free { place } => {
+        "free {placeText(place)}"
+      }
+    | AtomicStore { place, value } => {
+        "atomic_store {placeText(place)}, {operandText(value)}"
+      }
+    | Resize { buffer, old, new, ok } => {
+        resizeText(buffer, old, new, ok)
+      }
+    | MoveSlots { source, target, count } => {
+        "move_slots {placeText(source)}, {placeText(target)}, {operandText(count)}"
+      }
+    | TableResize { row, columns, count, old, new, ok } => {
+        "{tableResizeWord(ok)}{typeName(module, row)} {placeText(columns)}, {operandText(count)}, {operandText(old)}, {operandText(new)}"
+      }
+  };
+}
+
+let resizeText(buffer: IrPlace, old: Operand, new: Operand, ok: Option<IrPlace>): String {
+  let rest = "{placeText(buffer)}, {operandText(old)}, {operandText(new)}";
+
+  if (ok is .Some(flag)) {
+    return "try_resize {placeText(flag)}, {rest}";
+  }
+
+  return "resize {rest}";
+}
+
+let tableResizeWord(ok: Option<IrPlace>): String {
+  if (ok is .Some(flag)) {
+    return "try_table_resize {placeText(flag)}, ";
+  }
+
+  return String.from("table_resize ");
+}
+
+let localText(module: IrModule, index: usize, local: Local): String {
+  let name: View<Option<String>> = local.name;
+
+  if (name is .Some(text)) {
+    return "_{index}: {typeText(module, local.ty)} {quoteText(text)}";
+  }
+
+  return "_{index}: {typeText(module, local.ty)}";
+}
+
+let fieldsText(module: IrModule, fields: Vec<Field>): String {
+  let mut texts: Vec<String> = Vec.new();
+
+  for (let field in fields) {
+    Vec.push(mut texts, "{field.name}: {typeText(module, field.ty)}");
+  }
+
+  let joined = joinTexts(texts, ", ");
+  return "\{ {joined} }";
+}
+
+export let placeText(place: IrPlace): String {
+  let root: View<Root> = place.root;
+
+  let mut text = match (root) {
+    | Local { index }   => { "_{index}" }
+    | Global { symbol } => { sigilName("$", symbol) }
+  };
+
+  for (let projection in place.projections) {
+    String.push(mut text, projectionText(projection));
+  }
+
+  return text;
+}
+
+let projectionText(projection: IrProjection): String {
+  return match (projection) {
+    | Field { index }   => { ".{index}" }
+    | Variant { index } => { ":{index}" }
+    | Deref             => { String.from(".*") }
+    | Index { local }   => { "[_{local}]" }
+  };
+}
+
+let operandText(operand: Operand): String {
+  return match (operand) {
+    | Copy { place }  => { "copy {placeText(place)}" }
+    | Move { place }  => { "move {placeText(place)}" }
+    | Const { value } => { constantText(value) }
+  };
+}
+
+let operandsText(operands: Vec<Operand>): String {
+  let mut texts: Vec<String> = Vec.new();
+
+  for (let operand in operands) {
+    Vec.push(mut texts, operandText(operand));
+  }
+
+  return joinTexts(texts, ", ");
+}
+
+let constantText(constant: Constant): String {
+  return match (constant) {
+    | Unit                         => { String.from("const unit") }
+    | Bool { value }               => { "const {value}" }
+    | Char { value }               => { "const char {u32.from(value)}" }
+    | Int { value, kind }          => { "const {kind.name()} {kind.width().text(value)}" }
+    | Float { value, kind }        => { "const {kind.name()} {floatText(value)}" }
+    | Str { value }                => { "const str {quoteText(value)}" }
+    | Bytes { value }              => { bytesText(value) }
+    | Function { symbol }          => { functionConstant(symbol) }
+    | Image { bytes, relocations } => { imageText(bytes, relocations) }
+  };
+}
+
+// `const image "0a00…" [0 $"main.table.0" + 0, …]`: the bytes, then each
+// relocation's offset, global and addend.
+let imageText(bytes: Vec<u8>, relocations: Vec<Relocation>): String {
+  let mut parts: Vec<String> = Vec.new();
+
+  for (let relocation in relocations) {
+    let name = sigilName("$", relocation.symbol);
+    Vec.push(mut parts, "{relocation.offset} {name} + {relocation.addend}");
+  }
+
+  let listed = joinTexts(parts, ", ");
+  return "const image {hexText(bytes)} [{listed}]";
+}
+
+let functionConstant(symbol: String): String {
+  let name = sigilName("@", symbol);
+  return "const fn {name}";
+}
+
+let bytesText(bytes: Vec<u8>): String { return "const bytes {hexText(bytes)}"; }
+
+// `bytes` as quoted hex digits.
+let hexText(bytes: Vec<u8>): String {
+  let mut digits = String.new();
+
+  for (let byte in bytes) {
+    String.push(mut digits, hexDigit(byte >> 4));
+    String.push(mut digits, hexDigit(byte & 15));
+  }
+
+  return "\"{digits}\"";
+}
+
+let hexDigit(digit: u8): String {
+  let at = usize.from(digit);
+
+  return String.from(Option.unwrapOr("0123456789abcdef".slice(at, at + 1), "?"));
+}
+
+// The shortest digits that read back as the same value, with a point or an
+// exponent: plain from 1e-4 up to 1e16, as `1e16` outside (04 §11.02).
+export let floatText(value: f64): String {
+  let shown = "{value}";
+
+  if (value != value) {
+    return String.from("NaN");
+  }
+
+  let mut magnitude = value;
+
+  if (magnitude < 0.0) {
+    magnitude = -magnitude;
+  }
+
+  if (magnitude == 0.0 || value - value != 0.0) {
+    return shown;
+  }
+
+  if (magnitude >= 1.0e-4 && magnitude < 1.0e16) {
+    return shown;
+  }
+
+  return scientific(shown);
+}
+
+// `shown`, a nonzero finite float's text, as `d.ddde<exponent>` with no
+// zeros at the end of its digits.
+let scientific(shown: String): String {
+  let mut sign = String.new();
+  let mut digits: Vec<u8> = Vec.new();
+  let mut point: i64 = 0;
+  let mut pointSeen = false;
+  let mut exponent: i64 = 0;
+  let mut at: usize = 0;
+  let end = String.len(shown);
+
+  while (at < end) {
+    let byte = String.byteAt(shown, at);
+
+    if (byte == b'-') {
+      sign = String.from("-");
+    }
+    else if (byte == b'.') {
+      pointSeen = true;
+    }
+    else if (byte == b'e') {
+      if (shown.slice(at + 1, end) is .Some(written)) {
+        exponent = match (i64.parse(written)) {
+          | Ok { value: parsed } => { parsed }
+          | Err { error: _ }     => { 0i64 }
+        };
+      }
+
+      at = end;
+    }
+    else {
+      if (!pointSeen) {
+        point = point + 1;
+      }
+
+      Vec.push(mut digits, byte);
+    }
+
+    at = at + 1;
+  }
+
+  let mut first: usize = 0;
+
+  while (first + 1 < Vec.len(digits) && digits[first] == b'0') {
+    first = first + 1;
+  }
+
+  let mut last = Vec.len(digits);
+
+  while (last > first + 1 && digits[last - 1] == b'0') {
+    last = last - 1;
+  }
+
+  let mut out = String.from(sign);
+  String.push(mut out, digitText(digits[first]));
+
+  if (last > first + 1) {
+    String.push(mut out, ".");
+
+    for (let index in first + 1..last) {
+      String.push(mut out, digitText(digits[index]));
+    }
+  }
+
+  String.push(mut out, "e{exponent + point - 1 - i64.fromLossy(first)}");
+  return out;
+}
+
+let digitText(digit: u8): String { return hexDigit(digit - b'0'); }
+
+let rvalueText(module: IrModule, rvalue: Rvalue): String {
+  return match (rvalue) {
+    | Use { operand } => {
+        operandText(operand)
+      }
+    | Binary { op, left, right } => {
+        "{op.name()} {operandText(left)}, {operandText(right)}"
+      }
+    | Checked { op, left, right } => {
+        "checked {op.name()} {operandText(left)}, {operandText(right)}"
+      }
+    | Unary { op, operand } => {
+        "{op.name()} {operandText(operand)}"
+      }
+    | Compare { op, left, right } => {
+        "{op.name()} {operandText(left)}, {operandText(right)}"
+      }
+    | Cast { kind, operand, target } => {
+        "cast {kind.name()} {operandText(operand)} as {typeText(module, target)}"
+      }
+    | Ref { mutable, place } => {
+        "ref {mutWord(mutable)}{placeText(place)}"
+      }
+    | Aggregate { kind, operands } => {
+        aggregateText(module, kind, operands)
+      }
+    | Discriminant { place } => {
+        "discriminant {placeText(place)}"
+      }
+    | AtomicLoad { place } => {
+        "atomic_load {placeText(place)}"
+      }
+    | AtomicRmw { op, place, operand } => {
+        "atomic_rmw {op.name()} {placeText(place)}, {operandText(operand)}"
+      }
+    | CompareExchange { place, expected, new } => {
+        "cmpxchg {placeText(place)}, {operandText(expected)}, {operandText(new)}"
+      }
+    | MakeDyn { pointer, vtable } => {
+        "make_dyn {operandText(pointer)}, vtable {vtable}"
+      }
+    | Length { operand } => {
+        "length {operandText(operand)}"
+      }
+    | Repeat { operand, count } => {
+        "repeat {operandText(operand)}, {count}"
+      }
+    | Column { row, column, columns, capacity } => {
+        "column {typeName(module, row)} {column}, {operandText(columns)}, {operandText(capacity)}"
+      }
+    | EmptyBuffer { element, arena } => {
+        "empty {typeText(module, element)}{arenaText(arena)}"
+      }
+    | Reserve { ty, arena } => {
+        "reserve {typeText(module, ty)}{arenaText(arena)}"
+      }
+    | MakeSlice { kind, start, length } => {
+        "{sliceWord(kind)} {placeText(start)}, {operandText(length)}"
+      }
+  };
+}
+
+let arenaText(arena: Option<Operand>): String {
+  if (arena is .Some(operand)) {
+    return " in {operandText(operand)}";
+  }
+
+  return String.new();
+}
+
+let sliceWord(kind: SliceKind): str {
+  return match (kind) {
+    | Shared  => { "slice" }
+    | Mutable => { "slice mut" }
+    | Text    => { "str" }
+  };
+}
+
+let aggregateText(module: IrModule, kind: AggregateKind, operands: Vec<Operand>): String {
+  let values = operandsText(operands);
+
+  return match (kind) {
+    | Record { ty } => {
+        "record {typeName(module, ty)}({values})"
+      }
+    | Tuple => {
+        "tuple({values})"
+      }
+    | Variant { ty, variant } => {
+        "variant {typeName(module, ty)} {variantRef(module, ty, variant)}({values})"
+      }
+    | Array { element } => {
+        "array {typeText(module, element)} [{values}]"
+      }
+    | Box => {
+        "box({values})"
+      }
+  };
+}
+
+// The name of a union's variant, or `#N` when there is none.
+let variantRef(module: IrModule, ty: u32, variant: u32): String {
+  if (Vec.get(module.types, usize.fromLossy(ty)) is .Some(definition)) {
+    let kind: View<TypeDefKind> = definition.kind;
+
+    if (kind is .Union { variants }) {
+      if (Vec.get(variants, usize.fromLossy(variant)) is .Some(found)) {
+        return variantName(found.name);
+      }
+    }
+  }
+
+  return "#{variant}";
+}
+
+let terminatorText(kind: TerminatorKind): String {
+  return match (kind) {
+    | Goto { target } => {
+        "goto bb{target}"
+      }
+    | Branch { condition, then, otherwise } => {
+        "branch {operandText(condition)}, bb{then}, bb{otherwise}"
+      }
+    | Switch { value, cases, default } => {
+        switchText(value, cases, default)
+      }
+    | Call { callee, args, destination, next } => {
+        callText(callee, args, destination, next)
+      }
+    | Return { value } => {
+        "return {operandText(value)}"
+      }
+    | Abort { kind: abort } => {
+        abortText(abort)
+      }
+  };
+}
+
+let switchText(value: Operand, cases: Vec<(i128, u32)>, default: u32): String {
+  let mut texts: Vec<String> = Vec.new();
+
+  for (let entry in cases) {
+    if (entry is (code, target)) {
+      Vec.push(mut texts, "{code} => bb{target}");
+    }
+  }
+
+  let joined = joinTexts(texts, ", ");
+  return "switch {operandText(value)} [{joined}] else bb{default}";
+}
+
+let callText(callee: Callee, args: Vec<Operand>, destination: Option<IrPlace>, next: Option<u32>): String {
+  let mut text = match (callee) {
+    | Direct { symbol }    => { directText(symbol) }
+    | Indirect { pointer } => { "call indirect {operandText(pointer)}" }
+    | Dynamic { slot }     => { "call dyn {slot}" }
+  };
+
+  String.push(mut text, "({operandsText(args)})");
+
+  if (destination is .Some(place)) {
+    String.push(mut text, " -> {placeText(place)}");
+  }
+
+  if (next is .Some(block)) {
+    String.push(mut text, " then bb{block}");
+  }
+
+  return text;
+}
+
+let directText(symbol: String): String {
+  let name = sigilName("@", symbol);
+  return "call {name}";
+}
+
+let abortText(kind: AbortKind): String {
+  return match (kind) {
+    | Overflow                 => { String.from("abort overflow") }
+    | DivideByZero             => { String.from("abort divide_by_zero") }
+    | Unreachable              => { String.from("abort unreachable") }
+    | Assert { sides }         => { assertText(sides) }
+    | Panic { message }        => { "abort panic {operandText(message)}" }
+    | Boundary { offset }      => { "abort boundary {operandText(offset)}" }
+    | Bounds { index, length } => { "abort bounds {operandText(index)}, {operandText(length)}" }
+  };
+}
+
+let assertText(sides: Option<(Operand, Operand)>): String {
+  if (sides is .Some(pair)) {
+    if (pair is (left, right)) {
+      return "abort assert_sides {operandText(left)}, {operandText(right)}";
+    }
+  }
+
+  return String.from("abort assert");
+}
+
+let reprText(repr: Repr): String {
+  return match (repr) {
+    | Default      => { String.new() }
+    | C            => { String.from(" repr(c)") }
+    | Int { kind } => { " repr({kind.name()})" }
+  };
+}
+
+let linkageText(linkage: Linkage): str {
+  return match (linkage) {
+    | Internal => { "" }
+    | Export   => { " export" }
+    | Import   => { " import" }
+  };
+}
+
+let abiText(abi: Abi): str {
+  return match (abi) {
+    | Struck => { "" }
+    | C      => { " c" }
+  };
+}
+
+let locText(loc: Option<Loc>): String {
+  if (loc is .Some(at)) {
+    return " at {at.file}:{at.start}..{at.end}";
+  }
+
+  return String.new();
+}
+
+// A name after its sigil: bare when it is only letters, digits, `_` and
+// `.`, quoted otherwise.
+let sigilName(sigil: str, name: String): String {
+  if (isBareName(name)) {
+    return "{sigil}{name}";
+  }
+
+  return "{sigil}{quoteText(name)}";
+}
+
+let isBareName(name: String): bool {
+  if (String.len(name) == 0 || String.byteAt(name, 0) == b'.') {
+    return false;
+  }
+
+  for (let index in 0..String.len(name)) {
+    let byte = String.byteAt(name, index);
+
+    if (!(isAlphanumeric(byte) || byte == b'_' || byte == b'.')) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+// A variant's name as a word, or quoted when it is a literal variant's
+// text (`"star"`, `-1`, `'x'`; 06 §15.05).
+let variantName(name: String): String {
+  for (let index in 0..String.len(name)) {
+    let byte = String.byteAt(name, index);
+
+    if (!(isAlphanumeric(byte) || byte == b'_')) {
+      return quoteText(name);
+    }
+  }
+
+  if (String.len(name) == 0) {
+    return quoteText(name);
+  }
+
+  return name.clone();
+}
+
+// A string literal with `\\`, `\"`, `\n`, `\r`, `\t` and `\u{…}` escapes.
+let quoteText(text: String): String {
+  let mut out = String.from("\"");
+
+  for (let c in String.chars(text)) {
+    let code = u32.from(c);
+
+    if (c == '"') {
+      String.push(mut out, "\\\"");
+    }
+    else if (c == '\\') {
+      String.push(mut out, "\\\\");
+    }
+    else if (c == '\n') {
+      String.push(mut out, "\\n");
+    }
+    else if (c == '\r') {
+      String.push(mut out, "\\r");
+    }
+    else if (c == '\t') {
+      String.push(mut out, "\\t");
+    }
+    else if (code < 32 || (code >= 127 && code < 160)) {
+      String.push(mut out, "\\u\{{hex(code)}}");
+    }
+    else {
+      String.push(mut out, "{c}");
+    }
+  }
+
+  String.push(mut out, "\"");
+  return out;
+}

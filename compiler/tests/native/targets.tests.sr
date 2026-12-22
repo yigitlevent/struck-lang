@@ -1,0 +1,129 @@
+import driver(checkProject);
+import driver:test_helpers(mainRoot);
+import interp:inputs(RunInputs);
+import native(clangArguments, clangAvailable, foreign, linkBuiltins);
+import native:test_helpers(arm64Linux, compareCheckedOn);
+import project:scan(loadProject);
+import runtime(runtimeSource);
+import target(defaultTarget, hostTarget, target);
+
+
+// Programs built for a target other than this machine's (04 §12.01): each
+// runs under the target's emulator and must do what the interpreter does.
+// Without the target's C library, `ld.lld` or emulator, the runs are
+// skipped.
+
+// Whether `did` is a return of `want`.
+let returnedIs(did: Did, want: str): bool {
+  if (did is .Returned(value)) {
+    return value == want;
+  }
+
+  return false;
+}
+
+test "acceptsAProgramBuiltForArm64LinuxUnderItsEmulator" {
+  let chosen = arm64Linux();
+
+  if (Option.isNone(chosen)) {
+    return;
+  }
+
+  let root = mainRoot("", "let main(): i64 \{\n  let mut v: Vec<i64> = Vec.new();\n  let mut sum = 0i64;\n  for (let mut i = 0i64; i < 10; i = i + 1) \{ Vec.push(mut v, i * i); sum = sum + i * i; }\n  print(\"sum \{sum}\");\n  return i64.fromLossy(Vec.len(v));\n}\n");
+  let project = Result.expect(loadProject(root), "the project loads");
+  let checked = checkProject(move project);
+  let ran = compareCheckedOn(checked, Option.None, RunInputs.empty(), chosen);
+  let found = Option.expect(move ran, "clang is on PATH");
+  let (did, destroyed, printed) = found;
+  assert(returnedIs(did, "10"));
+  assert(Vec.len(printed) == 1 && printed[0] == "sum 285");
+}
+
+test "rejectsAForeignBuildWithoutItsCLibraryNamingIt" {
+  let mut missing = defaultTarget();
+  missing.triple = String.from("riscv64-unknown-linux-gnu");
+
+  let found = foreign(missing);
+
+  if (found is .Err(error)) {
+    if (error is .Tool(message)) {
+      assert(message.contains("riscv64-unknown-linux-gnu")
+        && message.contains("/usr/riscv64-linux-gnu"));
+
+      return;
+    }
+  }
+
+  assert(false);
+}
+
+// A Windows link names clang's builtins, which hold the helpers of 128-bit
+// arithmetic that the MSVC link leaves out (04 §12.04).
+test "acceptsTheBuiltinsLibraryInAWindowsLink" {
+  let mut options = BuildOptions.standard();
+  options.target = Option.expect(target("x86_64-pc-windows-msvc"), "Windows is a target");
+  let builtins = String.from("C:/llvm/clang_rt.builtins.lib");
+
+  let arguments = clangArguments(options, Option.None, "runtime.o", "/here", "out.exe", Vec.from([
+    String.from("program.o"),
+  ]), Option.Some { value: builtins.clone() });
+
+  let mut named = false;
+
+  for (let argument in arguments) {
+    if (argument == builtins) {
+      named = true;
+    }
+  }
+
+  assert(named);
+}
+
+// A program built to run here, as a test helper's, builds for this machine
+// (05 §14.01.03).
+test "acceptsTheHostTargetByDefault" {
+  assert(BuildOptions.standard().target.triple == hostTarget().triple);
+}
+
+// A Windows executable links reproducibly, with no time stamp, so stages 2
+// and 3 of the fixed point are the same bytes there (04 §11.01.01).
+test "acceptsAReproducibleWindowsLinkOnly" {
+  let mut options = BuildOptions.standard();
+  options.target = Option.expect(target("x86_64-pc-windows-msvc"), "Windows is a target");
+  let inputs: Vec<String> = Vec.from([String.from("program.o")]);
+  let windows = clangArguments(options, Option.None, "runtime.o", "/here", "out.exe", inputs.clone(), Option.None);
+  let linux = clangArguments(BuildOptions.standard(), Option.None, "runtime.o", "/here", "out", inputs, Option.None);
+  assert(namesArgument(windows, "-Wl,/Brepro"));
+  assert(!namesArgument(linux, "-Wl,/Brepro"));
+  // The main thread's stack is Linux's 8 MiB there too.
+  assert(namesArgument(windows, "-Wl,/STACK:8388608"));
+}
+
+// Whether `arguments` hold `wanted`.
+let namesArgument(arguments: Vec<String>, wanted: str): bool {
+  let mut found = false;
+
+  for (let argument in arguments) {
+    if (argument == wanted) {
+      found = true;
+    }
+  }
+
+  return found;
+}
+
+test "acceptsTheBuiltinsLibraryClangNamesForWindowsOnly" {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  let windows = Option.expect(target("x86_64-pc-windows-msvc"), "Windows is a target");
+  let found = linkBuiltins(windows);
+  assert(found is .Some(path) && path.contains("clang_rt.builtins"));
+  assert(Option.isNone(linkBuiltins(defaultTarget())));
+}
+
+// macOS names a file's modification time `st_mtimespec`, Linux `st_mtim`.
+test "acceptsTheModifiedTimeOfAFileOnMacos" {
+  assert(runtimeSource().contains("st_mtimespec"));
+}

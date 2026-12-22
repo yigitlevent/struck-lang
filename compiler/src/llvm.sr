@@ -1,1 +1,1137 @@
-export let emit(ir: Ir): LlvmText { return LlvmText { text: String.new() }; }
+import ast(joinTexts);
+import ir:print(typeText);
+import llvm:parts(assembleParts);
+import llvm:types(asciiChar, bytesText, cExtension, cParams, cResult, cWord, firstFile, hexText, isMemory, isText, llvmType, paramType, quote, returnType);
+import project:prelude(preludeCodePath);
+import runtime(entryResult, panicValue);
+
+
+// The LLVM backend: typed IR to textual LLVM IR (04 §11.02). `clang` compiles
+// the text; see `native`.
+//
+// Every IR local gets a stack slot (`alloca`) and every place access is a
+// load or a store: `clang`'s `mem2reg` turns them into SSA registers.
+// Records, unions and tuples live in memory as bytes, at the offsets
+// `irLayout` gives (the source type's, 02 §07.05); a function takes them
+// by address and copies them, and writes one it returns where its caller
+// says. Aborts call the runtime's report hook, `struck_abort`, which
+// never returns.
+//
+// The emitter generates two routines per type it needs them for: `show`
+// writes a value as the interpreter displays it, through the runtime's
+// writers, and `drop` destroys one (its destructor first, logged with the
+// value, then its fields in reverse declaration order). A generated
+// `struck_entry` calls the entry function, writes its result and returns
+// it as an `i32` status when it is an integer (0 otherwise), which a
+// standalone program (`struck build`) exits with. The comparison harness
+// reads what both write.
+//
+// A construct the emitter doesn't handle is an error naming it.
+
+// The LLVM text of `module` for `target`, an entry of the target table,
+// with a `struck_entry` that runs `entry` and writes its result. The
+// locator renders a source location for an abort report
+// (`src/main.sr:3:12`). The backend emits 64-bit code (lengths and `usize`
+// are `i64`), so a target with another pointer width is an error.
+export let emitFor(module: IrModule, entry: Option<String>, move locator: Locator, target: TargetEntry): Result<String, String> {
+  return emitWith(module, entry, move locator, target, true);
+}
+
+// `emitFor` with or without debug information (04 §11.02.04): without it
+// the text has no metadata, no `!dbg` and no `#dbg_declare`.
+export let emitWith(module: IrModule, entry: Option<String>, move locator: Locator, target: TargetEntry, debugInfo: bool): Result<String, String> {
+  let emitted = emitRoots(module, entry, Vec.new(), move locator, target, debugInfo, 0, 1) |> try;
+  return Result.Ok { value: emitted.text.clone() };
+}
+
+// `emitWith` for a program that may be compiled in parts: a module of at
+// least `splitBytes` of text, without debug information, comes as `parts`
+// (at most `most`) and `text` is empty (04 §11.02.01 "Compiling in parts").
+export let emitSplit(module: IrModule, entry: Option<String>, move locator: Locator, target: TargetEntry, debugInfo: bool, splitBytes: usize, most: usize): Result<Emitted, String> {
+  return emitRoots(module, entry, Vec.new(), move locator, target, debugInfo, splitBytes, most);
+}
+
+// `emitFor` of a test program (05 §13.08): its `struck_entry` runs
+// the test whose index the environment variable `STRUCK_TEST` holds,
+// and writes its result.
+export let emitTests(module: IrModule, tests: Vec<String>, move locator: Locator, target: TargetEntry): Result<String, String> {
+  let emitted = emitRoots(module, Option.None, tests, move locator, target, true, 0, 1) |> try;
+  return Result.Ok { value: emitted.text.clone() };
+}
+
+// The symbols of the functions called with the C ABI: the externs and the
+// C-ABI functions the module defines (04 §12.05).
+let cAbiSymbols(module: IrModule): UnorderedSet<String> {
+  let mut symbols: UnorderedSet<String> = UnorderedSet.new();
+
+  for (let item in module.externs) {
+    let _ = UnorderedSet.insert(mut symbols, item.symbol.clone());
+  }
+
+  for (let function in module.functions) {
+    if (function.abi == Abi.C) {
+      let _ = UnorderedSet.insert(mut symbols, function.symbol.clone());
+    }
+  }
+
+  return symbols;
+}
+
+// Each function's and extern's signature, by symbol.
+let signaturesOf(module: IrModule): UnorderedMap<String, IrSignature> {
+  let mut signatures: UnorderedMap<String, IrSignature> = UnorderedMap.new();
+
+  for (let function in module.functions) {
+    let _ = UnorderedMap.insert(mut signatures, function.symbol.clone(), function.signature());
+  }
+
+  for (let item in module.externs) {
+    let _ = UnorderedMap.insert(mut signatures, item.symbol.clone(), item.signature.clone());
+  }
+
+  return signatures;
+}
+
+// Whether `function` is written in the prelude.
+let isLibrary(module: IrModule, function: IrFunction): bool {
+  if (function.loc is .Some(loc)) {
+    if (Vec.get(module.files, usize.fromLossy(loc.file)) is .Some(path)) {
+      return path == preludeCodePath();
+    }
+  }
+
+  return false;
+}
+
+// The symbols of the functions written in the prelude.
+let librarySymbols(module: IrModule): UnorderedSet<String> {
+  let mut symbols: UnorderedSet<String> = UnorderedSet.new();
+
+  for (let function in module.functions) {
+    if (isLibrary(module, function)) {
+      let _ = UnorderedSet.insert(mut symbols, function.symbol.clone());
+    }
+  }
+
+  return symbols;
+}
+
+let emitRoots(module: IrModule, entry: Option<String>, tests: Vec<String>, move locator: Locator, target: TargetEntry, debugInfo: bool, splitBytes: usize, most: usize): Result<Emitted, String> {
+  if (target.pointerSize != 8) {
+    let triple = target.triple.clone();
+    let size = target.pointerSize;
+
+    return Result.Err {
+      error: "`{triple}` has {size}-byte pointers; the native backend emits 64-bit code only";
+    };
+  }
+
+  let mut emitter = Emitter {
+    extendsNarrow: target.cExtendsNarrow;
+    locator: locator;
+    signatures: signaturesOf(module);
+    cAbi: cAbiSymbols(module);
+    library: librarySymbols(module);
+    intrinsics: OrderedSet.new();
+    constants: Vec.new();
+    rowLayouts: UnorderedMap.new();
+    layouts: UnorderedMap.new();
+    glue: UnorderedMap.new();
+    pending: Vec.new();
+    written: 0;
+    touched: Vec.new();
+    rowConstants: UnorderedMap.new();
+    unitStarts: Vec.new();
+    unitTouched: Vec.new();
+    unitDecls: Vec.new();
+    spots: Vec.new();
+    globalDecls: Vec.new();
+    withDebug: debugInfo;
+    debug: Debug.new();
+  };
+
+  if (debugInfo) {
+    emitter.debug.setUnit(firstFile(module));
+  }
+
+  let mut body = String.new();
+
+  // A vtable is its methods' addresses, in its `dyn` type's order, then
+  // its drop slot and its type's size and alignment, which a `Box<dyn>`
+  // uses to destroy and free its value.
+  if (Vec.len(module.vtables) > 0) {
+    String.push(mut body, "define internal void @struck.nodrop(ptr %p) \{\n  ret void\n}\n");
+  }
+
+  for (let index in 0..Vec.len(module.vtables)) {
+    emitVtable(mut emitter, module, index, mut body) |> try;
+  }
+
+  for (let global in module.globals) {
+    emitGlobal(mut emitter, module, global, mut body) |> try;
+  }
+
+  for (let function in module.functions) {
+    String.push(mut body, "\n");
+    emitter.function(module, function, mut body) |> try;
+  }
+
+  String.push(mut body, "\n");
+
+  if (entry is .Some(name)) {
+    emitter.unit(String.len(body), Vec.len(emitter.touched), String.new(), false);
+    emitter.entry(module, name, "struck_entry", mut body) |> try;
+  }
+
+  if (Vec.len(tests) > 0) {
+    emitter.unit(String.len(body), Vec.len(emitter.touched), String.new(), false);
+    emitter.tests(module, tests, mut body) |> try;
+  }
+
+  emitPending(mut emitter, module, mut body) |> try;
+
+  let mut head = String.new();
+  String.push(mut head, "; Struck native code\n");
+  let triple = target.triple.clone();
+  String.push(mut head, "target triple = \"{triple}\"\n\n");
+  String.push(mut head, "declare void @struck_abort(i32, ptr, ptr, i64, i64, i64) noreturn nounwind\n");
+
+  if (UnorderedMap.contains(emitter.signatures, String.from(panicValue()))) {
+    String.push(mut head, "@struck_call_site = external thread_local global ptr\n");
+  }
+
+  pushDeclarations(mut head);
+
+  for (let intrinsic in OrderedSet.items(emitter.intrinsics)) {
+    String.push(mut head, "{intrinsic}\n");
+  }
+
+  for (let item in module.externs) {
+    emitExtern(module, item, emitter.extendsNarrow, mut head) |> try;
+  }
+
+  String.push(mut head, "\n");
+  let mut size = String.len(head) + String.len(body);
+
+  for (let constant in emitter.constants) {
+    size += String.len(constant) + 1;
+  }
+
+  let count = partCount(size, splitBytes, most);
+
+  if (count > 1 && !debugInfo && Vec.len(emitter.unitStarts) >= count * 2) {
+    let parts = assembleParts(emitter, head, body, count);
+    return Result.Ok { value: Emitted { text: String.new(); parts: parts } };
+  }
+
+  let mut out = head;
+
+  for (let constant in emitter.constants) {
+    String.push(mut out, "{constant}\n");
+  }
+
+  String.push(mut out, body);
+
+  if (debugInfo) {
+    emitter.debug.write(mut out);
+  }
+
+  return Result.Ok { value: Emitted { text: out; parts: Vec.new() } };
+}
+
+// The `vtable.<index>` constant of the module's vtable `index`.
+let emitVtable(mut emitter: Emitter, module: IrModule, index: usize, mut body: String): Result<unit, String> {
+  let vtable: View<Vtable> = module.vtables[index];
+  let mut methods: Vec<String> = Vec.new();
+
+  for (let symbol in vtable.methods) {
+    let quoted = quote(symbol);
+    Vec.push(mut methods, "ptr @{quoted}");
+  }
+
+  let mut dropSlot = String.from("@struck.nodrop");
+
+  let dropped: View<Option<String>> = vtable.drop;
+
+  if (dropped is .Some(symbol)) {
+    let quoted = quote(symbol);
+    dropSlot = "@{quoted}";
+  }
+
+  let layout = emitter.layout(module, vtable.ty) |> try;
+  let joined = joinTexts(methods, ", ");
+  let count = Vec.len(methods);
+  let size = layout.size;
+  let align = layout.align;
+  let kindAndType = "constant \{ [{count} x ptr], ptr, i64, i64 }";
+  let rest = " \{ [{count} x ptr] [{joined}], ptr {dropSlot}, i64 {size}, i64 {align} }";
+  pushGlobal(mut emitter, mut body, "\"vtable.{index}\"", true, kindAndType, rest);
+  return Result.Ok { value: () };
+}
+
+// An image as the fields of a packed struct: runs of bytes, and a `ptr`
+// for each relocation, its global plus the addend. The types, then the
+// values.
+let imageParts(bytes: Vec<u8>, relocations: Vec<Relocation>): (String, String) {
+  let mut sorted = relocations.clone();
+  Vec.sortBy(mut sorted, (relocation) => relocation.offset);
+  let mut types: Vec<String> = Vec.new();
+  let mut values: Vec<String> = Vec.new();
+  let mut at: usize = 0;
+
+  for (let relocation in sorted) {
+    let start = usize.fromLossy(relocation.offset);
+
+    if (start > at) {
+      let run: Slice<u8> = bytes[at..start];
+      Vec.push(mut types, "[{start - at} x i8]");
+      Vec.push(mut values, "[{start - at} x i8] {bytesText(run)}");
+    }
+
+    let target = quote(relocation.symbol);
+    Vec.push(mut types, String.from("ptr"));
+
+    if (relocation.addend == 0) {
+      Vec.push(mut values, "ptr @{target}");
+    }
+    else {
+      Vec.push(mut values, "ptr getelementptr (i8, ptr @{target}, i64 {relocation.addend})");
+    }
+
+    at = start + 8;
+  }
+
+  let total = Vec.len(bytes);
+
+  if (total > at) {
+    let run: Slice<u8> = bytes[at..total];
+    Vec.push(mut types, "[{total - at} x i8]");
+    Vec.push(mut values, "[{total - at} x i8] {bytesText(run)}");
+  }
+
+  return (joinTexts(types, ", "), joinTexts(values, ", "));
+}
+
+// A global's definition or declaration.
+let emitGlobal(mut emitter: Emitter, module: IrModule, global: IrGlobal, mut body: String): Result<unit, String> {
+  let mut kind = String.from("constant");
+
+  if (global.mutable) {
+    kind = String.from("global");
+  }
+
+  let init: View<Option<Constant>> = global.init;
+
+  // An asset's bytes (02 §08.02.03), read-only for the whole run.
+  if (init is .Some(constant)) {
+    // A computed global (01 §04.01 "Globals"): its bytes, each address in
+    // them the global it points into.
+    if (constant is .Image { bytes, relocations }) {
+      let layout = emitter.layout(module, global.ty) |> try;
+      let symbol = quote(global.symbol);
+      let (types, values) = imageParts(bytes, relocations);
+      pushGlobal(mut emitter, mut body, symbol, true, "constant <\{ {types} }>", " <\{ {values} }>, align {layout.align}");
+      return Result.Ok { value: () };
+    }
+
+    if (constant is .Bytes { value }) {
+      let symbol = quote(global.symbol);
+      let length = Vec.len(value);
+      let text = bytesText(value);
+      pushGlobal(mut emitter, mut body, symbol, true, "constant [{length} x i8]", " {text}, align 1");
+      return Result.Ok { value: () };
+    }
+  }
+
+  if (isMemory(global.ty)) {
+    let layout = emitter.layout(module, global.ty) |> try;
+    let symbol = quote(global.symbol);
+    let size = layout.size;
+    let align = layout.align;
+    pushGlobal(mut emitter, mut body, symbol, true, "global [{size} x i8]", " zeroinitializer, align {align}");
+    return Result.Ok { value: () };
+  }
+
+  let ty = llvmType(global.ty) |> try;
+  let symbol = quote(global.symbol);
+
+  if (global.linkage == Linkage.Import) {
+    // Another object defines it (04 §12.05).
+    let line = "@{symbol} = external global {ty}";
+    String.push(mut body, "{line}\n");
+    Vec.push(mut emitter.globalDecls, move line);
+    return Result.Ok { value: () };
+  }
+
+  let mut value = String.from("zeroinitializer");
+
+  if (init is .Some(constant)) {
+    value = emitter.constant(constant) |> try;
+  }
+
+  let internal = global.linkage != Linkage.Export;
+  pushGlobal(mut emitter, mut body, symbol, internal, "{kind} {ty}", " {value}");
+  return Result.Ok { value: () };
+}
+
+// Writes the line of the global `symbol`: `kindAndType` (`constant [3 x i8]`)
+// and `rest` (its value) around the linkage. An internal one is the word
+// `internal` that a part rewrites to `hidden`; `globalDecls` keeps what the
+// other parts declare it with (04 §11.02.01 "Compiling in parts").
+let pushGlobal(mut emitter: Emitter, mut body: String, symbol: str, internal: bool, kindAndType: str, rest: str): unit {
+  String.push(mut body, "@{symbol} = ");
+  let mut word = String.new();
+
+  if (internal) {
+    Vec.push(mut emitter.spots, String.len(body));
+    word = String.from("hidden ");
+    String.push(mut body, "internal ");
+  }
+
+  String.push(mut body, kindAndType);
+  String.push(mut body, rest);
+  String.push(mut body, "\n");
+  Vec.push(mut emitter.globalDecls, "@{symbol} = external {word}{kindAndType}");
+}
+
+// The routines queued by the code written so far, and by themselves.
+let emitPending(mut emitter: Emitter, module: IrModule, mut body: String): Result<unit, String> {
+  while (emitter.written < Vec.len(emitter.pending)) {
+    let queued = emitter.pending[emitter.written].clone();
+    emitter.written += 1;
+    let (kind, ty, symbol) = queued;
+    String.push(mut body, "\n");
+    let quoted = quote(symbol);
+    emitter.unit(String.len(body), Vec.len(emitter.touched), "declare hidden void @{quoted}(ptr %p)", true);
+
+    if (kind is .Show) {
+      emitter.showGlue(module, ty, symbol, mut body) |> try;
+    }
+    else {
+      emitter.dropGlue(module, ty, symbol, mut body) |> try;
+    }
+  }
+
+  return Result.Ok { value: () };
+}
+
+// The runtime functions and intrinsics every module declares.
+let pushDeclarations(mut out: String): unit {
+  String.push(mut out, "@struck_alloc_site = external thread_local global ptr\n");
+  String.push(mut out, "declare void @struck_w_begin(i32)\n");
+  String.push(mut out, "declare void @struck_w_end()\n");
+  String.push(mut out, "declare void @struck_w_bytes(ptr, i64)\n");
+  String.push(mut out, "declare void @struck_w_int(i128, i32)\n");
+  String.push(mut out, "declare void @struck_w_f64(double)\n");
+  String.push(mut out, "declare void @struck_w_f32(float)\n");
+  String.push(mut out, "declare void @struck_w_bool(i32)\n");
+  String.push(mut out, "declare void @struck_w_char(i32)\n");
+  String.push(mut out, "declare void @struck_w_str(ptr, i64)\n");
+  String.push(mut out, "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n");
+  String.push(mut out, "declare ptr @struck_alloc(i64, i64, ptr)\n");
+  String.push(mut out, "declare void @struck_free(ptr, i64, i64)\n");
+  String.push(mut out, "declare ptr @struck_resize(ptr, i64, i64, i64, i64, ptr)\n");
+  String.push(mut out, "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n");
+  String.push(mut out, "declare i8 @struck_reserve(i64, i64)\n");
+  String.push(mut out, "declare i8 @struck_try_resize(ptr, i64, i64, i64, i64)\n");
+  String.push(mut out, "declare ptr @struck_arena_alloc(ptr, i64, i64, ptr)\n");
+  String.push(mut out, "declare i8 @struck_arena_reserve(ptr, i64, i64)\n");
+  String.push(mut out, "declare ptr @struck_arena_resize(ptr, ptr, i64, i64, i64, i64, ptr)\n");
+  String.push(mut out, "declare i8 @struck_arena_try_resize(ptr, ptr, i64, i64, i64, i64)\n");
+  String.push(mut out, "declare void @struck_arena_free(ptr)\n");
+  String.push(mut out, "declare void @struck_table_resize(ptr, ptr, i64, i64, i64, ptr, i64, ptr)\n");
+  String.push(mut out, "declare i8 @struck_table_try_resize(ptr, ptr, i64, i64, i64, ptr, i64)\n");
+}
+
+// The `declare` of a foreign function.
+let emitExtern(module: IrModule, item: Extern, extends: bool, mut out: String): Result<unit, String> {
+  let mut params: Vec<String> = Vec.new();
+
+  for (let ty in item.signature.params) {
+    let words = cParams(ty, module, extends) |> try;
+
+    for (let word in words) {
+      Vec.push(mut params, word.clone());
+    }
+  }
+
+  let joined = joinTexts(params, ", ");
+  let result = cResult(item.signature.result, module, extends) |> try;
+  let symbol = quote(item.symbol);
+  String.push(mut out, "declare {result} @{symbol}({joined})\n");
+  return Result.Ok { value: () };
+}
+
+// `text` as a metadata string's contents.
+export let escapeMetadata(text: str): String {
+  let mut out = String.new();
+  let bytes = String.bytes(text);
+
+  for (let byte in bytes) {
+    if (byte == 34 || byte == 92 || byte < 32 || byte >= 127) {
+      let digits = hexText(u64.fromLossy(byte), 2);
+      String.push(mut out, "\\{digits}");
+    }
+    else {
+      String.push(mut out, asciiChar(byte));
+    }
+  }
+
+  return out;
+}
+
+impl Locator = {
+  let place(this, loc: Loc): String {
+    let mut path = String.new();
+
+    if (Vec.get(this.files, usize.fromLossy(loc.file)) is .Some(found)) {
+      path = found.clone();
+    }
+
+    let range = SourceRange { path: path.clone(); startByte: loc.start; endByte: loc.end };
+    let map: View<Option<SourceMap>> = this.map;
+
+    if (map is .Some(source)) {
+      if (source.lineColumn(range) is .Some(position)) {
+        return "{path}:{position.line}:{position.column}";
+      }
+    }
+
+    return path;
+  }
+}
+
+impl LlvmBody = {
+  let new(): LlvmBody {
+    return LlvmBody { out: String.new(); next: 0; allocas: Vec.new(); dbg: Option.None };
+  }
+
+  let line(mut this, text: str): unit {
+    String.push(mut this.out, "  ");
+    String.push(mut this.out, text);
+
+    let dbg = this.dbg.clone();
+
+    if (dbg is .Some(suffix)) {
+      String.push(mut this.out, suffix);
+    }
+
+    String.push(mut this.out, "\n");
+  }
+
+  let label(mut this, name: str): unit {
+    String.push(mut this.out, "{name}:\n");
+  }
+
+  // A fresh name for a value or a block.
+  let fresh(mut this, prefix: str): String {
+    let name = "{prefix}{this.next}";
+    this.next += 1;
+    return name;
+  }
+
+  // A fresh SSA name holding `instruction`.
+  let value(mut this, instruction: str): String {
+    let name = this.fresh("%v");
+    this.line("{name} = {instruction}");
+    return name;
+  }
+
+  // The address `offset` bytes past `address`.
+  let offset(mut this, address: str, offset: u64): String {
+    if (offset == 0) {
+      return String.from(address);
+    }
+
+    return this.value("getelementptr inbounds i8, ptr {address}, i64 {offset}");
+  }
+
+  // A new stack slot for a value with `layout`.
+  let alloca(mut this, layout: Layout): String {
+    let name = this.fresh("%s");
+    let size = layout.size;
+    let align = Math.max(layout.align, 1);
+    Vec.push(mut this.allocas, "{name} = alloca [{size} x i8], align {align}");
+    return name;
+  }
+}
+
+impl Debug = {
+  let new(): Debug {
+    return Debug {
+      nodes: Vec.new();
+      numbers: UnorderedMap.new();
+      unit: 0;
+      types: UnorderedMap.new();
+    };
+  }
+
+  // The number of the node `text`, added if new.
+  let node(mut this, move text: String): usize {
+    if (UnorderedMap.get(this.numbers, text.clone()) is .Some(known)) {
+      return known.clone();
+    }
+
+    let number = Vec.len(this.nodes);
+    Vec.push(mut this.nodes, text.clone());
+    let _ = UnorderedMap.insert(mut this.numbers, move text, number);
+    return number;
+  }
+
+  let file(mut this, path: str): usize {
+    let escaped = escapeMetadata(path);
+    return this.node("!DIFile(filename: \"{escaped}\", directory: \".\")");
+  }
+
+  let setUnit(mut this, path: str): unit {
+    let file = this.file(path);
+    this.unit = this.node("distinct !DICompileUnit(language: DW_LANG_C11, file: !{file}, producer: \"struck\", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)");
+  }
+
+  let write(this, mut out: String): unit {
+    let count = Vec.len(this.nodes);
+    let next = count + 1;
+    let compileUnit = this.unit;
+    String.push(mut out, "\n!llvm.dbg.cu = !\{!{compileUnit}}\n");
+    String.push(mut out, "!llvm.module.flags = !\{!{count}, !{next}}\n");
+
+    for (let number in 0..count) {
+      let node = this.nodes[number].clone();
+      String.push(mut out, "!{number} = {node}\n");
+    }
+
+    String.push(mut out, "!{count} = !\{i32 7, !\"Dwarf Version\", i32 5}\n");
+    String.push(mut out, "!{next} = !\{i32 2, !\"Debug Info Version\", i32 3}\n");
+  }
+}
+
+// The suffix `, !dbg !N` of an instruction at `loc`, or at the function's
+// own place; a node with line 0 where there is none.
+let locationNode(mut emitter: Emitter, module: IrModule, function: IrFunction, scope: usize, loc: Option<Loc>): String {
+  let mut place = loc;
+
+  if (Option.isNone(place)) {
+    place = function.loc;
+  }
+
+  if (place is .Some(found)) {
+    return emitter.debugLocation(module, scope, found);
+  }
+
+  let node = emitter.debug.node("!DILocation(line: 0, scope: !{scope})");
+  return ", !dbg !{node}";
+}
+
+// The number of the node of the location `loc` (see `locationNode`).
+let locationNumber(mut emitter: Emitter, module: IrModule, function: IrFunction, scope: usize, loc: Option<Loc>): String {
+  let suffix = locationNode(mut emitter, module, function, scope, loc);
+  let end = String.len(suffix);
+  return String.from(Option.unwrapOr(suffix.slice(8, end), ""));
+}
+
+// The file node and line of the function, or of the module's first file
+// and line 0 when it has no place.
+let functionPlace(mut emitter: Emitter, module: IrModule, function: IrFunction): (usize, u32) {
+  if (function.loc is .Some(loc)) {
+    let (file, line, column) = emitter.sourcePlace(module, loc);
+    return (file, line);
+  }
+
+  let file = emitter.debug.file(firstFile(module));
+  return (file, 0);
+}
+
+// The text of parameter `index` in a function's signature line.
+let parameterText(module: IrModule, function: IrFunction, index: usize, extends: bool): Result<String, String> {
+  let ty: View<IrType> = function.locals[index].ty;
+
+  if (function.abi == Abi.C) {
+    if (isText(ty)) {
+      return Result.Ok { value: "ptr %a{index}.p, i64 %a{index}.n" };
+    }
+
+    if (isMemory(ty)) {
+      // One word: a raw pointer's address or a handle (04 §12.06).
+      let word = cWord(ty, module);
+      return Result.Ok { value: "{word} %a{index}" };
+    }
+
+    let text = llvmType(ty) |> try;
+    let extension = cExtension(ty, extends);
+    return Result.Ok { value: "{text}{extension} %a{index}" };
+  }
+
+  let text = paramType(ty) |> try;
+  return Result.Ok { value: "{text} %a{index}" };
+}
+
+// A stack slot for each local of the function.
+let localSlots(mut emitter: Emitter, module: IrModule, function: IrFunction, mut start: String): Result<unit, String> {
+  for (let index in 0..Vec.len(function.locals)) {
+    let ty: View<IrType> = function.locals[index].ty;
+
+    if (isMemory(ty)) {
+      let layout = emitter.layout(module, ty) |> try;
+      let size = layout.size;
+      let align = layout.align;
+      String.push(mut start, "  %l{index} = alloca [{size} x i8], align {align}\n");
+    }
+    else {
+      let text = llvmType(ty) |> try;
+      String.push(mut start, "  %l{index} = alloca {text}\n");
+    }
+  }
+
+  return Result.Ok { value: () };
+}
+
+// The `#dbg_declare` of the local `index` for the debugger, or nothing for
+// an unnamed local and one without a value.
+let localDeclaration(mut emitter: Emitter, module: IrModule, function: IrFunction, scope: usize, entryNode: str, index: usize, mut start: String): Result<unit, String> {
+  let local: View<Local> = function.locals[index];
+  let ty: View<IrType> = local.ty;
+
+  let named: View<Option<String>> = local.name;
+
+  if (named is .Some(name)) {
+    if (!(ty is .Never)) {
+      let node = emitter.debugType(module, ty) |> try;
+
+      if (node is .Some(found)) {
+        let mut arg = String.new();
+
+        if (index < usize.fromLossy(function.params)) {
+          let position = index + 1;
+          arg = ", arg: {position}";
+        }
+
+        let (file, line) = functionPlace(mut emitter, module, function);
+        let escaped = escapeMetadata(name);
+        let variable = emitter.debug.node("!DILocalVariable(name: \"{escaped}\"{arg}, scope: !{scope}, file: !{file}, line: {line}, type: !{found})");
+        String.push(mut start, "  #dbg_declare(ptr %l{index}, !{variable}, !DIExpression(), !{entryNode})\n");
+      }
+    }
+  }
+
+  return Result.Ok { value: () };
+}
+
+// What a function does on entry with parameter `index`: a C `&str` is
+// put together from its address and length, then the parameter is stored
+// in its local.
+let parameterStore(mut emitter: Emitter, module: IrModule, function: IrFunction, index: usize, mut start: String): Result<unit, String> {
+  let ty: View<IrType> = function.locals[index].ty;
+  let c = function.abi == Abi.C;
+
+  if (c && isText(ty)) {
+    // C gave `&str` as its address and length.
+    String.push(mut start, "  %a{index}.t = insertvalue \{ ptr, i64 } poison, ptr %a{index}.p, 0\n  %a{index} = insertvalue \{ ptr, i64 } %a{index}.t, i64 %a{index}.n, 1\n");
+  }
+
+  if (c && isMemory(ty)) {
+    let word = cWord(ty, module);
+    String.push(mut start, "  store {word} %a{index}, ptr %l{index}\n");
+  }
+  else if (isMemory(ty)) {
+    let layout = emitter.layout(module, ty) |> try;
+    let size = layout.size;
+
+    if (size > 0) {
+      String.push(mut start, "  call void @llvm.memcpy.p0.p0.i64(ptr %l{index}, ptr %a{index}, i64 {size}, i1 false)\n");
+    }
+  }
+  else {
+    let text = llvmType(ty) |> try;
+    String.push(mut start, "  store {text} %a{index}, ptr %l{index}\n");
+  }
+
+  return Result.Ok { value: () };
+}
+
+// One statement of a block.
+let emitStatement(mut emitter: Emitter, module: IrModule, function: IrFunction, mut f: FnEmitter, statement: IrStatement): Result<unit, String> {
+  let kind: View<StatementKind> = statement.kind;
+
+  if (kind is .Assign { place, value }) {
+    return emitAssign(mut emitter, module, function, mut f, place, value, statement.loc);
+  }
+
+  if (kind is .Free { place }) {
+    let (address, ty) = f.address(mut emitter, module, function, place) |> try;
+
+    if (ty is .Box { value: target }) {
+      let pointer = f.value("load ptr, ptr {address}");
+      return f.free(mut emitter, module, pointer, target);
+    }
+
+    let text = typeText(module, ty);
+    return Result.Err { error: "`free` of a `{text}`" };
+  }
+
+  if (kind is .Resize { buffer, old, new: size, ok }) {
+    return f.resize(mut emitter, module, function, buffer, old, size, ok, statement.loc);
+  }
+
+  if (kind is .TableResize { row, columns, count, old, new: size, ok }) {
+    return f.tableResize(mut emitter, module, function, row, columns, count, old, size, ok, statement.loc);
+  }
+
+  if (kind is .MoveSlots { source, target, count }) {
+    return emitMoveSlots(mut emitter, module, function, mut f, source, target, count);
+  }
+
+  if (kind is .AtomicStore { place, value }) {
+    return emitAtomicStore(mut emitter, module, function, mut f, place, value);
+  }
+
+  if (kind is .Drop { place }) {
+    return emitDrop(mut emitter, module, function, mut f, place);
+  }
+
+  return Result.Err { error: String.from("a statement of no kind") };
+}
+
+// An assignment: a `box` of the first operand, or any other value.
+let emitAssign(mut emitter: Emitter, module: IrModule, function: IrFunction, mut f: FnEmitter, place: IrPlace, value: Rvalue, loc: Option<Loc>): Result<unit, String> {
+  if (value is .Aggregate { kind, operands }) {
+    if (kind == AggregateKind.Box) {
+      return f.boxNew(mut emitter, module, function, place, operands, loc);
+    }
+  }
+
+  return f.assign(mut emitter, module, function, place, value);
+}
+
+let emitMoveSlots(mut emitter: Emitter, module: IrModule, function: IrFunction, mut f: FnEmitter, source: IrPlace, target: IrPlace, count: Operand): Result<unit, String> {
+  let (sourceAddress, ty) = f.address(mut emitter, module, function, source) |> try;
+  let (targetAddress, targetType) = f.address(mut emitter, module, function, target) |> try;
+  let (slots, countType) = f.operand(mut emitter, module, function, count) |> try;
+  let layout = emitter.layout(module, ty) |> try;
+  let size = layout.size;
+  let bytes = f.value("mul i64 {slots}, {size}");
+  f.line("call void @llvm.memmove.p0.p0.i64(ptr {targetAddress}, ptr {sourceAddress}, i64 {bytes}, i1 false)");
+  return Result.Ok { value: () };
+}
+
+let emitAtomicStore(mut emitter: Emitter, module: IrModule, function: IrFunction, mut f: FnEmitter, place: IrPlace, operand: Operand): Result<unit, String> {
+  let (address, ty) = f.address(mut emitter, module, function, place) |> try;
+  let (value, valueType) = f.operand(mut emitter, module, function, operand) |> try;
+  let layout = emitter.layout(module, ty) |> try;
+  let align = layout.align;
+  let text = llvmType(ty) |> try;
+  f.line("store atomic {text} {value}, ptr {address} seq_cst, align {align}");
+  return Result.Ok { value: () };
+}
+
+let emitDrop(mut emitter: Emitter, module: IrModule, function: IrFunction, mut f: FnEmitter, place: IrPlace): Result<unit, String> {
+  let (address, ty) = f.address(mut emitter, module, function, place) |> try;
+
+  if (emitter.needsDrop(module, ty)) {
+    // A destructor a drop in the program runs names its own place
+    // (03 §09.05).
+    if (Option.isNone(f.site)) {
+      f.line("store ptr null, ptr @struck_alloc_site");
+    }
+
+    let symbol = emitter.glueSymbol(Glue.Drop, ty);
+    let quoted = quote(symbol);
+    f.line("call void @{quoted}(ptr {address})");
+  }
+
+  return Result.Ok { value: () };
+}
+
+// The statements and the terminator of block `index`.
+let emitBlock(mut emitter: Emitter, module: IrModule, function: IrFunction, mut f: FnEmitter, scope: usize, index: usize): Result<unit, String> {
+  let block: View<IrBlock> = function.blocks[index];
+  f.inlinedAt = block.inlinedAt;
+  f.body.label("bb{index}");
+
+  for (let statement in block.statements) {
+    if (emitter.withDebug) {
+      let node = locationNode(mut emitter, module, function, scope, statement.loc);
+      f.body.dbg = Option.Some { value: node };
+    }
+
+    emitStatement(mut emitter, module, function, mut f, statement) |> try;
+  }
+
+  if (emitter.withDebug) {
+    let node = locationNode(mut emitter, module, function, scope, block.terminator.loc);
+    f.body.dbg = Option.Some { value: node };
+  }
+
+  return f.terminator(mut emitter, module, function, block.terminator.kind, block.terminator.loc);
+}
+
+// The result type in a function's signature line.
+let functionResult(emitter: Emitter, module: IrModule, function: IrFunction): Result<String, String> {
+  if (function.abi == Abi.C) {
+    return cResult(function.result, module, emitter.extendsNarrow);
+  }
+
+  return returnType(function.result);
+}
+
+// The linkage a part declares a function it doesn't define with.
+let declared(internal: bool): str {
+  if (internal) {
+    return "hidden ";
+  }
+
+  return "";
+}
+
+// How many parts a module of `size` bytes is written in: one when
+// `splitBytes` is 0 or the module is smaller, else one per half of
+// `splitBytes`, from 2 to `most`.
+let partCount(size: usize, splitBytes: usize, most: usize): usize {
+  if (splitBytes == 0 || size < splitBytes || most < 2) {
+    return 1;
+  }
+
+  let wanted = size / Math.max(splitBytes / 2, 1);
+
+  if (wanted > most) {
+    return most;
+  }
+
+  if (wanted < 2) {
+    return 2;
+  }
+
+  return wanted;
+}
+
+impl Emitter = {
+  // Records a unit the body text begins at `start`: where the parts may
+  // split. `declaration` is what a part that doesn't define the unit
+  // declares; an `internal` unit's define line is rewritten `hidden`.
+  let unit(mut this, start: usize, touched: usize, declaration: String, internal: bool): unit {
+    Vec.push(mut this.unitStarts, start);
+    Vec.push(mut this.unitTouched, touched);
+    Vec.push(mut this.unitDecls, declaration.clone());
+
+    if (internal) {
+      // The `internal` after `define `.
+      Vec.push(mut this.spots, start + 7);
+    }
+  }
+
+  let function(mut this, module: IrModule, function: IrFunction, mut out: String): Result<unit, String> {
+    let touchedBefore = Vec.len(this.touched);
+    let mut scope: usize = 0;
+    let mut entryNode = String.new();
+
+    if (this.withDebug) {
+      scope = this.subprogram(module, function) |> try;
+      entryNode = locationNumber(mut this, module, function, scope, function.loc);
+    }
+
+    let mut f = FnEmitter { body: LlvmBody.new(); site: Option.None; inlinedAt: Option.None };
+
+    if (UnorderedSet.contains(this.library, function.symbol.clone())) {
+      f.site = Option.Some { value: String.from("%site") };
+    }
+
+    let c = function.abi == Abi.C;
+    let mut params: Vec<String> = Vec.new();
+
+    if (isMemory(function.result) && !c) {
+      Vec.push(mut params, String.from("ptr %ret"));
+    }
+
+    for (let index in 0..usize.fromLossy(function.params)) {
+      let text = parameterText(module, function, index, this.extendsNarrow) |> try;
+      Vec.push(mut params, move text);
+    }
+
+    let mut attributes = String.new();
+
+    if (function.result == IrType.Never) {
+      attributes = String.from(" noreturn");
+    }
+
+    let mut start = String.new();
+    localSlots(mut this, module, function, mut start) |> try;
+
+    // Each named local and parameter, for the debugger.
+    if (this.withDebug) {
+      for (let index in 0..Vec.len(function.locals)) {
+        localDeclaration(mut this, module, function, scope, entryNode, index, mut start) |> try;
+      }
+    }
+
+    for (let index in 0..usize.fromLossy(function.params)) {
+      parameterStore(mut this, module, function, index, mut start) |> try;
+    }
+
+    for (let index in 0..Vec.len(function.blocks)) {
+      emitBlock(mut this, module, function, mut f, scope, index) |> try;
+    }
+
+    let mut linkage = String.from("internal ");
+
+    if (function.linkage == Linkage.Export) {
+      linkage = String.new();
+    }
+
+    let result = functionResult(this, module, function) |> try;
+    let symbol = quote(function.symbol);
+    let joined = joinTexts(params, ", ");
+    let internal = function.linkage != Linkage.Export;
+    this.unit(String.len(out), touchedBefore, "declare {declared(internal)}{result} @{symbol}({joined}){attributes}", internal);
+    let mut place = String.new();
+
+    if (this.withDebug) {
+      place = " !dbg !{scope}";
+    }
+
+    String.push(mut out, "define {linkage}{result} @{symbol}({joined}){attributes}{place} \{\n");
+    String.push(mut out, "start:\n");
+    String.push(mut out, start);
+
+    for (let alloca in f.body.allocas) {
+      String.push(mut out, "  {alloca}\n");
+    }
+
+    if (Option.isSome(f.site)) {
+      String.push(mut out, "  %site = load ptr, ptr @struck_alloc_site\n");
+    }
+
+    String.push(mut out, "  br label %bb0\n");
+    String.push(mut out, f.body.out);
+    String.push(mut out, "}\n");
+    return Result.Ok { value: () };
+  }
+
+  // `struck_entry`: runs the entry, writes its result and returns its
+  // exit status.
+  let entry(mut this, module: IrModule, entry: str, name: str, mut out: String): Result<unit, String> {
+    let found = signatureOf(this, entry);
+
+    if (Option.isNone(found)) {
+      return Result.Err { error: "no entry function `{entry}`" };
+    }
+
+    let signature = Option.unwrap(move found);
+
+    if (Vec.len(signature.params) > 0) {
+      return Result.Err { error: "the entry function `{entry}` takes parameters" };
+    }
+
+    let mut body = LlvmBody.new();
+    let result = signature.result.clone();
+    let quoted = quote(entry);
+
+    if (result == IrType.Never) {
+      body.line("call void @{quoted}()");
+      body.line("unreachable");
+    }
+    else {
+      entryBody(mut this, module, mut body, result, quoted) |> try;
+    }
+
+    String.push(mut out, "define i32 @{name}() \{\nstart:\n");
+
+    for (let alloca in body.allocas) {
+      String.push(mut out, "  {alloca}\n");
+    }
+
+    String.push(mut out, body.out);
+    String.push(mut out, "}\n");
+    return Result.Ok { value: () };
+  }
+
+  // A test program's `struck_entry` (05 §13.08): a wrapper per test,
+  // as `entry` makes, and a switch on the index the runtime reads from
+  // `STRUCK_TEST`. An index of no test returns at once, with no result.
+  let tests(mut this, module: IrModule, tests: Vec<String>, mut out: String): Result<unit, String> {
+    for (let index in 0..Vec.len(tests)) {
+      let name = quote("struck.test.{index}");
+      this.entry(module, tests[index], name, mut out) |> try;
+      String.push(mut out, "\n");
+    }
+
+    String.push(mut out, "declare i64 @struck_test_index()\n\n");
+    String.push(mut out, "define i32 @struck_entry() \{\nstart:\n");
+    String.push(mut out, "  %index = call i64 @struck_test_index()\n  switch i64 %index, label %none [");
+
+    for (let index in 0..Vec.len(tests)) {
+      String.push(mut out, "\n    i64 {index}, label %test{index}");
+    }
+
+    String.push(mut out, "\n  ]\nnone:\n  ret i32 0\n");
+
+    for (let index in 0..Vec.len(tests)) {
+      String.push(mut out, "test{index}:\n  %status{index} = call i32 @\"struck.test.{index}\"()\n  ret i32 %status{index}\n");
+    }
+
+    String.push(mut out, "}\n");
+    return Result.Ok { value: () };
+  }
+}
+
+// `entry`'s signature, if the module has it.
+let signatureOf(emitter: Emitter, symbol: str): Option<IrSignature> {
+  if (UnorderedMap.get(emitter.signatures, String.from(symbol)) is .Some(known)) {
+    return Option.Some { value: known.clone() };
+  }
+
+  return Option.None;
+}
+
+// The exit status of an entry whose result `value` is an integer of `kind`
+// that takes `size` bytes: its low 32 bits, extended by its sign.
+let entryStatus(mut body: LlvmBody, value: str, kind: IntKind, size: u64): String {
+  let bits = size * 8;
+
+  if (bits == 32) {
+    return String.from(value);
+  }
+
+  if (bits > 32) {
+    return body.value("trunc i{bits} {value} to i32");
+  }
+
+  let mut extend = String.from("zext");
+
+  if (kind.signed()) {
+    extend = String.from("sext");
+  }
+
+  return body.value("{extend} i{bits} {value} to i32");
+}
+
+// The body of an entry that runs `quoted`, a function that returns a
+// value: its result is written and its exit status returned.
+let entryBody(mut emitter: Emitter, module: IrModule, mut body: LlvmBody, result: IrType, quoted: str): Result<unit, String> {
+  let layout = emitter.layout(module, result) |> try;
+  let slot = body.alloca(layout);
+  let mut status = String.from("0");
+
+  if (isMemory(result)) {
+    body.line("call void @{quoted}(ptr {slot})");
+  }
+  else {
+    let text = llvmType(result) |> try;
+    let value = body.value("call {text} @{quoted}()");
+
+    if (layout.size > 0) {
+      body.line("store {text} {value}, ptr {slot}");
+    }
+
+    if (result is .Int { kind }) {
+      status = entryStatus(mut body, value, kind, layout.size);
+    }
+  }
+
+  let show = emitter.glueSymbol(Glue.Show, result);
+  let shown = quote(show);
+  let code = entryResult();
+  body.line("call void @struck_w_begin(i32 {code})");
+  body.line("call void @{shown}(ptr {slot})");
+  body.line("call void @struck_w_end()");
+  body.line("ret i32 {status}");
+  return Result.Ok { value: () };
+}

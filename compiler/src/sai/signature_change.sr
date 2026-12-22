@@ -1,0 +1,1752 @@
+import ast(joinTexts);
+import parser(parseTypeText);
+import sai:graph(enclosingDeclarations, projectSites);
+import sai:handlers(applyOverlays, checkRequestedRoot);
+import sai:helpers(projectError);
+import sai:imports(jsonArray, jsonCheckObject, jsonDiagnostics, jsonEdits, jsonFlag, jsonInvalidType, jsonNumber, jsonObject, jsonOptional, jsonPut, jsonPutOverlays, jsonPutText, jsonReadDefaultBool, jsonReadDiagnostics, jsonReadEdits, jsonReadItems, jsonReadOptionalText, jsonReadOverlays, jsonReadText, jsonRequired, jsonText);
+import sai:rename(invalidName);
+import sai:tokens(names);
+
+
+impl SignatureChangeParams = {
+  let toJson(this): Json {
+    let mut parameters: Vec<Json> = Vec.new();
+
+    for (let parameter in this.parameters) {
+      Vec.push(mut parameters, parameter.toJson());
+    }
+
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "symbol", this.symbol.toJson());
+    jsonPut(mut fields, "parameters", jsonArray(move parameters));
+
+    if (this.dryRun) {
+      jsonPut(mut fields, "dry_run", jsonFlag(true));
+    }
+
+    jsonPutOverlays(mut fields, "sources", this.sources);
+    jsonPutText(mut fields, "project_root", this.projectRoot);
+    jsonPutText(mut fields, "expected_snapshot", this.expectedSnapshot);
+
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<SignatureChangeParams, String> {
+    jsonCheckObject(value, "SignatureChangeParams", "symbol parameters dry_run sources project_root expected_snapshot") |> try;
+    // serde names the first missing field in declaration order.
+    let symbolJson = jsonRequired(value, "symbol") |> try;
+    let mut parameters: Vec<ParameterChange> = Vec.new();
+
+    let parametersItems = jsonReadItems(value, "parameters") |> try;
+
+    for (let item in parametersItems) {
+      Vec.push(mut parameters, ParameterChange.fromJson(item) |> try);
+    }
+
+    return Result.Ok(SignatureChangeParams {
+      symbol: SymbolRef.fromJson(symbolJson) |> try;
+      parameters: parameters;
+      dryRun: jsonReadDefaultBool(value, "dry_run") |> try;
+      sources: jsonReadOverlays(value, "sources") |> try;
+      projectRoot: jsonReadOptionalText(value, "project_root") |> try;
+      expectedSnapshot: jsonReadOptionalText(value, "expected_snapshot") |> try;
+    });
+  }
+}
+
+impl ParameterChange = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPutText(mut fields, "from", this.copied);
+    jsonPutText(mut fields, "name", this.name);
+    jsonPutText(mut fields, "type", this.typeName);
+
+    if (this.mode is .Some(mode)) {
+      jsonPut(mut fields, "mode", mode.toJson());
+    }
+
+    jsonPutText(mut fields, "argument", this.argument);
+
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<ParameterChange, String> {
+    jsonCheckObject(value, "ParameterChange", "from name type mode argument") |> try;
+    let mut mode: Option<ModeChange> = Option.None;
+
+    if (jsonOptional(value, "mode") is .Some(found)) {
+      mode = Option.Some(ModeChange.fromJson(found) |> try);
+    }
+
+    return Result.Ok(ParameterChange {
+      copied: jsonReadOptionalText(value, "from") |> try;
+      name: jsonReadOptionalText(value, "name") |> try;
+      typeName: jsonReadOptionalText(value, "type") |> try;
+      mode: mode;
+      argument: jsonReadOptionalText(value, "argument") |> try;
+    });
+  }
+}
+
+impl ModeChange = {
+  let toJson(this): Json {
+    match (this) {
+      | Read => { return jsonText("read"); }
+      | Mut  => { return jsonText("mut"); }
+      | Move => { return jsonText("move"); }
+    };
+  }
+
+  let fromJson(value: Json): Result<ModeChange, String> {
+    let .Some(written) = value.asText() else {
+      return Result.Err(jsonInvalidType(value, "enum ModeChange"));
+    };
+
+    if (written == "read") {
+      return Result.Ok(ModeChange.Read);
+    }
+
+    if (written == "mut") {
+      return Result.Ok(ModeChange.Mut);
+    }
+
+    if (written == "move") {
+      return Result.Ok(ModeChange.Move);
+    }
+
+    return Result.Err(String.withText(String.from("unknown variant `"), written)
+      |> String.withText("`, expected one of `read`, `mut`, `move`"));
+  }
+}
+
+impl SignatureChangeResult = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "edits", jsonEdits(this.edits));
+    jsonPut(mut fields, "diagnostics", jsonDiagnostics(this.diagnostics));
+    jsonPut(mut fields, "snapshot", jsonText(this.snapshot));
+    jsonPut(mut fields, "meta", this.meta.toJson());
+
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<SignatureChangeResult, String> {
+    jsonCheckObject(value, "SignatureChangeResult", "edits diagnostics snapshot meta") |> try;
+
+    let metaJson = jsonRequired(value, "meta") |> try;
+
+    return Result.Ok(SignatureChangeResult {
+      edits: jsonReadEdits(value, "edits") |> try;
+      diagnostics: jsonReadDiagnostics(value, "diagnostics") |> try;
+      snapshot: jsonReadText(value, "snapshot") |> try;
+      meta: ResultMeta.fromJson(metaJson) |> try;
+    });
+  }
+}
+
+// `old` is the definition's whole parameter list: with the receiver, which
+// `this.receiver` says to skip, as no syntax tree can be cloned.
+impl SignatureChange = {
+  let edit(path: str, start: usize, end: usize, move replacement: String): TextEdit {
+    return TextEdit {
+      range: SourceRange {
+        path: String.from(path);
+        startByte: u32.fromLossy(start);
+        endByte: u32.fromLossy(end);
+      };
+      replacement: replacement;
+    };
+  }
+
+  let definitionEdits(this, checked: CheckedProject, old: Vec<Parameter>, new: Vec<NewParameter>, module: ResolvedModule, definition: Function, renames: Vec<(String, String)>): Vec<TextEdit> {
+    let mut edits: Vec<TextEdit> = Vec.new();
+    let text = String.from(module.source.text());
+    let hasSchema = Option.isSome(definition.signature);
+    let mut spans: Vec<(usize, usize)> = Vec.new();
+
+    for (let parameter in definition.parameters) {
+      Vec.push(mut spans, (usize.fromLossy(parameter.span.start), usize.fromLossy(parameter.span.end)));
+    }
+
+    if (parameterParens(text, usize.fromLossy(definition.span.start), spans) is .Some(parens)) {
+      let (open, close) = parens;
+      let written = this.list(old, new, text, spans, !hasSchema);
+
+      if ((text.slice(open + 1, close) |> Option.unwrapOr("")) != written) {
+        Vec.push(mut edits, SignatureChange.edit(module.sourcePath, open + 1, close, move written));
+      }
+
+      let body: View<Option<Block>> = definition.body;
+      let mut headEnd = usize.fromLossy(definition.span.end);
+
+      if (body is .Some(block)) {
+        headEnd = usize.fromLossy(block.span.start);
+      }
+
+      Vec.extend(mut edits, wordEdits(module.sourcePath, text, close, headEnd, renames));
+    }
+
+    let signature: View<Option<SignatureSite>> = definition.signature;
+
+    if (signature is .Some(site)) {
+      if (!site.derived) {
+        for (let owner in checked.resolved.modules) {
+          if (owner.sourcePath == site.path) {
+            Vec.extend(mut edits, schemaEdits(this, old, new, owner, site, Vec.len(definition.parameters), renames));
+          }
+        }
+      }
+    }
+
+    Vec.extend(mut edits, this.bodyRenames(checked, module, definition, renames));
+
+    return edits;
+  }
+
+  // The parameter list as `text` writes it after the change: the receiver
+  // and each kept parameter as written unless it changes.
+  let list(this, old: Vec<Parameter>, new: Vec<NewParameter>, text: str, spans: Vec<(usize, usize)>, typed: bool): String {
+    let skip: usize = if (this.receiver) {
+      1
+    }
+    else {
+      0
+    };
+
+    let mut parts: Vec<String> = Vec.new();
+
+    if (this.receiver) {
+      let (start, end) = spans[0];
+      Vec.push(mut parts, String.from(text.slice(start, end) |> Option.unwrapOr("")));
+    }
+
+    for (let parameter in new) {
+      if (parameter.old is .Some(index)) {
+        let previous: View<Parameter> = old[index + skip];
+        let (start, end) = spans[index + skip];
+        let written = text.slice(start, end) |> Option.unwrapOr("");
+
+        if (parameter.name == previous.name && Option.isNone(parameter.ty) && parameter.mode == previous.mode) {
+          Vec.push(mut parts, String.from(written));
+        }
+        else {
+          let mut oldType: Option<String> = Option.None;
+
+          if (written.find(":") is .Some(colon)) {
+            oldType = Option.Some(String.from((written.slice(colon + 1, String.len(written))
+              |> Option.unwrapOr("")).trim()));
+          }
+
+          let mut ty: Option<String> = parameter.ty.clone();
+
+          if (Option.isNone(ty)) {
+            ty = oldType.clone();
+          }
+
+          let mutable = if (previous.mutable && parameter.mode == ParameterMode.Move) {
+            "mut "
+          }
+          else {
+            ""
+          };
+
+          let mut part = String.from(modeWord(parameter.mode));
+          String.push(mut part, mutable);
+          String.push(mut part, parameter.name);
+
+          if (ty is .Some(stated)) {
+            if (typed || Option.isSome(oldType)) {
+              String.push(mut part, ": ");
+              String.push(mut part, stated);
+            }
+          }
+
+          Vec.push(mut parts, move part);
+        }
+      }
+      else {
+        let mut part = String.from(modeWord(parameter.mode));
+        String.push(mut part, parameter.name);
+
+        if (typed) {
+          String.push(mut part, ": ");
+
+          if (parameter.ty is .Some(stated)) {
+            String.push(mut part, stated);
+          }
+        }
+
+        Vec.push(mut parts, move part);
+      }
+    }
+
+    return joinTexts(parts, ", ");
+  }
+
+  let bodyRenames(this, checked: CheckedProject, module: ResolvedModule, definition: Function, renames: Vec<(String, String)>): Vec<TextEdit> {
+    let mut edits: Vec<TextEdit> = Vec.new();
+    let body: View<Option<Block>> = definition.body;
+    let .Some(block) = body else { return edits; };
+
+    if (Vec.len(renames) == 0) {
+      return edits;
+    }
+
+    let text = String.from(module.source.text());
+    let mut finder = Finder.brief();
+
+    let allNames = names(module.source);
+
+    for (let name in allNames) {
+      let (start, end, isPath) = name;
+
+      let inBody =
+        start >= usize.fromLossy(block.span.start)
+        && end <= usize.fromLossy(block.span.end);
+
+      let word = text.slice(start, end) |> Option.unwrapOr("");
+
+      let renamed = if (inBody) {
+        renameOf(renames, word)
+      }
+      else {
+        Option.None
+      };
+
+      if (renamed is .Some(written)) {
+        if (finder.at(checked, module.sourcePath, text, start) is .Some(found)) {
+          if (namesOuterParameter(found, module.sourcePath, definition.span, block.span)) {
+            Vec.push(mut edits, SignatureChange.edit(module.sourcePath, start, end, written.clone()));
+          }
+        }
+      }
+    }
+
+    return edits;
+  }
+
+  let callEdits(this, checked: CheckedProject, old: Vec<Parameter>, new: Vec<NewParameter>, onlyRenames: bool): Result<Vec<TextEdit>, Refusal> {
+    let mut edits: Vec<TextEdit> = Vec.new();
+    let mut called: OrderedSet<(String, usize)> = OrderedSet.new();
+
+    for (let module in checked.resolved.modules) {
+      if (module.kind == ModuleKind.Code && !module.sourcePath.startsWith("<")) {
+        let text = String.from(module.source.text());
+        let mut finder = Finder.brief();
+        let mut calls = Calls.new();
+
+        for (let item in module.ast.declarations) {
+          let kind: View<DeclarationKind> = item.kind;
+
+          match (kind) {
+            | Function { function } => {
+                calls.visitFunction(function);
+              }
+            | Impl { declaration: block } => {
+                for (let method in block.methods) {
+                  calls.visitFunction(method);
+                }
+              }
+            | Binding { binding } => {
+                calls.visitExpression(binding.value);
+              }
+            | Type { declaration: _ } => {}
+            | Trait { declaration: _ } => {}
+            | Import { declaration: _ } => {}
+            | Extern { declaration: _ } => {}
+          };
+        }
+
+        for (let id in calls.found) {
+          if (callIn(module.ast, id) is .Some(call)) {
+            let piped = OrderedSet.contains(calls.piped, id);
+            let made = callEditOf(this, checked, old, new, onlyRenames, module, mut finder, call, piped, mut called) |> try;
+
+            if (Option.isSome(made)) {
+              Vec.push(mut edits, Option.unwrap(move made));
+            }
+          }
+        }
+      }
+    }
+
+    if (!onlyRenames) {
+      let target = GraphNode.Symbol { symbol: this.symbol.clone() };
+
+      let allSites = projectSites(checked);
+
+      for (let site in allSites) {
+        if (site.range is .Some(range)) {
+          if (site.kind == EdgeKind.Call && site.destination == target && !OrderedSet.contains(called, (range.path.clone(), usize.fromLossy(range.startByte)))) {
+            let mut details: Vec<JsonField> = Vec.new();
+            jsonPut(mut details, "range", range.toJson());
+            jsonPut(mut details, "reason", jsonText("the function is named as a value, not called"));
+
+            return Result.Err(refuse("signature.unsupported_call", jsonObject(move details)));
+          }
+        }
+      }
+    }
+
+    return Result.Ok(edits);
+  }
+
+  let callEdit(this, checked: CheckedProject, old: Vec<Parameter>, new: Vec<NewParameter>, module: ResolvedModule, mut finder: Finder, call: Expression, callee: Expression, arguments: Vec<Expression>, piped: bool, staticForm: bool): Result<Option<TextEdit>, Refusal> {
+    let text = String.from(module.source.text());
+    let range = module.source.range(call.span);
+
+    let skip: usize = if (this.receiver) {
+      1
+    }
+    else {
+      0
+    };
+
+    let count = Vec.len(old) - skip;
+    let end = usize.fromLossy(call.span.end);
+    let calleeEnd = usize.fromLossy(callee.span.end);
+    let mut open: Option<usize> = Option.None;
+
+    if ((text.slice(calleeEnd, end) |> Option.unwrapOr("")).find("(") is .Some(at)) {
+      open = Option.Some(at + calleeEnd);
+    }
+
+    if (Option.isNone(open) || !(text.slice(0, end) |> Option.unwrapOr("")).endsWith(")")) {
+      return Result.Err(unsupportedCall(range, "the call has no argument list to rewrite"));
+    }
+
+    let opening = Option.unwrap(open);
+    let close = end - 1;
+    // The arguments written in the list, by index into `arguments`.
+    let mut explicit: Vec<usize> = Vec.new();
+    let mut placeholder = false;
+    let mut index: usize = 0;
+
+    for (let argument in arguments) {
+      if (usize.fromLossy(argument.span.start) > opening) {
+        Vec.push(mut explicit, index);
+
+        if (argument.kind is .Placeholder) {
+          placeholder = true;
+        }
+      }
+
+      index = index + 1;
+    }
+
+    // A pipeline stage's value is its first argument, outside the list,
+    // unless a `$` in the list takes it (06 §15.08.02).
+    let implicit = (piped || Vec.len(explicit) < Vec.len(arguments)) && !placeholder;
+    let mut receiver: Option<usize> = Option.None;
+
+    if (staticForm && Vec.len(explicit) > 0) {
+      receiver = Option.Some(Vec.remove(mut explicit, 0));
+    }
+
+    let first: usize = if (implicit) {
+      1
+    }
+    else {
+      0
+    };
+
+    if (Vec.len(explicit) + first != count) {
+      return Result.Err(unsupportedCall(range, "the call's arguments don't match the parameters"));
+    }
+
+    let mut position: usize = 0;
+
+    while (position < count) {
+      let mut kept = false;
+
+      for (let parameter in new) {
+        if (parameter.old is .Some(oldAt)) {
+          if (oldAt == position) {
+            kept = true;
+          }
+        }
+      }
+
+      if (!kept) {
+        if (position < first) {
+          return Result.Err(unsupportedCall(range, "the piped value's parameter is removed"));
+        }
+
+        let argument: View<Expression> = arguments[explicit[position - first]];
+
+        if (hasEffect(checked, mut finder, module.sourcePath, text, argument)) {
+          let mut details: Vec<JsonField> = Vec.new();
+          jsonPut(mut details, "parameter", jsonText(old[position + skip].name));
+          jsonPut(mut details, "range", module.source.range(argument.span).toJson());
+
+          return Result.Err(refuse("signature.effectful_argument", jsonObject(move details)));
+        }
+      }
+
+      position = position + 1;
+    }
+
+    let mut parts: Vec<String> = Vec.new();
+
+    if (receiver is .Some(at)) {
+      let written: View<Expression> = arguments[at];
+
+      Vec.push(mut parts, String.from(text.slice(usize.fromLossy(written.span.start), usize.fromLossy(written.span.end))
+        |> Option.unwrapOr("")));
+    }
+
+    let mut place: usize = 0;
+
+    for (let parameter in new) {
+      if (parameter.old is .Some(oldAt)) {
+        if (oldAt < first || place < first) {
+          if (oldAt != 0 || place != 0) {
+            return Result.Err(unsupportedCall(range, "the piped value would stop being the first argument"));
+          }
+        }
+        else {
+          let argument: View<Expression> = arguments[explicit[oldAt - first]];
+
+          let written = String.from(text.slice(usize.fromLossy(argument.span.start), usize.fromLossy(argument.span.end))
+            |> Option.unwrapOr(""));
+
+          if (parameter.mode == old[oldAt + skip].mode) {
+            Vec.push(mut parts, move written);
+          }
+          else {
+            Vec.push(mut parts, remark(written, parameter.mode));
+          }
+        }
+      }
+      else {
+        Vec.push(mut parts, parameter.argument.clone() |> Option.unwrapOr(String.new()));
+      }
+
+      place = place + 1;
+    }
+
+    let written = joinTexts(parts, ", ");
+
+    if ((text.slice(opening + 1, close) |> Option.unwrapOr("")) == written) {
+      return Result.Ok(Option.None);
+    }
+
+    return Result.Ok(Option.Some(SignatureChange.edit(module.sourcePath, opening
+      + 1, close, move written)));
+  }
+}
+
+// Rust's `Visitor` impl over the tree.
+impl Calls = {
+  let new(): Calls { return Calls { found: Vec.new(); piped: OrderedSet.new() }; }
+
+  let visitFunction(mut this, function: Function): unit {
+    let body: View<Option<Block>> = function.body;
+
+    if (body is .Some(block)) {
+      this.walkBlock(block);
+    }
+  }
+
+  let visitExpression(mut this, expression: Expression): unit {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is .Call { callee: _, arguments: _ }) {
+      Vec.push(mut this.found, expression.id);
+    }
+
+    if (kind is .Binary { operator, left: _, right }) {
+      if (operator == BinaryOperator.Pipeline) {
+        let stage: View<ExpressionKind> = right.kind;
+
+        if (stage is .Call { callee: _, arguments: _ }) {
+          let _ = OrderedSet.insert(mut this.piped, right.id);
+        }
+      }
+    }
+
+    this.walkExpression(expression);
+  }
+
+  let walkExpression(mut this, expression: Expression): unit {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    match (kind) {
+      | Name { name: _ } => {}
+      | Literal { literal: _ } => {}
+      | Placeholder => {}
+      | Call { callee, arguments } => {
+          this.visitExpression(callee);
+
+          for (let argument in arguments) {
+            this.visitExpression(argument);
+          }
+        }
+      | Unary { operator: _, operand } => {
+          this.visitExpression(operand);
+        }
+      | Field { value, name: _ } => {
+          this.visitExpression(value);
+        }
+      | Turbofish { value, arguments: _ } => {
+          this.visitExpression(value);
+        }
+      | Index { value, index } => {
+          this.visitExpression(value);
+          this.visitExpression(index);
+        }
+      | Range { start, end } => {
+          this.visitExpression(start);
+          this.visitExpression(end);
+        }
+      | Binary { operator: _, left, right } => {
+          this.visitExpression(left);
+          this.visitExpression(right);
+        }
+      | Tuple { elements } => {
+          for (let element in elements) {
+            this.visitExpression(element);
+          }
+        }
+      | ArrayLiteral { elements } => {
+          for (let element in elements) {
+            this.visitExpression(element);
+          }
+        }
+      | Record { typePath: _, fields } => {
+          for (let field in fields) {
+            match (field) {
+              | Field { name: _, nameSpan: _, value } => { this.visitExpression(value); }
+              | Update { value }                      => { this.visitExpression(value); }
+            };
+          }
+        }
+      | If { condition, thenBlock, elseBlock } => {
+          this.visitExpression(condition);
+          this.walkBlock(thenBlock);
+          this.walkBlock(elseBlock);
+        }
+      | Match { scrutinee, arms } => {
+          this.visitExpression(scrutinee);
+
+          for (let arm in arms) {
+            if (arm.guard is .Some(guard)) {
+              this.visitExpression(guard);
+            }
+
+            this.walkBlock(arm.block);
+          }
+        }
+      | Variant { name: _, payload } => {
+          match (payload) {
+            | None => {}
+            | Positional { arguments } => {
+                for (let argument in arguments) {
+                  this.visitExpression(argument);
+                }
+              }
+            | Record { fields } => {
+                for (let field in fields) {
+                  match (field) {
+                    | Field { name: _, nameSpan: _, value } => { this.visitExpression(value); }
+                    | Update { value }                      => { this.visitExpression(value); }
+                  };
+                }
+              }
+          };
+        }
+      | Is { value, pattern: _ } => {
+          this.visitExpression(value);
+        }
+      | Lambda { isMove: _, parameters: _, body, parameterSpans: _ } => {
+          this.walkBlock(body);
+        }
+    };
+  }
+
+  let walkBlock(mut this, block: Block): unit {
+    for (let statement in block.statements) {
+      this.walkStatement(statement);
+    }
+
+    if (block.tail is .Some(tail)) {
+      this.visitExpression(tail);
+    }
+  }
+
+  let walkStatement(mut this, statement: Statement): unit {
+    match (statement) {
+      | Binding { binding } => {
+          this.visitExpression(binding.value);
+        }
+      | Destructure { pattern: _, value, span: _ } => {
+          this.visitExpression(value);
+        }
+      | Function { function } => {
+          this.visitFunction(function);
+        }
+      | Return { value, span: _ } => {
+          if (value is .Some(returned)) {
+            this.visitExpression(returned);
+          }
+        }
+      | Assignment { target, value, span: _ } => {
+          this.visitExpression(target);
+          this.visitExpression(value);
+        }
+      | CompoundAssignment { operator: _, target, value, span: _ } => {
+          this.visitExpression(target);
+          this.visitExpression(value);
+        }
+      | Expression { expression, discarded: _, span: _ } => {
+          this.visitExpression(expression);
+        }
+      | Unsafe { block, span: _ } => {
+          this.walkBlock(block);
+        }
+      | If { condition, thenBlock, elseBlock, span: _ } => {
+          this.visitExpression(condition);
+          this.walkBlock(thenBlock);
+
+          if (elseBlock is .Some(otherwise)) {
+            this.walkBlock(otherwise);
+          }
+        }
+      | ForEach { bindingId: _, binding: _, bindingSpan: _, mutable: _, iterable, body, isParallel: _, span: _ } => {
+          this.visitExpression(iterable);
+          this.walkBlock(body);
+        }
+      | ForC { statement: step } => {
+          this.visitExpression(step.binding.value);
+          this.visitExpression(step.condition);
+          this.visitExpression(step.updateTarget);
+          this.visitExpression(step.updateValue);
+          this.walkBlock(step.body);
+        }
+      | While { condition, body, span: _ } => {
+          this.visitExpression(condition);
+          this.walkBlock(body);
+        }
+      | FieldLoop { bindingId: _, binding: _, bindingSpan: _, ty: _, body, span: _ } => {
+          this.walkBlock(body);
+        }
+    };
+  }
+}
+
+let refuse(code: str, move details: Json): Refusal {
+  return SaiCallError.Operation { error: SaiError.new(code, details) };
+}
+
+// A `signature.unsupported_call` refusal of the call at `range`.
+let unsupportedCall(range: SourceRange, reason: str): Refusal {
+  let mut details: Vec<JsonField> = Vec.new();
+  jsonPut(mut details, "range", range.toJson());
+  jsonPut(mut details, "reason", jsonText(reason));
+
+  return refuse("signature.unsupported_call", jsonObject(move details));
+}
+
+// A `signature.unsupported` refusal of `symbol`.
+let unsupportedSymbol(symbol: SymbolRef, reason: str): Refusal {
+  let mut details: Vec<JsonField> = Vec.new();
+  jsonPut(mut details, "symbol", symbol.toJson());
+  jsonPut(mut details, "reason", jsonText(reason));
+
+  return refuse("signature.unsupported", jsonObject(move details));
+}
+
+export let signatureChange(session: SaiSession, move params: SignatureChangeParams): Result<SignatureChangeResult, SaiCallError> {
+  let projectRoot = String.from(session.root());
+  checkRequestedRoot(projectRoot, params.projectRoot.clone()) |> try;
+  let mut project = session.loadProject() |> try;
+
+  if (params.sources is .Some(overlays)) {
+    if (!params.dryRun) {
+      return Result.Err(SaiCallError.InvalidParams {
+        message: String.from("`sources` needs `dry_run`: a change writes files only from the disk's text");
+      });
+    }
+
+    applyOverlays(mut project, overlays.clone()) |> try;
+  }
+
+  let (checked, snapshot) = session.check(move project, params.expectedSnapshot.clone()) |> try;
+  let symbol = params.symbol.clone();
+
+  if (symbol.kind != SemanticSymbolKind.Function && symbol.kind != SemanticSymbolKind.Method) {
+    return Result.Err(unsupportedSymbol(symbol, "only functions and methods have parameters"));
+  }
+
+  for (let diagnostic in checked.model.diagnostics) {
+    if (diagnostic.code.startsWith("P") || diagnostic.code.startsWith("R")) {
+      let reason =
+        String.withText(String.from("the project has a "), diagnostic.code)
+        |> String.withText(" error to fix first");
+
+      return Result.Err(unsupportedSymbol(symbol, reason));
+    }
+  }
+
+  for (let item in checked.model.externItems) {
+    if (item.module == symbol.module && item.name == symbol.name) {
+      return Result.Err(unsupportedSymbol(symbol, "an `extern` item gives the symbol its C name"));
+    }
+  }
+
+  let .Some(defined) = definitionOf(checked, symbol) else {
+    return Result.Err(unsupportedSymbol(symbol, "the symbol has no definition in this project"));
+  };
+
+  let (module, definition, inTraitImpl) = defined;
+
+  if (inTraitImpl) {
+    return Result.Err(unsupportedSymbol(symbol, "the method implements a trait: change the trait's method"));
+  }
+
+  let mut receiver = false;
+
+  if (Vec.get(definition.parameters, 0) is .Some(first)) {
+    receiver = first.name == "this";
+  }
+
+  let skip: usize = if (receiver) {
+    1
+  }
+  else {
+    0
+  };
+
+  let old: View<Vec<Parameter>> = definition.parameters;
+  let count = Vec.len(old) - skip;
+  let new = newParameters(old, skip, params.parameters) |> try;
+  let mut unchanged = Vec.len(new) == count;
+  let mut onlyRenames = Vec.len(new) == count;
+  let mut renames: Vec<(String, String)> = Vec.new();
+  let mut index: usize = 0;
+
+  for (let parameter in new) {
+    let mut inPlace = false;
+
+    if (parameter.old is .Some(oldAt)) {
+      inPlace = oldAt == index;
+      let previous: View<Parameter> = old[oldAt + skip];
+
+      if (previous.name != parameter.name) {
+        Vec.push(mut renames, (previous.name.clone(), parameter.name.clone()));
+      }
+    }
+
+    if (unchanged) {
+      unchanged =
+        inPlace
+        && index < count
+        && parameter.name == old[index + skip].name
+        && Option.isNone(parameter.ty)
+        && parameter.mode == old[index + skip].mode;
+    }
+
+    if (onlyRenames) {
+      onlyRenames =
+        inPlace
+        && index < count
+        && Option.isNone(parameter.ty)
+        && parameter.mode == old[index + skip].mode;
+    }
+
+    index = index + 1;
+  }
+
+  if (unchanged) {
+    return Result.Ok(SignatureChangeResult {
+      edits: Vec.new();
+      diagnostics: errorDiagnostics(checked);
+      meta: noMore(session.metaSnapshot(snapshot));
+      snapshot: snapshot;
+    });
+  }
+
+  let change = SignatureChange { symbol: symbol.clone(); receiver: receiver };
+  let mut edits: Vec<TextEdit> = Vec.new();
+  Vec.extend(mut edits, change.definitionEdits(checked, old, new, module, definition, renames));
+  Vec.extend(mut edits, change.callEdits(checked, old, new, onlyRenames) |> try);
+  Vec.sortBy(mut edits, (edit) => (edit.range.path.clone(), edit.range.startByte));
+  Vec.dedup(mut edits);
+  let mut changedProject = checked.project.clone();
+  let mut changed: OrderedMap<String, String> = OrderedMap.new();
+  let mut modules: Vec<ModuleSource> = Vec.new();
+
+  for (let source in Vec.drain(mut changedProject.modules)) {
+    let mut text = String.from(source.source.text());
+    let mut touched = false;
+    let mut at = Vec.len(edits);
+
+    while (at > 0) {
+      at = at - 1;
+      let edit: View<TextEdit> = edits[at];
+
+      if (edit.range.path == source.sourcePath) {
+        let mut replaced = String.from(text.slice(0, usize.fromLossy(edit.range.startByte))
+          |> Option.unwrapOr(""));
+
+        String.push(mut replaced, edit.replacement);
+
+        String.push(mut replaced, text.slice(usize.fromLossy(edit.range.endByte), String.len(text))
+          |> Option.unwrapOr(""));
+
+        text = replaced;
+        touched = true;
+      }
+    }
+
+    if (touched) {
+      let rebuilt = match (ModuleSource.new(source.sourcePath, text.clone())) {
+        | Ok { value } => {
+            value
+          }
+        | Err { error } => {
+            return Result.Err(SaiCallError.Operation { error: projectError(error) });
+          }
+      };
+
+      let _ = OrderedMap.insert(mut changed, source.sourcePath.clone(), move text);
+      Vec.push(mut modules, move rebuilt);
+    }
+    else {
+      Vec.push(mut modules, move source);
+    }
+  }
+
+  changedProject.modules = modules;
+  let (after, afterSnapshot) = session.checkAside(move changedProject) |> try;
+  let diagnostics = errorDiagnostics(after);
+
+  if (params.dryRun) {
+    return Result.Ok(SignatureChangeResult {
+      edits: edits;
+      diagnostics: diagnostics;
+      meta: noMore(session.metaSnapshot(afterSnapshot));
+      snapshot: afterSnapshot;
+    });
+  }
+
+  for (let entry in OrderedMap.entries(changed)) {
+    let filePath = Path.join(Path.of(projectRoot), entry.key);
+
+    if (Result.isErr(File.writeText(filePath.text, entry.value))) {
+      let mut details: Vec<JsonField> = Vec.new();
+      jsonPut(mut details, "operation", jsonText("write source"));
+      jsonPut(mut details, "path", jsonText(entry.key));
+
+      return Result.Err(refuse("io.failure", jsonObject(move details)));
+    }
+  }
+
+  session.remember(afterSnapshot, after.model.diagnostics);
+
+  return Result.Ok(SignatureChangeResult {
+    edits: edits;
+    diagnostics: diagnostics;
+    meta: noMore(session.metaSnapshot(afterSnapshot));
+    snapshot: afterSnapshot;
+  });
+}
+
+let noMore(move snapshot: Option<String>): ResultMeta {
+  return ResultMeta { truncated: false; continuation: Option.None; snapshot: snapshot };
+}
+
+let errorDiagnostics(checked: CheckedProject): Vec<Diagnostic> {
+  let mut errors: Vec<Diagnostic> = Vec.new();
+
+  for (let diagnostic in checked.model.diagnostics) {
+    if (diagnostic.severity == Severity.Error) {
+      Vec.push(mut errors, diagnostic.clone());
+    }
+  }
+
+  return errors;
+}
+
+// The code module and function that define `symbol`, and whether the
+// function is a method of a trait's impl.
+let definitionOf(checked: CheckedProject, symbol: SymbolRef): Option<(View<ResolvedModule>, View<Function>, bool)> {
+  let mut first: usize = 0;
+
+  while (first < Vec.len(checked.resolved.modules)) {
+    let spanned = definitionSpan(checked, symbol, first);
+
+    if (Option.isNone(spanned)) {
+      return Option.None;
+    }
+
+    let (at, start, end) = Option.unwrap(spanned);
+    let module: View<ResolvedModule> = checked.resolved.modules[at];
+
+    for (let item in module.ast.declarations) {
+      let kind: View<DeclarationKind> = item.kind;
+
+      if (kind is .Function { function }) {
+        if (function.span.start == start && function.span.end == end) {
+          return Option.Some((module, function, false));
+        }
+      }
+
+      if (kind is .Impl { declaration: block }) {
+        for (let method in block.methods) {
+          if (method.span.start == start && method.span.end == end) {
+            return Option.Some((module, method, Option.isSome(block.traitRef)));
+          }
+        }
+      }
+    }
+
+    first = at + 1;
+  }
+
+  return Option.None;
+}
+
+// From the module at `first` on, the index of the first code module with a
+// declaration of `symbol`, and the declaration's span.
+let definitionSpan(checked: CheckedProject, symbol: SymbolRef, first: usize): Option<(usize, u32, u32)> {
+  let wanted = GraphNode.Symbol { symbol: symbol.clone() };
+  let mut index: usize = 0;
+
+  for (let module in checked.resolved.modules) {
+    if (index >= first && module.kind == ModuleKind.Code && !module.sourcePath.startsWith("<")) {
+      let allEnclosings = enclosingDeclarations(checked, module);
+
+      for (let enclosing in allEnclosings) {
+        if (enclosing is (start, end, node)) {
+          if (node == wanted) {
+            return Option.Some((index, start, end));
+          }
+        }
+      }
+    }
+
+    index = index + 1;
+  }
+
+  return Option.None;
+}
+
+// A `signature.invalid` refusal of the change at `index`.
+let invalidChange(index: usize, move reason: String): Refusal {
+  let mut details: Vec<JsonField> = Vec.new();
+  jsonPut(mut details, "index", jsonNumber(u64.fromLossy(index)));
+  jsonPut(mut details, "reason", jsonText(reason));
+
+  return refuse("signature.invalid", jsonObject(move details));
+}
+
+// The new list, checked against the old one, whose first `skip` parameters
+// are the receiver.
+let newParameters(old: Vec<Parameter>, skip: usize, changes: Vec<ParameterChange>): Result<Vec<NewParameter>, Refusal> {
+  let mut taken: OrderedSet<usize> = OrderedSet.new();
+  let mut seen: OrderedSet<String> = OrderedSet.new();
+  let mut new: Vec<NewParameter> = Vec.new();
+  let mut index: usize = 0;
+
+  for (let change in changes) {
+    let mut oldIndex: Option<usize> = Option.None;
+
+    if (change.copied is .Some(copiedName)) {
+      let mut found: Option<usize> = Option.None;
+      let mut at: usize = skip;
+
+      while (at < Vec.len(old)) {
+        if (Option.isNone(found) && old[at].name == copiedName) {
+          found = Option.Some(at - skip);
+        }
+
+        at = at + 1;
+      }
+
+      let .Some(position) = found else {
+        return Result.Err(invalidChange(index, String.withText(String.from("no parameter `"), copiedName)
+          |> String.withText("`")));
+      };
+
+      if (!OrderedSet.insert(mut taken, position)) {
+        return Result.Err(invalidChange(index, String.withText(String.from("`"), copiedName)
+          |> String.withText("` is named twice")));
+      }
+
+      oldIndex = Option.Some(position);
+    }
+
+    let mut chosen: Option<String> = change.name.clone();
+
+    if (Option.isNone(chosen)) {
+      chosen = change.copied.clone();
+    }
+
+    let .Some(name) = chosen else {
+      return Result.Err(invalidChange(index, String.from("a new parameter needs a `name`")));
+    };
+
+    if (invalidName(name) is .Some(reason)) {
+      return Result.Err(invalidChange(index, String.withText(String.from("`"), name)
+        |> String.withText("`: ")
+        |> String.withText(reason)));
+    }
+
+    if (!OrderedSet.insert(mut seen, name.clone())) {
+      return Result.Err(invalidChange(index, String.withText(String.from("two parameters are named `"), name)
+        |> String.withText("`")));
+    }
+
+    if (change.typeName is .Some(ty)) {
+      if (Option.isNone(parseTypeText(ty))) {
+        return Result.Err(invalidChange(index, String.withText(String.from("`"), ty)
+          |> String.withText("` is not a type")));
+      }
+    }
+
+    if (Option.isNone(oldIndex)) {
+      if (Option.isNone(change.typeName)) {
+        return Result.Err(invalidChange(index, String.withText(String.from("the new parameter `"), name)
+          |> String.withText("` needs a `type`")));
+      }
+
+      if (Option.isNone(change.argument)) {
+        return Result.Err(invalidChange(index, String.withText(String.from("the new parameter `"), name)
+          |> String.withText("` needs an `argument` for each call")));
+      }
+    }
+
+    let mut mode: ParameterMode = ParameterMode.Read;
+
+    if (change.mode is .Some(stated)) {
+      mode = match (stated) {
+        | Read => { ParameterMode.Read }
+        | Mut  => { ParameterMode.Mut }
+        | Move => { ParameterMode.Move }
+      };
+    }
+    else if (oldIndex is .Some(found)) {
+      mode = old[found + skip].mode;
+    }
+
+    Vec.push(mut new, NewParameter {
+      old: oldIndex;
+      name: name;
+      ty: change.typeName.clone();
+      mode: mode;
+      argument: change.argument.clone();
+    });
+
+    index = index + 1;
+  }
+
+  return Result.Ok(new);
+}
+
+// `mut ` or `move ` for a mode, as a parameter writes it.
+let modeWord(mode: ParameterMode): str {
+  match (mode) {
+    | Read => { return ""; }
+    | Mut  => { return "mut "; }
+    | Move => { return "move "; }
+  };
+}
+
+// An argument written with the mark a mode needs (02 §06.01.06 "Marks at a
+// call"): `mut` always, `move` only on a named place.
+let remark(written: str, mode: ParameterMode): String {
+  let mut bare = written;
+
+  if (written.startsWith("mut ")) {
+    bare = written.slice(4, String.len(written)) |> Option.unwrapOr("");
+  }
+  else if (written.startsWith("move ")) {
+    bare = written.slice(5, String.len(written)) |> Option.unwrapOr("");
+  }
+
+  let plain = bare.trimStart();
+  let mut named = true;
+  let mut at: usize = 0;
+
+  while (at < String.len(plain)) {
+    let byte = String.byteAt(plain, at);
+
+    if (!(isWordByte(byte) || byte == b'.')) {
+      named = false;
+    }
+
+    at = at + 1;
+  }
+
+  match (mode) {
+    | Read => {
+        return String.from(plain);
+      }
+    | Mut => {
+        return String.withText(String.from("mut "), plain);
+      }
+    | Move => {
+        if (named) {
+          return String.withText(String.from("move "), plain);
+        }
+
+        return String.from(plain);
+      }
+  };
+}
+
+// A byte of a word: an ASCII letter, digit or `_`, or a byte of a character
+// past ASCII, which Rust's `char::is_alphanumeric` mostly counts.
+let isWordByte(byte: u8): bool {
+  return
+    (byte >= b'a' && byte <= b'z')
+    || (byte >= b'A' && byte <= b'Z')
+    || (byte >= b'0' && byte <= b'9')
+    || byte == b'_'
+    || byte >= 128;
+}
+
+// Where the name a callee calls starts, and the value before its `.`.
+let calleeName(callee: Expression): (usize, Option<View<Expression>>) {
+  let kind: View<ExpressionKind> = callee.kind;
+
+  if (kind is .Turbofish { value, arguments: _ }) {
+    return calleeName(value);
+  }
+
+  if (kind is .Field { value, name }) {
+    return (usize.fromLossy(callee.span.end) - String.len(name), Option.Some(value));
+  }
+
+  return (usize.fromLossy(callee.span.start), Option.None);
+}
+
+// Whether `value` names a type: `Square` in `Square.scaled(s, 4)`.
+let namesType(checked: CheckedProject, module: ResolvedModule, value: Expression): bool {
+  if (NodeMap.get(checked.resolved.referenceIndex, module.key(value.id)) is .Some(target)) {
+    if (target is .Global { key }) {
+      return key.kind == SymbolKind.Type;
+    }
+  }
+
+  return false;
+}
+
+// Whether evaluating `argument` does more than read: it calls a function
+// with effects, or something whose effects aren't known.
+let hasEffect(checked: CheckedProject, mut finder: Finder, path: str, text: str, argument: Expression): bool {
+  let mut calls = Calls.new();
+  calls.visitExpression(argument);
+
+  for (let id in calls.found) {
+    if (expressionIn(argument, id) is .Some(call)) {
+      let kind: View<ExpressionKind> = call.kind;
+
+      if (kind is .Call { callee, arguments: _ }) {
+        if (callHasEffect(checked, mut finder, path, text, callee)) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+// Whether the call of `callee` has effects, or calls something whose
+// effects aren't known.
+let callHasEffect(checked: CheckedProject, mut finder: Finder, path: str, text: str, callee: Expression): bool {
+  let (start, fieldValue) = calleeName(callee);
+  let .Some(found) = finder.at(checked, path, text, start) else { return true; };
+
+  if (found.symbol is .Some(symbol)) {
+    for (let info in checked.model.symbols) {
+      if (info.symbol == symbol) {
+        return info.effects.status != EffectStatus.Known || Vec.len(info.effects.names) > 0;
+      }
+    }
+  }
+
+  return true;
+}
+
+// The edits that rename whole words of `renames` in `text[start..end]`: a
+// `from` clause's parameter names.
+let wordEdits(path: str, text: str, start: usize, end: usize, renames: Vec<(String, String)>): Vec<TextEdit> {
+  let mut edits: Vec<TextEdit> = Vec.new();
+
+  let last = if (end > start) {
+    end
+  }
+  else {
+    start
+  };
+
+  let region = text.slice(start, last) |> Option.unwrapOr("");
+  let mut at: usize = 0;
+
+  while (at < String.len(region)) {
+    let byte = String.byteAt(region, at);
+
+    if (isWordByte(byte) && !(at > 0 && isWordByte(String.byteAt(region, at - 1)))) {
+      let mut length: usize = 0;
+
+      while (at + length < String.len(region) && isWordByte(String.byteAt(region, at + length))) {
+        length = length + 1;
+      }
+
+      let word = region.slice(at, at + length) |> Option.unwrapOr("");
+
+      for (let rename in renames) {
+        if (rename is (original, to)) {
+          if (original == word) {
+            Vec.push(mut edits, SignatureChange.edit(path, start + at, start
+              + at
+              + length, to.clone()));
+          }
+        }
+      }
+
+      at = at + length;
+    }
+    else {
+      at = at + 1;
+    }
+  }
+
+  return edits;
+}
+
+// The `(` and `)` of a declaration's parameter list, from where it starts
+// and its parameters' spans.
+let parameterParens(text: str, start: usize, spans: Vec<(usize, usize)>): Option<(usize, usize)> {
+  let mut open: Option<usize> = Option.None;
+
+  if (Vec.get(spans, 0) is .Some(span)) {
+    let (first, _) = span;
+    let mut at = first;
+
+    while (Option.isNone(open) && at > start) {
+      at = at - 1;
+
+      if (String.byteAt(text, at) == b'(') {
+        open = Option.Some(at);
+      }
+    }
+  }
+  else {
+    let rest = text.slice(start, String.len(text)) |> Option.unwrapOr("");
+
+    if (rest.find("(") is .Some(at)) {
+      open = Option.Some(at + start);
+    }
+  }
+
+  let opening = open |> try;
+  let mut depth: usize = 0;
+  let mut at = opening;
+
+  while (at < String.len(text)) {
+    let byte = String.byteAt(text, at);
+
+    if (byte == b'(') {
+      depth = depth + 1;
+    }
+    else if (byte == b')') {
+      depth = depth - 1;
+
+      if (depth == 0) {
+        return Option.Some((opening, at));
+      }
+    }
+
+    at = at + 1;
+  }
+
+  return Option.None;
+}
+
+// The call whose node is `id` in a module's functions and bindings, which
+// `Calls` found there.
+let callIn(module: Module, id: NodeId): Option<View<Expression>> {
+  for (let item in module.declarations) {
+    let kind: View<DeclarationKind> = item.kind;
+
+    if (kind is .Function { function }) {
+      if (expressionInFunction(function, id) is .Some(found)) {
+        return Option.Some(found);
+      }
+    }
+
+    if (kind is .Impl { declaration: block }) {
+      for (let method in block.methods) {
+        if (expressionInFunction(method, id) is .Some(found)) {
+          return Option.Some(found);
+        }
+      }
+    }
+
+    if (kind is .Binding { binding }) {
+      if (expressionIn(binding.value, id) is .Some(found)) {
+        return Option.Some(found);
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+let expressionInFunction(function: Function, id: NodeId): Option<View<Expression>> {
+  let body: View<Option<Block>> = function.body;
+
+  if (body is .Some(block)) {
+    return expressionInBlock(block, id);
+  }
+
+  return Option.None;
+}
+
+let expressionInBlock(block: Block, id: NodeId): Option<View<Expression>> {
+  let mut found: Option<View<Expression>> = Option.None;
+
+  for (let statement in block.statements) {
+    if (Option.isNone(found)) {
+      found = expressionInStatement(statement, id);
+    }
+  }
+
+  let tail: View<Option<Box<Expression>>> = block.tail;
+
+  if (Option.isNone(found)) {
+    if (tail is .Some(expression)) {
+      found = expressionIn(expression, id);
+    }
+  }
+
+  return found;
+}
+
+let expressionInStatement(statement: Statement, id: NodeId): Option<View<Expression>> {
+  let mut found: Option<View<Expression>> = Option.None;
+
+  match (statement) {
+    | Binding { binding } => {
+        found = expressionIn(binding.value, id);
+      }
+    | Destructure { pattern: _, value, span: _ } => {
+        found = expressionIn(value, id);
+      }
+    | Function { function } => {
+        found = expressionInFunction(function, id);
+      }
+    | Return { value, span: _ } => {
+        if (value is .Some(returned)) {
+          found = expressionIn(returned, id);
+        }
+      }
+    | Assignment { target, value, span: _ } => {
+        found = expressionIn(target, id);
+
+        if (Option.isNone(found)) {
+          found = expressionIn(value, id);
+        }
+      }
+    | CompoundAssignment { operator: _, target, value, span: _ } => {
+        found = expressionIn(target, id);
+
+        if (Option.isNone(found)) {
+          found = expressionIn(value, id);
+        }
+      }
+    | Expression { expression, discarded: _, span: _ } => {
+        found = expressionIn(expression, id);
+      }
+    | Unsafe { block, span: _ } => {
+        found = expressionInBlock(block, id);
+      }
+    | If { condition, thenBlock, elseBlock, span: _ } => {
+        found = expressionIn(condition, id);
+
+        if (Option.isNone(found)) {
+          found = expressionInBlock(thenBlock, id);
+        }
+
+        if (Option.isNone(found)) {
+          if (elseBlock is .Some(otherwise)) {
+            found = expressionInBlock(otherwise, id);
+          }
+        }
+      }
+    | ForEach { bindingId: _, binding: _, bindingSpan: _, mutable: _, iterable, body, isParallel: _, span: _ } => {
+        found = expressionIn(iterable, id);
+
+        if (Option.isNone(found)) {
+          found = expressionInBlock(body, id);
+        }
+      }
+    | ForC { statement: step } => {
+        found = expressionIn(step.binding.value, id);
+
+        if (Option.isNone(found)) {
+          found = expressionIn(step.condition, id);
+        }
+
+        if (Option.isNone(found)) {
+          found = expressionIn(step.updateTarget, id);
+        }
+
+        if (Option.isNone(found)) {
+          found = expressionIn(step.updateValue, id);
+        }
+
+        if (Option.isNone(found)) {
+          found = expressionInBlock(step.body, id);
+        }
+      }
+    | While { condition, body, span: _ } => {
+        found = expressionIn(condition, id);
+
+        if (Option.isNone(found)) {
+          found = expressionInBlock(body, id);
+        }
+      }
+    | FieldLoop { bindingId: _, binding: _, bindingSpan: _, ty: _, body, span: _ } => {
+        found = expressionInBlock(body, id);
+      }
+  };
+
+  return found;
+}
+
+let expressionInList(expressions: Vec<Expression>, id: NodeId): Option<View<Expression>> {
+  let mut found: Option<View<Expression>> = Option.None;
+
+  for (let expression in expressions) {
+    if (Option.isNone(found)) {
+      found = expressionIn(expression, id);
+    }
+  }
+
+  return found;
+}
+
+let expressionInFields(fields: Vec<RecordInitializer>, id: NodeId): Option<View<Expression>> {
+  let mut found: Option<View<Expression>> = Option.None;
+
+  for (let field in fields) {
+    if (Option.isNone(found)) {
+      match (field) {
+        | Field { name: _, nameSpan: _, value } => { found = expressionIn(value, id); }
+        | Update { value }                      => { found = expressionIn(value, id); }
+      };
+    }
+  }
+
+  return found;
+}
+
+// The expression whose node is `id`: `expression` or one inside it.
+let expressionIn(expression: Expression, id: NodeId): Option<View<Expression>> {
+  if (expression.id == id) {
+    return Option.Some(expression);
+  }
+
+  let kind: View<ExpressionKind> = expression.kind;
+  let mut found: Option<View<Expression>> = Option.None;
+
+  match (kind) {
+    | Name { name: _ } => {}
+    | Literal { literal: _ } => {}
+    | Placeholder => {}
+    | Call { callee, arguments } => {
+        found = expressionIn(callee, id);
+
+        if (Option.isNone(found)) {
+          found = expressionInList(arguments, id);
+        }
+      }
+    | Unary { operator: _, operand } => {
+        found = expressionIn(operand, id);
+      }
+    | Field { value, name: _ } => {
+        found = expressionIn(value, id);
+      }
+    | Turbofish { value, arguments: _ } => {
+        found = expressionIn(value, id);
+      }
+    | Index { value, index } => {
+        found = expressionIn(value, id);
+
+        if (Option.isNone(found)) {
+          found = expressionIn(index, id);
+        }
+      }
+    | Range { start, end } => {
+        found = expressionIn(start, id);
+
+        if (Option.isNone(found)) {
+          found = expressionIn(end, id);
+        }
+      }
+    | Binary { operator: _, left, right } => {
+        found = expressionIn(left, id);
+
+        if (Option.isNone(found)) {
+          found = expressionIn(right, id);
+        }
+      }
+    | Tuple { elements } => {
+        found = expressionInList(elements, id);
+      }
+    | ArrayLiteral { elements } => {
+        found = expressionInList(elements, id);
+      }
+    | Record { typePath: _, fields } => {
+        found = expressionInFields(fields, id);
+      }
+    | If { condition, thenBlock, elseBlock } => {
+        found = expressionIn(condition, id);
+
+        if (Option.isNone(found)) {
+          found = expressionInBlock(thenBlock, id);
+        }
+
+        if (Option.isNone(found)) {
+          found = expressionInBlock(elseBlock, id);
+        }
+      }
+    | Match { scrutinee, arms } => {
+        found = expressionIn(scrutinee, id);
+
+        for (let arm in arms) {
+          if (Option.isNone(found)) {
+            if (arm.guard is .Some(guard)) {
+              found = expressionIn(guard, id);
+            }
+          }
+
+          if (Option.isNone(found)) {
+            found = expressionInBlock(arm.block, id);
+          }
+        }
+      }
+    | Variant { name: _, payload } => {
+        match (payload) {
+          | None                     => {}
+          | Positional { arguments } => { found = expressionInList(arguments, id); }
+          | Record { fields }        => { found = expressionInFields(fields, id); }
+        };
+      }
+    | Is { value, pattern: _ } => {
+        found = expressionIn(value, id);
+      }
+    | Lambda { isMove: _, parameters: _, body, parameterSpans: _ } => {
+        found = expressionInBlock(body, id);
+      }
+  };
+
+  return found;
+}
+
+// The new name `renames` gives `word`.
+let renameOf(renames: Vec<(String, String)>, word: str): Option<String> {
+  for (let rename in renames) {
+    if (rename is (original, to)) {
+      if (original == word) {
+        return Option.Some(to.clone());
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// Whether `found` is a parameter of the definition at `definition`: a local
+// declared outside the body at `body`, in the definition's head or in its
+// `.srd` signature. A parameter declared inside the body is a lambda's.
+let namesOuterParameter(found: SymbolAt, path: str, definition: Span, body: Span): bool {
+  let mut outsideBody = true;
+  let mut inHead = false;
+
+  for (let range in found.declarations) {
+    if (!(range.path != path || range.endByte <= body.start || range.startByte >= body.end)) {
+      outsideBody = false;
+    }
+
+    if (range.path != path || (definition.start <= range.startByte && range.endByte <= body.start)) {
+      inHead = true;
+    }
+  }
+
+  return found.kind == SymbolAtKind.Local && outsideBody && inHead;
+}
+
+// The edit of the call `call` in `module`, when it calls the changed
+// function; the call is noted in `called` either way.
+let callEditOf(change: SignatureChange, checked: CheckedProject, old: Vec<Parameter>, new: Vec<NewParameter>, onlyRenames: bool, module: ResolvedModule, mut finder: Finder, call: Expression, piped: bool, mut called: OrderedSet<(String, usize)>): Result<Option<TextEdit>, Refusal> {
+  let kind: View<ExpressionKind> = call.kind;
+  let .Call { callee, arguments } = kind else { return Result.Ok(Option.None); };
+
+  let text = String.from(module.source.text());
+  let (nameStart, fieldValue) = calleeName(callee);
+
+  let .Some(found) = finder.at(checked, module.sourcePath, text, nameStart) else {
+    return Result.Ok(Option.None);
+  };
+
+  let mut same = false;
+
+  if (found.symbol is .Some(symbol)) {
+    same = symbol == change.symbol;
+  }
+
+  if (!same) {
+    return Result.Ok(Option.None);
+  }
+
+  let _ = OrderedSet.insert(mut called, (module.sourcePath.clone(), nameStart));
+
+  if (onlyRenames) {
+    return Result.Ok(Option.None);
+  }
+
+  let mut staticForm = false;
+
+  if (change.receiver) {
+    if (fieldValue is .Some(value)) {
+      staticForm = namesType(checked, module, value);
+    }
+  }
+
+  return change.callEdit(checked, old, new, module, mut finder, call, callee, arguments, piped, staticForm);
+}
+
+// The edits of the `.srd` signature at `site` in `owner`, whose definition
+// has `count` parameters.
+let schemaEdits(change: SignatureChange, old: Vec<Parameter>, new: Vec<NewParameter>, owner: ResolvedModule, site: SignatureSite, count: usize, renames: Vec<(String, String)>): Vec<TextEdit> {
+  let mut edits: Vec<TextEdit> = Vec.new();
+  let schemaText = String.from(owner.source.text());
+  let mut schemaSpans: Vec<(usize, usize)> = Vec.new();
+
+  for (let span in site.parameters) {
+    Vec.push(mut schemaSpans, (usize.fromLossy(span.start), usize.fromLossy(span.end)));
+  }
+
+  if (Vec.len(schemaSpans) != count) {
+    return edits;
+  }
+
+  if (parameterParens(schemaText, usize.fromLossy(site.span.start), schemaSpans) is .Some(parens)) {
+    let (open, close) = parens;
+    let written = change.list(old, new, schemaText, schemaSpans, true);
+
+    if ((schemaText.slice(open + 1, close) |> Option.unwrapOr("")) != written) {
+      Vec.push(mut edits, SignatureChange.edit(site.path, open + 1, close, move written));
+    }
+
+    Vec.extend(mut edits, wordEdits(site.path, schemaText, close, usize.fromLossy(site.span.end), renames));
+  }
+
+  return edits;
+}

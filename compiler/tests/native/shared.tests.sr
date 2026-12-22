@@ -1,0 +1,174 @@
+import driver:test_helpers(mainRoot);
+import interp:test_helpers(guardSchema, guardSource);
+import native:test_helpers(aborts, compareWithin, logs, returns, returnsProject);
+
+
+// `Rc`, `Weak`, `Cell`, `RefCell`, `Arc` and `WeakArc` (02 §06.04), run in
+// the interpreter and natively.
+
+// `source` as written for `Rc` and `Weak`, or with `Arc` and `WeakArc` in
+// their place when `atomic`.
+let variant(source: str, atomic: bool): String {
+  if (atomic) {
+    return source.replace("Rc", "Arc").replace("Weak", "WeakArc");
+  }
+
+  return String.from(source);
+}
+
+let one(text: str): Vec<String> { return Vec.from([String.from(text)]); }
+
+// Whether `did` is a return of `value`.
+let returned(did: Did, value: str): bool {
+  if (did is .Returned(got)) {
+    return got == value;
+  }
+
+  return false;
+}
+
+let cloneAndDrop(atomic: bool): unit {
+  logs("", variant("let release(move r: Rc<Guard>) \{ }let main(): usize \{let a = Rc.new(Guard \{ id: 1; });let b = a.clone();let c = b.clone();let before = Rc.strongCount(a);release(move b);let after = Rc.strongCount(c);return before * 10 + after;}", atomic), "32", one("Guard \{ id: 1 }"));
+}
+
+let weakUpgrade(atomic: bool): unit {
+  logs("", variant("let release(move r: Rc<Guard>) \{ }let alive(w: Weak<Guard>): bool \{return match (Weak.upgrade(w)) \{ Option.Some some => \{ true } Option.None => \{ false } };}let main(): i32 \{let a = Rc.new(Guard \{ id: 7; });let w = Rc.downgrade(a);let before = alive(w);release(move a);let after = alive(w);if (before && !after) \{ return 1; }return 0;}", atomic), "1", one("Guard \{ id: 7 }"));
+}
+
+let getMut(atomic: bool): unit {
+  returns(variant("let set(mut r: Rc<i32>, n: i32): bool \{match (Rc.getMut(r)) \{ Option.Some some => \{ some.value = n; return true; } Option.None => \{ return false; } };}let read(move r: Rc<i32>): i32 \{return match (Rc.tryUnwrap(move r)) \{ Result.Ok ok => \{ ok.value } Result.Err err => \{ -1 } };}let main(): i32 \{let mut a = Rc.new(1);let b = a.clone();let shared = set(mut a, 5);let sharedRead = read(move b);let alone = set(mut a, 9);let w = Rc.downgrade(a);let watched = set(mut a, 11);let mut total = 0;if (!shared) \{ total = total + 1; }if (sharedRead == -1) \{ total = total + 10; }if (alone) \{ total = total + 100; }if (!watched) \{ total = total + 1000; }return total + read(move a);}", atomic), "1120");
+}
+
+// One allocation live at a time: a block that isn't freed runs out.
+let blocksFreed(atomic: bool): unit {
+  let root = mainRoot("", variant("let make(n: i32): usize \{let a = Rc.new(n);let w = Rc.downgrade(a);let b = a.clone();return Rc.strongCount(b);}let main(): usize \{let mut total: usize = 0;for (let mut i = 0; i < 5; i = i + 1) \{ total = total + make(i); }return total;}", atomic));
+  let found = compareWithin(root, Option.Some { value: 1 });
+
+  if (found is .Some((did, _))) {
+    assert(returned(did, "10"));
+  }
+}
+
+let fieldAndMethod(atomic: bool): unit {
+  returnsProject(variant("type Point = \{ x: i32; y: i32; }impl Point = \{ when Copy; }impl Point = \{ let sum(this): i32; }", atomic), variant("impl Point = \{ let sum(this) \{ return this.x + this.y; } }let through(r: Rc<Point>): i32 \{ return r.x + r.sum(); }let main(): i32 \{let p = Rc.new(Point \{ x: 3; y: 4; });let q = p.clone();let whole: Point = q;return p.x * 100 + q.sum() * 10 + through(p) - whole.y;}", atomic), "376");
+}
+
+// `rc.field` reads the value (02 §06.04), also when the `Rc` is a
+// temporary: a call's result, a `try` pipe's or a nested field's.
+let temporaryField(atomic: bool): unit {
+  returnsProject(variant("type Layout = \{ pub size: usize; } type Outer = \{ pub inner: Layout; }", atomic), variant("let plain(): Rc<Layout> \{ return Rc.new(Layout \{ size: 4 }); }let maybe(): Option<Rc<Layout>> \{ return Option.Some \{ value: Rc.new(Layout \{ size: 3 }) }; }let viaTry(): Option<usize> \{ let size = (maybe() |> try).size; return Option.Some \{ value: size }; }let outer(): Rc<Outer> \{ return Rc.new(Outer \{ inner: Layout \{ size: 20 } }); }let main(): i32 \{return i32.fromLossy(plain().size + Option.unwrap(viaTry()) * 10 + outer().inner.size + Rc.new(Layout \{ size: 100 }).size);}", atomic), "154");
+}
+
+// Each round holds a root, three children and the list of them, five
+// allocations; a block a round leaves behind runs the next one out.
+let weakGraph(atomic: bool): unit {
+  let types = "{guardSchema()} type Kid = \{ id: i32; parent: Weak<Guard>; }";
+  let graph = "let parentOf(c: Rc<Kid>): i32 \{return match (Weak.upgrade(c.parent)) \{Option.Some some => \{ some.value.id }Option.None => \{ -1 }};}let round(n: i32): i32 \{let root = Rc.new(Guard \{ id: n; });let mut kids: Vec<Rc<Kid>> = Vec.new();for (let mut i = 0; i < 3; i = i + 1) \{Vec.push(mut kids, Rc.new(Kid \{ id: i; parent: Rc.downgrade(root); }));}let mut total = 0;for (let mut i: usize = 0; i < 3; i = i + 1) \{total = total + parentOf(kids[i]) * 10 + kids[i].id;}return total;}let main(): i32 \{ return round(1) + round(2) * 100 + round(3) * 10000; }";
+  let source = "{guardSource()}{graph}";
+  let root = mainRoot(variant(types, atomic), variant(source, atomic));
+  let found = compareWithin(root, Option.Some { value: 5 });
+
+  if (found is .Some((did, destroyed))) {
+    assert(returned(did, "936333"));
+
+    assert(destroyed
+      == Vec.from([
+        String.from("Guard \{ id: 1 }"),
+        String.from("Guard \{ id: 2 }"),
+        String.from("Guard \{ id: 3 }"),
+      ]));
+  }
+}
+
+// With a budget of one, the first block fits and the second gives its value
+// back in the `AllocError`.
+let tryNew(atomic: bool): unit {
+  let root = mainRoot("", variant("let tried(n: i32): Result<Rc<i32>, AllocError<i32>> \{ return Rc.tryNew(n); }let main(): i32 \{let first = tried(3);let second = tried(4);let mut total = 0;match (first) \{ Result.Ok ok => \{ total = total + ok.value * 10; } Result.Err err => \{ total = total - 100; } };match (second) \{ Result.Ok ok => \{ total = total - 1000; } Result.Err err => \{ total = total + err.error.value; } };return total;}", atomic));
+  let found = compareWithin(root, Option.Some { value: 1 });
+
+  if (found is .Some((did, _))) {
+    assert(returned(did, "34"));
+  }
+}
+
+test "acceptsRcCloneAndDropInAnyOrder" {
+  cloneAndDrop(false);
+}
+
+test "acceptsWeakUpgradeBeforeAndAfterTheLastOwnerIsDropped" {
+  weakUpgrade(false);
+}
+
+test "acceptsRcGetMutOnlyWithOneOwner" {
+  getMut(false);
+}
+
+test "acceptsRcBlocksFreedWhenTheirOwnersGo" {
+  blocksFreed(false);
+}
+
+test "acceptsReadingAFieldAndCallingAMethodThroughRc" {
+  fieldAndMethod(false);
+}
+
+test "acceptsReadingAFieldOfATemporaryRc" {
+  temporaryField(false);
+}
+
+test "acceptsAGraphWhoseParentLinksAreWeak" {
+  weakGraph(false);
+}
+
+test "acceptsCellGetAndSetThroughASharedReference" {
+  returns("let bump(c: Cell<i32>) \{ Cell.set(c, Cell.get(c) + 1); }let main(): i32 \{let c = Cell.new(1);let r: View<Cell<i32>> = c;bump(r);bump(c);return Cell.get(r);}", "3");
+}
+
+test "acceptsTwoSharedRefCellBorrows" {
+  returnsProject("type Point = \{ x: i32; y: i32; }impl Point = \{ let sum(this): i32; }", "impl Point = \{ let sum(this) \{ return this.x + this.y; } }let main(): i32 \{let r = RefCell.new(Point \{ x: 3; y: 4; });let a = RefCell.borrow(r);let b = RefCell.borrow(r);let none = match (RefCell.tryBorrowMut(r)) \{ Option.Some some => \{ 0 } Option.None => \{ 1000 } };return none + a.x * 100 + b.sum();}", "1307");
+}
+
+test "acceptsASecondBorrowAfterTheGuardIsDropped" {
+  returnsProject("type Point = \{ x: i32; y: i32; }", "let write(r: RefCell<Point>, x: i32) \{ let mut g = RefCell.borrowMut(r); g.x = x; g = Point \{ x: g.x + 1; y: g.y; }; }let read(r: RefCell<Point>): i32 \{ let g = RefCell.borrow(r); return g.x * 10 + g.y; }let main(): i32 \{let r = RefCell.new(Point \{ x: 1; y: 2; });write(r, 5);let first = read(r);write(r, 7);return first * 100 + read(r);}", "6282");
+}
+
+test "acceptsAPanicOnAConflictingRefCellBorrow" {
+  aborts("let main(): i32 \{let r = RefCell.new(1);let a = RefCell.borrow(r);let b = RefCell.borrowMut(r);return a;}", "panic at src/main.sr:1:75: the `RefCell` is already borrowed");
+}
+
+test "acceptsRcTryNewGivingTheValueBackOutOfMemory" {
+  tryNew(false);
+}
+
+// `Arc` and `WeakArc` keep `Rc` and `Weak`'s API with atomic counts
+// (02 §06.04): the same programs give the same results.
+test "acceptsArcCloneAndDropInAnyOrder" {
+  cloneAndDrop(true);
+}
+
+test "acceptsWeakArcUpgradeBeforeAndAfterTheLastOwnerIsDropped" {
+  weakUpgrade(true);
+}
+
+test "acceptsArcGetMutOnlyWithOneOwner" {
+  getMut(true);
+}
+
+test "acceptsArcBlocksFreedWhenTheirOwnersGo" {
+  blocksFreed(true);
+}
+
+test "acceptsReadingAFieldAndCallingAMethodThroughArc" {
+  fieldAndMethod(true);
+}
+
+test "acceptsReadingAFieldOfATemporaryArc" {
+  temporaryField(true);
+}
+
+test "acceptsAGraphWhoseParentLinksAreWeakArcs" {
+  weakGraph(true);
+}
+
+test "acceptsArcTryNewGivingTheValueBackOutOfMemory" {
+  tryNew(true);
+}

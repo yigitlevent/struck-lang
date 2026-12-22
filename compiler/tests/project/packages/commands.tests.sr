@@ -1,0 +1,263 @@
+import project:manifest(manifestFile);
+import project:packages(cacheFolder, lockFile);
+import project:packages:git(githubFolder, versions);
+import project:packages:hash(folderHash);
+import project:packages:strings(joinPath, parentPath);
+import project:scan(loadProjectWithCache);
+
+
+// `struck test` starts no process (04 §11.01.06 "Run inputs"): a start of
+// `git` is `NotFound`. The tests below therefore run the parts of the
+// commands that choose from tags, versions and locks, and the loader's
+// checks of a package cache, on cache folders and locks written here; the
+// tests that make git repositories are not ported (listed at the end).
+
+// A folder of its own, empty, with a project `app/` and a package cache.
+let workspace(name: str): String {
+  let temporary = Directory.temporary();
+  let folder = joinPath(temporary.text, "struck-test-package-git-{name}");
+  let removed = Directory.remove(folder);
+  Result.expect(Directory.create(folder), "the folder is made");
+  write(folder, "app/struck.json", "\{ \"name\": \"app\", \"version\": \"0.1.0\", \"kind\": \"library\" }");
+  write(folder, "app/src/lib.sr", "export let one(): i32 \{ return 1; }\n");
+  return folder;
+}
+
+let write(folder: str, path: str, text: str): unit {
+  let file = joinPath(folder, path);
+  Result.expect(Directory.create(parentPath(file)), "the folder is made");
+  Result.expect(File.writeText(file, text), "the file is written");
+}
+
+let app(folder: str): String { return joinPath(folder, "app"); }
+
+let cache(folder: str): String { return joinPath(folder, "cache"); }
+
+// The project's manifest with these `dependencies` entries.
+let depends(folder: str, entries: str): unit {
+  write(folder, "app/struck.json", "\{ \"name\": \"app\", \"version\": \"0.1.0\", \"kind\": \"library\", \"dependencies\": \{ {entries} } }");
+}
+
+let version(text: str): Version { return Option.expect(Version.parse(text), "a version"); }
+
+// The text of a version found, or `none`.
+let shown(found: Option<Version>): String {
+  if (found is .Some(value)) {
+    return value.text();
+  }
+
+  return String.from("none");
+}
+
+// The versions of a map, oldest first, joined with spaces.
+let versionList(known: OrderedMap<Version, String>): String {
+  let mut joined = String.new();
+
+  for (let entry in OrderedMap.entries(known)) {
+    if (String.len(joined) > 0) {
+      String.push(mut joined, " ");
+    }
+
+    String.push(mut joined, entry.key.text());
+  }
+
+  return joined;
+}
+
+// The error codes of the project, read from the lock and `cachePath`,
+// joined with commas.
+let checkWith(folder: str, cachePath: str): String {
+  let project = Result.expect(loadProjectWithCache(app(folder), cachePath), "the project loads");
+  let mut joined = String.new();
+
+  for (let diagnostic in project.packages.diagnostics) {
+    if (diagnostic.severity is .Error) {
+      if (String.len(joined) > 0) {
+        String.push(mut joined, ",");
+      }
+
+      String.push(mut joined, diagnostic.code);
+    }
+  }
+
+  return joined;
+}
+
+let tagListing(tags: Vec<String>): OrderedMap<String, String> {
+  let mut listing: OrderedMap<String, String> = OrderedMap.new();
+  let mut index: usize = 0;
+
+  for (let tag in tags) {
+    OrderedMap.insert(mut listing, tag.clone(), "{index}");
+    index = index + 1;
+  }
+
+  return listing;
+}
+
+test "acceptsAddingTheNewestVersionTag" {
+  // `add` picks the newest of the versions the tags name: the pre-release
+  // and the other tag name none, and either form names a version.
+  let mut tags: Vec<String> = Vec.new();
+  Vec.push(mut tags, String.from("v1.0.0"));
+  Vec.push(mut tags, String.from("1.2.0"));
+  Vec.push(mut tags, String.from("v1.3.0-beta.1"));
+  Vec.push(mut tags, String.from("nightly"));
+  let known = versions(tagListing(tags), "color", false);
+  assert(versionList(known) == "1.0.0 1.2.0");
+  let newest = newestAllowed(known, version("1.0.0"), CommandsMode.Breaking);
+  assert(shown(newest) == "1.2.0");
+}
+
+test "acceptsFolderTagsAndIgnoresTheOthers" {
+  let mut tags: Vec<String> = Vec.new();
+  Vec.push(mut tags, String.from("color-v1.0.0"));
+  Vec.push(mut tags, String.from("cli-v2.0.0"));
+  Vec.push(mut tags, String.from("v9.0.0"));
+  let known = versions(tagListing(tags), "color", true);
+  assert(versionList(known) == "1.0.0");
+  let newest = newestAllowed(known, version("1.0.0"), CommandsMode.Breaking);
+  assert(shown(newest) == "1.0.0");
+}
+
+test "acceptsGithubFolderUrlsAsARepositoryAndAFolder" {
+  let tree = Option.expect(githubFolder("https://github.com/someone/kit/tree/main/packages/color"), "a folder url");
+  let (treeUrl, treeFolder) = tree;
+  assert(treeUrl == "https://github.com/someone/kit");
+  assert(Option.unwrap(move treeFolder) == "packages/color");
+  let blob = Option.expect(githubFolder("https://github.com/someone/kit/blob/dev/packages/color/struck.json"), "a file url");
+  let (blobUrl, blobFolder) = blob;
+  assert(blobUrl == "https://github.com/someone/kit");
+  assert(Option.unwrap(move blobFolder) == "packages/color");
+  let plain = Option.expect(githubFolder("https://github.com/someone/kit.git"), "a repository url");
+  let (plainUrl, plainFolder) = plain;
+  assert(plainUrl == "https://github.com/someone/kit");
+  assert(Option.isNone(plainFolder));
+  assert(Option.isNone(githubFolder("https://github.com/someone/kit/blob/main/README.md")));
+}
+
+test "acceptsACommitWithNoTagsThatUpdateLeaves" {
+  // A repository with no version tag has no version for `add` to choose
+  // (M0020), and a requirement that pins a commit is never moved.
+  let mut tags: Vec<String> = Vec.new();
+  Vec.push(mut tags, String.from("nightly"));
+  assert(versionList(versions(tagListing(tags), "color", false)) == "");
+  let folder = workspace("acceptsACommitWithNoTagsThatUpdateLeaves");
+
+  let source = Source.Git {
+    url: String.from("file:///nowhere");
+    folder: Option.None;
+    pin: Pin.Commit { commit: String.from("0123456789012345678901234567890123456789") };
+  };
+
+  let range = SourceRange { path: String.from("struck.json"); startByte: 0; endByte: 1 };
+
+  let dependency = Dependency {
+    name: String.from("color");
+    source: source;
+    keyRange: range.clone();
+    range: range;
+  };
+
+  let mut session = CommandsSession.new(cache(folder));
+  let raised = raisedSource(dependency, Lock.empty(), CommandsMode.Breaking, mut session);
+  session.cleanup();
+  assert(Result.isOk(raised));
+  assert(Option.isNone(Option.unwrap(Result.ok(move raised))));
+}
+
+// acceptsTheHighestMinimumAndNoNewerVersion: not ported, the selection reads
+// the tags of a repository with `git`, which `struck test` can't start.
+
+// rejectsTwoMajorVersionsOfOnePackage: not ported, the selection reads the
+// tags of a repository with `git`, which `struck test` can't start.
+
+test "acceptsEachUpdateMode" {
+  let modes: Array<CommandsMode, 3> = [
+    CommandsMode.Safe,
+    CommandsMode.Minor,
+    CommandsMode.Breaking,
+  ];
+
+  let expected: Array<str, 3> = ["1.4.9", "1.9.0", "2.1.0"];
+  let tagNames: Array<str, 4> = ["v1.4.2", "v1.4.9", "v1.9.0", "v2.1.0"];
+  let mut tags: Vec<String> = Vec.new();
+
+  for (let name in tagNames) {
+    Vec.push(mut tags, String.from(name));
+  }
+
+  let known = versions(tagListing(tags), "color", false);
+  let mut index: usize = 0;
+
+  while (index < 3) {
+    let want = String.from(expected[index]);
+    assert(shown(newestAllowed(known, version("1.4.2"), modes[index])) == want);
+    // The report line a command prints when the lock moves.
+    let mut before = Lock.empty();
+    let mut old = LockedPackage.new(String.from("color"));
+    old.version = Option.Some { value: String.from("1.4.2") };
+    Vec.push(mut before.packages, move old);
+    let mut after = Lock.empty();
+    let mut moved = LockedPackage.new(String.from("color"));
+    moved.version = Option.Some { value: want.clone() };
+    Vec.push(mut after.packages, move moved);
+    let report = changes(before, after);
+    assert(Vec.len(report) == 1);
+    assert(report[0].text() == "updated color 1.4.2 -> {want}");
+    index = index + 1;
+  }
+}
+
+test "rejectsATagWhoseManifestStatesAnotherVersion" {
+  let folder = workspace("rejectsATagWhoseManifestStatesAnotherVersion");
+  write(folder, "color/struck.json", "\{ \"name\": \"color\", \"version\": \"0.9.0\", \"kind\": \"library\" }");
+  let failed = checkTagVersion(joinPath(folder, "color"), version("1.0.0"));
+  assert(Result.isErr(failed));
+  let error = Option.unwrap(Result.err(move failed));
+  assert(Option.unwrap(error.code.clone()) == "M0019");
+  assert(error.message.contains("0.9.0"));
+  assert(Result.isOk(checkTagVersion(joinPath(folder, "color"), version("0.9.0"))));
+}
+
+// acceptsTheLockedCommitAfterItsTagMoves: not ported, `install` lists the
+// tags with `git`, which `struck test` can't start.
+
+// A project that requires `color` at 1.0.0 from a repository and a lock that
+// records it at `commit` with the hash of the cache folder's content, or no
+// hash when `hash` is `None`.
+let locked(folder: str, url: str, commit: str, hash: Option<String>): unit {
+  depends(folder, "\"color\": \{ \"url\": \"{url}\", \"version\": \"1.0.0\" }");
+  let mut entry = LockedPackage.new(String.from("color"));
+  entry.url = Option.Some { value: String.from(url) };
+  entry.version = Option.Some { value: String.from("1.0.0") };
+  entry.commit = Option.Some { value: String.from(commit) };
+  entry.hash = hash.clone();
+  let mut lock = Lock.empty();
+  Vec.push(mut lock.packages, move entry);
+  write(app(folder), lockFile(), lock.toText());
+}
+
+test "rejectsACachedPackageWhoseContentChanged" {
+  let folder = workspace("rejectsACachedPackageWhoseContentChanged");
+  let url = "file://{folder}/color";
+  let commit = "0123456789012345678901234567890123456789";
+  let cached = cacheFolder(cache(folder), url, Option.None, commit);
+  write(cached, manifestFile(), "\{ \"name\": \"color\", \"version\": \"1.0.0\", \"kind\": \"library\" }");
+  write(cached, "src/lib.sr", "export let version(): i32 \{ return 100; }\n");
+  locked(folder, url, commit, folderHash(cached));
+  assert(checkWith(folder, cache(folder)) == "");
+  write(cached, "src/lib.sr", "export let version(): i32 \{ return 0; }\n");
+  assert(checkWith(folder, cache(folder)) == "M0017");
+}
+
+test "rejectsACheckWithAnEmptyCacheWithoutFetching" {
+  let folder = workspace("rejectsACheckWithAnEmptyCacheWithoutFetching");
+  // The repository is nowhere, so a check that fetched would fail otherwise.
+  let url = "file://{folder}/color";
+  let hash = Option.Some { value: String.from("sha256-00") };
+  locked(folder, url, "0123456789012345678901234567890123456789", hash);
+  let empty = joinPath(folder, "empty-cache");
+  assert(checkWith(folder, empty) == "M0017");
+  assert(!Directory.exists(empty));
+}

@@ -1,0 +1,630 @@
+import ast(joinTexts);
+import lexer(isReservedWord, lex);
+import sai:handlers(applyOverlays, checkRequestedRoot, decodeResult);
+import sai:helpers(moduleExists, projectError);
+import sai:imports(jsonObject, jsonPut, jsonText);
+
+
+impl Renaming = {
+  let isType(this): bool {
+    return this.key.kind == SymbolKind.Type || this.key.kind == SymbolKind.Trait;
+  }
+
+  let sameNamespace(this, kind: SymbolKind): bool {
+    if (this.isType()) {
+      return kind == SymbolKind.Type || kind == SymbolKind.Trait;
+    }
+
+    return kind == SymbolKind.Function || kind == SymbolKind.Value;
+  }
+
+  // The name a member of the renamed type has (`Point.len` for `Point`),
+  // after the type's own name.
+  let member(this, name: str): Option<str> {
+    if (!this.isType()) {
+      return Option.None;
+    }
+
+    let owner = String.len(this.key.name);
+
+    if (!name.startsWith(this.key.name) || String.len(name) <= owner || String.byteAt(name, owner) != b'.') {
+      return Option.None;
+    }
+
+    return name.slice(owner + 1, String.len(name));
+  }
+
+  // Whether a reference to `target` is written with the symbol's name.
+  let namesIt(this, target: ReferenceTarget): bool {
+    match (target) {
+      | Global { key } => {
+          return
+            key == this.key
+            || (key.module == this.key.module && Option.isSome(this.member(key.name)));
+        }
+      | GlobalVariant { module: owner, variant: _ } => {
+          return this.isType() && owner == this.key.name;
+        }
+      | Local { name: _, declaration: _, node: _ } => {
+          return false;
+        }
+    };
+  }
+
+  // `target` as it reads after the rename.
+  let map(this, target: ReferenceTarget): ReferenceTarget {
+    if (target is .Global { key }) {
+      if (key == this.key) {
+        return ReferenceTarget.Global {
+          key: SymbolKey { module: key.module.clone(); name: this.newName.clone(); kind: key.kind };
+        };
+      }
+
+      if (key.module == this.key.module) {
+        if (this.member(key.name) is .Some(member)) {
+          return ReferenceTarget.Global {
+            key: SymbolKey {
+              module: key.module.clone();
+              name: SymbolKey.memberName(this.newName, member);
+              kind: key.kind;
+            };
+          };
+        }
+      }
+
+      return target.clone();
+    }
+
+    if (target is .GlobalVariant { module: _, variant }) {
+      if (this.namesIt(target)) {
+        return ReferenceTarget.GlobalVariant {
+          module: this.newName.clone();
+          variant: variant.clone();
+        };
+      }
+    }
+
+    return target.clone();
+  }
+
+  let edits(this, project: ResolvedProject, declaration: SourceRange): Vec<TextEdit> {
+    let copies = copiedTypes(project);
+    let mut ranges: Vec<SourceRange> = Vec.from([declaration.clone()]);
+
+    for (let reference in project.references) {
+      if (this.namesIt(reference.target)) {
+        if (OrderedMap.get(copies, reference.node) is .Some(copied)) {
+          Vec.push(mut ranges, copied.clone());
+        }
+        else {
+          Vec.push(mut ranges, reference.range.clone());
+        }
+      }
+    }
+
+    for (let module in project.modules) {
+      for (let item in module.ast.declarations) {
+        let kind: View<DeclarationKind> = item.kind;
+
+        if (kind is .Import { declaration: imported }) {
+          if (imported.module == this.key.module) {
+            importedRanges(mut ranges, module, imported, this.key.name);
+          }
+        }
+      }
+    }
+
+    let mut edits: Vec<TextEdit> = Vec.new();
+
+    for (let module in project.modules) {
+      let tokens = lex(module.source).tokens;
+
+      for (let range in ranges) {
+        if (range.path == module.sourcePath) {
+          if (spelledIn(module, tokens, range, this.key.name) is .Some(span)) {
+            pushOnce(mut edits, TextEdit {
+              range: module.source.range(span);
+              replacement: this.newName.clone();
+            });
+          }
+        }
+      }
+    }
+
+    Vec.sortBy(mut edits, (edit) => (edit.range.path.clone(), edit.range.startByte));
+
+    return edits;
+  }
+}
+
+let refusal(code: str, move details: Json): SaiCallError {
+  return SaiCallError.Operation { error: SaiError.new(code, details) };
+}
+
+export let refactorRename(session: SaiSession, move params: RenameParams): Result<RenameResult, SaiCallError> {
+  let projectRoot = String.from(session.root());
+  checkRequestedRoot(projectRoot, params.projectRoot.clone()) |> try;
+  let mut project = session.loadProject() |> try;
+
+  if (params.sources is .Some(overlays)) {
+    if (!params.dryRun) {
+      return Result.Err(SaiCallError.InvalidParams {
+        message: String.from("`sources` needs `dry_run`: a rename writes files only from the disk's text");
+      });
+    }
+
+    applyOverlays(mut project, overlays.clone()) |> try;
+  }
+
+  let (checked, snapshot) = session.check(move project, params.expectedSnapshot.clone()) |> try;
+  let symbol = params.symbol.clone();
+
+  if (!moduleExists(checked.model, symbol.module)) {
+    let mut details: Vec<JsonField> = Vec.new();
+    jsonPut(mut details, "module", jsonText(symbol.module));
+
+    return Result.Err(refusal("module.not_found", jsonObject(move details)));
+  }
+
+  let kind: SymbolKind = match (symbol.kind) {
+    | Type => {
+        SymbolKind.Type
+      }
+    | Trait => {
+        SymbolKind.Trait
+      }
+    | Function => {
+        SymbolKind.Function
+      }
+    | Value => {
+        SymbolKind.Value
+      }
+    | Method => {
+        return Result.Err(unsupported(symbol, "only types, traits, functions and values can be renamed"));
+      }
+    | Variant => {
+        return Result.Err(unsupported(symbol, "only types, traits, functions and values can be renamed"));
+      }
+  };
+
+  let mut path: Vec<String> = Vec.new();
+
+  let allParts = symbol.module.split(":");
+
+  for (let part in allParts) {
+    Vec.push(mut path, String.from(part));
+  }
+
+  let key = SymbolKey { module: path; name: symbol.name.clone(); kind: kind };
+  let mut known = false;
+  let mut declared: Option<SourceRange> = Option.None;
+
+  for (let candidate in checked.resolved.symbols) {
+    if (!known && candidate.key == key) {
+      known = true;
+      declared = candidate.declaration.clone();
+    }
+  }
+
+  if (!known) {
+    let mut details: Vec<JsonField> = Vec.new();
+    jsonPut(mut details, "module", jsonText(symbol.module));
+    jsonPut(mut details, "name", jsonText(symbol.name));
+
+    return Result.Err(refusal("symbol.not_found", jsonObject(move details)));
+  }
+
+  let mut inProject = false;
+
+  if (declared is .Some(range)) {
+    for (let module in checked.project.modules) {
+      if (module.sourcePath == range.path) {
+        inProject = true;
+      }
+    }
+  }
+
+  if (!inProject) {
+    return Result.Err(unsupported(symbol, "the symbol is not declared in this project"));
+  }
+
+  let declaration = Option.unwrap(move declared);
+
+  // An `extern` item is matched to its function by name, and its C symbol
+  // defaults to that name, so renaming it would change what is linked.
+  for (let item in checked.model.externItems) {
+    if (item.module == symbol.module && item.name == symbol.name) {
+      return Result.Err(unsupported(symbol, "an `extern` item gives the symbol its C name"));
+    }
+  }
+
+  let newName = params.newName.clone();
+
+  if (invalidName(newName) is .Some(reason)) {
+    let mut details: Vec<JsonField> = Vec.new();
+    jsonPut(mut details, "new_name", jsonText(newName));
+    jsonPut(mut details, "reason", jsonText(reason));
+
+    return Result.Err(refusal("rename.invalid_name", jsonObject(move details)));
+  }
+
+  for (let diagnostic in checked.model.diagnostics) {
+    if (diagnostic.code.startsWith("P") || diagnostic.code.startsWith("R")) {
+      let reason =
+        String.withText(String.from("the project has a "), diagnostic.code)
+        |> String.withText(" error to fix first");
+
+      return Result.Err(unsupported(symbol, reason));
+    }
+  }
+
+  let renaming = Renaming { key: key.clone(); newName: newName.clone() };
+
+  if (newName == symbol.name) {
+    return Result.Ok(RenameResult {
+      edits: Vec.new();
+      meta: noMore(session.metaSnapshot(snapshot));
+      snapshot: snapshot;
+    });
+  }
+
+  for (let other in checked.resolved.symbols) {
+    if (other.key.name == newName && renaming.sameNamespace(other.key.kind) && (other.key.module == key.module || renaming.isType())) {
+      let mut details: Vec<JsonField> = Vec.new();
+      jsonPut(mut details, "symbol", symbol.toJson());
+      jsonPut(mut details, "new_name", jsonText(newName));
+      jsonPut(mut details, "range", rangeOrNull(other.declaration));
+
+      return Result.Err(refusal("rename.collision", jsonObject(move details)));
+    }
+  }
+
+  let edits = renaming.edits(checked.resolved, declaration);
+  let mut renamed = checked.project.clone();
+  let mut changed: OrderedMap<String, String> = OrderedMap.new();
+  let mut modules: Vec<ModuleSource> = Vec.new();
+
+  for (let module in Vec.drain(mut renamed.modules)) {
+    let mut text = String.from(module.source.text());
+    let mut touched = false;
+    let mut index = Vec.len(edits);
+
+    while (index > 0) {
+      index = index - 1;
+      let edit: View<TextEdit> = edits[index];
+
+      if (edit.range.path == module.sourcePath) {
+        text = replaceRange(text, usize.fromLossy(edit.range.startByte), usize.fromLossy(edit.range.endByte), edit.replacement);
+        touched = true;
+      }
+    }
+
+    if (touched) {
+      let rebuilt = match (ModuleSource.new(module.sourcePath, text.clone())) {
+        | Ok { value } => {
+            value
+          }
+        | Err { error } => {
+            return Result.Err(SaiCallError.Operation { error: projectError(error) });
+          }
+      };
+
+      let _ = OrderedMap.insert(mut changed, module.sourcePath.clone(), move text);
+      Vec.push(mut modules, move rebuilt);
+    }
+    else {
+      Vec.push(mut modules, move module);
+    }
+  }
+
+  renamed.modules = modules;
+  let (after, afterSnapshot) = session.checkAside(move renamed) |> try;
+
+  // Every name must resolve as before, with the symbol under its new name.
+  let before = referenceTargets(checked.resolved, Option.Some(renaming.clone()));
+  let now = referenceTargets(after.resolved, Option.None);
+  let mut moved: Option<NodeKey> = Option.None;
+
+  for (let entry in OrderedMap.entries(before)) {
+    if (Option.isNone(moved) && !sameTarget(before, now, entry.key)) {
+      moved = Option.Some(entry.key);
+    }
+  }
+
+  for (let entry in OrderedMap.entries(now)) {
+    if (Option.isNone(moved) && !sameTarget(before, now, entry.key)) {
+      moved = Option.Some(entry.key);
+    }
+  }
+
+  if (moved is .Some(node)) {
+    let mut range: Option<SourceRange> = Option.None;
+
+    for (let reference in checked.resolved.references) {
+      if (Option.isNone(range) && reference.node == node) {
+        range = Option.Some(reference.range.clone());
+      }
+    }
+
+    for (let reference in after.resolved.references) {
+      if (Option.isNone(range) && reference.node == node) {
+        range = Option.Some(reference.range.clone());
+      }
+    }
+
+    let mut details: Vec<JsonField> = Vec.new();
+    jsonPut(mut details, "symbol", symbol.toJson());
+    jsonPut(mut details, "new_name", jsonText(newName));
+    jsonPut(mut details, "range", rangeOrNull(range));
+
+    return Result.Err(refusal("rename.shadowed", jsonObject(move details)));
+  }
+
+  // A new diagnostic is a clash the checks above don't see, such as an
+  // import that now has the name of the importing module's own symbol.
+  let mut counts: OrderedMap<String, i64> = OrderedMap.new();
+
+  for (let diagnostic in checked.model.diagnostics) {
+    let count = countOf(counts, diagnostic.code);
+    let _ = OrderedMap.insert(mut counts, diagnostic.code.clone(), count + 1);
+  }
+
+  for (let diagnostic in after.model.diagnostics) {
+    let count = countOf(counts, diagnostic.code) - 1;
+    let _ = OrderedMap.insert(mut counts, diagnostic.code.clone(), count);
+
+    if (count < 0) {
+      let mut details: Vec<JsonField> = Vec.new();
+      jsonPut(mut details, "symbol", symbol.toJson());
+      jsonPut(mut details, "new_name", jsonText(newName));
+      jsonPut(mut details, "range", diagnostic.primary.toJson());
+
+      return Result.Err(refusal("rename.collision", jsonObject(move details)));
+    }
+  }
+
+  if (params.dryRun) {
+    return Result.Ok(RenameResult {
+      edits: edits;
+      meta: noMore(session.metaSnapshot(afterSnapshot));
+      snapshot: afterSnapshot;
+    });
+  }
+
+  for (let entry in OrderedMap.entries(changed)) {
+    let filePath = Path.join(Path.of(projectRoot), entry.key);
+
+    if (Result.isErr(File.writeText(filePath.text, entry.value))) {
+      let mut details: Vec<JsonField> = Vec.new();
+      jsonPut(mut details, "operation", jsonText("write source"));
+      jsonPut(mut details, "path", jsonText(entry.key));
+
+      return Result.Err(refusal("io.failure", jsonObject(move details)));
+    }
+  }
+
+  session.remember(afterSnapshot, after.model.diagnostics);
+
+  let result = RenameResult {
+    edits: edits;
+    meta: noMore(session.metaSnapshot(afterSnapshot));
+    snapshot: afterSnapshot;
+  };
+
+  // Round-trip through JSON so the result has the shape a client decodes.
+  return decodeResult(RenameResult.fromJson(result.toJson()));
+}
+
+// A `rename.unsupported` refusal of `symbol`, for `reason`.
+let unsupported(symbol: SymbolRef, reason: str): SaiCallError {
+  let mut details: Vec<JsonField> = Vec.new();
+  jsonPut(mut details, "symbol", symbol.toJson());
+  jsonPut(mut details, "reason", jsonText(reason));
+
+  return refusal("rename.unsupported", jsonObject(move details));
+}
+
+let rangeOrNull(range: Option<SourceRange>): Json {
+  if (range is .Some(stated)) {
+    return stated.toJson();
+  }
+
+  return Json.Null;
+}
+
+// The count kept for `code`, 0 when none is.
+let countOf(counts: OrderedMap<String, i64>, code: str): i64 {
+  if (OrderedMap.get(counts, String.from(code)) is .Some(count)) {
+    return count;
+  }
+
+  return 0;
+}
+
+// Whether `node` has one target in both maps, or none in either.
+let sameTarget(before: OrderedMap<NodeKey, String>, now: OrderedMap<NodeKey, String>, node: NodeKey): bool {
+  let left = OrderedMap.get(before, node);
+  let right = OrderedMap.get(now, node);
+
+  if (left is .Some(old)) {
+    if (right is .Some(new)) {
+      return old == new;
+    }
+
+    return false;
+  }
+
+  return Option.isNone(right);
+}
+
+// The ranges of `imported`'s names that spell `name`.
+let importedRanges(mut ranges: Vec<SourceRange>, module: ResolvedModule, imported: ImportDeclaration, name: str): unit {
+  for (let item in imported.items) {
+    if (item.name == name) {
+      Vec.push(mut ranges, module.source.range(item.span));
+    }
+  }
+}
+
+// The first identifier in `range` that spells `name`: the name after
+// `type` or `let`, the head of a path.
+let spelledIn(module: ResolvedModule, tokens: Vec<Token>, range: SourceRange, name: str): Option<Span> {
+  for (let token in tokens) {
+    if (token.kind == TokenKind.Identifier && token.span.start >= range.startByte && token.span.end <= range.endByte) {
+      if (module.source.slice(token.span) is .Some(written)) {
+        if (written == name) {
+          return Option.Some(token.span);
+        }
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// `edit` added to `edits` unless it is there.
+let pushOnce(mut edits: Vec<TextEdit>, move edit: TextEdit): unit {
+  for (let other in edits) {
+    if (other == edit) {
+      return;
+    }
+  }
+
+  Vec.push(mut edits, move edit);
+}
+
+// `text` with its bytes `start..end` replaced by `replacement`.
+let replaceRange(text: str, start: usize, end: usize, replacement: str): String {
+  let mut replaced = String.from(text.slice(0, start) |> Option.unwrapOr(""));
+  String.push(mut replaced, replacement);
+  String.push(mut replaced, text.slice(end, String.len(text)) |> Option.unwrapOr(""));
+
+  return replaced;
+}
+
+// The `meta` of a result that is never paged.
+let noMore(move snapshot: Option<String>): ResultMeta {
+  return ResultMeta { truncated: false; continuation: Option.None; snapshot: snapshot };
+}
+
+// Why `name` can't be a Struck name, if it can't.
+export let invalidName(name: str): Option<str> {
+  if (String.len(name) == 0) {
+    return Option.Some("the name is empty");
+  }
+
+  // A leading `_` is the wildcard or a lint (L0013), not a plain name.
+  let mut valid = isLetter(String.byteAt(name, 0));
+  let mut at: usize = 1;
+
+  while (valid && at < String.len(name)) {
+    let byte = String.byteAt(name, at);
+    valid = isLetter(byte) || (byte >= b'0' && byte <= b'9') || byte == b'_';
+    at = at + 1;
+  }
+
+  if (!valid) {
+    return Option.Some("the name is not an identifier");
+  }
+
+  if (isReservedWord(name)) {
+    return Option.Some("the name is a reserved word");
+  }
+
+  return Option.None;
+}
+
+let isLetter(byte: u8): bool {
+  return (byte >= b'a' && byte <= b'z') || (byte >= b'A' && byte <= b'Z');
+}
+
+// Each reference's target, keyed by the node that makes it. A local is
+// compared by its declaring node only, since its range moves with edits.
+let referenceTargets(project: ResolvedProject, renaming: Option<Renaming>): OrderedMap<NodeKey, String> {
+  let mut targets: OrderedMap<NodeKey, String> = OrderedMap.new();
+
+  for (let reference in project.references) {
+    let target = if (renaming is .Some(change)) {
+      change.map(reference.target)
+    }
+    else {
+      reference.target.clone()
+    };
+
+    let written = match (target) {
+      | Global { key } => {
+          String.withText(String.from("global "), joinTexts(key.module, ":"))
+            |> String.withText(" ")
+            |> String.withText(key.name)
+            |> String.withText(" ")
+            |> String.with(key.kind)
+        }
+      | Local { name: _, declaration: _, node } => {
+          "local {u32.from(node.module)}:{u32.from(node.node)}"
+        }
+      | GlobalVariant { module: owner, variant } => {
+          String.withText(String.from("variant "), owner)
+            |> String.withText(".")
+            |> String.withText(variant)
+        }
+    };
+
+    let _ = OrderedMap.insert(mut targets, reference.node, move written);
+  }
+
+  return targets;
+}
+
+// Where each type a method body copied from its `.srd` signature is
+// written (06 §15.06 "Signatures in `.srd`, bodies in `.sr`"): the
+// signature's own types are resolved only through these copies, so a
+// rename edits the `.srd` text they stand for.
+let copiedTypes(project: ResolvedProject): OrderedMap<NodeKey, SourceRange> {
+  let mut copies: OrderedMap<NodeKey, SourceRange> = OrderedMap.new();
+
+  for (let module in project.modules) {
+    for (let item in module.ast.declarations) {
+      let kind: View<DeclarationKind> = item.kind;
+
+      if (kind is .Function { function }) {
+        addCopies(mut copies, project, module, function);
+      }
+
+      if (kind is .Impl { declaration: block }) {
+        for (let method in block.methods) {
+          addCopies(mut copies, project, module, method);
+        }
+      }
+    }
+  }
+
+  return copies;
+}
+
+let addCopies(mut copies: OrderedMap<NodeKey, SourceRange>, project: ResolvedProject, module: ResolvedModule, function: Function): unit {
+  let signature: View<Option<SignatureSite>> = function.signature;
+
+  if (signature is .Some(site)) {
+    if (!site.derived) {
+      let mut owner: Option<usize> = Option.None;
+      let mut index: usize = 0;
+
+      for (let candidate in project.modules) {
+        if (Option.isNone(owner) && candidate.sourcePath == site.path) {
+          owner = Option.Some(index);
+        }
+
+        index = index + 1;
+      }
+
+      if (owner is .Some(found)) {
+        let source: View<SourceFile> = project.modules[found].source;
+
+        for (let copied in site.copiedTypes) {
+          let (node, span) = copied;
+          let _ = OrderedMap.insert(mut copies, module.key(node), source.range(span));
+        }
+      }
+    }
+  }
+}

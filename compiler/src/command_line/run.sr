@@ -1,0 +1,681 @@
+// `struck run`: a script from the nearest `struck.json`.
+
+import ast(joinTexts);
+import command_line(projectRoot, writeLine);
+import command_line:check(render);
+import driver(analysisStackBytes, onLargeStack);
+import interp(runOnHostWith, runProgramOnHost, runStatus);
+import interp:ir:swap(swapPlan);
+import lower(lowerFrom);
+import native:bridge(bridgePlan, buildBridge);
+import project:manifest(manifestFile, parseManifest);
+import project:scan(loadProject);
+import sai:run_watch(mergeRuns, testsLine, watchCause, watchRequests, watchSelection);
+import target(hostTarget);
+import verify:globals(checkProgram);
+
+
+export let runScript(script: str, arguments: Vec<String>): i32 {
+  let start = match (Directory.current()) {
+    | Ok { value } => {
+        value
+      }
+    | Err { error } => {
+        Console.error("struck run: can't read the working directory: {error}");
+        return 1;
+      }
+  };
+
+  let .Some(root) = nearestManifest(start.clone()) else {
+    Console.error("struck run: no `{manifestFile()}` in `{start.text}` or above it; `struck init <name>` makes a project");
+    return 1;
+  };
+
+  let file = root.join(manifestFile());
+
+  let text = match (File.readText(file.text)) {
+    | Ok { value } => {
+        value
+      }
+    | Err { error } => {
+        Console.error("struck run: can't read `{file.text}`: {error}");
+        return 1;
+      }
+  };
+
+  let manifest = match (parseManifest(text)) {
+    | Ok { value } => {
+        value
+      }
+    | Err { error } => {
+        for (let diagnostic in error) {
+          Console.error(render(root.text.clone(), diagnostic));
+        }
+
+        return 1;
+      }
+  };
+
+  let .Some(command) = commandOf(manifest.scripts, script) else {
+    Console.error("struck run: `{manifestFile()}` has no script `{script}`; {known(manifest.scripts)}");
+    return 1;
+  };
+
+  // `"$@"` appends the arguments to the command as separate words, each
+  // exactly as given; `sh` is `$0`.
+  let mut process = Command.new("sh").arg("-c").arg("{command} \"$@\"").arg("sh");
+
+  for (let argument in arguments) {
+    process = process.arg(argument);
+  }
+
+  process = process.folder(root.text);
+
+  return match (process.status()) {
+    | Ok { value } => {
+        exitCode(value)
+      }
+    | Err { error } => {
+        Console.error("struck run: can't start `sh`: {error}");
+        1
+      }
+  };
+}
+
+// The command of the script `name`.
+let commandOf(scripts: Vec<(String, String)>, name: str): Option<String> {
+  for (let entry in scripts) {
+    if (entry is (scriptName, command) && scriptName == name) {
+      return Option.Some { value: command.clone() };
+    }
+  }
+
+  return Option.None;
+}
+
+// What the manifest has, for the message of a missing script.
+let known(scripts: Vec<(String, String)>): String {
+  let mut names: Vec<String> = Vec.new();
+
+  for (let entry in scripts) {
+    if (entry is (name, command)) {
+      Vec.push(mut names, name.clone());
+    }
+  }
+
+  if (Vec.len(names) == 0) {
+    return String.from("it has none");
+  }
+
+  Vec.sort(mut names);
+  let mut text = String.from("it has ");
+
+  for (let index in 0..Vec.len(names)) {
+    if (index > 0) {
+      String.push(mut text, ", ");
+    }
+
+    String.push(mut text, names[index]);
+  }
+
+  return text;
+}
+
+// The directory of the nearest `struck.json`, from `start` upward.
+let nearestManifest(start: Path): Option<Path> {
+  let mut directory = start.clone();
+  let mut searching = true;
+
+  while (searching) {
+    let candidate = directory.join(manifestFile());
+
+    if (File.exists(candidate.text)) {
+      return Option.Some { value: directory.clone() };
+    }
+
+    let parent = directory.parent();
+
+    if (parent is .Some(next)) {
+      directory = next.clone();
+    }
+    else {
+      searching = false;
+    }
+  }
+
+  return Option.None;
+}
+
+// The script's exit code; 128 plus the signal when a signal ended it, as a
+// shell reports it.
+let exitCode(status: ExitStatus): i32 {
+  return match (status) {
+    | Exited { code } => {
+        if (code >= 0 && code <= 255) {
+          code
+        }
+        else {
+          1
+        }
+      }
+    | Signaled { signal } => {
+        if (128 + signal <= 255) {
+          128 + signal
+        }
+        else {
+          1
+        }
+      }
+  };
+}
+
+// `struck run --interpreted` (05 §14.01.04): checks the project and runs
+// its `main` in the reference interpreter on the host. The status is a
+// native build's: `main`'s integer value, `Process.exit`'s code, or 101
+// for an abort, reported on standard error.
+export let runInterpreted(root: Option<String>, arguments: Vec<String>): i32 {
+  let folder = match (projectRoot(root, "run")) {
+    | Ok { value }  => { value }
+    | Err { error } => { return error; }
+  };
+
+  let given = arguments.clone();
+  return onLargeStack(move () => runChecked(folder.clone(), given.clone()));
+}
+
+// The rest of `runInterpreted`, on a large stack: checking and the run
+// both recurse.
+let runChecked(folder: String, arguments: Vec<String>): i32 {
+  let project = match (loadProject(folder)) {
+    | Ok { value } => {
+        value
+      }
+    | Err { error } => {
+        Console.error("struck run: {error.message()}");
+        return 1;
+      }
+  };
+
+  let checked = checkProgram(move project);
+  let mut failed = false;
+
+  for (let diagnostic in checked.analysis.diagnostics) {
+    if (diagnostic.severity == Severity.Error) {
+      Console.error(render(folder, diagnostic));
+      failed = true;
+    }
+  }
+
+  if (failed) {
+    return 1;
+  }
+
+  if (checked.resolved.manifest is .Some(manifest)) {
+    if (manifest.kind == ProjectKind.Library) {
+      Console.error("struck run: a library has no `main` to run");
+      return 1;
+    }
+  }
+
+  let run = hostRun(checked, arguments, Option.None, Option.None);
+  let mut output = Console.output();
+  let _ = output.flush();
+  return statusOf(run);
+}
+
+// The status of an interpreted run, its report written first.
+let statusOf(run: Run): i32 {
+  let (status, message) = runStatus(run);
+
+  if (message is .Some(text)) {
+    Console.error(text);
+  }
+
+  return status;
+}
+
+// `struck run --interpreted --watch` (05 §14.01.04 "Watching"): a cycle,
+// then on each save a new one; a save during a run stops it first. With
+// `keep` (`--keep-state`, 05 §14.01.04 "Keeping state"), a save while
+// `main` runs swaps the changed functions into it instead, unless the
+// change needs a new run. It ends when the process is stopped.
+export let runWatching(root: Option<String>, arguments: Vec<String>, keep: bool): i32 {
+  let folder = match (projectRoot(root, "run")) {
+    | Ok { value }  => { value }
+    | Err { error } => { return error; }
+  };
+
+  let mut watch = FileWatch.new(folder);
+  let mut changes: Vec<WatchChange> = Vec.new();
+  let mut cause: Option<String> = Option.None;
+
+  while (true) {
+    let cancel = Arc.new(AtomicBool.new(false));
+    let flag = cancel.clone();
+    let given = arguments.clone();
+    let here = folder.clone();
+    let cycle = Mem.replace(mut changes, Vec.new());
+    let why = Mem.replace(mut cause, Option.None);
+    let mut state: Option<KeepState> = Option.None;
+
+    if (keep) {
+      state = Option.Some { value: KeepState.fresh() };
+    }
+
+    let mut shared: Option<KeepState> = Option.None;
+
+    if (state is .Some(kept)) {
+      shared = Option.Some { value: kept.share() };
+    }
+
+    let worker = Thread.spawnWithStack(move () => watchCycle(here.clone(), given.clone(), cycle.clone(), why.clone(), flag.clone(), shareOf(shared)), analysisStackBytes());
+    let mut waiting = true;
+
+    while (waiting) {
+      Thread.sleep(Duration.fromMillis(100));
+
+      if (state is .Some(kept)) {
+        let mut held = kept.swaps.outcome.lock();
+
+        match (takeOutcome(mut held)) {
+          | Some { value: SwapOutcome.Swapped { names } } => {
+              watchLine(swappedLine(names));
+            }
+          | Some { value: SwapOutcome.Restart { cause: stopped } } => {
+              cause = Option.Some { value: stopped };
+              waiting = false;
+            }
+          | None => {}
+        };
+      }
+
+      let seen = if (waiting) {
+        watch.poll()
+      }
+      else {
+        Vec.new()
+      };
+
+      if (Vec.len(seen) > 0) {
+        let mut restart: Option<String> = Option.Some { value: String.new() };
+
+        if (state is .Some(kept)) {
+          if (kept.live.load()) {
+            let swapping = kept.share();
+            let saved = seen.clone();
+            let there = folder.clone();
+            let swapper = Thread.spawnWithStack(move () => swapCycle(there.clone(), saved.clone(), swapping.share()), analysisStackBytes());
+            restart = JoinHandle.join(move swapper);
+          }
+        }
+
+        if (restart is .Some(text)) {
+          cancel.store(true);
+          changes = seen;
+
+          if (String.len(text) > 0) {
+            cause = Option.Some { value: text.clone() };
+          }
+
+          waiting = false;
+        }
+      }
+    }
+
+    JoinHandle.join(move worker);
+  }
+
+  return 0;
+}
+
+// The state a cycle's thread gets.
+let shareOf(state: Option<KeepState>): Option<KeepState> {
+  if (state is .Some(kept)) {
+    return Option.Some { value: kept.share() };
+  }
+
+  return Option.None;
+}
+
+let takeOutcome(mut slot: Option<SwapOutcome>): Option<SwapOutcome> {
+  return Mem.replace(mut slot, Option.None);
+}
+
+let takeRequest(mut slot: Option<SwapRequest>): Option<SwapRequest> {
+  return Mem.replace(mut slot, Option.None);
+}
+
+let putRequest(mut slot: Option<SwapRequest>, move request: SwapRequest): unit {
+  slot = Option.Some { value: request };
+}
+
+let putBase(mut slot: Option<(IrModule, String)>, move base: (IrModule, String)): unit {
+  slot = Option.Some { value: base };
+}
+
+// The loop's line for a swap the run took.
+let swappedLine(names: Vec<String>): String {
+  if (Vec.len(names) == 0) {
+    return String.from("── swapped ──");
+  }
+
+  let joined = joinTexts(names, ", ");
+  return "── swapped: {joined} ──";
+}
+
+impl KeepState = {
+  let fresh() {
+    return KeepState {
+      swaps: Arc.new(SwapBox {
+        ready: AtomicBool.new(false);
+        pending: Mutex.new(Option.None);
+        outcome: Mutex.new(Option.None);
+      });
+      live: Arc.new(AtomicBool.new(false));
+      base: Arc.new(Mutex.new(Option.None));
+    };
+  }
+
+  let share(this) {
+    return KeepState {
+      swaps: this.swaps.clone();
+      live: this.live.clone();
+      base: this.base.clone();
+    };
+  }
+}
+
+// A save while a run that keeps its state is running (05 §14.01.04
+// "Keeping state"): check it, then hand the run the new version, or say
+// why it needs a new run. The tests the change reaches run as in a cycle.
+// The cause of a new run, if one is needed; an empty text starts one with
+// the save as the cause.
+let swapCycle(folder: String, changes: Vec<WatchChange>, kept: KeepState): Option<String> {
+  let mut files: Vec<WatchedFile> = Vec.new();
+
+  for (let change in changes) {
+    Vec.push(mut files, WatchedFile {
+      path: change.path.clone();
+      previous: change.previous.clone();
+    });
+  }
+
+  let project = match (loadProject(folder)) {
+    | Ok { value } => {
+        value
+      }
+    | Err { error } => {
+        Console.error("struck run: {error.message()}");
+        return Option.None;
+      }
+  };
+
+  let checked = checkProgram(move project);
+  let mut failed = false;
+
+  for (let diagnostic in checked.analysis.diagnostics) {
+    if (diagnostic.severity == Severity.Error) {
+      Console.error(render(folder, diagnostic));
+      failed = true;
+    }
+  }
+
+  // The run goes on with the version it has.
+  if (failed) {
+    watchLine("── not swapped: the project has errors ──");
+    return Option.None;
+  }
+
+  let .Ok(program) = lowerFrom(checked, Option.Some { value: String.from("main") }) else {
+    return Option.Some { value: String.new() };
+  };
+
+  let entry = Option.unwrapOr(program.entry.clone(), String.new());
+  let mut held = kept.base.lock();
+
+  let plan = match (baseOf(held)) {
+    | Some { value: (module, _) } => { swapPlan(module, program.module, entry) }
+    | None                        => { SwapPlan.Restart { cause: String.new() } }
+  };
+
+  match (plan) {
+    | Restart { cause } => {
+        return Option.Some { value: cause };
+      }
+    | Swap { changed, names } => {
+        if (Vec.len(changed) > 0) {
+          let mut pending = kept.swaps.pending.lock();
+          let earlier = takeRequest(mut pending);
+
+          let request = SwapRequest {
+            module: program.module.clone();
+            changed: merged(changed, earlier, true);
+            names: merged(names, earlier, false);
+          };
+
+          putRequest(mut pending, move request);
+          kept.swaps.ready.store(true);
+        }
+
+        putBase(mut held, (program.module.clone(), entry.clone()));
+      }
+  };
+
+  watchTests(folder, checked, files);
+  return Option.None;
+}
+
+// `texts` with those of a version the run hasn't taken yet that it lacks:
+// the new version replaces it and swaps what either changed. Its changed
+// symbols with `symbols`, else its names.
+let merged(texts: Vec<String>, earlier: Option<SwapRequest>, symbols: bool): Vec<String> {
+  let mut all = texts.clone();
+
+  let .Some(request) = earlier else { return all; };
+
+  let others = if (symbols) {
+    request.changed.clone()
+  }
+  else {
+    request.names.clone()
+  };
+
+  for (let text in others) {
+    let mut found = false;
+
+    for (let have in all) {
+      found = found || have == text;
+    }
+
+    if (!found) {
+      Vec.push(mut all, text.clone());
+    }
+  }
+
+  return all;
+}
+
+// The version a run that keeps its state has, viewed.
+let baseOf(slot: Option<(IrModule, String)>): Option<(IrModule, String)> { return slot.clone(); }
+
+// One cycle of the loop: check, run `main` unless the check has errors,
+// then the tests that reach what `changes` changed. `cause`, when set,
+// names why the run started over; `kept` is a run that keeps its state's.
+let watchCycle(folder: String, arguments: Vec<String>, changes: Vec<WatchChange>, cause: Option<String>, cancel: Arc<AtomicBool>, kept: Option<KeepState>): unit {
+  let mut paths: Vec<String> = Vec.new();
+  let mut files: Vec<WatchedFile> = Vec.new();
+
+  for (let change in changes) {
+    Vec.push(mut paths, change.path.clone());
+
+    Vec.push(mut files, WatchedFile {
+      path: change.path.clone();
+      previous: change.previous.clone();
+    });
+  }
+
+  let first = Vec.len(changes) == 0;
+
+  if (cause is .Some(text)) {
+    watchLine("── restarted: {text} ──");
+  }
+  else if (!first) {
+    watchLine("── restarted: {watchCause(paths)} ──");
+  }
+
+  let project = match (loadProject(folder)) {
+    | Ok { value } => {
+        value
+      }
+    | Err { error } => {
+        Console.error("struck run: {error.message()}");
+        return;
+      }
+  };
+
+  let checked = checkProgram(move project);
+  let mut failed = false;
+
+  for (let diagnostic in checked.analysis.diagnostics) {
+    if (diagnostic.severity == Severity.Error) {
+      Console.error(render(folder, diagnostic));
+      failed = true;
+    }
+  }
+
+  if (failed) {
+    watchLine("── not run: the project has errors ──");
+    return;
+  }
+
+  let mut library = false;
+
+  if (checked.resolved.manifest is .Some(manifest)) {
+    library = manifest.kind == ProjectKind.Library;
+  }
+
+  if (!library) {
+    let run = hostRun(checked, arguments, Option.Some { value: cancel.clone() }, shareOf(kept));
+
+    if (kept is .Some(state)) {
+      state.live.store(false);
+    }
+
+    if (run.outcome == InterpOutcome.Limit { limit: Limit.Stopped }) {
+      return;
+    }
+
+    let (status, message) = runStatus(run);
+
+    if (message is .Some(text)) {
+      Console.error(text);
+    }
+
+    watchLine("── exited with {status} ──");
+  }
+
+  if (!first) {
+    watchTests(folder, checked, files);
+  }
+}
+
+// The tests that reach a symbol `files` changed, and the tests they
+// changed, through SAI `test.run`, then the line `tests: ran N · failed M`.
+let watchTests(folder: String, checked: CheckedProject, files: Vec<WatchedFile>): unit {
+  let sai = Sai.newest(folder.clone());
+  let mut runs: Vec<TestRunResult> = Vec.new();
+
+  let requests = watchRequests(watchSelection(checked, files), Option.None);
+
+  for (let request in requests) {
+    let answer = match (sai.dispatch("test.run", request.toJson())) {
+      | Ok { value } => {
+          value
+        }
+      | Err { error: _ } => {
+          Console.error("struck run: the tests couldn't be selected");
+          return;
+        }
+    };
+
+    let .Ok(result) = TestRunResult.fromJson(answer) else {
+      Console.error("struck run: the tests couldn't be read");
+      return;
+    };
+
+    Vec.push(mut runs, move result);
+  }
+
+  let .Some(result) = mergeRuns(move runs) else {
+    watchLine(testsLine(0, 0));
+    return;
+  };
+
+  for (let ran in result.tests) {
+    if (ran.outcome is .Failed { report, left: _, right: _, printed: _, assert: _ }) {
+      Console.error("FAIL {ran.name} ({ran.path}:{ran.line}): {report}");
+    }
+  }
+
+  watchLine(testsLine(result.ran, result.failed));
+}
+
+// A line of the loop's own, written and flushed at once.
+let watchLine(text: str): unit {
+  writeLine(text);
+  let mut output = Console.output();
+  let _ = output.flush();
+}
+
+// `main` of `checked` run on the host, stopped by `cancel` if it is set.
+// A program that calls C gets the helper that calls it, built first (04
+// §12.05 "C calls from the interpreter"); without `clang`, or when the
+// build fails, a C call ends the run saying why.
+let hostRun(checked: CheckedProject, arguments: Vec<String>, cancel: Option<Arc<AtomicBool>>, kept: Option<KeepState>): Run {
+  let mut options = HostOptions {
+    capture: false;
+    cancel: cancel.clone();
+    millis: Option.None;
+    bridgeProgram: Option.None;
+    bridgeImports: Vec.new();
+    bridgeExports: Vec.new();
+    bridgeError: Option.None;
+    swaps: Option.None;
+  };
+
+  let lowered = lowerFrom(checked, Option.Some { value: String.from("main") });
+
+  let .Ok(program) = lowered else { return runOnHostWith(checked, arguments, options); };
+
+  // A run that keeps its state: the version it starts with, and where a
+  // save's next one arrives (05 §14.01.04 "Keeping state").
+  if (kept is .Some(state)) {
+    let mut held = state.base.lock();
+    putBase(mut held, (program.module.clone(), Option.unwrapOr(program.entry.clone(), String.new())));
+    options.swaps = Option.Some { value: state.swaps.clone() };
+    state.live.store(true);
+  }
+
+  let plan = bridgePlan(program.module, program.imports);
+
+  if (Vec.len(plan.imports) > 0) {
+    let mut build = BuildOptions.forMode(NativeMode.Debug);
+    build.target = hostTarget();
+
+    build.link = Link {
+      files: Vec.new();
+      libraries: Vec.new();
+      sources: Vec.new();
+    } .withManifests(checked.project, checked.resolved.manifest.clone());
+
+    match (buildBridge(program.module, plan, build)) {
+      | Ok { value }  => { options.bridgeProgram = Option.Some { value: value }; }
+      | Err { error } => { options.bridgeError = Option.Some { value: error.text() }; }
+    };
+
+    options.bridgeImports = plan.imports.clone();
+    options.bridgeExports = plan.exports.clone();
+  }
+
+  return runProgramOnHost(checked, program, arguments, options);
+}

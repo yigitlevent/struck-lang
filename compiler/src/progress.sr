@@ -1,0 +1,248 @@
+// Where a check has come (`CheckProgress`). A pass advances it with one
+// atomic add per file or module, so the hot loops stay cheap.
+
+export let phaseLoading(): usize { return 0; }
+
+export let phaseParsing(): usize { return 1; }
+
+export let phaseResolving(): usize { return 2; }
+
+export let phaseTypes(): usize { return 3; }
+
+export let phaseOwnership(): usize { return 4; }
+
+export let phaseEffects(): usize { return 5; }
+
+export let phaseModel(): usize { return 6; }
+
+export let phaseTests(): usize { return 7; }
+
+export let phaseFinished(): usize { return 8; }
+
+// Where a phase starts on the 0 to 99 scale, and how much of it the phase's
+// own count covers.
+let phaseStart(phase: usize): usize {
+  if (phase == phaseLoading()) {
+    return 0;
+  }
+
+  if (phase == phaseParsing()) {
+    return 3;
+  }
+
+  if (phase == phaseResolving()) {
+    return 12;
+  }
+
+  if (phase == phaseTypes()) {
+    return 25;
+  }
+
+  if (phase == phaseOwnership()) {
+    return 80;
+  }
+
+  if (phase == phaseEffects()) {
+    return 90;
+  }
+
+  if (phase == phaseModel()) {
+    return 94;
+  }
+
+  if (phase == phaseTests()) {
+    return 97;
+  }
+
+  return 99;
+}
+
+let phaseSpan(phase: usize): usize {
+  if (phase >= phaseFinished()) {
+    return 0;
+  }
+
+  return phaseStart(phase + 1) - phaseStart(phase);
+}
+
+// `label`, with how far along the phase is when it counts.
+let counted(label: str, unit: str, done: usize, total: usize): String {
+  if (total == 0) {
+    return String.from(label);
+  }
+
+  let mut shown = done;
+
+  if (shown > total) {
+    shown = total;
+  }
+
+  return "{label} {shown}/{total} {unit}";
+}
+
+impl CheckProgress = {
+  let new(): CheckProgress {
+    return CheckProgress {
+      phase: AtomicUsize.new(0);
+      done: AtomicUsize.new(0);
+      total: AtomicUsize.new(0);
+      marks: Mutex.new(Vec.new());
+      cancelled: AtomicBool.new(false);
+    };
+  }
+
+  let resetTimes(this): unit {
+    let mut held = Mutex.lock(this.marks);
+    Vec.clear(mut held);
+  }
+
+  let mark(this, label: str): unit {
+    let mut held = Mutex.lock(this.marks);
+    Vec.push(mut held, (String.from(label), Instant.now()));
+  }
+
+  let timesReport(this): String {
+    let enabled = if (Env.get("STRUCK_CHECK_TIMES") is .Some(setting)) {
+      setting == "1"
+    }
+    else {
+      false
+    };
+
+    if (!enabled) {
+      return String.from("");
+    }
+
+    let mut text = String.from("");
+    let times = this.passTimes();
+
+    for (let entry in times) {
+      if (entry is (label, took)) {
+        let hundredths = took.asNanos() / 10000;
+        let whole = hundredths / 100;
+        let part = hundredths % 100;
+
+        let pad = if (part < 10) {
+          "0"
+        }
+        else {
+          ""
+        };
+
+        text = "{text}{label}: {whole}.{pad}{part} ms\n";
+      }
+    }
+
+    return text;
+  }
+
+  let passTimes(this): Vec<(String, Duration)> {
+    this.mark("end");
+    let mut held = Mutex.lock(this.marks);
+    let mut times: Vec<(String, Duration)> = Vec.new();
+    let mut previous: Option<(String, Instant)> = Option.None;
+
+    for (let entry in Vec.drain(mut held)) {
+      if (previous is .Some(last)) {
+        if (last is (label, began)) {
+          if (entry is (next, ended)) {
+            Vec.push(mut times, (label.clone(), ended - began));
+          }
+        }
+      }
+
+      previous = Option.Some { value: entry };
+    }
+
+    return times;
+  }
+
+  let begin(this, phase: usize, total: usize): unit {
+    this.done.store(0);
+    this.total.store(total);
+    this.phase.store(phase);
+  }
+
+  let step(this): unit {
+    let _ = this.done.fetchAdd(1);
+  }
+
+  let finish(this): unit {
+    this.begin(phaseFinished(), 0);
+  }
+
+  let isFinished(this): bool { return this.phase.load() >= phaseFinished(); }
+
+  let cancel(this): unit {
+    this.cancelled.store(true);
+  }
+
+  let resetCancel(this): unit {
+    this.cancelled.store(false);
+  }
+
+  let isCancelled(this): bool { return this.cancelled.load(); }
+
+  let message(this): String {
+    let phase = this.phase.load();
+    let done = this.done.load();
+    let total = this.total.load();
+
+    if (phase == phaseLoading()) {
+      return String.from("loading files");
+    }
+
+    if (phase == phaseParsing()) {
+      return counted("parsing", "files", done, total);
+    }
+
+    if (phase == phaseResolving()) {
+      return counted("resolving names", "modules", done, total);
+    }
+
+    if (phase == phaseTypes()) {
+      return counted("type checking", "function bodies", done, total);
+    }
+
+    if (phase == phaseOwnership()) {
+      return counted("checking ownership", "modules", done, total);
+    }
+
+    if (phase == phaseEffects()) {
+      return String.from("checking effects");
+    }
+
+    if (phase == phaseModel()) {
+      return String.from("building the semantic model");
+    }
+
+    if (phase == phaseTests()) {
+      return String.from("running tests");
+    }
+
+    return String.from("finishing");
+  }
+
+  let percent(this): u32 {
+    let phase = this.phase.load();
+    let done = this.done.load();
+    let total = this.total.load();
+    let mut at = phaseStart(phase);
+
+    if (total > 0) {
+      let mut shown = done;
+
+      if (shown > total) {
+        shown = total;
+      }
+
+      at = at + phaseSpan(phase) * shown / total;
+    }
+
+    if (at > 99) {
+      at = 99;
+    }
+
+    return u32.fromLossy(at);
+  }
+}

@@ -1,0 +1,428 @@
+import lower:common(usizeConstant, usizeType);
+import lower:memory(evaluateOperands, lowerValue, noValue, operandAt, unitOperand);
+import typecheck(readThroughEntry);
+
+
+// `RawShared`'s operations (02 §06.04): a block is a buffer of one slot
+// holding `(strong, weak, value)`, so each operation is a buffer form, an
+// atomic form or a plain read or write of that slot (04 §11.02).
+
+// Field `index` of the slot.
+let sharedPart(slot: IrPlace, index: u32): IrPlace {
+  let mut place = slot.clone();
+  Vec.push(mut place.projections, IrProjection.Field { index: index });
+
+  return place;
+}
+
+// Whether the type `key` is read through and owns what it holds; `None`
+// when it isn't read through.
+let ownsThrough(key: SymbolKey, arguments: Vec<Type>): Option<bool> {
+  if (Vec.len(arguments) == 0) {
+    return Option.None;
+  }
+
+  let entry = readThroughEntry(key.clone()) |> try;
+
+  return Option.Some { value: entry.owns };
+}
+
+// Follows the checked type through references and boxes to the type of
+// an `Rc`-like value that shares: its key and the type it shares. None
+// where there is nothing more to read through.
+let sharedTarget(declared: Option<Type>): Option<(SymbolKey, Type)> {
+  let mut current: Option<Type> = declared.clone();
+  let mut more = true;
+  let mut found: Option<(SymbolKey, Type)> = Option.None;
+
+  while (more) {
+    more = false;
+
+    if (current is .Some { value: ty }) {
+      if (ty is .Reference { mutable: _, target }) {
+        current = Option.Some { value: target.clone() };
+        more = true;
+      }
+      else if (ty is .Named { key, arguments }) {
+        let owns = ownsThrough(key, arguments);
+
+        // A box is a pointer `derefAll` follows.
+        if (owns == Option.Some { value: true }) {
+          current = Option.Some { value: arguments[0].clone() };
+          more = true;
+        }
+        else if (owns == Option.Some { value: false }) {
+          found = Option.Some { value: (key.clone(), arguments[0].clone()) };
+        }
+      }
+    }
+  }
+
+  return found;
+}
+
+impl FnLowerer = {
+  // `RawShared.name(arguments)`.
+  let rawShared(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, op: SharedOp, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue> {
+    let evaluated = evaluateOperands(mut this, checked, mut cx, arguments) |> try;
+    let .Some { value: values } = evaluated else { return noValue(); };
+
+    if (op == SharedOp.Empty) {
+      let ty = this.typeOf(checked, mut cx, call) |> try;
+
+      let .Buffer { element: slotType } = ty.clone() else {
+        return Result.Err {
+          error: this.error(checked, cx, call.span, String.from("`RawShared.empty` that isn't a block"));
+        };
+      };
+
+      let empty = Rvalue.EmptyBuffer { element: slotType.clone(); arena: Option.None };
+
+      return lowerValue(this.temp(cx, ty.clone(), move empty, loc));
+    }
+
+    let firstValue = operandAt(values, 0);
+
+    let .Some { value: first } = firstValue else {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, String.from("a `RawShared` operation without its arguments"));
+      };
+    };
+
+    // A new block: one slot, both counts 1.
+    if (op == SharedOp.New) {
+      let ty = this.typeOf(checked, mut cx, call) |> try;
+
+      let .Buffer { element: slotType } = ty.clone() else {
+        return Result.Err {
+          error: this.error(checked, cx, call.span, String.from("`RawShared.new` that isn't a block"));
+        };
+      };
+
+      let memory = this.local(ty.clone(), Option.None);
+      let empty = Rvalue.EmptyBuffer { element: slotType.clone(); arena: Option.None };
+
+      this.assign(IrPlace.ofLocal(memory), move empty, loc);
+
+      this.statementKind(StatementKind.Resize {
+        buffer: IrPlace.ofLocal(memory);
+        old: usizeConstant(0i128);
+        new: usizeConstant(1i128);
+        ok: Option.None;
+      }, loc);
+
+      let slot = this.sharedSlot(IrPlace.ofLocal(memory), loc);
+
+      let block = Rvalue.Aggregate {
+        kind: AggregateKind.Tuple;
+        operands: Vec.from([usizeConstant(1i128), usizeConstant(1i128), first.clone()]);
+      };
+
+      this.assign(move slot, move block, loc);
+
+      return lowerValue(Operand.Move { place: IrPlace.ofLocal(memory) });
+    }
+
+    let firstType = this.typeOf(checked, mut cx, arguments[0]) |> try;
+    let holder = this.local(firstType.clone(), Option.None);
+    this.assign(IrPlace.ofLocal(holder), Rvalue.Use { operand: first.clone() }, loc);
+
+    let mut buffer = IrPlace.ofLocal(holder);
+    let mut blockType: IrType = firstType.clone();
+
+    if (firstType is .Ptr { mutable: _, target }) {
+      Vec.push(mut buffer.projections, IrProjection.Deref);
+      let inner: View<IrType> = target;
+      blockType = inner.clone();
+    }
+
+    let .Buffer { element: slotType } = blockType.clone() else {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, String.from("a `RawShared` operation on a non-block"));
+      };
+    };
+
+    let slotView: View<IrType> = slotType;
+
+    let .Tuple { elements: parts } = slotView else {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, String.from("a `RawShared` block without its counts"));
+      };
+    };
+
+    let mut valueType: IrType = IrType.Unit;
+
+    if (Vec.len(parts) > 2) {
+      valueType = parts[2].clone();
+    }
+
+    if (op == SharedOp.TryAllocate) {
+      let ok = this.local(IrType.Bool, Option.None);
+
+      this.statementKind(StatementKind.Resize {
+        buffer: buffer.clone();
+        old: usizeConstant(0i128);
+        new: usizeConstant(1i128);
+        ok: Option.Some { value: IrPlace.ofLocal(ok) };
+      }, loc);
+
+      return lowerValue(Operand.Copy { place: IrPlace.ofLocal(ok) });
+    }
+
+    if (op == SharedOp.Free) {
+      this.statementKind(StatementKind.Resize {
+        buffer: buffer.clone();
+        old: usizeConstant(1i128);
+        new: usizeConstant(0i128);
+        ok: Option.None;
+      }, loc);
+
+      return lowerValue(unitOperand());
+    }
+
+    let slot = this.sharedSlot(buffer.clone(), loc);
+
+    return sharedOperation(mut this, checked, mut cx, call, op, values, slot, valueType, loc);
+  }
+
+  // `place`, of the IR type `ty` and the checked type `declared`, followed
+  // through its references, boxes and `Rc`s to what `member` is on
+  // (02 §06.04, 02 §07.06).
+  let readThrough(mut this, cx: Lowerer, move place: IrPlace, move ty: IrType, move declared: Option<Type>, move member: SharedMember, loc: Loc): (IrPlace, IrType) {
+    let (startPlace, startType) = this.derefAll(move place, move ty);
+    let mut currentPlace = startPlace;
+    let mut currentType = startType;
+    let mut current = declared;
+    let mut more = true;
+
+    while (more) {
+      more = false;
+
+      let target = sharedTarget(current.clone());
+
+      if (target is .Some { value: found }) {
+        let (key, inner) = found.clone();
+        let mut keeps = false;
+
+        if (member is .Field { name }) {
+          keeps = this.hasIrField(cx, currentType.clone(), name);
+        }
+        else if (member is .Method { name }) {
+          keeps = OrderedMap.contains(cx.index.methods, (key.clone(), name.clone()));
+        }
+
+        if (!keeps) {
+          let value = this.sharedValue(cx, currentPlace.clone(), currentType.clone(), loc);
+
+          if (value is .Some { value: reached }) {
+            let (reachedPlace, reachedType) = reached.clone();
+            let (nextPlace, nextType) = this.derefAll(move reachedPlace, move reachedType);
+
+            currentPlace = nextPlace;
+            currentType = nextType;
+            current = Option.Some { value: inner.clone() };
+            more = true;
+          }
+        }
+      }
+    }
+
+    return (currentPlace, currentType);
+  }
+
+  // The value an `Rc` at `place` shares, the third part of its block's
+  // one slot (04 §11.02), or that a `RefCell` guard borrows, through its
+  // first field.
+  let sharedValue(mut this, cx: Lowerer, move place: IrPlace, ty: IrType, loc: Loc): Option<(IrPlace, IrType)> {
+    let .Named { index } = ty.clone() else { return Option.None; };
+
+    if (usize.fromLossy(index) >= Vec.len(cx.module.types)) {
+      return Option.None;
+    }
+
+    let definition: View<TypeDef> = cx.module.types[usize.fromLossy(index)];
+    let kind: View<TypeDefKind> = definition.kind;
+    let .Record { fields } = kind else { return Option.None; };
+
+    if (Vec.len(fields) == 0) {
+      return Option.None;
+    }
+
+    let first: IrType = fields[0].ty.clone();
+    let mut at = place;
+
+    if (first is .Ptr { mutable: _, target }) {
+      Vec.push(mut at.projections, IrProjection.Field { index: 0u32 });
+      Vec.push(mut at.projections, IrProjection.Deref);
+
+      return Option.Some { value: (at, target.clone()) };
+    }
+
+    let .Buffer { element: slotType } = first.clone() else { return Option.None; };
+    let slotView: View<IrType> = slotType;
+    let .Tuple { elements: parts } = slotView else { return Option.None; };
+
+    if (Vec.len(parts) < 3) {
+      return Option.None;
+    }
+
+    let valueType = parts[2].clone();
+    Vec.push(mut at.projections, IrProjection.Field { index: 0u32 });
+
+    let slot = this.sharedSlot(move at, loc);
+
+    return Option.Some { value: (sharedPart(slot, 2u32), valueType) };
+  }
+
+  let hasIrField(this, cx: Lowerer, ty: IrType, name: str): bool {
+    let .Named { index } = ty.clone() else { return false; };
+
+    if (usize.fromLossy(index) >= Vec.len(cx.module.types)) {
+      return false;
+    }
+
+    let definition: View<TypeDef> = cx.module.types[usize.fromLossy(index)];
+    let kind: View<TypeDefKind> = definition.kind;
+
+    if (kind is .Record { fields }) {
+      for (let field in fields) {
+        if (field.name == name) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  // The block's one slot, `buffer[_i]` with `_i` 0.
+  let sharedSlot(mut this, move buffer: IrPlace, loc: Loc): IrPlace {
+    let index = this.local(usizeType(), Option.None);
+    this.assign(IrPlace.ofLocal(index), Rvalue.Use { operand: usizeConstant(0i128) }, loc);
+
+    let mut slot = buffer;
+    Vec.push(mut slot.projections, IrProjection.Index { local: index });
+
+    return slot;
+  }
+}
+
+// The counts and value of the block's slot: every `RawShared` operation
+// that works on the slot itself.
+let sharedOperation(mut lowerer: FnLowerer, checked: CheckedProject, mut cx: Lowerer, call: Expression, op: SharedOp, values: Vec<Operand>, slot: IrPlace, valueType: IrType, loc: Loc): Lowered<LowerValue> {
+  let mut counter = sharedPart(slot.clone(), 0u32);
+
+  if (op == SharedOp.Weak || op == SharedOp.SetWeak || op == SharedOp.AddWeak || op == SharedOp.SubWeak) {
+    counter = sharedPart(slot.clone(), 1u32);
+  }
+
+  let second = operandAt(values, 1);
+
+  if (op == SharedOp.Get || op == SharedOp.GetMut) {
+    let mutable = op == SharedOp.GetMut;
+    let ty = IrType.pointer(mutable, valueType.clone());
+
+    return lowerValue(lowerer.temp(cx, move ty, Rvalue.Ref {
+      mutable: mutable;
+      place: sharedPart(slot.clone(), 2u32);
+    }, loc));
+  }
+
+  if (op == SharedOp.Strong || op == SharedOp.Weak) {
+    return lowerValue(lowerer.temp(cx, usizeType(), Rvalue.AtomicLoad {
+      place: counter.clone();
+    }, loc));
+  }
+
+  if (op == SharedOp.SetStrong || op == SharedOp.SetWeak) {
+    let .Some { value: n } = second else {
+      return Result.Err {
+        error: lowerer.error(checked, cx, call.span, String.from("a `RawShared` count without its value"));
+      };
+    };
+
+    lowerer.assign(counter.clone(), Rvalue.Use { operand: n.clone() }, loc);
+
+    return lowerValue(unitOperand());
+  }
+
+  if (op == SharedOp.AddStrong || op == SharedOp.SubStrong || op == SharedOp.AddWeak || op == SharedOp.SubWeak) {
+    let .Some { value: n } = second else {
+      return Result.Err {
+        error: lowerer.error(checked, cx, call.span, String.from("a `RawShared` count without its change"));
+      };
+    };
+
+    let mut rmw: AtomicOp = AtomicOp.Sub;
+
+    if (op == SharedOp.AddStrong || op == SharedOp.AddWeak) {
+      rmw = AtomicOp.Add;
+    }
+
+    return lowerValue(lowerer.temp(cx, usizeType(), Rvalue.AtomicRmw {
+      op: rmw;
+      place: counter.clone();
+      operand: n.clone();
+    }, loc));
+  }
+
+  if (op == SharedOp.CompareStrong) {
+    let newValue = operandAt(values, 2);
+
+    if (Option.isNone(second) || Option.isNone(newValue)) {
+      return Result.Err {
+        error: lowerer.error(checked, cx, call.span, String.from("`RawShared.compareStrong` without its counts"));
+      };
+    }
+
+    let expected = Option.unwrap(move second);
+
+    let pair = lowerer.local(IrType.Tuple {
+      elements: Vec.from([usizeType(), IrType.Bool]);
+    }, Option.None);
+
+    lowerer.assign(IrPlace.ofLocal(pair), Rvalue.CompareExchange {
+      place: counter.clone();
+      expected: expected.clone();
+      new: Option.unwrap(move newValue);
+    }, loc);
+
+    let mut stored = IrPlace.ofLocal(pair);
+    Vec.push(mut stored.projections, IrProjection.Field { index: 1u32 });
+
+    return lowerValue(Operand.Copy { place: stored });
+  }
+
+  if (op == SharedOp.Take) {
+    let taken = Rvalue.Use { operand: Operand.Move { place: sharedPart(slot.clone(), 2u32) } };
+
+    return lowerValue(lowerer.temp(cx, valueType.clone(), move taken, loc));
+  }
+
+  if (op == SharedOp.Destroy) {
+    lowerer.statementKind(StatementKind.Drop { place: sharedPart(slot.clone(), 2u32) }, loc);
+
+    return lowerValue(unitOperand());
+  }
+
+  if (op == SharedOp.Init) {
+    let .Some { value: value } = second else {
+      return Result.Err {
+        error: lowerer.error(checked, cx, call.span, String.from("`RawShared.init` without its value"));
+      };
+    };
+
+    let block = Rvalue.Aggregate {
+      kind: AggregateKind.Tuple;
+      operands: Vec.from([usizeConstant(1i128), usizeConstant(1i128), value.clone()]);
+    };
+
+    lowerer.assign(slot.clone(), move block, loc);
+
+    return lowerValue(unitOperand());
+  }
+
+  return Result.Err {
+    error: lowerer.error(checked, cx, call.span, String.from("a `RawShared` operation lowered twice"));
+  };
+}

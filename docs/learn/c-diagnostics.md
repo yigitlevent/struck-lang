@@ -318,7 +318,7 @@ A `Result` that nobody reads is an error that nobody handled. Chapter 11 shows `
 
 ## Ownership: O
 
-Ownership is the part of Struck that is new for most readers. The five codes you meet first cover almost every mistake.
+Ownership is the part of Struck that is new for most readers. The six codes you meet first cover almost every mistake.
 
 | Code | Meaning | Usual repair |
 | --- | --- | --- |
@@ -326,6 +326,7 @@ Ownership is the part of Struck that is new for most readers. The five codes you
 | O0004 | A value is changed, moved or borrowed while another borrow of it is still in use. | End the first use earlier, or work on a copy. |
 | O0005 | A view is returned, or kept, that points at something the function owns or that may outlive its owner. | Return an owned value, or take the owner as a parameter. |
 | O0010 | A value is moved out of a list, a view or a reference. | `.clone()` it, or view it with `View<T>`. |
+| O0025 | A view of a value made for a statement is kept past it. | Bind the value to a name first. `struck fix` does it. |
 | O0008 | A destructor allocates or blocks. | Free what it holds without calling anything that allocates. |
 
 ### O0001: use after move
@@ -378,6 +379,23 @@ src/main.sr:3:10: error[O0005]: a returned view must view a parameter, not a val
 
 `name` is destroyed when the function ends, so a `str` of it would point at freed memory. Return the `String`, which moves the owner out: write `String` as the result type.
 
+### O0025: a view of a temporary
+
+```struck
+let main() {
+  let plain = String.from("  Ada  ").trim(); // O0025
+  print(plain);
+}
+```
+
+```text
+src/main.sr:2:15: error[O0025]: the `String` this borrows is destroyed at the end of the statement, but `plain` keeps the borrow
+```
+
+`String.from("  Ada  ")` has no name, so it is destroyed at the end of the line, and `plain` would point at freed memory. Give the `String` a name: `let text = String.from("  Ada  "); let plain = text.trim();`. `struck fix` writes that.
+
+A value that holds the view keeps it just as well: `let found = Option.Some(String.from("  Ada  ").trim());` and `Vec.push(mut views, String.from("  Ada  ").trim())` are O0025 too, and so is a view through a field of a temporary, `make().name.trim()`. Bind the temporary first in each.
+
 ### O0010: moving out of a list
 
 ```struck
@@ -400,7 +418,7 @@ A warning means the program is valid. Each one points at a way to improve it.
 | Code | Meaning | Usual repair |
 | --- | --- | --- |
 | W0001 | A pipeline builds a list that the compiler would otherwise skip. | The message says which condition failed; chapter 9 lists them. |
-| W0003 | Blocks nested 4 or 5 levels deep. | Return early, or move the inner part into a function. |
+| W0003 | Blocks nested 6 or 7 levels deep. | Return early, or move the inner part into a function. |
 | W0004 | `move` on a `let` that moves without it. | Delete `move`. `struck fix` does it. |
 | W0006 | `@effects` on a function that has a body. | Delete it: the compiler computes the effects. `struck fix` does it. |
 

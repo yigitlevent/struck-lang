@@ -1,0 +1,1680 @@
+// A run's inputs (04 §11.01.06 "Run inputs"): the console lines, files,
+// arguments, environment variables, clock, entropy seed and hosts the `io`
+// operations read in the reference interpreter, so an interpreted and a
+// native run of a program that reads give the same result.
+
+// `RawFile.lastError`'s kinds (02 §07.06.21): not found, a folder, and a
+// handle that isn't open, which is the system's `EBADF` (9).
+let fileNotFound(): i32 { return 1; }
+let fileExists(): i32 { return 3; }
+let fileIsFolder(): i32 { return 4; }
+let fileBadHandle(): i32 { return 1009; }
+// `ENOTEMPTY` (39), `EBUSY` (16) and `EINVAL` (22), 1,000 more than the
+// system's number.
+let fileNotEmpty(): i32 { return 1039; }
+let fileBusy(): i32 { return 1016; }
+let fileInvalid(): i32 { return 1022; }
+
+// `ENOENT` and `EBADF` as `RawFile.lastError` keeps them.
+let processBadHandle(): i32 { return 1009; }
+
+// The folder a run's program works in, by its absolute path.
+let runFolder(): str { return "/run"; }
+
+// The key of `path` in the run's files: its parts below the working folder,
+// joined by `/`, with `.` and the empty parts gone and `..` taken away with
+// the part before it. `None` for the empty path and for an absolute path
+// outside `/run`.
+let resolve(path: str): Option<String> {
+  if (String.len(path) == 0) {
+    return Option.None;
+  }
+
+  let mut relative = String.from(path);
+
+  if (path.startsWith("/")) {
+    if (!path.startsWith(runFolder())) {
+      return Option.None;
+    }
+
+    let rest = String.from(Option.unwrap(path.slice(String.len(runFolder()), String.len(path))));
+
+    if (String.len(rest) != 0 && !rest.startsWith("/")) {
+      return Option.None;
+    }
+
+    relative = rest;
+  }
+
+  let mut parts: Vec<String> = Vec.new();
+
+  for (let part in String.split(relative, "/")) {
+    if (part == "..") {
+      if (Vec.len(parts) > 0) {
+        let _ = Vec.remove(mut parts, Vec.len(parts) - 1);
+      }
+    }
+    else if (part != "" && part != ".") {
+      Vec.push(mut parts, String.from(part));
+    }
+  }
+
+  return Option.Some { value: joined(parts, "/") };
+}
+
+// The parts with `separator` between each two.
+let joined(parts: Vec<String>, separator: str): String {
+  let mut text = String.new();
+  let mut index: usize = 0;
+
+  while (index < Vec.len(parts)) {
+    if (index > 0) {
+      String.push(mut text, separator);
+    }
+
+    String.push(mut text, parts[index]);
+    index = index + 1;
+  }
+
+  return text;
+}
+
+// Each folder `key` is below, from the outermost.
+let ancestors(key: str): Vec<String> {
+  let mut found: Vec<String> = Vec.new();
+  let mut at: usize = 0;
+
+  while (at < String.len(key)) {
+    if (String.byteAt(key, at) == b'/') {
+      Vec.push(mut found, String.from(Option.unwrap(key.slice(0, at))));
+    }
+
+    at = at + 1;
+  }
+
+  return found;
+}
+
+// The folder `key` is in: the part before its last `/`, or the working
+// folder's empty key.
+let parentOf(key: str): String {
+  let mut at = String.len(key);
+
+  while (at > 0) {
+    at = at - 1;
+
+    if (String.byteAt(key, at) == b'/') {
+      return String.from(Option.unwrap(key.slice(0, at)));
+    }
+  }
+
+  return String.new();
+}
+
+// `key` followed by `/`, or the empty text for the working folder.
+let prefixOf(key: str): String {
+  if (String.len(key) == 0) {
+    return String.new();
+  }
+
+  let mut prefix = String.from(key);
+  String.push(mut prefix, "/");
+  return prefix;
+}
+
+// Whether `key` is below the folder `folder`.
+let below(key: str, folder: str): bool {
+  if (!key.startsWith(folder)) {
+    return false;
+  }
+
+  let rest = String.from(Option.unwrap(key.slice(String.len(folder), String.len(key))));
+  return rest.startsWith("/");
+}
+
+// `key` of the folder `source`, moved below `target`.
+let moved(key: str, source: str, target: str): String {
+  let mut text = String.from(target);
+  String.push(mut text, Option.unwrap(key.slice(String.len(source), String.len(key))));
+  return text;
+}
+
+// The bytes of `text`.
+let bytesOf(text: str): Vec<u8> { return Sequence.collect(String.bytes(text)); }
+
+// Whether `text`'s bytes are `bytes`.
+let sameBytes(text: str, bytes: Vec<u8>): bool {
+  if (String.len(text) != Vec.len(bytes)) {
+    return false;
+  }
+
+  let mut at: usize = 0;
+
+  while (at < Vec.len(bytes)) {
+    if (String.byteAt(text, at) != bytes[at]) {
+      return false;
+    }
+
+    at = at + 1;
+  }
+
+  return true;
+}
+
+// A non-negative `i64` as an index.
+let indexOf(handle: i64): Option<usize> { return usize.tryFrom(handle); }
+
+// A count or an index as an `i64`; Rust's `i64::try_from(n).unwrap_or(-1)`.
+let handleOf(index: usize): i64 { return i64.tryFrom(index) |> Option.unwrapOr(-1); }
+
+// A count as an `i64`; Rust's `i64::try_from(n).unwrap_or(i64::MAX)`.
+let countOf(count: usize): i64 {
+  return i64.tryFrom(count) |> Option.unwrapOr(0x7FFF_FFFF_FFFF_FFFFi64);
+}
+
+// A `RunInputs` field's text.
+let textOf(value: Json, field: str): Result<String, String> {
+  let .Text { value: text } = value else { return Result.Err { error: invalidType(field) }; };
+  return Result.Ok { value: text.clone() };
+}
+
+// A `RunInputs` field's array of texts.
+let textsOf(value: Json, field: str): Result<Vec<String>, String> {
+  let .Array { items } = value else { return Result.Err { error: invalidType(field) }; };
+  let mut texts: Vec<String> = Vec.new();
+
+  for (let item in items) {
+    let .Text { value: text } = item else { return Result.Err { error: invalidType(field) }; };
+    Vec.push(mut texts, text.clone());
+  }
+
+  return Result.Ok { value: texts };
+}
+
+// A `RunInputs` field's object of texts, by key.
+let textMapOf(value: Json, field: str): Result<OrderedMap<String, String>, String> {
+  let .Object { fields } = value else { return Result.Err { error: invalidType(field) }; };
+  let mut map: OrderedMap<String, String> = OrderedMap.new();
+
+  for (let entry in fields) {
+    let item: View<Json> = entry.value;
+    let .Text { value: text } = item else { return Result.Err { error: invalidType(field) }; };
+    let _ = OrderedMap.insert(mut map, entry.key.clone(), text.clone());
+  }
+
+  return Result.Ok { value: map };
+}
+
+let u64Of(value: Json, field: str): Result<u64, String> {
+  let .Some(number) = value.asU64() else { return Result.Err { error: invalidType(field) }; };
+  return Result.Ok { value: number };
+}
+
+let i32Of(value: Json, field: str): Result<i32, String> {
+  let .Some(wide) = value.asI64() else { return Result.Err { error: invalidType(field) }; };
+  let .Some(number) = i32.tryFrom(wide) else { return Result.Err { error: invalidType(field) }; };
+  return Result.Ok { value: number };
+}
+
+// The `system` field: `linux`, `macos` or `windows`, as 0, 1 and 2.
+let systemOf(value: Json): Result<u32, String> {
+  let name = textOf(value, "system") |> try;
+
+  if (name == "linux") {
+    return Result.Ok { value: 0 };
+  }
+  else if (name == "macos") {
+    return Result.Ok { value: 1 };
+  }
+  else if (name == "windows") {
+    return Result.Ok { value: 2 };
+  }
+
+  return Result.Err {
+    error: "unknown variant `{name}`, expected one of `linux`, `macos`, `windows`";
+  };
+}
+
+// The `architecture` field: `x86_64` or `aarch64`, as 0 and 1.
+let architectureOf(value: Json): Result<u32, String> {
+  let name = textOf(value, "architecture") |> try;
+
+  if (name == "x86_64") {
+    return Result.Ok { value: 0 };
+  }
+  else if (name == "aarch64") {
+    return Result.Ok { value: 1 };
+  }
+
+  return Result.Err { error: "unknown variant `{name}`, expected one of `x86_64`, `aarch64`" };
+}
+
+let invalidType(field: str): String {
+  let mut text = String.from("invalid type for field `");
+  String.push(mut text, field);
+  String.push(mut text, "`");
+  return text;
+}
+
+let unknownField(field: str): String {
+  let mut text = String.from("unknown field `");
+  String.push(mut text, field);
+  String.push(mut text, "`");
+  return text;
+}
+
+let duplicateField(field: str): String {
+  let mut text = String.from("duplicate field `");
+  String.push(mut text, field);
+  String.push(mut text, "`");
+  return text;
+}
+
+// Whether `fields` names `key` before `index`.
+let seenBefore(fields: Vec<JsonField>, index: usize, key: str): bool {
+  let mut at: usize = 0;
+
+  while (at < index) {
+    if (fields[at].key == key) {
+      return true;
+    }
+
+    at = at + 1;
+  }
+
+  return false;
+}
+
+// A `clock` input: `start` and `step`, each with its default.
+let clockOf(value: Json): Result<Clock, String> {
+  let .Object { fields } = value else { return Result.Err { error: invalidType("clock") }; };
+  let mut clock = Clock.standard();
+  let mut index: usize = 0;
+
+  while (index < Vec.len(fields)) {
+    let entry: View<JsonField> = fields[index];
+
+    if (seenBefore(fields, index, entry.key)) {
+      return Result.Err { error: duplicateField(entry.key) };
+    }
+
+    if (entry.key == "start") {
+      clock.start = u64Of(entry.value, "start") |> try;
+    }
+    else if (entry.key == "step") {
+      clock.step = u64Of(entry.value, "step") |> try;
+    }
+    else {
+      return Result.Err { error: unknownField(entry.key) };
+    }
+
+    index = index + 1;
+  }
+
+  return Result.Ok { value: clock };
+}
+
+// A `processes` entry: each field with its default.
+let processOf(value: Json): Result<ScriptedProcess, String> {
+  let .Object { fields } = value else { return Result.Err { error: invalidType("processes") }; };
+
+  let mut process = ScriptedProcess {
+    program: String.new();
+    arguments: Vec.new();
+    stdout: String.new();
+    stderr: String.new();
+    exit: 0;
+    signal: Option.None;
+  };
+
+  let mut index: usize = 0;
+
+  while (index < Vec.len(fields)) {
+    let entry: View<JsonField> = fields[index];
+
+    if (seenBefore(fields, index, entry.key)) {
+      return Result.Err { error: duplicateField(entry.key) };
+    }
+
+    if (entry.key == "program") {
+      process.program = textOf(entry.value, "program") |> try;
+    }
+    else if (entry.key == "arguments") {
+      process.arguments = textsOf(entry.value, "arguments") |> try;
+    }
+    else if (entry.key == "stdout") {
+      process.stdout = textOf(entry.value, "stdout") |> try;
+    }
+    else if (entry.key == "stderr") {
+      process.stderr = textOf(entry.value, "stderr") |> try;
+    }
+    else if (entry.key == "exit") {
+      process.exit = i32Of(entry.value, "exit") |> try;
+    }
+    else if (entry.key == "signal") {
+      if (entry.value.isNull()) {
+        process.signal = Option.None;
+      }
+      else {
+        process.signal = Option.Some { value: i32Of(entry.value, "signal") |> try };
+      }
+    }
+    else {
+      return Result.Err { error: unknownField(entry.key) };
+    }
+
+    index = index + 1;
+  }
+
+  return Result.Ok { value: process };
+}
+
+// The `hosts` input: each name's addresses, as text.
+let hostsOf(value: Json): Result<OrderedMap<String, Vec<String>>, String> {
+  let .Object { fields } = value else { return Result.Err { error: invalidType("hosts") }; };
+  let mut hosts: OrderedMap<String, Vec<String>> = OrderedMap.new();
+
+  for (let entry in fields) {
+    let texts = textsOf(entry.value, "hosts") |> try;
+    let _ = OrderedMap.insert(mut hosts, entry.key.clone(), move texts);
+  }
+
+  return Result.Ok { value: hosts };
+}
+
+impl RunInputs = {
+  // Every field at its default: Rust's `RunInputs::default()`.
+  let empty(): RunInputs {
+    return RunInputs {
+      lines: Vec.new();
+      files: OrderedMap.new();
+      arguments: Vec.new();
+      environment: OrderedMap.new();
+      clock: Clock.standard();
+      entropy: 0;
+      hosts: OrderedMap.new();
+      processes: Vec.new();
+      system: 0;
+      architecture: 0;
+    };
+  }
+
+  // The inputs a fixture's `inputs.json` gives, read as Rust's serde
+  // derive reads them: each field left out has its default, and a field
+  // the type doesn't have, or one given twice, is an error.
+  let fromJson(json: Json): Result<RunInputs, String> {
+    let .Object { fields } = json else {
+      return Result.Err { error: String.from("invalid type: expected struct RunInputs") };
+    };
+
+    let mut given = RunInputs.empty();
+    let mut index: usize = 0;
+
+    while (index < Vec.len(fields)) {
+      let entry: View<JsonField> = fields[index];
+
+      if (seenBefore(fields, index, entry.key)) {
+        return Result.Err { error: duplicateField(entry.key) };
+      }
+
+      if (entry.key == "lines") {
+        given.lines = textsOf(entry.value, "lines") |> try;
+      }
+      else if (entry.key == "files") {
+        given.files = textMapOf(entry.value, "files") |> try;
+      }
+      else if (entry.key == "arguments") {
+        given.arguments = textsOf(entry.value, "arguments") |> try;
+      }
+      else if (entry.key == "environment") {
+        given.environment = textMapOf(entry.value, "environment") |> try;
+      }
+      else if (entry.key == "clock") {
+        given.clock = clockOf(entry.value) |> try;
+      }
+      else if (entry.key == "entropy") {
+        given.entropy = u64Of(entry.value, "entropy") |> try;
+      }
+      else if (entry.key == "hosts") {
+        given.hosts = hostsOf(entry.value) |> try;
+      }
+      else if (entry.key == "system") {
+        given.system = systemOf(entry.value) |> try;
+      }
+      else if (entry.key == "architecture") {
+        given.architecture = architectureOf(entry.value) |> try;
+      }
+      else if (entry.key == "processes") {
+        let processesJson: View<Json> = entry.value;
+
+        let .Array { items } = processesJson else {
+          return Result.Err { error: invalidType("processes") };
+        };
+
+        let mut processes: Vec<ScriptedProcess> = Vec.new();
+
+        for (let item in items) {
+          Vec.push(mut processes, processOf(item) |> try);
+        }
+
+        given.processes = processes;
+      }
+      else {
+        return Result.Err { error: unknownField(entry.key) };
+      }
+
+      index = index + 1;
+    }
+
+    return Result.Ok { value: given };
+  }
+}
+
+impl Clock = {
+  // Starts at 0 and moves 1,000 nanoseconds a read: Rust's
+  // `Clock::default()`.
+  let standard(): Clock { return Clock { start: 0; step: 1_000 }; }
+}
+
+impl Inputs = {
+  let new(move given: RunInputs): Inputs {
+    let mut stdin: Vec<u8> = Vec.new();
+
+    for (let line in given.lines) {
+      for (let byte in String.bytes(line)) {
+        Vec.push(mut stdin, byte);
+      }
+
+      Vec.push(mut stdin, b'\n');
+    }
+
+    let mut files: OrderedMap<String, Vec<u8>> = OrderedMap.new();
+
+    for (let entry in OrderedMap.entries(given.files)) {
+      let _ = OrderedMap.insert(mut files, entry.key.clone(), bytesOf(entry.value));
+    }
+
+    let mut folders: OrderedSet<String> = OrderedSet.new();
+
+    for (let path in OrderedMap.keys(files)) {
+      let above = ancestors(path);
+
+      for (let folder in above) {
+        let _ = OrderedSet.insert(mut folders, folder.clone());
+      }
+    }
+
+    return Inputs {
+      given: given;
+      stdin: stdin;
+      stdinAt: 0;
+      clockReads: 0;
+      entropyReads: 0;
+      files: files;
+      folders: folders;
+      times: OrderedMap.new();
+      names: Vec.new();
+      open: Vec.new();
+      lastError: 0;
+      found: Vec.new();
+      pending: PendingCommand { program: String.new(); arguments: Vec.new() };
+      taken: Vec.new();
+      children: Vec.new();
+      pipes: Vec.new();
+      host: false;
+      hosted: HostIo.empty();
+    };
+  }
+
+  // The host's inputs (04 §11.01.06 "Run inputs"): every operation reaches
+  // the machine's console, files, clock, entropy, resolver and processes,
+  // as a native program does; only the arguments are given.
+  let host(arguments: Vec<String>): Inputs {
+    let mut given = RunInputs.empty();
+    given.arguments = arguments.clone();
+    let mut inputs = Inputs.new(move given);
+    inputs.host = true;
+    inputs.hosted = HostIo.new();
+    return inputs;
+  }
+
+  let hostWith(arguments: Vec<String>, options: HostOptions): Inputs {
+    let mut inputs = Inputs.host(arguments);
+    inputs.hosted.capture = options.capture;
+    inputs.hosted.cancel = options.cancel.clone();
+    inputs.hosted.bridgeProgram = options.bridgeProgram.clone();
+    inputs.hosted.bridgeImports = options.bridgeImports.clone();
+    inputs.hosted.bridgeExports = options.bridgeExports.clone();
+    inputs.hosted.bridgeError = options.bridgeError.clone();
+    inputs.hosted.swaps = options.swaps.clone();
+
+    if (options.millis is .Some(most)) {
+      inputs.hosted.limit = Option.Some { value: most * 1_000_000 };
+    }
+
+    return inputs;
+  }
+
+  // Whether a byte of standard input can be read without waiting: 1, 0 when
+  // `milliseconds` ran out; the given input is all there at once.
+  let waitInput(mut this, milliseconds: i64): i32 {
+    if (this.host) {
+      return this.hosted.consoleWait(milliseconds);
+    }
+
+    return 1;
+  }
+
+  // The child's variable, working folder and drain: the host's; a scripted
+  // child takes none.
+  let processVariable(mut this, name: str, value: str): unit {
+    if (this.host) {
+      this.hosted.commandVariable(name, value);
+    }
+  }
+
+  let processFolder(mut this, path: str): unit {
+    if (this.host) {
+      this.hosted.commandFolder(path);
+    }
+  }
+
+  let processDrain(mut this, child: i64): i32 {
+    if (this.host) {
+      return this.hosted.drain(child);
+    }
+
+    return 0;
+  }
+
+  // Looks `host` up as the runtime's `lookup` does: 0 when found, keeping
+  // its addresses for `found`, 1 when not, and the host's other codes.
+  let lookupCode(mut this, host: str): i32 {
+    if (!this.host) {
+      return match (this.resolve(host)) {
+        | Ok { value: _ }  => { 0 }
+        | Err { error: _ } => { 1 }
+      };
+    }
+
+    return this.hosted.lookup(host);
+  }
+
+  // The host's sleep; a given run's clock moves only when read.
+  let sleep(this, nanos: i64): unit {
+    if (this.host) {
+      this.hosted.sleep(nanos);
+    }
+  }
+
+  // The next byte of standard input; `None` past the last.
+  let readByte(mut this): Option<u8> {
+    if (this.host) {
+      let read = this.hosted.consoleByte();
+
+      if (read < 0) {
+        return Option.None;
+      }
+
+      return Option.Some { value: u8.fromLossy(read) };
+    }
+
+    if (this.stdinAt < Vec.len(this.stdin)) {
+      let byte = this.stdin[this.stdinAt];
+      this.stdinAt = this.stdinAt + 1;
+      return Option.Some { value: byte };
+    }
+
+    return Option.None;
+  }
+
+  // How many bytes of standard input are left: all of it is there at once.
+  let buffered(this): usize {
+    if (this.host) {
+      return this.hosted.consoleBuffered();
+    }
+
+    return Vec.len(this.stdin) - this.stdinAt;
+  }
+
+  // Each file whose bytes differ from what the run was given, or that it
+  // made, with its text, by path.
+  let changedFiles(this): Vec<(String, String)> {
+    if (this.host) {
+      return Vec.new();
+    }
+
+    let mut changed: Vec<(String, String)> = Vec.new();
+
+    for (let entry in OrderedMap.entries(this.files)) {
+      let same = match (OrderedMap.get(this.given.files, entry.key)) {
+        | Some { value: text } => { sameBytes(text, entry.value) }
+        | None                 => { false }
+      };
+
+      if (!same) {
+        Vec.push(mut changed, (entry.key.clone(), String.fromUtf8Lossy(entry.value)));
+      }
+    }
+
+    return changed;
+  }
+
+  // Whether `key` names a folder.
+  let isFolder(this, key: str): bool {
+    return String.len(key) == 0 || OrderedSet.contains(this.folders, String.from(key));
+  }
+
+  // Whether anything is below the folder `key`.
+  let hasChildren(this, key: str): bool {
+    let prefix = prefixOf(key);
+
+    for (let file in OrderedMap.keys(this.files)) {
+      if (file.startsWith(prefix)) {
+        return true;
+      }
+    }
+
+    for (let folder in OrderedSet.items(this.folders)) {
+      if (String.len(folder) != 0 && folder.startsWith(prefix)) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  // The nanosecond the clock's next reading would give, taken without
+  // reading it.
+  let nextTime(this): u64 {
+    let start = this.given.clock.start;
+    let step = this.given.clock.step;
+    return start.saturatingAdd(step.saturatingMul(this.clockReads));
+  }
+
+  // Records that `key` was written now.
+  let touch(mut this, key: str): unit {
+    let now = this.nextTime();
+    let _ = OrderedMap.insert(mut this.times, String.from(key), now);
+  }
+
+  // Fails with `kind` (`RawFile.lastError`'s numbers).
+  let fail(mut this, kind: i32): i32 {
+    this.lastError = kind;
+    return -1;
+  }
+
+  // Opens `path`: 0 read, 1 write (made or emptied), 2 append, 3 read and
+  // write. A handle, or -1.
+  let openFile(mut this, path: str, mode: u32): i64 {
+    if (this.host) {
+      return this.hosted.fileOpen(path, mode);
+    }
+
+    let .Some(key) = resolve(path) else { return i64.from(this.fail(fileNotFound())); };
+
+    if (this.isFolder(key)) {
+      return i64.from(this.fail(fileIsFolder()));
+    }
+
+    let exists = OrderedMap.contains(this.files, key);
+
+    if (!exists && (mode == 0 || mode == 3)) {
+      return i64.from(this.fail(fileNotFound()));
+    }
+
+    if (!exists) {
+      let parent = parentOf(key);
+
+      if (!this.isFolder(parent)) {
+        return i64.from(this.fail(fileNotFound()));
+      }
+    }
+
+    if (!exists || mode == 1) {
+      this.touch(key);
+    }
+
+    if (!exists) {
+      let _ = OrderedMap.insert(mut this.files, key.clone(), Vec.new());
+    }
+
+    let mut at: usize = 0;
+
+    if (OrderedMap.getMut(mut this.files, key) is .Some(file)) {
+      if (mode == 1) {
+        Vec.clear(mut file);
+      }
+
+      if (mode == 2) {
+        at = Vec.len(file);
+      }
+    }
+
+    Vec.push(mut this.open, Option.Some {
+      value: OpenFile { path: key.clone(); at: at; append: mode == 2 };
+    });
+
+    return handleOf(Vec.len(this.open) - 1);
+  }
+
+  // The index in `open` of the file `handle`, when it is open. Rust gives a
+  // `&mut OpenFile`; here the caller reaches it through the index.
+  let handle(this, handle: i64): Option<usize> {
+    let index = indexOf(handle) |> try;
+
+    if (index < Vec.len(this.open) && Option.isSome(this.open[index])) {
+      return Option.Some { value: index };
+    }
+
+    return Option.None;
+  }
+
+  // The next byte of the file `handle`: -1 at its end, -2 when it isn't
+  // open.
+  let readFileByte(mut this, handle: i64): i32 {
+    if (this.host) {
+      return this.hosted.fileByte(handle);
+    }
+
+    let .Some(index) = this.handle(handle) else {
+      let _ = this.fail(fileBadHandle());
+      return -2;
+    };
+
+    let file = Option.unwrap(Mem.replace(mut this.open[index], Option.None));
+    let mut read: i32 = -1;
+    let mut at = file.at;
+
+    if (OrderedMap.get(this.files, file.path) is .Some(bytes)) {
+      if (at < Vec.len(bytes)) {
+        read = i32.from(bytes[at]);
+        at = at + 1;
+      }
+    }
+
+    this.open[index] = Option.Some {
+      value: OpenFile { path: file.path; at: at; append: file.append };
+    };
+
+    return read;
+  }
+
+  // Writes `byte` at the position of the file `handle`, or at its end when
+  // it appends.
+  let writeFileByte(mut this, handle: i64, byte: u8): i32 {
+    if (this.host) {
+      return this.hosted.fileWriteByte(handle, byte);
+    }
+
+    let .Some(index) = this.handle(handle) else { return this.fail(fileBadHandle()); };
+    let file = Option.unwrap(Mem.replace(mut this.open[index], Option.None));
+    this.touch(file.path);
+
+    if (!OrderedMap.contains(this.files, file.path)) {
+      let _ = OrderedMap.insert(mut this.files, file.path.clone(), Vec.new());
+    }
+
+    let mut at = file.at;
+
+    if (OrderedMap.getMut(mut this.files, file.path) is .Some(bytes)) {
+      if (file.append) {
+        at = Vec.len(bytes);
+      }
+
+      if (at < Vec.len(bytes)) {
+        bytes[at] = byte;
+      }
+      else {
+        while (Vec.len(bytes) < at) {
+          Vec.push(mut bytes, 0);
+        }
+
+        Vec.push(mut bytes, byte);
+      }
+    }
+
+    this.open[index] = Option.Some {
+      value: OpenFile { path: file.path; at: at + 1; append: file.append };
+    };
+
+    return 0;
+  }
+
+  let seekFile(mut this, handle: i64, position: u64): i32 {
+    if (this.host) {
+      return this.hosted.fileSeek(handle, position);
+    }
+
+    let .Some(index) = this.handle(handle) else { return this.fail(fileBadHandle()); };
+    let file = Option.unwrap(Mem.replace(mut this.open[index], Option.None));
+    let at = usize.tryFrom(position) |> Option.unwrapOr(usize.fromLossy(0xFFFF_FFFF_FFFF_FFFFu64));
+
+    this.open[index] = Option.Some {
+      value: OpenFile { path: file.path; at: at; append: file.append };
+    };
+
+    return 0;
+  }
+
+  let filePosition(mut this, handle: i64): i64 {
+    if (this.host) {
+      return this.hosted.filePosition(handle);
+    }
+
+    let .Some(index) = this.handle(handle) else { return i64.from(this.fail(fileBadHandle())); };
+
+    if (this.open[index] is .Some(file)) {
+      return countOf(file.at);
+    }
+
+    return i64.from(this.fail(fileBadHandle()));
+  }
+
+  // A flush or a sync: the run's files have nothing to pass on.
+  let syncFile(mut this, handle: i64): i32 {
+    if (this.host) {
+      return this.hosted.fileSync(handle);
+    }
+
+    if (Option.isSome(this.handle(handle))) {
+      return 0;
+    }
+
+    return this.fail(fileBadHandle());
+  }
+
+  let closeFile(mut this, handle: i64): i32 {
+    if (this.host) {
+      return this.hosted.fileClose(handle);
+    }
+
+    let .Some(index) = this.handle(handle) else { return this.fail(fileBadHandle()); };
+    this.open[index] = Option.None;
+    return 0;
+  }
+
+  let renameFile(mut this, source: str, target: str): i32 {
+    if (this.host) {
+      return this.hosted.rename(source, target);
+    }
+
+    let .Some(sourceKey) = resolve(source) else { return this.fail(fileNotFound()); };
+    let .Some(targetKey) = resolve(target) else { return this.fail(fileNotFound()); };
+
+    if (this.isFolder(sourceKey) && String.len(sourceKey) != 0) {
+      return this.renameFolder(sourceKey, targetKey);
+    }
+
+    if (this.isFolder(targetKey)) {
+      return this.fail(fileIsFolder());
+    }
+
+    if (!OrderedMap.contains(this.files, sourceKey)) {
+      return this.fail(fileNotFound());
+    }
+
+    let parent = parentOf(targetKey);
+
+    if (!this.isFolder(parent)) {
+      return this.fail(fileNotFound());
+    }
+
+    if (OrderedMap.remove(mut this.files, sourceKey) is .Some(bytes)) {
+      let _ = OrderedMap.insert(mut this.files, targetKey.clone(), bytes.clone());
+    }
+
+    if (OrderedMap.remove(mut this.times, sourceKey) is .Some(time)) {
+      let _ = OrderedMap.insert(mut this.times, targetKey.clone(), time);
+    }
+
+    return 0;
+  }
+
+  // Renames the folder `source` with all it holds, as `rename` does on
+  // disk: never over a file, a folder that isn't empty, or into itself.
+  let renameFolder(mut this, source: str, target: str): i32 {
+    if (String.len(target) == 0 || target == source || below(target, source)) {
+      return this.fail(fileInvalid());
+    }
+
+    // `ENOTDIR`, which the runtime reports as not found.
+    if (OrderedMap.contains(this.files, String.from(target))) {
+      return this.fail(fileNotFound());
+    }
+
+    if (this.isFolder(target)) {
+      let mut holds = false;
+
+      for (let key in OrderedMap.keys(this.files)) {
+        if (below(key, target)) {
+          holds = true;
+        }
+      }
+
+      for (let key in OrderedSet.items(this.folders)) {
+        if (below(key, target)) {
+          holds = true;
+        }
+      }
+
+      if (holds) {
+        return this.fail(fileNotEmpty());
+      }
+    }
+
+    let parent = parentOf(target);
+
+    if (!this.isFolder(parent)) {
+      return this.fail(fileNotFound());
+    }
+
+    let mut files: Vec<String> = Vec.new();
+
+    for (let key in OrderedMap.keys(this.files)) {
+      if (below(key, source)) {
+        Vec.push(mut files, key.clone());
+      }
+    }
+
+    for (let key in files) {
+      if (OrderedMap.remove(mut this.files, key) is .Some(bytes)) {
+        let _ = OrderedMap.insert(mut this.files, moved(key, source, target), bytes.clone());
+      }
+
+      if (OrderedMap.remove(mut this.times, key) is .Some(time)) {
+        let _ = OrderedMap.insert(mut this.times, moved(key, source, target), time);
+      }
+    }
+
+    let mut folders: Vec<String> = Vec.new();
+
+    for (let key in OrderedSet.items(this.folders)) {
+      if (key == source || below(key, source)) {
+        Vec.push(mut folders, key.clone());
+      }
+    }
+
+    for (let key in folders) {
+      let _ = OrderedSet.remove(mut this.folders, key);
+
+      if (OrderedMap.remove(mut this.times, key) is .Some(time)) {
+        let _ = OrderedMap.insert(mut this.times, moved(key, source, target), time);
+      }
+
+      let _ = OrderedSet.insert(mut this.folders, moved(key, source, target));
+    }
+
+    return 0;
+  }
+
+  let removeFile(mut this, path: str): i32 {
+    if (this.host) {
+      return this.hosted.remove(path);
+    }
+
+    let .Some(key) = resolve(path) else { return this.fail(fileNotFound()); };
+
+    if (Option.isSome(OrderedMap.remove(mut this.files, key))) {
+      let _ = OrderedMap.remove(mut this.times, key);
+      return 0;
+    }
+
+    if (this.isFolder(key)) {
+      return this.fail(fileIsFolder());
+    }
+
+    return this.fail(fileNotFound());
+  }
+
+  // What `path` is: 1 a file, 2 a folder; -1 when nothing is there. The run
+  // has no links, so `follow` changes nothing.
+  let pathKind(mut this, path: str, follow: bool): i32 {
+    if (this.host) {
+      return this.hosted.kind(path, follow);
+    }
+
+    if (resolve(path) is .Some(key)) {
+      if (OrderedMap.contains(this.files, key)) {
+        return 1;
+      }
+
+      if (this.isFolder(key)) {
+        return 2;
+      }
+    }
+
+    return this.fail(fileNotFound());
+  }
+
+  // The size of a file; -1 when it failed.
+  let fileSize(mut this, path: str): i64 {
+    if (this.host) {
+      return this.hosted.size(path);
+    }
+
+    if (resolve(path) is .Some(key)) {
+      if (OrderedMap.get(this.files, key) is .Some(bytes)) {
+        return countOf(Vec.len(bytes));
+      }
+
+      if (this.isFolder(key)) {
+        return i64.from(this.fail(fileIsFolder()));
+      }
+    }
+
+    return i64.from(this.fail(fileNotFound()));
+  }
+
+  // When a file or folder was last written, in nanoseconds since 1970: the
+  // clock's start for one the run was given and never wrote, the clock's
+  // next reading for one it wrote. The least `i64` when it failed.
+  let fileModified(mut this, path: str): i64 {
+    if (this.host) {
+      return this.hosted.modified(path);
+    }
+
+    if (resolve(path) is .Some(key)) {
+      if (OrderedMap.contains(this.files, key) || this.isFolder(key)) {
+        let mut time = this.given.clock.start;
+
+        if (OrderedMap.get(this.times, key) is .Some(written)) {
+          time = written;
+        }
+
+        return i64.tryFrom(time) |> Option.unwrapOr(0x7FFF_FFFF_FFFF_FFFFi64);
+      }
+    }
+
+    let _ = this.fail(fileNotFound());
+    return -0x7FFF_FFFF_FFFF_FFFFi64 - 1;
+  }
+
+  // Makes the folder `path`, whose parent is there.
+  let makeFolder(mut this, path: str): i32 {
+    if (this.host) {
+      return this.hosted.makeFolder(path);
+    }
+
+    let .Some(key) = resolve(path) else { return this.fail(fileNotFound()); };
+
+    if (OrderedMap.contains(this.files, key) || this.isFolder(key)) {
+      return this.fail(fileExists());
+    }
+
+    let parent = parentOf(key);
+
+    if (!this.isFolder(parent)) {
+      return this.fail(fileNotFound());
+    }
+
+    this.touch(key);
+    let _ = OrderedSet.insert(mut this.folders, move key);
+    return 0;
+  }
+
+  // Removes the folder `path` when nothing is in it.
+  let removeFolder(mut this, path: str): i32 {
+    if (this.host) {
+      return this.hosted.removeFolder(path);
+    }
+
+    let .Some(key) = resolve(path) else { return this.fail(fileNotFound()); };
+
+    if (String.len(key) == 0) {
+      return this.fail(fileBusy());
+    }
+
+    if (!this.isFolder(key)) {
+      return this.fail(fileNotFound());
+    }
+
+    if (this.hasChildren(key)) {
+      return this.fail(fileNotEmpty());
+    }
+
+    let _ = OrderedSet.remove(mut this.folders, key);
+    let _ = OrderedMap.remove(mut this.times, key);
+    return 0;
+  }
+
+  // A mode change: the run's files keep none, so it succeeds when `path` is
+  // there.
+  let setPermissions(mut this, path: str, mode: u32): i32 {
+    if (this.host) {
+      return this.hosted.setPermissions(path, mode);
+    }
+
+    if (resolve(path) is .Some(key)) {
+      if (OrderedMap.contains(this.files, key) || this.isFolder(key)) {
+        return 0;
+      }
+    }
+
+    return this.fail(fileNotFound());
+  }
+
+  // Keeps the names in the folder `path`, sorted bytewise, and gives how
+  // many; -1 when `path` isn't a folder.
+  let listFolder(mut this, path: str): i64 {
+    if (this.host) {
+      return this.hosted.list(path);
+    }
+
+    let .Some(key) = resolve(path) else { return i64.from(this.fail(fileNotFound())); };
+
+    if (!this.isFolder(key)) {
+      return i64.from(this.fail(fileNotFound()));
+    }
+
+    let prefix = prefixOf(key);
+    let mut keys: Vec<String> = Vec.new();
+
+    for (let file in OrderedMap.keys(this.files)) {
+      Vec.push(mut keys, file.clone());
+    }
+
+    for (let folder in OrderedSet.items(this.folders)) {
+      Vec.push(mut keys, folder.clone());
+    }
+
+    let mut names: OrderedSet<Vec<u8>> = OrderedSet.new();
+
+    for (let entry in keys) {
+      if (entry.startsWith(prefix)) {
+        let rest = String.from(Option.unwrap(entry.slice(String.len(prefix), String.len(entry))));
+
+        if (Sequence.first(String.split(rest, "/")) is .Some(name)) {
+          if (String.len(name) != 0) {
+            let _ = OrderedSet.insert(mut names, bytesOf(name));
+          }
+        }
+      }
+    }
+
+    let mut kept: Vec<Vec<u8>> = Vec.new();
+
+    for (let name in OrderedSet.items(names)) {
+      Vec.push(mut kept, name.clone());
+    }
+
+    this.names = kept;
+    return countOf(Vec.len(this.names));
+  }
+
+  // Keeps the working folder's absolute path.
+  let currentFolder(mut this): i64 {
+    if (this.host) {
+      return this.hosted.current();
+    }
+
+    let mut names: Vec<Vec<u8>> = Vec.new();
+    Vec.push(mut names, bytesOf(runFolder()));
+    this.names = names;
+    return 1;
+  }
+
+  // Keeps the absolute path of `path`, which must be there; -1 when it
+  // isn't.
+  let canonicalPath(mut this, path: str): i64 {
+    if (this.host) {
+      return this.hosted.canonical(path);
+    }
+
+    if (resolve(path) is .Some(key)) {
+      if (OrderedMap.contains(this.files, key) || this.isFolder(key)) {
+        let mut text = String.from(runFolder());
+
+        if (String.len(key) != 0) {
+          String.push(mut text, "/");
+          String.push(mut text, key);
+        }
+
+        let mut names: Vec<Vec<u8>> = Vec.new();
+        Vec.push(mut names, bytesOf(text));
+        this.names = names;
+        return 1;
+      }
+    }
+
+    return i64.from(this.fail(fileNotFound()));
+  }
+
+  // Starts a new command for `program`.
+  let processBegin(mut this, program: str): unit {
+    if (this.host) {
+      this.hosted.commandBegin(program);
+      return;
+    }
+
+    this.pending = PendingCommand { program: String.from(program); arguments: Vec.new() };
+  }
+
+  let processArgument(mut this, value: str): unit {
+    if (this.host) {
+      this.hosted.commandArgument(value);
+      return;
+    }
+
+    Vec.push(mut this.pending.arguments, String.from(value));
+  }
+
+  // Starts the pending command from the first unused entry of the run's
+  // `processes` with its program and arguments (02 §07.06.24): the child's
+  // id, or -1 with `NotFound` when none matches. A piped start gives the
+  // child three pipes: what it writes is held in its output and errors, and
+  // what is written to its input is dropped.
+  let processStart(mut this, piped: bool): i64 {
+    if (this.host) {
+      return this.hosted.start(piped);
+    }
+
+    let count = Vec.len(this.given.processes);
+
+    while (Vec.len(this.taken) > count) {
+      let _ = Vec.remove(mut this.taken, Vec.len(this.taken) - 1);
+    }
+
+    while (Vec.len(this.taken) < count) {
+      Vec.push(mut this.taken, false);
+    }
+
+    let mut found: Option<usize> = Option.None;
+    let mut at: usize = 0;
+
+    while (Option.isNone(found) && at < count) {
+      let entry: View<ScriptedProcess> = this.given.processes[at];
+
+      if (!this.taken[at] && entry.program == this.pending.program && entry.arguments == this.pending.arguments) {
+        found = Option.Some { value: at };
+      }
+
+      at = at + 1;
+    }
+
+    let .Some(index) = found else { return i64.from(this.fail(fileNotFound())); };
+    this.taken[index] = true;
+    let entry = this.given.processes[index].clone();
+
+    let code = match (entry.signal) {
+      | Some { value: signal } => { -i64.from(signal) - 1 }
+      | None                   => { i64.from(entry.exit & 255) }
+    };
+
+    let mut pipes: Array<i64, 3> = [-1, -1, -1];
+
+    if (piped) {
+      Vec.push(mut this.pipes, Option.Some {
+        value: ScriptedPipe { writer: true; bytes: Vec.new(); at: 0 };
+      });
+
+      pipes[0] = handleOf(Vec.len(this.pipes) - 1);
+
+      Vec.push(mut this.pipes, Option.Some {
+        value: ScriptedPipe { writer: false; bytes: bytesOf(entry.stdout); at: 0 };
+      });
+
+      pipes[1] = handleOf(Vec.len(this.pipes) - 1);
+
+      Vec.push(mut this.pipes, Option.Some {
+        value: ScriptedPipe { writer: false; bytes: bytesOf(entry.stderr); at: 0 };
+      });
+
+      pipes[2] = handleOf(Vec.len(this.pipes) - 1);
+    }
+
+    Vec.push(mut this.children, Option.Some { value: ScriptedChild { code: code; pipes: pipes } });
+    return handleOf(Vec.len(this.children) - 1);
+  }
+
+  // The handle of a child's `which`th pipe; -1 when there is none.
+  let processPipe(this, child: i64, which: u32): i64 {
+    if (this.host) {
+      return this.hosted.pipe(child, which);
+    }
+
+    let .Some(at) = indexOf(child) else { return -1; };
+
+    if (at >= Vec.len(this.children)) {
+      return -1;
+    }
+
+    let slot = usize.fromLossy(which);
+
+    if (this.children[at] is .Some(found)) {
+      if (slot < 3) {
+        return found.pipes[slot];
+      }
+    }
+
+    return -1;
+  }
+
+  // The index in `pipes` of the pipe `handle`, when it is open. Rust gives
+  // a `&mut ScriptedPipe`; here the caller reaches it through the index.
+  let pipeOf(this, handle: i64): Option<usize> {
+    let at = indexOf(handle) |> try;
+
+    if (at < Vec.len(this.pipes) && Option.isSome(this.pipes[at])) {
+      return Option.Some { value: at };
+    }
+
+    return Option.None;
+  }
+
+  // A pipe's next byte: -1 at its end and -2 when it is an input.
+  let pipeRead(mut this, handle: i64): i32 {
+    if (this.host) {
+      return this.hosted.pipeRead(handle);
+    }
+
+    if (this.pipeOf(handle) is .Some(at)) {
+      let pipe = Option.unwrap(Mem.replace(mut this.pipes[at], Option.None));
+
+      if (!pipe.writer) {
+        let mut read: i32 = -1;
+        let mut position = pipe.at;
+
+        if (position < Vec.len(pipe.bytes)) {
+          read = i32.from(pipe.bytes[position]);
+          position = position + 1;
+        }
+
+        this.pipes[at] = Option.Some {
+          value: ScriptedPipe { writer: pipe.writer; bytes: pipe.bytes; at: position };
+        };
+
+        return read;
+      }
+
+      this.pipes[at] = Option.Some { value: pipe };
+    }
+
+    let _ = this.fail(processBadHandle());
+    return -2;
+  }
+
+  let pipeBuffered(mut this, handle: i64): usize {
+    if (this.host) {
+      return this.hosted.pipeBuffered(handle);
+    }
+
+    let .Some(at) = this.pipeOf(handle) else { return 0; };
+
+    if (this.pipes[at] is .Some(pipe)) {
+      return Vec.len(pipe.bytes) - pipe.at;
+    }
+
+    return 0;
+  }
+
+  // A byte written to a scripted child's input is dropped.
+  let pipeWrite(mut this, handle: i64, byte: u8): i32 {
+    if (this.host) {
+      return this.hosted.pipeWrite(handle, byte);
+    }
+
+    if (this.pipeOf(handle) is .Some(at)) {
+      if (this.pipes[at] is .Some(pipe)) {
+        if (pipe.writer) {
+          return 0;
+        }
+      }
+    }
+
+    return this.fail(processBadHandle());
+  }
+
+  let pipeClose(mut this, handle: i64): i32 {
+    if (this.host) {
+      return this.hosted.pipeClose(handle);
+    }
+
+    let .Some(at) = indexOf(handle) else { return this.fail(processBadHandle()); };
+
+    if (at >= Vec.len(this.pipes)) {
+      return this.fail(processBadHandle());
+    }
+
+    if (Option.isSome(Mem.replace(mut this.pipes[at], Option.None))) {
+      return 0;
+    }
+
+    return this.fail(processBadHandle());
+  }
+
+  // Moves a pipe's bytes to a new handle, leaving the old pipe empty.
+  let pipeMove(mut this, handle: i64): i64 {
+    if (this.host) {
+      return this.hosted.pipeMove(handle);
+    }
+
+    let .Some(at) = this.pipeOf(handle) else { return i64.from(this.fail(processBadHandle())); };
+    let pipe = Option.unwrap(Mem.replace(mut this.pipes[at], Option.None));
+    let writer = pipe.writer;
+
+    this.pipes[at] = Option.Some {
+      value: ScriptedPipe { writer: writer; bytes: Vec.new(); at: 0 };
+    };
+
+    Vec.push(mut this.pipes, Option.Some {
+      value: ScriptedPipe { writer: writer; bytes: pipe.bytes; at: pipe.at };
+    });
+
+    return handleOf(Vec.len(this.pipes) - 1);
+  }
+
+  // How a child ends: its exit code, or -1 less the signal; -1 when the
+  // child isn't there. The child is forgotten.
+  let processWait(mut this, child: i64): i64 {
+    if (this.host) {
+      return this.hosted.wait(child);
+    }
+
+    return match (this.takeChild(child)) {
+      | Some { value: taken } => { taken.code }
+      | None                  => { i64.from(this.fail(processBadHandle())) }
+    };
+  }
+
+  let takeChild(mut this, child: i64): Option<ScriptedChild> {
+    let at = indexOf(child) |> try;
+
+    if (at >= Vec.len(this.children)) {
+      return Option.None;
+    }
+
+    return Mem.replace(mut this.children[at], Option.None);
+  }
+
+  // A kill of a child that is there changes nothing: it ends as its entry
+  // says.
+  let processKill(mut this, child: i64): i32 {
+    if (this.host) {
+      return this.hosted.kill(child);
+    }
+
+    if (indexOf(child) is .Some(at)) {
+      if (at < Vec.len(this.children) && Option.isSome(this.children[at])) {
+        return 0;
+      }
+    }
+
+    return this.fail(processBadHandle());
+  }
+
+  let processRelease(mut this, child: i64): unit {
+    if (this.host) {
+      this.hosted.release(child);
+      return;
+    }
+
+    let _ = this.takeChild(child);
+  }
+
+  // Keeps the program's own path, `/run/<name>`.
+  let executable(mut this, name: str): i64 {
+    if (this.host) {
+      return this.hosted.executable();
+    }
+
+    let mut text = String.from(runFolder());
+    String.push(mut text, "/");
+    String.push(mut text, name);
+    let mut names: Vec<Vec<u8>> = Vec.new();
+    Vec.push(mut names, bytesOf(text));
+    this.names = names;
+    return 1;
+  }
+
+  // The names the last listing kept.
+  let names(this): Vec<Vec<u8>> {
+    if (this.host) {
+      return this.hosted.names.clone();
+    }
+
+    return this.names.clone();
+  }
+
+  let lastFileError(this): i32 {
+    if (this.host) {
+      return this.hosted.lastError;
+    }
+
+    return this.lastError;
+  }
+
+  let system(this): i32 {
+    if (this.host) {
+      return systemNumber();
+    }
+
+    return i32.fromLossy(this.given.system);
+  }
+
+  let architecture(this): i32 {
+    if (this.host) {
+      return architectureNumber();
+    }
+
+    return i32.fromLossy(this.given.architecture);
+  }
+
+  let arguments(this): Vec<String> { return this.given.arguments.clone(); }
+
+  let variable(this, name: str): Option<String> {
+    if (this.host) {
+      return Env.get(name);
+    }
+
+    return match (OrderedMap.get(this.given.environment, String.from(name))) {
+      | Some { value: text } => { Option.Some { value: text.clone() } }
+      | None                 => { Option.None }
+    };
+  }
+
+  // The clock's time in nanoseconds, the system clock's when `system`; each
+  // read of the given clock moves it one step, and both read it.
+  let clock(mut this, system: bool): u64 {
+    if (this.host && system) {
+      return this.hosted.clock(true);
+    }
+
+    if (this.host) {
+      return this.hosted.clock(false);
+    }
+
+    let now = this.nextTime();
+    this.clockReads = this.clockReads + 1;
+    return now;
+  }
+
+  // The addresses `host` names, each as its bytes (4 for v4, 16 for v6);
+  // `NotFound` when the `hosts` input doesn't name it. A text that isn't an
+  // address is left out, as the C runtime's harness build leaves it out.
+  let lookup(this, host: str): Result<Vec<Vec<u8>>, InputError> {
+    let .Some(texts) = OrderedMap.get(this.given.hosts, String.from(host)) else {
+      return Result.Err { error: InputError.NotFound };
+    };
+
+    let mut found: Vec<Vec<u8>> = Vec.new();
+
+    for (let text in texts) {
+      if (IpAddress.parse(text) is .Ok(address)) {
+        let mut bytes: Vec<u8> = Vec.new();
+
+        match (address) {
+          | V4 { bytes: octets } => {
+              for (let byte in octets) {
+                Vec.push(mut bytes, byte);
+              }
+            }
+          | V6 { bytes: octets } => {
+              for (let byte in octets) {
+                Vec.push(mut bytes, byte);
+              }
+            }
+        };
+
+        Vec.push(mut found, move bytes);
+      }
+    }
+
+    return Result.Ok { value: found };
+  }
+
+  // Looks `host` up and keeps its addresses for `found`.
+  let resolve(mut this, host: str): Result<unit, InputError> {
+    this.found = this.lookup(host) |> try;
+    return Result.Ok { value: () };
+  }
+
+  // The addresses the last `resolve` found.
+  let found(this): Vec<Vec<u8>> {
+    if (this.host) {
+      return this.hosted.found.clone();
+    }
+
+    return this.found.clone();
+  }
+
+  let entropy(this): u64 { return this.given.entropy; }
+
+  // The next entropy read: the next SplitMix64 output from the seed, as a
+  // harness build of the C runtime gives it.
+  let readEntropy(mut this): u64 {
+    if (this.host) {
+      return this.hosted.entropy();
+    }
+
+    this.entropyReads = this.entropyReads + 1;
+    let mut z = this.given.entropy.wrappingAdd(this.entropyReads.wrappingMul(0x9E37_79B9_7F4A_7C15));
+    z = (z ^ (z >> 30)).wrappingMul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrappingMul(0x94D0_49BB_1331_11EB);
+    return z ^ (z >> 31);
+  }
+}
+
+// The system the host is, as `RawFile.system` gives it: 0 Linux, 1 macOS,
+// 2 Windows.
+let systemNumber(): i32 {
+  if (Env.os() == "macos") {
+    return 1;
+  }
+
+  if (Env.os() == "windows") {
+    return 2;
+  }
+
+  return 0;
+}
+
+// The host's architecture, as `RawFile.architecture` gives it: 0 x86-64,
+// 1 ARM64.
+let architectureNumber(): i32 {
+  if (Env.architecture() == "aarch64") {
+    return 1;
+  }
+
+  return 0;
+}

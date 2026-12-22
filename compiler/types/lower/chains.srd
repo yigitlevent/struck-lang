@@ -6,17 +6,12 @@ type Callable = {
 }
 
 // One call of a chain operation, written `Ns.op(source, ...)` or piped as
-// `source |> Ns.op(...)`. Rust borrows the expressions and the operation
-// name; here each expression is named by its node (`NodeId`), and the
-// namespace and operation are owned copies.
+// `source |> Ns.op(...)`. Rust borrows the expressions; here a method takes
+// the stage's `expression` beside its link, and `linkSource(expression)` and
+// `linkArguments(expression)` read the source and the arguments from it.
 type LowerChainsLink = {
-  // The call, or the pipeline that pipes into it: its checked type is the
-  // stage's.
-  expression: NodeId;
   namespace: String;
   operation: String;
-  source: NodeId;
-  arguments: Vec<NodeId>;
 }
 
 // `Slice.groupBy`'s key function, with its result's checked type, for its
@@ -61,6 +56,10 @@ type LowerChainsSource =
   // `(a..b)`: the `usize` values from `first` up to `last`, the cursor
   // itself being each element.
   | Count { first: u32; last: u32 }
+  // `Receiver.sequence`: the prelude function `next` called with the
+  // pointer to the receiver in `receiver`, until it gives `None` (03
+  // §10.01.07).
+  | Received { receiver: u32; next: String; option: Box<IrType> }
 
   // `Sequence.unfold`: `step` called with the source behind the pointer in
   // `source` and the state in `state`, lent mutably, until it gives `None`
@@ -99,4 +98,258 @@ type LowerChainsPlan = {
   steps: Vec<(LowerChainsStep, Option<u32>)>;
   // The source's next index and its length, made when the loop is built.
   cursor: Option<(u32, u32)>;
+}
+
+// A plan's source with the type of its elements.
+type ChainsMade = (LowerChainsSource, IrType);
+
+// What a consumer does with each element.
+type ChainsSink =
+  | Fold { acc: u32; f: Callable }
+  // `tryFold` (`folds`) or `tryForEach`: `out` always holds a whole
+  // `Result`, `Ok` with the accumulator until an `Err` stops the chain.
+  | Try { folds: bool; f: Callable; out: u32; ok: u32; value: (u32, IrType) }
+  | ForEach { f: Callable }
+  | Sum { total: ChainsSumState }
+  | Count { count: u32 }
+  | Test { predicate: Callable; any: bool; lend: bool; result: u32 }
+  | Find { predicate: Callable; lend: bool; found: u32; some: (u32, u32) }
+  | Collect { out: u32; push: String }
+
+// A running sum: integers add left to right, aborting on overflow; floats
+// keep the partial sums of a binary counter, so the result is the
+// balanced-tree sum of 03 §10.02.
+type ChainsSumState =
+  | Int { local: u32 }
+  | Float { stack: u32; depth: u32; count: u32; ty: IrType }
+
+impl LowerChainsLink = {
+  let isStep(this): bool;
+  let isConsumer(this): bool;
+  // A call that makes a sequence from a collection or text.
+  let isSource(this): bool;
+}
+
+impl LowerChainsPlan = {
+  // Every local an opened plan keeps its state in, in a fixed order:
+  // what a sequence that leaves its function carries with it.
+  let locals(this, mut out: Vec<u32>): unit;
+  // How a `parallel for` reaches the source's elements by index: `Some(None)`
+  // one at each index, `Some(Some(size))` a chunk of the `size` local's
+  // count at every `size`th; `None` for a source it can't split.
+  let parallelStride(this): Option<Option<u32>>;
+  // An opened plan's next index and its length.
+  let cursor(this): (u32, u32);
+  // The same plan over other locals, `map` giving each one's new local.
+  let remap(mut this, map: UnorderedMap<u32, u32>): unit;
+  // A plan over a sequence made elsewhere, held in `seq`.
+  let dynamic(seq: u32, move element: IrType): LowerChainsPlan;
+  // Whether the chain owns elements it must destroy when it stops.
+  let owns(this): bool;
+}
+
+impl FnLowerer = {
+  // The chain operation `expression` lowered as a loop, or `None` when
+  // it isn't one. A sequence that isn't consumed here is an error: only
+  // a binding, a consumer or a `for` loop takes one.
+  let chainValue(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression): Lowered<Option<LowerValue>>;
+  // Whether the prelude's body of the stage's operation is a real one.
+  let hasPreludeBody(this, checked: CheckedProject, cx: Lowerer, stage: Expression, link: LowerChainsLink): bool;
+  // `let q = sequence`: the sequence's plan, kept until it is consumed.
+  // `None` when the binding isn't a sequence.
+  let sequenceBinding(mut this, checked: CheckedProject, mut cx: Lowerer, id: NodeId, value: Expression): Lowered<Option<bool>>;
+  // Whether `for` over `iterable` runs a chain: a fused chain of steps,
+  // or a sequence.
+  let isChainLoop(this, checked: CheckedProject, cx: Lowerer, iterable: Expression): bool;
+  // `T` when `expression` is a `Sequence<T>`.
+  let sequenceElement(this, checked: CheckedProject, cx: Lowerer, expression: Expression): Option<Type>;
+  // The binding a name reads, when it holds a sequence's plan.
+  let sequenceLocal(this, checked: CheckedProject, cx: Lowerer, expression: Expression): Option<NodeKey>;
+  // `for (let name in iterable)` over a chain: the body runs with each
+  // element, bound by value.
+  let chainLoop(mut this, checked: CheckedProject, mut cx: Lowerer, bindingId: NodeId, name: str, iterable: Expression, body: Block, span: Span): Lowered<bool>;
+  // The plan over the elements of the `Vec` the step `iterable` makes.
+  let collectedPlan(mut this, checked: CheckedProject, mut cx: Lowerer, iterable: Expression): Lowered<Option<LowerChainsPlan>>;
+  // The plan of the chain `expression` makes: a sequence local's, or
+  // one built from its stages, evaluating the source and then each
+  // step's arguments in source order. `fused` follows `Slice`/`Vec`
+  // steps back to their source; otherwise a `Slice`/`Vec` value is the
+  // source.
+  let planOf(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, fused: bool): Lowered<Option<LowerChainsPlan>>;
+  // A plan over the value `stage.source` evaluates to: references into
+  // a slice for a `Slice` stage, the elements of a consumed `Vec` for a
+  // `Vec` one.
+  let planOfValue(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, link: LowerChainsLink): Lowered<Option<LowerChainsPlan>>;
+  // The plan of `(a..b)`: both ends evaluated, in order, and counted
+  // from `a` (02 §07.06.04 "Sequences").
+  let rangePlan(mut this, checked: CheckedProject, mut cx: Lowerer, start: Expression, end: Expression, span: Span): Lowered<Option<LowerChainsPlan>>;
+  // `(a..b)` as a value that leaves where it is made: a boxed sequence.
+  let rangeValue(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression): Lowered<LowerValue>;
+  // The plan of a call that makes a sequence: its arguments evaluated.
+  let sourcePlan(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, link: LowerChainsLink): Lowered<Option<LowerChainsPlan>>;
+  // A local that points at the value an `unfold` reads.
+  let unfoldSource(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, span: Span, loc: Loc): Lowered<Option<u32>>;
+  // `Sequence.unfold(source, state, step)`: a pointer to the source,
+  // the state moved in, and the step (02 §07.06.04).
+  let unfoldPlan(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, link: LowerChainsLink): Lowered<Option<LowerChainsPlan>>;
+  // The step's next element, or a jump to `end` when it gives `None`.
+  let unfoldNext(mut this, cx: Lowerer, source: LowerChainsSource, element: IrType, end: u32, loc: Loc): Lowered<u32>;
+  let someOrEnd(mut this, cx: Lowerer, move got: Operand, option: IrType, element: IrType, end: u32, loc: Loc): u32;
+  // Evaluates `stage`'s arguments and adds it to `plan`. `false` when
+  // the code diverged.
+  let pushStep(mut this, checked: CheckedProject, mut cx: Lowerer, mut plan: LowerChainsPlan, stage: Expression, link: LowerChainsLink): Lowered<bool>;
+  // The function value `argument` evaluates to, in a local.
+  let callable(mut this, checked: CheckedProject, mut cx: Lowerer, argument: Option<View<Expression>>, span: Span): Lowered<Option<Callable>>;
+  // The element type of the `Vec<T>` or `Sequence<T>` a stage gives.
+  let elementOf(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression): Lowered<IrType>;
+  // Makes the plan's counters: the source's next index and length, and
+  // each step's count.
+  let open(mut this, cx: Lowerer, mut plan: LowerChainsPlan, loc: Loc): unit;
+  // `windows`' count of windows into `length`, which holds the slice's
+  // length: `length - size + 1`, or 0 when the slice is shorter.
+  let windowCount(mut this, cx: Lowerer, length: u32, size: u32, loc: Loc): unit;
+  // Emits the code that takes the plan's next element through its
+  // steps: it goes on with the element's local and type, or jumps to
+  // `end` once the source or a `zip` runs out.
+  let nextOf(mut this, checked: CheckedProject, mut cx: Lowerer, plan: LowerChainsPlan, end: u32, loc: Loc): Lowered<(u32, IrType)>;
+  // The next element of an indexed source, or a jump to `end`.
+  let indexedNext(mut this, mut cx: Lowerer, source: LowerChainsSource, index: u32, length: u32, ty: IrType, end: u32, loc: Loc): u32;
+  // Takes the element in `value` through the plan's steps.
+  let nextSteps(mut this, checked: CheckedProject, mut cx: Lowerer, plan: LowerChainsPlan, head: u32, end: u32, value: u32, move ty: IrType, loc: Loc): Lowered<(u32, IrType)>;
+  // The next run of a `Slice.groupBy`, or a jump to `end`: the cursor
+  // moves past each neighbour whose key equals the run's first one.
+  let groupNext(mut this, checked: CheckedProject, mut cx: Lowerer, source: LowerChainsSource, index: u32, length: u32, end: u32, loc: Loc): Lowered<u32>;
+  // `index < length`, for two `usize` locals.
+  let below(mut this, cx: Lowerer, index: u32, length: u32, loc: Loc): Operand;
+  // The key function's result for a reference to the slice element at
+  // `index`.
+  let keyAt(mut this, cx: Lowerer, key: Callable, view: u32, index: u32, ty: IrType, loc: Loc): Operand;
+  // Ends the chain at `end` when `at` has reached `length`, destroying
+  // the element in hand.
+  let until(mut this, cx: Lowerer, at: u32, move length: Operand, value: u32, ty: IrType, end: u32, loc: Loc): unit;
+  // The source's element at `index`.
+  let sourceItem(mut this, mut cx: Lowerer, source: LowerChainsSource, index: u32, length: u32, ty: IrType, loc: Loc): Rvalue;
+  // After the loop: the elements the chain still owns, in index order,
+  // then its steps' functions; a consumed `Vec`'s buffer is freed.
+  // A sequence binding's chain that nothing consumed: every element it owns
+  // is destroyed, in index order.
+  let closeUnconsumed(mut this, cx: Lowerer, move mut plan: LowerChainsPlan, loc: Loc): unit;
+  let close(mut this, cx: Lowerer, move plan: LowerChainsPlan, loc: Loc): unit;
+  // Destroys the elements at `at` (an index projection by `index`) from
+  // `index` up to `length`, in index order.
+  let destroyRest(mut this, cx: Lowerer, move at: IrPlace, element: IrType, index: u32, move length: Operand, loc: Loc): unit;
+  // Runs `plan` into the consumer (or collecting step) `stage`.
+  let consume(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, link: LowerChainsLink, move plan: LowerChainsPlan): Lowered<LowerValue>;
+  // One element into the consumer: it goes on to the next element, or
+  // jumps to `exit` when the consumer stops.
+  let sink(mut this, cx: Lowerer, sink: ChainsSink, value: u32, ty: IrType, exit: u32, loc: Loc): unit;
+  // Switches the allocation budget's counting off or back on
+  // (`struck_uncounted`), around memory the interpreter doesn't count.
+  let counting(mut this, mut cx: Lowerer, on: bool, loc: Loc): unit;
+  let sumState(mut this, ty: IrType, loc: Loc): ChainsSumState;
+  // Adds `item` to the running sum. A float goes on the stack; then the
+  // top two partial sums merge once for each trailing zero of the new
+  // count, so each holds a power of two of the elements.
+  let sumAdd(mut this, cx: Lowerer, total: ChainsSumState, move item: Operand, loc: Loc): unit;
+  // `stack[depth - 2] = stack[depth - 2] + stack[depth - 1]`, one fewer.
+  let mergeTop(mut this, cx: Lowerer, stack: u32, depth: u32, ty: IrType, loc: Loc): unit;
+  // The sum: an integer's total, or the float stack combined from the
+  // top down, each partial sum added to the one below it.
+  let sumTotal(mut this, cx: Lowerer, move total: ChainsSumState, ty: IrType, loc: Loc): u32;
+  // The number an element is: itself, or what it refers to.
+  let number(mut this, cx: Lowerer, value: u32, ty: IrType, loc: Loc): Operand;
+  // The value in `local`, moved unless it is `Copy`.
+  let take(mut this, cx: Lowerer, local: u32, ty: IrType): Operand;
+  // Destroys the value in `local`.
+  let destroy(mut this, cx: Lowerer, local: u32, ty: IrType, loc: Loc): unit;
+  // A new `usize` local holding the value of `local`.
+  let copyOf(mut this, local: u32, loc: Loc): u32;
+  let increment(mut this, local: u32, loc: Loc): unit;
+  // The element type of the `Vec` in `vec`.
+  let vecElement(this, cx: Lowerer, vec: u32): IrType;
+  // Calls the predicate with the element, or a reference to it.
+  let predicate(mut this, cx: Lowerer, testArgument: Callable, value: u32, ty: IrType, lend: bool, loc: Loc): Operand;
+  // Calls the function value `f` with `args`: a closure's lambda with
+  // its environment, a function pointer, or a `dyn Fn` through its
+  // vtable, through any references or box.
+  let callValue(mut this, cx: Lowerer, f: Callable, move args: Vec<Operand>, move result: IrType, loc: Loc): Operand;
+  let callSymbol(mut this, cx: Lowerer, move symbol: String, move args: Vec<Operand>, move result: IrType, loc: Loc): Operand;
+  let callDirectCallee(mut this, cx: Lowerer, move callee: Callee, move args: Vec<Operand>, move result: IrType, loc: Loc): Operand;
+  let errorAt(this, loc: Loc, message: str): LowerError;
+  // Private helpers that split the long functions above.
+  // The IR type of local `local`.
+  let chainLocalType(this, local: u32): IrType;
+  // The plan over a sequence made elsewhere: its value, pulled through its method.
+  let dynamicPlan(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression): Lowered<Option<LowerChainsPlan>>;
+  // Whether a step's source is itself a chain or a sequence the plan follows.
+  let followsSource(this, checked: CheckedProject, cx: Lowerer, source: Expression, fused: bool): bool;
+  // The plan over a slice view `value` of type `ty`.
+  let sliceValuePlan(mut this, checked: CheckedProject, cx: Lowerer, link: LowerChainsLink, move value: Operand, ty: IrType, span: Span, loc: Loc): Lowered<Option<LowerChainsPlan>>;
+  // The plan over the elements of a consumed `Vec` in `value` of type `ty`.
+  let vecValuePlan(mut this, checked: CheckedProject, cx: Lowerer, move value: Operand, move ty: IrType, span: Span, loc: Loc): Lowered<Option<LowerChainsPlan>>;
+  // The source and element type of the call `link`, whose source value is in `holder`.
+  let sourceOf(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, link: LowerChainsLink, holder: u32, target: IrType, span: Span, loc: Loc): Lowered<Option<ChainsMade>>;
+  let receivedSource(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, holder: u32, span: Span): Lowered<Option<ChainsMade>>;
+  let refsSource(this, checked: CheckedProject, cx: Lowerer, link: LowerChainsLink, holder: u32, target: IrType, span: Span): Lowered<Option<ChainsMade>>;
+  let chunksSource(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, link: LowerChainsLink, holder: u32, target: IrType, span: Span, loc: Loc): Lowered<Option<ChainsMade>>;
+  let groupsSource(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, holder: u32, target: IrType, span: Span): Lowered<Option<ChainsMade>>;
+  let textSource(mut this, checked: CheckedProject, mut cx: Lowerer, link: LowerChainsLink, holder: u32, span: Span): Lowered<Option<ChainsMade>>;
+  let splitSource(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, holder: u32, span: Span, loc: Loc): Lowered<Option<ChainsMade>>;
+  let rowsSource(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, holder: u32, span: Span): Lowered<Option<ChainsMade>>;
+  let drainSource(mut this, checked: CheckedProject, mut cx: Lowerer, holder: u32, target: IrType, span: Span, loc: Loc): Lowered<Option<ChainsMade>>;
+  // `functionSymbol` and `methodSymbol` with an error placed at `span`.
+  let functionSymbolAt(mut this, checked: CheckedProject, mut cx: Lowerer, key: SymbolKey, arguments: Vec<Type>, span: Span): Lowered<String>;
+  let methodSymbolAt(mut this, checked: CheckedProject, mut cx: Lowerer, ty: SymbolKey, name: str, arguments: Vec<Type>, span: Span): Lowered<String>;
+  // The step a `zip` or `zipMut` adds, with its other source evaluated.
+  let zipStep(mut this, checked: CheckedProject, mut cx: Lowerer, link: LowerChainsLink, argument: Option<View<Expression>>, span: Span, loc: Loc): Lowered<Option<LowerChainsStep>>;
+  // The length a plan's source starts with.
+  let openLength(mut this, cx: Lowerer, source: LowerChainsSource, loc: Loc): Rvalue;
+  let partsLength(mut this, cx: Lowerer, text: u32, separator: Option<u32>, loc: Loc): Rvalue;
+  // Opens the plan inside a `zip` step.
+  let openStep(mut this, cx: Lowerer, mut step: LowerChainsStep, loc: Loc): unit;
+  // The next element of any source, or a jump to `end`.
+  let sourceNext(mut this, checked: CheckedProject, mut cx: Lowerer, source: LowerChainsSource, index: u32, length: u32, ty: IrType, end: u32, loc: Loc): Lowered<u32>;
+  // Takes the element through one step.
+  let stepNext(mut this, checked: CheckedProject, mut cx: Lowerer, step: LowerChainsStep, count: u32, head: u32, end: u32, value: u32, ty: IrType, loc: Loc): Lowered<(u32, IrType)>;
+  let stepMap(mut this, cx: Lowerer, function: Callable, out: IrType, value: u32, ty: IrType, loc: Loc): (u32, IrType);
+  let stepFilter(mut this, cx: Lowerer, predicate: Callable, borrowed: bool, head: u32, value: u32, ty: IrType, loc: Loc): (u32, IrType);
+  let stepTakeWhile(mut this, cx: Lowerer, predicate: Callable, end: u32, value: u32, ty: IrType, loc: Loc): (u32, IrType);
+  let stepZipRefs(mut this, cx: Lowerer, view: u32, count: u32, end: u32, value: u32, ty: IrType, loc: Loc): Lowered<(u32, IrType)>;
+  let stepZipOwned(mut this, cx: Lowerer, vec: u32, at: u32, end: u32, value: u32, ty: IrType, loc: Loc): (u32, IrType);
+  let stepZipChain(mut this, checked: CheckedProject, mut cx: Lowerer, other: LowerChainsPlan, end: u32, value: u32, ty: IrType, loc: Loc): Lowered<(u32, IrType)>;
+  let stepEnumerate(mut this, cx: Lowerer, count: u32, value: u32, ty: IrType, loc: Loc): (u32, IrType);
+  // A new local holding the pair `first`, `second` of type `pairType`.
+  let chainPair(mut this, move first: Operand, move second: Operand, move pairType: IrType, loc: Loc): u32;
+  // The comparison of two group keys: an operand that is `true` when they are equal.
+  let groupSame(mut this, checked: CheckedProject, mut cx: Lowerer, first: u32, next: u32, keyType: Type, keyIr: IrType, span: Span, loc: Loc): Lowered<Operand>;
+  // The source's element for a text, a run of parts, or a chunk.
+  let textItem(mut this, cx: Lowerer, text: u32, decode: Option<String>, index: u32, ty: IrType, loc: Loc): Rvalue;
+  let partsItem(mut this, mut cx: Lowerer, text: u32, separator: Option<u32>, index: u32, loc: Loc): Rvalue;
+  let chunkItem(mut this, cx: Lowerer, view: u32, size: u32, mutable: bool, windows: bool, index: u32, length: u32, ty: IrType, loc: Loc): Rvalue;
+  // The consumer `link` makes of `stage`, its arguments evaluated; `None` when the code diverged.
+  let sinkFor(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, link: LowerChainsLink, result: IrType, lend: bool, span: Span, loc: Loc): Lowered<Option<ChainsSink>>;
+  let foldSink(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, result: IrType, span: Span, loc: Loc): Lowered<Option<ChainsSink>>;
+  let trySink(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, link: LowerChainsLink, result: IrType, span: Span, loc: Loc): Lowered<Option<ChainsSink>>;
+  let testSink(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, link: LowerChainsLink, lend: bool, span: Span, loc: Loc): Lowered<Option<ChainsSink>>;
+  let findSink(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, result: IrType, lend: bool, span: Span, loc: Loc): Lowered<Option<ChainsSink>>;
+  let collectSink(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, result: IrType, span: Span, loc: Loc): Lowered<Option<ChainsSink>>;
+  // The value a finished consumer gives.
+  let sinkValue(mut this, cx: Lowerer, move sink: ChainsSink, result: IrType, loc: Loc): u32;
+  // One element into each kind of consumer.
+  let sinkFold(mut this, cx: Lowerer, acc: u32, f: Callable, value: u32, ty: IrType, loc: Loc): unit;
+  let sinkTry(mut this, cx: Lowerer, folds: bool, f: Callable, out: u32, ok: u32, slot: (u32, IrType), value: u32, ty: IrType, exit: u32, loc: Loc): unit;
+  let sinkForEach(mut this, cx: Lowerer, f: Callable, value: u32, ty: IrType, loc: Loc): unit;
+  let sinkTest(mut this, cx: Lowerer, predicate: Callable, any: bool, lend: bool, result: u32, value: u32, ty: IrType, exit: u32, loc: Loc): unit;
+  let sinkFind(mut this, cx: Lowerer, predicate: Callable, lend: bool, found: u32, some: (u32, u32), value: u32, ty: IrType, exit: u32, loc: Loc): unit;
+  let sinkCollect(mut this, cx: Lowerer, out: u32, push: String, value: u32, ty: IrType, loc: Loc): unit;
+  // The float part of `sumAdd`.
+  let sumAddFloat(mut this, cx: Lowerer, stack: u32, depth: u32, count: u32, ty: IrType, move item: Operand, loc: Loc): unit;
+  // The callee and leading arguments of a call of the function value of type `ty` at `place`; `None` for a closure that was never made.
+  let callableTarget(mut this, cx: Lowerer, move place: IrPlace, ty: Type, loc: Loc): Option<(Callee, Vec<Operand>)>;
+  // The chain operation whose code diverged: `Some(None)`.
+  let divergedChain(this): Lowered<Option<LowerValue>>;
+  // A sequence that leaves where it is made: a value.
+  let boxedChain(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression): Lowered<Option<LowerValue>>;
+  // Closes one step's state, collecting the functions to drop last.
+  let closeStep(mut this, cx: Lowerer, step: LowerChainsStep, loc: Loc, mut functions: Vec<u32>): unit;
 }

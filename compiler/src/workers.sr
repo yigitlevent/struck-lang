@@ -1,0 +1,101 @@
+// 04 §11.01.03 "Parallel checking": work split over threads of the one
+// process. Each index runs on whichever thread is free, and the results
+// come back in the indexes' order, so what a caller builds from them is the
+// same as from a plain loop.
+
+// The stack of each worker: as `driver:analysisStackBytes`, every pass
+// recurses over the syntax tree.
+let workerStackBytes(): usize { return 64 * 1024 * 1024; }
+
+// `work` of each index below `count`, in the indexes' order, on at most
+// `threads` threads; one thread runs it here, with no other.
+export let inParallel<T: Send, F: Sync + Fn(usize) -> T @effects(alloc, io, panic, block)>(threads: usize, count: usize, work: F): Vec<T> {
+  let mut done: Vec<T> = Vec.new();
+
+  if (threads <= 1 || count <= 1) {
+    let mut index: usize = 0;
+
+    while (index < count) {
+      Vec.push(mut done, work(index));
+      index = index + 1;
+    }
+
+    return done;
+  }
+
+  let mut slots: Vec<Option<T>> = Vec.new();
+  let mut index: usize = 0;
+
+  while (index < count) {
+    Vec.push(mut slots, Option.None);
+    index = index + 1;
+  }
+
+  let mut workers = threads;
+
+  if (workers > count) {
+    workers = count;
+  }
+
+  let next = AtomicUsize.new(0);
+  let results = Mutex.new(move slots);
+
+  Thread.scope((s) => {
+    let mut started: usize = 0;
+
+    while (started < workers) {
+      s.spawnWithStack(() => {
+        share(work, count, next, results);
+      }, workerStackBytes());
+
+      started = started + 1;
+    }
+  });
+
+  let mut held = results.lock();
+
+  for (let slot in Vec.drain(mut held)) {
+    Vec.push(mut done, Option.expect(move slot, "every index ran"));
+  }
+
+  return done;
+}
+
+// One worker of `inParallel`: it takes the next index until none is left.
+let share<T: Send, F: Sync + Fn(usize) -> T @effects(alloc, io, panic, block)>(work: F, count: usize, next: AtomicUsize, results: Mutex<Vec<Option<T>>>): unit {
+  let mut index = next.fetchAdd(1);
+
+  while (index < count) {
+    let value = work(index);
+    let mut held = results.lock();
+    putSlot(mut held, index, move value);
+    index = next.fetchAdd(1);
+  }
+}
+
+let putSlot<T>(mut slots: Vec<Option<T>>, index: usize, move value: T): unit {
+  slots[index] = Option.Some { value: value };
+}
+
+// The threads of a check: one a logical processor, or `STRUCK_CHECK_THREADS`
+// when it is set to a count above 0.
+export let checkThreads(): usize { return threadsFrom("STRUCK_CHECK_THREADS"); }
+
+// A thread a logical processor, or the count the variable `name` gives.
+export let threadsFrom(name: str): usize {
+  let mut threads = Thread.coreCount();
+
+  if (Env.get(name) is .Some(text)) {
+    if (u32.parse(text) is .Ok(given)) {
+      if (given > 0) {
+        threads = usize.fromLossy(given);
+      }
+    }
+  }
+
+  if (threads == 0) {
+    threads = 1;
+  }
+
+  return threads;
+}

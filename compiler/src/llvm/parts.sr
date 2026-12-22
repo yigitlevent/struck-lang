@@ -1,0 +1,146 @@
+// A large module written as parts (04 §11.02.01 "Compiling in parts"):
+// each part is a module of its own, so `clang` compiles them side by side.
+
+// The byte range of the body that part `index` holds, given `lows`, the
+// first unit of each part.
+let partBytes(emitter: Emitter, lows: Vec<usize>, index: usize, length: usize): (usize, usize) {
+  let units = Vec.len(emitter.unitStarts);
+  let mut start = 0;
+
+  if (index > 0) {
+    start = length;
+
+    if (lows[index] < units) {
+      start = emitter.unitStarts[lows[index]];
+    }
+  }
+
+  let mut end = length;
+
+  if (index + 1 < Vec.len(lows)) {
+    if (lows[index + 1] < units) {
+      end = emitter.unitStarts[lows[index + 1]];
+    }
+  }
+
+  return (start, end);
+}
+
+// The first unit of each part: the units are cut where the body's bytes
+// are, so the parts are of one size whatever the functions are.
+let partLows(emitter: Emitter, count: usize, length: usize): Vec<usize> {
+  let units = Vec.len(emitter.unitStarts);
+  let mut lows: Vec<usize> = Vec.new();
+  Vec.push(mut lows, 0);
+  let mut at: usize = 0;
+
+  for (let index in 1..count) {
+    let target = length / count * index;
+
+    while (at < units && emitter.unitStarts[at] < target) {
+      at += 1;
+    }
+
+    Vec.push(mut lows, at);
+  }
+
+  return lows;
+}
+
+// The indices of the constants the units `low` up to `high` and, for the
+// first part, the globals refer to, each once and in order.
+let partConstants(emitter: Emitter, lows: Vec<usize>, index: usize): Vec<usize> {
+  let units = Vec.len(emitter.unitStarts);
+  let mut first: usize = 0;
+
+  if (index > 0 && lows[index] < units) {
+    first = emitter.unitTouched[lows[index]];
+  }
+  else if (index > 0) {
+    first = Vec.len(emitter.touched);
+  }
+
+  let mut to = Vec.len(emitter.touched);
+
+  if (index + 1 < Vec.len(lows) && lows[index + 1] < units) {
+    to = emitter.unitTouched[lows[index + 1]];
+  }
+
+  let mut indices: Vec<usize> = Vec.new();
+
+  for (let at in first..to) {
+    Vec.push(mut indices, emitter.touched[at]);
+  }
+
+  Vec.sortBy(mut indices, (value: usize) => value);
+  let mut once: Vec<usize> = Vec.new();
+
+  for (let value in indices) {
+    let last = Vec.len(once);
+
+    if (last == 0 || once[last - 1] != value) {
+      Vec.push(mut once, value);
+    }
+  }
+
+  return once;
+}
+
+// The text of each of `count` parts of the module whose header is `head`
+// and whose units, globals first, are `body`. Every part has the header,
+// the declarations of the globals and functions the others define, the
+// constants its code refers to, and its own units; an `internal` unit is
+// `hidden`, so the others can call it and the link makes it internal again.
+export let assembleParts(emitter: Emitter, head: String, body: String, count: usize): Vec<String> {
+  let length = String.len(body);
+  let lows = partLows(emitter, count, length);
+  let units = Vec.len(emitter.unitStarts);
+  let mut parts: Vec<String> = Vec.new();
+  let mut spot: usize = 0;
+
+  for (let index in 0..count) {
+    let (start, end) = partBytes(emitter, lows, index, length);
+    let mut part = String.new();
+    String.push(mut part, head);
+
+    if (index > 0) {
+      for (let declaration in emitter.globalDecls) {
+        String.push(mut part, "{declaration}\n");
+      }
+    }
+
+    let low = lows[index];
+    let mut high = units;
+
+    if (index + 1 < count) {
+      high = lows[index + 1];
+    }
+
+    for (let unit in 0..units) {
+      if ((unit < low || unit >= high) && String.len(emitter.unitDecls[unit]) > 0) {
+        String.push(mut part, "{emitter.unitDecls[unit]}\n");
+      }
+    }
+
+    let constants = partConstants(emitter, lows, index);
+
+    for (let at in constants) {
+      String.push(mut part, "{emitter.constants[at]}\n");
+    }
+
+    let mut cursor = start;
+
+    while (spot < Vec.len(emitter.spots) && emitter.spots[spot] < end) {
+      let word = emitter.spots[spot];
+      String.push(mut part, Option.unwrapOr(body.slice(cursor, word), ""));
+      String.push(mut part, "hidden ");
+      cursor = word + 9;
+      spot += 1;
+    }
+
+    String.push(mut part, Option.unwrapOr(body.slice(cursor, end), ""));
+    Vec.push(mut parts, move part);
+  }
+
+  return parts;
+}

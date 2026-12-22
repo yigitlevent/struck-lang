@@ -1,0 +1,87 @@
+// A map keyed by node, one shared part per module (04 §11.01.03
+// "Incremental checking").
+
+let key(module: u32, node: u32): NodeKey {
+  return NodeKey { module: ModuleId.from(module); node: NodeId.from(node) };
+}
+
+test "acceptsInsertsAndReadsLikeAnOrderedMap" {
+  let mut map: NodeMap<i32> = NodeMap.new();
+  assert(Option.isNone(NodeMap.insert(mut map, key(2, 5), 25)));
+  assert(Option.isNone(NodeMap.insert(mut map, key(0, 9), 9)));
+  assert(Option.isNone(NodeMap.insert(mut map, key(2, 1), 21)));
+  assert(NodeMap.insert(mut map, key(2, 5), 26) == Option.Some(25));
+  assert(NodeMap.len(map) == 3);
+  assert(Option.unwrap(NodeMap.get(map, key(2, 5))) == 26);
+  assert(!NodeMap.contains(map, key(1, 5)));
+  assert(!NodeMap.contains(map, key(7, 5)));
+
+  if (NodeMap.getMut(mut map, key(0, 9)) is .Some(value)) {
+    value = 10;
+  }
+
+  assert(Option.unwrap(NodeMap.get(map, key(0, 9))) == 10);
+  assert(NodeMap.remove(mut map, key(2, 1)) == Option.Some(21));
+  assert(NodeMap.len(map) == 2);
+}
+
+test "acceptsIterationInKeyOrderAcrossModules" {
+  let mut map: NodeMap<i32> = NodeMap.new();
+  NodeMap.insert(mut map, key(3, 2), 32);
+  NodeMap.insert(mut map, key(0, 4), 4);
+  NodeMap.insert(mut map, key(3, 1), 31);
+  NodeMap.insert(mut map, key(0, 1), 1);
+  let mut seen: Vec<i32> = Vec.new();
+
+  for (let entry in NodeMap.entries(map)) {
+    Vec.push(mut seen, entry.value);
+  }
+
+  assert(seen == Vec.from([1, 4, 31, 32]));
+  let mut keys: Vec<u32> = Vec.new();
+
+  for (let k in NodeMap.keys(map)) {
+    Vec.push(mut keys, u32.from(k.node));
+  }
+
+  assert(keys == Vec.from([1u32, 4u32, 1u32, 2u32]));
+}
+
+test "acceptsAWriteThatCopiesOnlyTheSharedPartItWrites" {
+  let mut first: NodeMap<i32> = NodeMap.new();
+  NodeMap.insert(mut first, key(0, 1), 1);
+  NodeMap.insert(mut first, key(1, 1), 11);
+  let mut second = first.clone();
+  NodeMap.insert(mut second, key(1, 2), 12);
+  // Module 0's part is held by both maps and the copy read here.
+  assert(Arc.strongCount(NodeMap.part(first, 0)) == 3);
+  assert(Arc.strongCount(NodeMap.part(first, 1)) == 2);
+  assert(NodeMap.len(first) == 2);
+  assert(NodeMap.len(second) == 3);
+}
+
+test "acceptsAFileVecJoiningItsPartsInPathOrder" {
+  let mut facts: FileVec<i32> = FileVec.new();
+  FileVec.push(mut facts, "src/b.sr", 2);
+  FileVec.push(mut facts, "src/a.sr", 1);
+  FileVec.push(mut facts, "src/b.sr", 3);
+  FileVec.push(mut facts, "types/a.srd", 4);
+  assert(FileVec.len(facts) == 4);
+  assert(FileVec.joined(facts) == Vec.from([1, 2, 3, 4]));
+
+  assert(FileVec.paths(facts)
+    == Vec.from([String.from("src/a.sr"), String.from("src/b.sr"), String.from("types/a.srd")]));
+}
+
+test "acceptsAFileVecPartReplacedWhileAnotherVecSharesTheRest" {
+  let mut first: FileVec<i32> = FileVec.new();
+  FileVec.push(mut first, "src/a.sr", 1);
+  FileVec.push(mut first, "src/b.sr", 2);
+  let mut second = first.clone();
+  FileVec.setPart(mut second, "src/b.sr", Arc.new(Vec.from([5, 6])));
+  FileVec.push(mut second, "src/a.sr", 7);
+  assert(FileVec.joined(first) == Vec.from([1, 2]));
+  assert(FileVec.joined(second) == Vec.from([1, 7, 5, 6]));
+  // Each vector holds its own `src/a.sr` part now, and `src/b.sr`'s differ.
+  assert(Arc.strongCount(FileVec.part(first, "src/a.sr")) == 2);
+}

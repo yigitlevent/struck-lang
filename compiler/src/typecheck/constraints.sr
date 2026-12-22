@@ -1,0 +1,177 @@
+import typecheck(displayType, isNumeric, unresolvedVariables, unwrapReferenceType);
+
+
+// Whether `ty` is still unknown or already an error: a constraint on it
+// waits or is dropped.
+let isOpen(ty: Type): bool { return ty is Variable { id: _ } || ty is Error; }
+
+// Everything in `items`, taken out: the field is left empty.
+export let takeItems<T>(mut items: Vec<T>): Vec<T> {
+  let mut taken: Vec<T> = Vec.new();
+
+  for (let item in Vec.drain(mut items)) {
+    Vec.push(mut taken, move item);
+  }
+
+  return taken;
+}
+
+impl TypeChecker = {
+  let checkFieldConstraints(mut this, project: ResolvedProject): unit {
+    let mut constraints = takeItems(mut this.deferred.fieldConstraints);
+
+    for (let mut constraint in Vec.drain(mut constraints)) {
+      if (Option.isSome(constraint.stage)) {
+        let stage = Option.unwrap(move constraint.stage);
+        this.checkDeferredStage(project, constraint.moduleIndex, stage, constraint.receiver, constraint.result);
+      }
+      else {
+        this.checkFieldConstraint(project, constraint);
+      }
+    }
+  }
+
+  // One deferred access whose short stage, if it had one, is checked.
+  let checkFieldConstraint(mut this, project: ResolvedProject, constraint: FieldConstraint): unit {
+    let receiver = this.resolveType(project, constraint.receiver.clone());
+
+    if (isOpen(receiver)) {
+      return;
+    }
+
+    let range = project.modules[constraint.moduleIndex].source.range(constraint.span);
+    let through = unwrapReferenceType(receiver.clone());
+
+    // A lambda parameter that became a type parameter: its method comes from
+    // the parameter's bounds.
+    if (through is Parameter { node: node, name: parameter, bounds: _ }) {
+      if (constraint.call is .Some(call)) {
+        this.boundMethodAccess(project, constraint, call, node, parameter.clone(), range.clone());
+        return;
+      }
+    }
+
+    if (constraint.call is .Some(call)) {
+      if (this.concreteMethod(project, through, constraint.name) is .Some(found)) {
+        let (via, origin) = found.clone();
+
+        let traitName: Option<String> = if (via == MethodVia.Inherent) {
+          Option.None
+        }
+        else {
+          Option.Some(origin.clone())
+        };
+
+        let recorded = MethodCall {
+          range: range.clone();
+          name: constraint.name.clone();
+          via: via;
+          traitName: traitName;
+          traitArguments: Vec.new();
+        };
+
+        let _ = NodeMap.insert(mut this.output.methodCalls, call.site, move recorded);
+      }
+    }
+
+    let mut fieldType = Type.Error;
+
+    if (this.methodType(project, receiver.clone(), constraint.name) is .Some(found)) {
+      fieldType = found.clone();
+    }
+    else {
+      fieldType = this.fieldType(project, constraint.moduleIndex, receiver, constraint.name, constraint.span, constraint.typeQualifier);
+    }
+
+    this.unify(project, constraint.result.clone(), move fieldType, move range, "deferred field or method access");
+  }
+
+  // A deferred method call on a receiver that is a type parameter: the
+  // method comes from the parameter's bounds.
+  let boundMethodAccess(mut this, project: ResolvedProject, constraint: FieldConstraint, call: DeferredCall, node: NodeKey, parameter: String, range: SourceRange): unit {
+    let mut candidates = this.boundMethods(project, node, constraint.name, range.clone(), Option.None, constraint.moduleIndex, call.site);
+    let count = Vec.len(candidates);
+
+    if (count == 0) {
+      this.reportMissingBoundMethod(parameter, constraint.name, range);
+      return;
+    }
+
+    if (count > 1) {
+      let message = "cannot tell which bound of `{parameter}` gives the method `{constraint.name}`; give the receiver a type";
+      this.error("T0003", move message, move range.clone());
+      return;
+    }
+
+    let ty = Vec.remove(mut candidates, 0);
+    let mut arguments: Vec<Type> = Vec.new();
+
+    for (let argument in ty.arguments) {
+      Vec.push(mut arguments, this.resolveType(project, argument.clone()));
+    }
+
+    let traitName: Option<String> = Option.Some(ty.origin.clone());
+
+    let recorded = MethodCall {
+      range: range.clone();
+      name: constraint.name.clone();
+      via: ty.via;
+      traitName: traitName;
+      traitArguments: arguments;
+    };
+
+    let _ = NodeMap.insert(mut this.output.methodCalls, call.site, move recorded);
+
+    if (ty.receiver is .Some(mode)) {
+      let _ = NodeMap.insert(mut this.output.boundReceivers, call.receiver.node, mode);
+
+      if (mode == ReceiverMode.Mutable) {
+        this.reportMutableReceiver(project, call.receiver, constraint.name);
+      }
+    }
+
+    this.unify(project, constraint.result.clone(), ty.ty.clone(), move range.clone(), "deferred field or method access");
+  }
+
+  let checkUnresolvedInferenceSites(mut this, project: ResolvedProject): unit {
+    let mut sites = takeItems(mut this.deferred.inferenceSites);
+
+    for (let site in Vec.drain(mut sites)) {
+      let mut variables: OrderedSet<u32> = OrderedSet.new();
+      unresolvedVariables(this.resolveType(project, site.ty.clone()), mut variables);
+
+      // One report per unknown: a binding whose type only waits on an unknown
+      // already reported (a lambda's `x`, then the `f` it was bound to) is not
+      // reported again.
+      if (OrderedSet.len(variables) > 0 && !OrderedSet.isSubset(variables, this.state.ambiguousVariables)) {
+        for (let variable in OrderedSet.items(variables)) {
+          let _ = OrderedSet.insert(mut this.state.ambiguousVariables, variable);
+        }
+
+        let message = "cannot infer the type of `{site.name}`";
+        this.error("T0003", move message, move site.range);
+      }
+    }
+  }
+
+  let checkNumericConstraints(mut this, project: ResolvedProject): unit {
+    let mut constraints = takeItems(mut this.deferred.numericConstraints);
+
+    for (let constraint in Vec.drain(mut constraints)) {
+      let ty = this.resolveType(project, constraint.ty.clone());
+
+      if (!isOpen(ty)) {
+        let integer = ty is Integer { signed: _, bits: _ } || ty is Isize || ty is Usize;
+
+        if (constraint.integer && !integer) {
+          let message = "{constraint.context} requires an integer type, found `{displayType(ty.clone())}`";
+          this.error("T0019", move message, move constraint.range);
+        }
+        else if (!isNumeric(ty.clone())) {
+          let message = "{constraint.context} requires a numeric type, found `{displayType(ty.clone())}`";
+          this.error("T0019", move message, move constraint.range);
+        }
+      }
+    }
+  }
+}

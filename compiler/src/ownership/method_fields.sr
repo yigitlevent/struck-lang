@@ -1,0 +1,740 @@
+import project:prelude(preludeModule);
+
+
+// What a method call lends (02 §06.01.08): for each method with a `this`
+// or `mut this` receiver, the fields of `this` its body reads and the
+// fields it writes, with the methods it calls on `this` folded in. A call
+// lends only those fields of its receiver, unless the method uses the
+// whole record.
+//
+// The lists are inferred from the bodies of the package's methods
+// together, until none grows. A method declared in another package (the
+// prelude) has no list: a call to it lends the whole record, so a
+// dependency's body never changes what a caller may do.
+
+// `reach`, now reached through the method `name` unless it was already
+// reached through another.
+let reachedThrough(reach: Reach, name: str): Reach {
+  let mut via = String.from(name);
+
+  if (reach.through is .Some(existing)) {
+    via = existing.clone();
+  }
+
+  return Reach { range: reach.range.clone(); through: Option.Some(via) };
+}
+
+// The record type key of `ty`, through one reference.
+export let receiverTypeKey(ty: Type): Option<SymbolKey> {
+  if (ty is Named { key: key, arguments: _ }) {
+    return Option.Some(key.clone());
+  }
+
+  if (ty is Reference { mutable: _, target: target }) {
+    let inner: View<Type> = target;
+
+    if (inner is Named { key: key, arguments: _ }) {
+      return Option.Some(key.clone());
+    }
+  }
+
+  return Option.None;
+}
+
+impl FieldUse = {
+  let new(): FieldUse {
+    return FieldUse { reads: OrderedMap.new(); writes: OrderedMap.new(); whole: Option.None };
+  }
+
+  let read(mut this, field: str, range: SourceRange): unit {
+    if (!OrderedMap.contains(this.writes, String.from(field))) {
+      if (!OrderedMap.contains(this.reads, String.from(field))) {
+        OrderedMap.insert(mut this.reads, String.from(field), Reach {
+          range: range.clone();
+          through: Option.None;
+        });
+      }
+    }
+  }
+
+  let write(mut this, field: str, range: SourceRange): unit {
+    OrderedMap.remove(mut this.reads, String.from(field));
+
+    if (!OrderedMap.contains(this.writes, String.from(field))) {
+      OrderedMap.insert(mut this.writes, String.from(field), Reach {
+        range: range.clone();
+        through: Option.None;
+      });
+    }
+  }
+
+  let useWhole(mut this, reason: String): unit {
+    if (Option.isNone(this.whole)) {
+      this.whole = Option.Some(reason.clone());
+    }
+  }
+
+  let absorb(mut this, callee: FieldUse, name: str): bool {
+    let mut grew = false;
+
+    if (Option.isSome(callee.whole) && Option.isNone(this.whole)) {
+      let reason = "it calls `{name}`, which uses all of `this`";
+      this.whole = Option.Some(reason);
+      grew = true;
+    }
+
+    for (let entry in OrderedMap.entries(callee.writes)) {
+      let field = entry.key.clone();
+
+      if (OrderedMap.contains(this.reads, field.clone())) {
+        OrderedMap.remove(mut this.reads, field.clone());
+        grew = true;
+      }
+
+      if (!OrderedMap.contains(this.writes, field.clone())) {
+        OrderedMap.insert(mut this.writes, field.clone(), reachedThrough(entry.value.clone(), name));
+        grew = true;
+      }
+    }
+
+    for (let entry in OrderedMap.entries(callee.reads)) {
+      let field = entry.key.clone();
+
+      if (!OrderedMap.contains(this.writes, field.clone())) {
+        if (!OrderedMap.contains(this.reads, field.clone())) {
+          OrderedMap.insert(mut this.reads, field.clone(), reachedThrough(entry.value.clone(), name));
+          grew = true;
+        }
+      }
+    }
+
+    return grew;
+  }
+}
+
+// The field lists of every method of the package with a receiver, keyed by
+// the method's member key.
+export let methodFields(context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput): OrderedMap<SymbolKey, FieldUse> {
+  let references = project.referenceIndex;
+  let mut direct: OrderedMap<SymbolKey, Direct> = OrderedMap.new();
+
+  for (let module in project.modules) {
+    let inPrelude = Vec.len(module.modulePath) == 1 && module.modulePath[0] == preludeModule();
+
+    if (!inPrelude && !types.broken.file(module.sourcePath)) {
+      for (let declaration in module.ast.declarations) {
+        let declarationKind: View<DeclarationKind> = declaration.kind;
+
+        if (declarationKind is Impl { declaration: implementation }) {
+          collectDirect(context, references, module, implementation, mut direct);
+        }
+      }
+    }
+  }
+
+  let mut lists: OrderedMap<SymbolKey, FieldUse> = OrderedMap.new();
+
+  for (let entry in OrderedMap.entries(direct)) {
+    OrderedMap.insert(mut lists, entry.key.clone(), entry.value.uses.clone());
+  }
+
+  let mut grew = true;
+
+  while (grew) {
+    grew = false;
+
+    for (let entry in OrderedMap.entries(direct)) {
+      for (let callee in entry.value.calls) {
+        if (foldCallee(mut lists, entry.key.clone(), callee.clone())) {
+          grew = true;
+        }
+      }
+    }
+  }
+
+  return lists;
+}
+
+// Adds what the method `callee` uses to the list of `key`, or says `key`
+// uses all of `this` when the callee's body is not in this package. Returns
+// whether the list grew.
+let foldCallee(mut lists: OrderedMap<SymbolKey, FieldUse>, key: SymbolKey, callee: SymbolKey): bool {
+  let name = callee.name.clone();
+  let mut calleeUses: Option<FieldUse> = Option.None;
+
+  if (OrderedMap.get(lists, callee) is Some { value: found }) {
+    calleeUses = Option.Some(found.clone());
+  }
+
+  let mut grew = false;
+
+  if (OrderedMap.getMut(mut lists, key) is Some { value: list }) {
+    if (calleeUses is Some { value: used }) {
+      grew = list.absorb(used, name);
+    }
+    else if (Option.isNone(list.whole)) {
+      let reason = "it calls `{name}`, whose body is not in this package";
+      list.useWhole(reason);
+      grew = true;
+    }
+  }
+
+  return grew;
+}
+
+// The methods of one `impl` block that have a receiver and a body, with
+// what each uses of `this`.
+let collectDirect(context: OwnershipContext, references: NodeMap<ReferenceTarget>, module: ResolvedModule, implementation: ImplDeclaration, mut direct: OrderedMap<SymbolKey, Direct>): unit {
+  if (NodeMap.get(references, module.key(implementation.target.id)) is Some { value: reference }) {
+    if (reference is Global { key: target }) {
+      for (let method in implementation.methods) {
+        collectMethod(context, references, module, target.clone(), method, mut direct);
+      }
+    }
+  }
+}
+
+let collectMethod(context: OwnershipContext, references: NodeMap<ReferenceTarget>, module: ResolvedModule, target: SymbolKey, method: Function, mut direct: OrderedMap<SymbolKey, Direct>): unit {
+  if (method.declaredReceiver() is Some { value: mode }) {
+    if (Option.isSome(method.body)) {
+      let key = target.member(method.name, SymbolKind.Method);
+      OrderedMap.insert(mut direct, move key, ownUses(context, references, module, target.clone(), method, mode));
+    }
+  }
+}
+
+// What `method`'s own body uses of `this`.
+let ownUses(context: OwnershipContext, references: NodeMap<ReferenceTarget>, module: ResolvedModule, target: SymbolKey, method: Function, mode: ReceiverMode): Direct {
+  let mut walk = MethodFieldsWalk {
+    target: target.clone();
+    receiver: Option.None;
+    uses: FieldUse.new();
+    calls: Vec.new();
+    lambdas: 0;
+  };
+
+  if (Vec.len(method.parameters) > 0) {
+    walk.receiver = Option.Some(module.key(method.parameters[0].id));
+  }
+
+  let mut viewsThis = false;
+
+  if (OrderedMap.get(context.methodSources, (target.clone(), method.name.clone())) is Some { value: sources }) {
+    viewsThis = Slice.contains(sources, 0);
+  }
+
+  if (mode == ReceiverMode.Consume) {
+    walk.uses.useWhole(String.from("it takes `move this`"));
+  }
+  else if (viewsThis) {
+    walk.uses.useWhole(String.from("it returns a view of `this`"));
+  }
+  else if (!OrderedMap.contains(context.recordFields, target.clone())) {
+    walk.uses.useWhole(String.from("its receiver is not a record"));
+  }
+
+  if (method.body is Some { value: body }) {
+    walk.visitBlock(context, references, module, body);
+  }
+
+  return Direct { uses: walk.uses; calls: walk.calls };
+}
+
+impl MethodFieldsWalk = {
+  let isThis(this, references: NodeMap<ReferenceTarget>, module: ResolvedModule, expression: Expression): bool {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (!(kind is Name { name: _ })) {
+      return false;
+    }
+
+    if (this.receiver is Some { value: receiver }) {
+      if (NodeMap.get(references, module.key(expression.id)) is Some { value: target }) {
+        if (target is Local { name: _, declaration: _, node: node }) {
+          return node.clone() == receiver.clone();
+        }
+      }
+    }
+
+    return false;
+  }
+
+  let rooted(this, references: NodeMap<ReferenceTarget>, module: ResolvedModule, expression: Expression): Rooted {
+    let mut step: View<Expression> = expression;
+    let mut field: Option<String> = Option.None;
+    let mut more = true;
+
+    while (more) {
+      let kind: View<ExpressionKind> = step.kind;
+      more = false;
+
+      if (kind is Field { value: value, name: name }) {
+        field = Option.Some(name.clone());
+        step = value;
+        more = true;
+      }
+      else if (kind is Index { value: value, index: _ }) {
+        step = value;
+        more = true;
+      }
+      else if (kind is Unary { operator: operator, operand: operand }) {
+        if (operator == UnaryOperator.Dereference) {
+          step = operand;
+          more = true;
+        }
+      }
+    }
+
+    if (!this.isThis(references, module, step)) {
+      return Rooted.Other;
+    }
+
+    if (field is Some { value: name }) {
+      return Rooted.Field { name: name.clone() };
+    }
+
+    return Rooted.This;
+  }
+
+  let wrote(mut this, references: NodeMap<ReferenceTarget>, module: ResolvedModule, target: Expression, how: str): unit {
+    let rooted = this.rooted(references, module, target);
+
+    if (rooted is Other) {
+      return;
+    }
+
+    if (rooted is Field { name: field }) {
+      if (this.lambdas == 0) {
+        this.uses.write(field, module.source.range(target.span));
+        return;
+      }
+    }
+
+    let reason = "it {how} `this`";
+    this.uses.useWhole(reason);
+  }
+
+  let placeIndexes(mut this, context: OwnershipContext, references: NodeMap<ReferenceTarget>, module: ResolvedModule, place: Expression): unit {
+    let mut current: View<Expression> = place;
+    let mut more = true;
+
+    while (more) {
+      let kind: View<ExpressionKind> = current.kind;
+      more = false;
+
+      if (kind is Field { value: value, name: _ }) {
+        current = value;
+        more = true;
+      }
+      else if (kind is Index { value: value, index: index }) {
+        this.visitExpression(context, references, module, index);
+        current = value;
+        more = true;
+      }
+      else if (kind is Unary { operator: operator, operand: operand }) {
+        if (operator == UnaryOperator.Dereference) {
+          current = operand;
+          more = true;
+        }
+      }
+    }
+  }
+
+  let isMethod(this, context: OwnershipContext, owner: Option<SymbolKey>, name: str): bool {
+    if (owner is Some { value: key }) {
+      return OrderedMap.contains(context.receiverModes, (key.clone(), String.from(name)));
+    }
+
+    return false;
+  }
+
+  let ownerOf(this, context: OwnershipContext, module: ResolvedModule, receiver: Expression): Option<SymbolKey> {
+    if (context.lookups.typeAt(module.key(receiver.id)) is Some { value: ty }) {
+      return receiverTypeKey(ty);
+    }
+
+    return Option.None;
+  }
+
+  let methodCall(mut this, context: OwnershipContext, references: NodeMap<ReferenceTarget>, module: ResolvedModule, receiver: Expression, name: str, range: SourceRange): bool {
+    if (this.lambdas != 0) {
+      return false;
+    }
+
+    let rooted = this.rooted(references, module, receiver);
+
+    if (rooted is This) {
+      if (this.isMethod(context, Option.Some(this.target.clone()), name)) {
+        Vec.push(mut this.calls, this.target.member(name, SymbolKind.Method));
+      }
+      else {
+        // A field that holds a function: `(this.run)()`.
+        this.uses.read(name, range);
+      }
+
+      return true;
+    }
+
+    if (rooted is Field { name: field }) {
+      let owner = this.ownerOf(context, module, receiver);
+      let mut mode: Option<ReceiverMode> = Option.None;
+
+      if (owner is Some { value: key }) {
+        if (OrderedMap.get(context.receiverModes, (key.clone(), String.from(name))) is Some { value: found }) {
+          mode = Option.Some(found.clone());
+        }
+      }
+
+      let mut reads = false;
+
+      if (mode is Some { value: found }) {
+        if (found.clone() == ReceiverMode.Shared) {
+          reads = true;
+        }
+      }
+      else if (Option.isSome(owner) && !this.isMethod(context, owner.clone(), name)) {
+        // A field holding a function is read; an unknown callee may write.
+        reads = true;
+      }
+
+      if (reads) {
+        this.uses.read(field, range);
+      }
+      else {
+        this.uses.write(field, range);
+      }
+
+      this.placeIndexes(context, references, module, receiver);
+      return true;
+    }
+
+    return false;
+  }
+
+  let visitBlock(mut this, context: OwnershipContext, references: NodeMap<ReferenceTarget>, module: ResolvedModule, block: Block): unit {
+    for (let statement in block.statements) {
+      this.visitStatement(context, references, module, statement);
+    }
+
+    if (block.tail is Some { value: tail }) {
+      this.visitExpression(context, references, module, tail);
+    }
+  }
+
+  let visitStatement(mut this, context: OwnershipContext, references: NodeMap<ReferenceTarget>, module: ResolvedModule, statement: Statement): unit {
+    if (statement is Assignment { target: target, value: _, span: _ }) {
+      this.wrote(references, module, target, "assigns");
+    }
+    else if (statement is CompoundAssignment { operator: _, target: target, value: _, span: _ }) {
+      this.wrote(references, module, target, "assigns");
+    }
+    else if (statement is ForEach { bindingId: _, binding: _, bindingSpan: _, mutable: mutable, iterable: iterable, body: _, isParallel: _, span: _ }) {
+      if (mutable) {
+        this.wrote(references, module, iterable, "writes");
+      }
+    }
+    else if (statement is Binding { binding: binding }) {
+      // `let mut name = this.f;` is a view that may write the field; a move
+      // out of a borrowed receiver is refused anyway.
+      if (binding.mutable) {
+        this.wrote(references, module, binding.value, "lends");
+      }
+    }
+    else if (statement is Destructure { pattern: _, value: value, span: _ }) {
+      this.wrote(references, module, value, "destructures");
+    }
+    else if (statement is Function { function: _ }) {
+      // A nested function can't reach `this`.
+      return;
+    }
+
+    this.walkStatement(context, references, module, statement);
+  }
+
+  let walkStatement(mut this, context: OwnershipContext, references: NodeMap<ReferenceTarget>, module: ResolvedModule, statement: Statement): unit {
+    match (statement) {
+      | Binding { binding } => {
+          this.visitExpression(context, references, module, binding.value);
+        }
+      | Destructure { pattern: _, value, span: _ } => {
+          this.visitExpression(context, references, module, value);
+        }
+      | Function { function: _ } => {}
+      | Return { value, span: _ } => {
+          if (value is Some { value: inner }) {
+            this.visitExpression(context, references, module, inner);
+          }
+        }
+      | Assignment { target, value, span: _ } => {
+          this.visitExpression(context, references, module, target);
+          this.visitExpression(context, references, module, value);
+        }
+      | CompoundAssignment { operator: _, target, value, span: _ } => {
+          this.visitExpression(context, references, module, target);
+          this.visitExpression(context, references, module, value);
+        }
+      | Expression { expression, discarded: _, span: _ } => {
+          this.visitExpression(context, references, module, expression);
+        }
+      | Unsafe { block, span: _ } => {
+          this.visitBlock(context, references, module, block);
+        }
+      | If { condition, thenBlock, elseBlock, span: _ } => {
+          this.visitExpression(context, references, module, condition);
+          this.visitBlock(context, references, module, thenBlock);
+
+          if (elseBlock is Some { value: otherwise }) {
+            this.visitBlock(context, references, module, otherwise);
+          }
+        }
+      | ForEach { bindingId: _, binding: _, bindingSpan: _, mutable: _, iterable, body, isParallel: _, span: _ } => {
+          this.visitExpression(context, references, module, iterable);
+          this.visitBlock(context, references, module, body);
+        }
+      | ForC { statement: forC } => {
+          this.visitExpression(context, references, module, forC.binding.value);
+          this.visitExpression(context, references, module, forC.condition);
+          this.visitExpression(context, references, module, forC.updateTarget);
+          this.visitExpression(context, references, module, forC.updateValue);
+          this.visitBlock(context, references, module, forC.body);
+        }
+      | While { condition, body, span: _ } => {
+          this.visitExpression(context, references, module, condition);
+          this.visitBlock(context, references, module, body);
+        }
+      | FieldLoop { bindingId: _, binding: _, bindingSpan: _, ty: _, body, span: _ } => {
+          this.visitBlock(context, references, module, body);
+        }
+    };
+  }
+
+  let visitInitializers(mut this, context: OwnershipContext, references: NodeMap<ReferenceTarget>, module: ResolvedModule, fields: Vec<RecordInitializer>): unit {
+    for (let field in fields) {
+      match (field) {
+        | Field { name: _, nameSpan: _, value } => {
+            this.visitExpression(context, references, module, value);
+          }
+        | Update { value } => {
+            this.visitExpression(context, references, module, value);
+          }
+      };
+    }
+  }
+
+  let visitExpression(mut this, context: OwnershipContext, references: NodeMap<ReferenceTarget>, module: ResolvedModule, expression: Expression): unit {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is Name { name: _ }) {
+      if (this.isThis(references, module, expression)) {
+        if (this.lambdas > 0) {
+          this.uses.useWhole(String.from("it captures `this` in a lambda"));
+        }
+        else {
+          this.uses.useWhole(String.from("it uses `this` as a value"));
+        }
+      }
+
+      return;
+    }
+
+    if (kind is Field { value: _, name: _ } || kind is Index { value: _, index: _ }) {
+      let rooted = this.rooted(references, module, expression);
+
+      if (rooted is Field { name: field }) {
+        let mut asValue = false;
+
+        // A method of `this` taken as a value.
+        if (kind is Field { value: inner, name: _ }) {
+          if (this.isThis(references, module, inner) && this.isMethod(context, Option.Some(this.target.clone()), field)) {
+            asValue = true;
+          }
+        }
+
+        if (asValue) {
+          this.uses.useWhole(String.from("it uses `this` as a value"));
+          return;
+        }
+
+        if (this.lambdas == 0) {
+          this.uses.read(field, module.source.range(expression.span));
+          this.placeIndexes(context, references, module, expression);
+          return;
+        }
+      }
+
+      this.walkExpression(context, references, module, expression);
+      return;
+    }
+
+    if (kind is Unary { operator: operator, operand: operand }) {
+      if (operator == UnaryOperator.BorrowMutable) {
+        this.wrote(references, module, operand, "lends `mut`");
+        this.visitExpression(context, references, module, operand);
+        return;
+      }
+
+      if (operator == UnaryOperator.Move) {
+        this.wrote(references, module, operand, "moves");
+        this.visitExpression(context, references, module, operand);
+        return;
+      }
+    }
+
+    if (kind is Call { callee: callee, arguments: arguments }) {
+      let calleeKind: View<ExpressionKind> = callee.kind;
+      let mut handled = false;
+
+      if (calleeKind is Field { value: value, name: name }) {
+        handled = this.methodCall(context, references, module, value, name, module.source.range(callee.span));
+      }
+
+      if (handled) {
+        for (let argument in arguments) {
+          this.visitExpression(context, references, module, argument);
+        }
+      }
+      else {
+        this.walkExpression(context, references, module, expression);
+      }
+
+      return;
+    }
+
+    if (kind is Match { scrutinee: scrutinee, arms: _ }) {
+      // An arm may bind a writable part of the field.
+      this.wrote(references, module, scrutinee, "matches");
+      this.walkExpression(context, references, module, expression);
+      return;
+    }
+
+    if (kind is Lambda { isMove: _, parameters: _, body: _, parameterSpans: _ }) {
+      this.lambdas = this.lambdas + 1;
+      this.walkExpression(context, references, module, expression);
+      this.lambdas = this.lambdas - 1;
+      return;
+    }
+
+    this.walkExpression(context, references, module, expression);
+  }
+
+  let walkExpression(mut this, context: OwnershipContext, references: NodeMap<ReferenceTarget>, module: ResolvedModule, expression: Expression): unit {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    match (kind) {
+      | Name { name: _ } => {}
+      | Literal { literal: _ } => {}
+      | Placeholder => {}
+      | Call { callee, arguments } => {
+          this.visitExpression(context, references, module, callee);
+
+          for (let argument in arguments) {
+            this.visitExpression(context, references, module, argument);
+          }
+        }
+      | Unary { operator: _, operand } => {
+          this.visitExpression(context, references, module, operand);
+        }
+      | Field { value, name: _ } => {
+          this.visitExpression(context, references, module, value);
+        }
+      | Turbofish { value, arguments: _ } => {
+          this.visitExpression(context, references, module, value);
+        }
+      | Index { value, index } => {
+          this.visitExpression(context, references, module, value);
+          this.visitExpression(context, references, module, index);
+        }
+      | Range { start, end } => {
+          this.visitExpression(context, references, module, start);
+          this.visitExpression(context, references, module, end);
+        }
+      | Binary { operator: _, left, right } => {
+          this.visitExpression(context, references, module, left);
+          this.visitExpression(context, references, module, right);
+        }
+      | Tuple { elements } => {
+          for (let element in elements) {
+            this.visitExpression(context, references, module, element);
+          }
+        }
+      | ArrayLiteral { elements } => {
+          for (let element in elements) {
+            this.visitExpression(context, references, module, element);
+          }
+        }
+      | Record { typePath: _, fields } => {
+          this.visitInitializers(context, references, module, fields);
+        }
+      | If { condition, thenBlock, elseBlock } => {
+          this.visitExpression(context, references, module, condition);
+          this.visitBlock(context, references, module, thenBlock);
+          this.visitBlock(context, references, module, elseBlock);
+        }
+      | Match { scrutinee, arms } => {
+          this.visitExpression(context, references, module, scrutinee);
+
+          for (let arm in arms) {
+            if (arm.guard is Some { value: guard }) {
+              this.visitExpression(context, references, module, guard);
+            }
+
+            this.visitBlock(context, references, module, arm.block);
+          }
+        }
+      | Variant { name: _, payload } => {
+          if (payload is Positional { arguments: arguments }) {
+            for (let argument in arguments) {
+              this.visitExpression(context, references, module, argument);
+            }
+          }
+
+          if (payload is Record { fields: fields }) {
+            this.visitInitializers(context, references, module, fields);
+          }
+        }
+      | Is { value, pattern: _ } => {
+          this.visitExpression(context, references, module, value);
+        }
+      | Lambda { isMove: _, parameters: _, body, parameterSpans: _ } => {
+          this.visitBlock(context, references, module, body);
+        }
+    };
+  }
+}
+
+// The fields a call lends of its receiver, each with whether it is lent
+// `mut` and where the method uses it, or `None` when the call lends the
+// whole receiver.
+export let lentFields(uses: FieldUse): Option<Vec<(String, bool, Reach)>> {
+  if (Option.isSome(uses.whole)) {
+    return Option.None;
+  }
+
+  let mut fields: Vec<(String, bool, Reach)> = Vec.new();
+
+  for (let entry in OrderedMap.entries(uses.writes)) {
+    Vec.push(mut fields, (entry.key.clone(), true, entry.value.clone()));
+  }
+
+  for (let entry in OrderedMap.entries(uses.reads)) {
+    Vec.push(mut fields, (entry.key.clone(), false, entry.value.clone()));
+  }
+
+  return Option.Some(fields);
+}
+
+// The fields of `uses`, for `symbol.inspect`: read only, then written.
+export let fieldNames(uses: FieldUse): (OrderedSet<String>, OrderedSet<String>) {
+  let mut reads: OrderedSet<String> = OrderedSet.new();
+  let mut writes: OrderedSet<String> = OrderedSet.new();
+
+  for (let field in OrderedMap.keys(uses.reads)) {
+    OrderedSet.insert(mut reads, field.clone());
+  }
+
+  for (let field in OrderedMap.keys(uses.writes)) {
+    OrderedSet.insert(mut writes, field.clone());
+  }
+
+  return (reads, writes);
+}

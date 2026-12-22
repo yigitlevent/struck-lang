@@ -1,0 +1,65 @@
+import jsonrpc(serve);
+import jsonrpc:requests(handleMessage);
+import sai:test_helpers(assertAbout, jsonAt, lenAt, parsed, textAt);
+
+
+// A session on the folder the tests run in.
+let currentSai(): Sai {
+  let folder = Result.expect(Directory.current(), "the current folder");
+  return Sai.new(folder.text.clone());
+}
+
+// The responses `serve` writes for `input`, one JSON value a line.
+let served(input: str, sai: Sai): Vec<Json> {
+  let bytes: Vec<u8> = String.bytes(input) |> Sequence.collect();
+  let mut reader = BufferedReader.new(ByteReader.over(move bytes));
+  let mut output: Vec<u8> = Vec.new();
+  Result.expect(serve(mut reader, mut output, sai), "the input is served");
+
+  let text = match (String.fromUtf8(move output)) {
+    | Ok { value }     => { value }
+    | Err { error: _ } => { panic("the output is UTF-8") }
+  };
+
+  let mut responses: Vec<Json> = Vec.new();
+
+  for (let line in str.lines(text)) {
+    Vec.push(mut responses, parsed(line));
+  }
+
+  return responses;
+}
+
+test "acceptsRequestsAndKeepsNotificationsSilent" {
+  let sai = currentSai();
+  let input = "\{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"sai.initialize\",\"params\":\{\"supported_schema_versions\":[\"1.0.0\"]}}\n\{\"jsonrpc\":\"2.0\",\"method\":\"unknown\",\"params\":\{}}\n\{\"jsonrpc\":\"2.0\",\"id\":\"bad\",\"method\":\"unknown\",\"params\":\{}}\n";
+  let responses = served(input, sai);
+  assert(Vec.len(responses) == 2);
+  assertAbout(jsonAt(responses[0], "id") == "1", responses[0]);
+  assertAbout(textAt(responses[0], "result.schema_version") == "1.0.0", responses[0]);
+  assertAbout(jsonAt(responses[1], "error.code") == "-32601", responses[1]);
+  assertAbout(textAt(responses[1], "id") == "bad", responses[1]);
+}
+
+test "rejectsBadJsonBadRequestsAndInvalidParameters" {
+  let sai = currentSai();
+  let input = "\{broken\n\{\"jsonrpc\":\"1.0\",\"id\":2,\"method\":\"sai.initialize\",\"params\":\{}}\n\{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"sai.initialize\",\"params\":\{\"supported_schema_versions\":[],\"unknown\":true}}\n";
+  let responses = served(input, sai);
+  assertAbout(jsonAt(responses[0], "error.code") == "-32700", responses[0]);
+  assertAbout(jsonAt(responses[1], "error.code") == "-32600", responses[1]);
+  assertAbout(jsonAt(responses[2], "error.code") == "-32602", responses[2]);
+}
+
+test "acceptsBatchesAndAnswersNothingToABatchOfNotifications" {
+  let sai = currentSai();
+  let batch = parsed("[\{\"jsonrpc\": \"2.0\", \"id\": \"init\", \"method\": \"sai.initialize\", \"params\": \{\"supported_schema_versions\": [\"1.0.0\"]}}, \{\"jsonrpc\": \"2.0\", \"method\": \"unknown\", \"params\": \{}}]");
+
+  let response = match (handleMessage(move batch, sai)) {
+    | Some(value) => { value }
+    | None        => { panic("a batch with a request is answered") }
+  };
+
+  assertAbout(lenAt(response, "") == 1, response);
+  assert(Option.isNone(handleMessage(parsed("[\{\"jsonrpc\": \"2.0\", \"method\": \"unknown\", \"params\": \{}}]"), sai)));
+  assert(Option.isSome(handleMessage(parsed("[]"), sai)));
+}

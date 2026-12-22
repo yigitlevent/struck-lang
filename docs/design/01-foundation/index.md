@@ -30,3 +30,5 @@ This folder states what Struck is for and the decisions the rest of the design r
 - [§05.06 Type substitution](./05.06-type-substitution/index.md): instantiation, generic bodies, bounds, projection types and local inference.
 - [§05.07 Nominal types](./05.07-nominal-types.md): a type with its base type's representation and its own identity, `From` conversions and a read-only view of the base.
 - [§05.08 Type aliases](./05.08-type-aliases.md): `type X = T;`, a second name for a type, generic aliases, cycles and impls.
+- [§05.09 Type descriptors](./05.09-type-descriptors.md): `TypeInfo.of::<T>()`, a type's name, size, fields and variants as static data, and its shape.
+- [§05.10 Field loops](./05.10-field-loops.md): `for field (name in T)`, a body unrolled once per field of a record, and the bound `fields(T): Trait`.

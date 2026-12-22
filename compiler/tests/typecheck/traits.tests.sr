@@ -1,0 +1,704 @@
+import driver:test_helpers(checkCodes, checkRoot, checkSource, codes, freshRoot, hasCode, mainRoot, resolveRoot, writeFile);
+
+
+// Traits, bounds, impls, operators and default bodies (01 §05.04).
+
+// How many of `diagnostics` have `code`.
+let countCode(diagnostics: Vec<Diagnostic>, code: str): usize {
+  let mut count: usize = 0;
+
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.code == code) {
+      count = count + 1;
+    }
+  }
+
+  return count;
+}
+
+let genericTypes(): str {
+  return "type Pair<T, U = i32> = \{ first: T; second: U; }type Maybe<T> = | Some \{ value: T } | Nothing;@dyn trait Area = \{ let area(this): f32; }type Plain = \{ value: i32; shape: Box<dyn Area>; }";
+}
+
+let traits(): str {
+  return "type Circle = \{ radius: f32; }type Counter = \{ count: i32; }type Meters = \{ value: f32; }trait Shape2d = \{ let area(this): f32; }trait Stream = \{ type Item; let next(mut this): Option<Self.Item>; }trait Convert<T> = \{ let from(move value: T): Self; }";
+}
+
+let fnGenerics(): str {
+  return "let apply<F: Fn(i32) -> i32>(move f: F, x: i32): i32 \{ return f(x); }let twice<F>(move f: F, x: i32): i32 where F: Fn(i32) -> i32 \{ return f(f(x)); }let map<T, U, F: Fn(move T) -> U>(move x: T, move f: F): U \{ return f(move x); }let inc(x: i32): i32 \{ return x + 1; }";
+}
+
+let genericImpls(): str {
+  return "type Pair<T> = \{ a: T; b: T; }trait Echo = \{ let echo(this): char; }trait Loud = \{ let loud(this): char; }impl<T> Pair<T> = \{ let first(move this: Self): T; let make(move a: T, move b: T): Self; let pick<U>(this, move other: U): U; }impl i32 = \{ when Echo; }impl<T: Echo> Pair<T> = \{ when Echo; }impl<T: Echo> T = \{ when Loud; }";
+}
+
+let genericImplBodies(): str {
+  return "impl<T> Pair<T> = \{let first(move this: Self) \{ return this.a; }let make(a, b) \{ return Pair \{ a: a; b: b; }; }let pick<U>(this, other) \{ return other; }}impl i32 = \{ when Echo \{ let echo(this) \{ return 'n'; } } }impl<T: Echo> Pair<T> = \{ when Echo \{ let echo(this) \{ return this.a.echo(); } } }impl<T: Echo> T = \{ when Loud \{ let loud(this) \{ return this.echo(); } } }let print<T: Echo>(value: T): char \{ return value.echo(); }";
+}
+
+test "rejectsRecordUpdatesAndKeepsDefaultLiteralTypesExplicit" {
+  let diagnostics = checkSource("type Point = \{ x: i32; y: i32; }", "let update(move point: Point): Point \{ return Point \{ x: 2; ...point; }; }let hex(): i32 \{ return 0x1f32; }let widen(): f64 \{ return 1; }");
+  assert(countCode(diagnostics, "T0002") == 1);
+}
+
+test "acceptsResolvingRecordFieldTypesInTheDefiningModule" {
+  let root = freshRoot("acceptsResolvingRecordFieldTypesInTheDefiningModule");
+  writeFile(root, "types/main.srd", "type Coord = \{ value: bool; }");
+  writeFile(root, "src/main.sr", "import z_geometry(Point);let get(move point: Point): i32 \{ return point.value; }");
+  writeFile(root, "types/z_geometry.srd", "type Point = \{ pub value: i32; }");
+  writeFile(root, "src/z_geometry.sr", "let HELPER = 1;");
+  let (resolved, checked) = checkRoot(root);
+  assert(codes(checked.diagnostics) == "");
+}
+
+test "rejectsResolvingFieldConstraintsAfterParameterTypesAreInferred" {
+  let accepted = checkSource("type Point = \{ value: i32; }", "let get(point) \{ return point.value; }let main(move point: Point): i32 \{ return get(move point); }");
+  assert(codes(accepted) == "");
+  let invalid = checkSource("", "let get(value) \{ return value.missing; }let main() \{ return get(1); }");
+  assert(hasCode(invalid, "T0006"));
+}
+
+test "rejectsImplOnSchemaType" {
+  let diagnostics = checkSource("type schema Color = \{ r: f32; g: f32; }impl Color = \{ let brighten(this): Color; }", "impl Color = \{ let brighten(this): Color \{ return this; } }");
+  assert(hasCode(diagnostics, "T0021") || hasCode(diagnostics, "T0012"));
+}
+
+test "acceptsBareThisAsDefaultingToSharedReceiver" {
+  let root = mainRoot("type Rectangle = \{ width: f32; }impl Rectangle = \{ let widthValue(this): f32; }", "impl Rectangle = \{ let widthValue(this): f32 \{ return this.width; } }let getRect(): Rectangle \{ return Rectangle \{ width: 1.0; }; }let main(): f32 \{ let r = getRect(); return r.widthValue(); }");
+  let (resolved, checked) = checkRoot(root);
+  assert(codes(checked.diagnostics) == "");
+  let mut found = false;
+
+  for (let expression in FileVec.items(checked.expressions)) {
+    if (expression.ty is .Float { bits }) {
+      if (bits == 32) {
+        found = true;
+      }
+    }
+  }
+
+  assert(found);
+}
+
+// `&dyn Fn` borrows a closure or a function value.
+test "acceptsCallingThroughADynFnReference" {
+  let source = "let apply(f: dyn Fn(i32) -> i32, x: i32): i32 \{ return f(x); }let main(): i32 \{let offset = 3;let add = (y: i32) => \{ return y + offset; };let first = apply(add, 2);return apply((y: i32) => \{ return y * 2; }, first);}";
+  assert(checkCodes("", source) == "");
+}
+
+// A read parameter reads a `dyn Fn` (02 §06.01.06 "Modes"); a `move`
+// parameter would take one by value.
+test "rejectsADynFnTypeByValue" {
+  assert(checkCodes("", "let apply(f: dyn Fn(i32) -> i32): i32 \{ return f(1); }") == "");
+  assert(checkCodes("", "let apply(move f: dyn Fn(i32) -> i32): i32 \{ return 1; }") == "T0034");
+}
+
+test "rejectsASchemaFieldTypedDynFnByValue" {
+  assert(checkCodes("type Bin = \{ value: dyn Fn(i32) -> i32; }", "let main(): i32 \{ return 1; }")
+    == "T0034");
+}
+
+test "rejectsAUsedDynFnFieldByValueOnce" {
+  let diagnostics = checkSource("type Holder = | Run \{ call: dyn Fn(i32) -> i32; } | Idle;", "let first(move h: Holder): i32 \{ return match (h) \{ Run r => \{ r.call(1) + r.call(2) } Idle => \{ 0 } }; }");
+  assert(countCode(diagnostics, "T0034") == 1);
+}
+
+test "acceptsBoundsInWhereClauses" {
+  let source = "let larger<T>(a: T, b: T): T where T: Ord + Copy \{ if (a < b) \{ return b; } return a; }let main(): f64 \{ return larger(1.5f64, 2.5); }";
+  assert(checkCodes("", source) == "");
+}
+
+test "rejectsTypeArgumentsThatDoNotSatisfyABound" {
+  let source = "let larger<T: Ord>(move a: T, move b: T): bool \{ return a < b; }let duplicate<T>(value: T): T where T: Copy \{ return value; }let main(move p: Plain, move q: Plain, move r: Plain) \{let ordered = larger(move p, move q);let copied = duplicate(move r);let fine = larger(1, 2);}";
+  let diagnostics = checkSource(genericTypes(), source);
+  assert(codes(diagnostics) == "T0037,T0037");
+  assert(diagnostics[0].message.contains("Ord") && diagnostics[1].message.contains("Copy"));
+}
+
+// `Box` is compiler-known: only `Box.new` builds one, and only its argument
+// may be a `dyn Fn` by value.
+test "rejectsBuildingABoxWithoutBoxNewOrABareDynFnElsewhere" {
+  assert(checkCodes("", "let main() \{ let b: Box<i32> = Box \{}; }") == "T0039");
+
+  assert(checkCodes("type Pair<T, U = i32> = \{ first: T; second: U; }", "let take(p: Pair<dyn Fn(i32) -> i32>) \{ }")
+    == "T0034");
+}
+
+test "acceptsCallingTraitMethodsOnAConcreteType" {
+  let types = "{traits()}impl Circle = \{ when Shape2d \{ } }impl Counter = \{ when Stream \{ type Item = i32; } }impl Meters = \{ when Convert<f32> \{ } }";
+  let source = "impl Circle = \{ when Shape2d \{ let area(this) \{ return this.radius * this.radius; } } }impl Counter = \{ when Stream \{ let next(this) \{this.count = this.count + 1;let item: Self.Item = this.count;return Option.Some \{ value: item };} } }impl Meters = \{ when Convert<f32> \{ let from(value) \{ return \{ value: value }; } } }let main(): f32 \{let circle: Circle = \{ radius: 2.0; };let mut counter: Counter = \{ count: 0; };let next: Option<i32> = counter.next();let meters = Meters.from(1.5);return circle.area() + meters.value;}";
+  assert(checkCodes(types, source) == "");
+}
+
+test "rejectsAnImplMissingATraitMethodOrAssociatedType" {
+  let types = "{traits()}impl Circle = \{ when Shape2d; }impl Counter = \{ when Stream \{ let next(mut this): Option<i32>; } }";
+  let diagnostics = checkSource(types, "impl Counter = \{ when Stream \{ let next(this) \{ return Option.None; } } }");
+  assert(codes(diagnostics) == "T0040,T0040");
+  assert(diagnostics[0].message.contains("area"));
+  assert(diagnostics[1].message.contains("Item"));
+}
+
+test "rejectsAnImplItemTheTraitDoesNotDeclare" {
+  let types = "{traits()}impl Circle = \{ when Shape2d \{ type Item = i32; let perimeter(this): f32; } }impl Circle = \{ type Unit = f32; }";
+  let source = "impl Circle = \{ when Shape2d \{let area(this) \{ return 1.0; }let perimeter(this) \{ return 2.0; }} }";
+  assert(checkCodes(types, source) == "T0041,T0041,T0041");
+}
+
+let assertSignatureDiffers(signature: str, body: str): unit {
+  let diagnostics = checkSource("{traits()} impl Circle = \{ when Shape2d \{ {signature} } }", "impl Circle = \{ when Shape2d \{ {body} } }");
+  assert(codes(diagnostics) == "T0042");
+  assert(Vec.len(diagnostics[0].related) == 1);
+}
+
+test "rejectsAnImplMethodWhoseSignatureDiffersFromTheTrait" {
+  assertSignatureDiffers("let area(this): f64;", "let area(this) \{ return 1.0; }");
+  assertSignatureDiffers("let area(mut this): f32;", "let area(this) \{ return 1.0; }");
+  assertSignatureDiffers("let area(this, scale: f32): f32;", "let area(this, scale) \{ return scale; }");
+  // `Self.Item` in the trait is the impl's binding.
+  let types = "{traits()} impl Counter = \{ when Stream \{ type Item = i32; let next(mut this): Option<bool>; } }";
+
+  assert(checkCodes(types, "impl Counter = \{ when Stream \{ let next(this) \{ return Option.None; } } }")
+    == "T0042");
+}
+
+let assertWrongArgumentCount(traitRef: str, signature: str, body: str): unit {
+  let diagnostics = checkSource("{traits()} impl Meters = \{ when {traitRef} \{ {signature} } }", "impl Meters = \{ when {traitRef} \{ {body} } }");
+  assert(hasCode(diagnostics, "T0035"));
+}
+
+test "rejectsWrongTraitArgumentCounts" {
+  assertWrongArgumentCount("Convert", "let from(value: f32): Self;", "let from(value) \{ return \{ value: value }; }");
+  assertWrongArgumentCount("Convert<f32, i32>", "let from(value: f32): Self;", "let from(value) \{ return \{ value: value }; }");
+  assertWrongArgumentCount("Shape2d<i32>", "let area(this): f32;", "let area(this) \{ return 1.0; }");
+}
+
+test "rejectsATraitUsedAsAType" {
+  assert(checkCodes(traits(), "let take(shape: Shape2d) \{ }") == "T0043");
+}
+
+// Method lookup through bounds, bound satisfaction,
+// several impls of one generic trait, and associated type bounds.
+let boundImpls(): str {
+  return "impl Circle = \{ when Shape2d; }impl Counter = \{ when Stream \{ type Item = i32; } }impl Meters = \{ when Convert<f32>; }";
+}
+
+let boundBodies(): str {
+  return "impl Circle = \{ when Shape2d \{ let area(this) \{ return this.radius; } } }impl Counter = \{ when Stream \{ let next(this) \{ return Option.Some \{ value: this.count }; } } }impl Meters = \{ when Convert<f32> \{ let from(value) \{ return \{ value: value }; } } }";
+}
+
+test "acceptsCallingTraitMethodsThroughBounds" {
+  let source = "{boundBodies()}let area<S: Shape2d>(shape: S): f32 \{ return shape.area(); }let first<S: Stream<Item = E>, E>(mut s: S): Option<E> \{ return s.next(); }let convert<T>(value: f32): T where T: Convert<f32> \{ return T.from(value); }let main(): f32 \{let circle: Circle = \{ radius: 2.0; };let mut counter: Counter = \{ count: 0; };let next: Option<i32> = first(mut counter);let again = first(mut counter);let meters: Meters = convert(1.5);return area(circle) + meters.value;}";
+  assert(checkCodes("{traits()}{boundImpls()}", source) == "");
+}
+
+test "rejectsAMethodNoBoundDeclares" {
+  let diagnostics = checkSource(traits(), "let area<S>(shape: S): f32 \{ return shape.area(); }let perimeter<S: Shape2d>(shape: S): f32 \{ return shape.perimeter(); }");
+  assert(codes(diagnostics) == "T0036,T0036");
+  // The one trait that declares `area` is the bound to add.
+  assert(diagnostics[0].message.contains("S: Shape2d"));
+}
+
+// An associated type the bound leaves open is the projection `S.Item`
+// (01 §05.06).
+test "acceptsAnAssociatedTypeTheBoundLeavesUnpinned" {
+  assert(checkCodes(traits(), "let first<S: Stream>(mut s: S): unit \{ let item: Option<S.Item> = s.next(); }")
+    == "");
+}
+
+test "rejectsTypeArgumentsThatMissATraitBound" {
+  let source = "{boundBodies()}let area<S: Shape2d>(shape: S): f32 \{ return shape.area(); }let first<S: Stream<Item = E>, E>(mut s: S): Option<E> \{ return s.next(); }let main() \{let meters: Meters = \{ value: 1.0; };let wrong = area(meters);let mut counter: Counter = \{ count: 0; };let item = first::<Counter, bool>(mut counter);}";
+  let diagnostics = checkSource("{traits()}{boundImpls()}", source);
+  assert(codes(diagnostics) == "T0037,T0037");
+
+  assert(diagnostics[0].message.contains("Shape2d")
+    && diagnostics[1].message.contains("Stream<Item = bool>"));
+}
+
+test "rejectsACallNoImplOrSeveralImplsAccept" {
+  let types = "{traits()}impl Meters = \{ when Convert<i32> \{ } }impl Meters = \{ when Convert<i64>; }";
+  let source = "impl Meters = \{ when Convert<i32> \{ let from(value) \{ return \{ value: 1.0 }; } } }impl Meters = \{ when Convert<i64> \{ let from(value) \{ return \{ value: 2.0 }; } } }let main() \{let none = Meters.from(true);let both = Meters.from(1);let typed = Meters.from(1i64);}";
+  let diagnostics = checkSource(types, source);
+  assert(codes(diagnostics) == "T0045,T0046");
+
+  assert(diagnostics[0].message.contains("Convert<i32>")
+    && diagnostics[1].message.contains("Convert<i64>"));
+}
+
+test "rejectsAnAssociatedTypeBindingThatMissesItsBound" {
+  let types = "type Circle = \{ radius: f32; }trait Holder = \{ type Item: Copy; let get(this): Self.Item; }trait Scaled<T: Ord> = \{ let scale(this): T; }impl Circle = \{ when Holder \{ type Item = Circle; } }impl Circle = \{ when Scaled<UnorderedSet<i32>>; }";
+  let source = "impl Circle = \{ when Holder \{ let get(this) \{ return \{ radius: this.radius }; } } }impl Circle = \{ when Scaled<UnorderedSet<i32>> \{ let scale(this) \{ return UnorderedSet.new(); } } }";
+  assert(checkCodes(types, source) == "T0037,T0037");
+}
+
+// One impl of a trait, at one set of arguments,
+// per type.
+test "rejectsTwoImplsOfOneTraitForOneType" {
+  let types = "{traits()}trait Pair<T, U = T> = \{ let left(this): T; }impl Circle = \{ when Shape2d \{ } }impl Circle = \{ when Shape2d \{ } }impl Meters = \{ when Convert<f32> \{ } }impl Meters = \{ when Convert<bool>; }impl Counter = \{ when Pair<i32> \{ } }impl Counter = \{ when Pair<i32, i32> \{ } }";
+  let source = "impl Circle = \{ when Shape2d \{ let area(this) \{ return this.radius; } } }impl Meters = \{ when Convert<f32> \{ let from(value) \{ return \{ value: value }; } } }impl Meters = \{ when Convert<bool> \{ let from(value) \{ return \{ value: 1.0 }; } } }impl Counter = \{ when Pair<i32> \{ let left(this) \{ return this.count; } } }impl Counter = \{ when Pair<i32, i32> \{ let left(this) \{ return this.count; } } }";
+  let diagnostics = checkSource(types, source);
+  assert(codes(diagnostics) == "T0047,T0047");
+
+  assert(diagnostics[0].message.contains("Shape2d")
+    && diagnostics[1].message.contains("Pair<i32, i32>"));
+}
+
+// The orphan rule lets the project implement its own
+// trait for a builtin type.
+test "acceptsAProjectTraitImplementedForABuiltinType" {
+  let types = "trait Double = \{ let double(this): Self; }trait Zero = \{ let zero(): Self; }impl i32 = \{ when Double; }impl f32 = \{ when Zero; }";
+  let source = "impl i32 = \{ when Double \{ let double(this) \{ return this + this; } } }impl f32 = \{ when Zero \{ let zero() \{ return 0.0; } } }let twice<T: Double>(move value: T): T \{ return value.double(); }let main(): f32 \{let x: i32 = 2;let four: i32 = x.double();let eight: i32 = twice(four);return f32.zero();}";
+  assert(checkCodes(types, source) == "");
+}
+
+// `@dyn` traits and `dyn Trait` types.
+let dynTraits(): str {
+  return "type Circle = \{ radius: f32; }type Square = \{ side: f32; }type Counter = \{ count: i32; }@dyn trait Shape2d = \{ let area(this): f32; }@dyn trait Stream = \{ type Item; let next(mut this): Option<Self.Item>; }impl Circle = \{ when Shape2d; }impl Square = \{ when Shape2d; }impl Counter = \{ when Stream \{ type Item = i32; } }";
+}
+
+let dynBodies(): str {
+  return "impl Circle = \{ when Shape2d \{ let area(this) \{ return this.radius * this.radius; } } }impl Square = \{ when Shape2d \{ let area(this) \{ return this.side * this.side; } } }impl Counter = \{ when Stream \{ let next(this) \{this.count = this.count + 1;return Option.Some \{ value: this.count };} } }";
+}
+
+test "acceptsCallingMethodsThroughADynTraitReference" {
+  let source = "{dynBodies()}let total(a: dyn Shape2d, b: dyn Shape2d): f32 \{ return a.area() + b.area(); }let first(mut s: dyn Stream<Item = i32>): Option<i32> \{ return s.next(); }let main(): f32 \{let circle: Circle = \{ radius: 2.0; };let square: Square = \{ side: 3.0; };let mut counter: Counter = \{ count: 0; };let shape: View<dyn Shape2d> = circle;let item: Option<i32> = first(mut counter);return total(shape, square);}";
+  assert(checkCodes(dynTraits(), source) == "");
+}
+
+test "acceptsARecordLiteralPassedToADynTraitParameter" {
+  let source = "{dynBodies()}let area(shape: dyn Shape2d): f32 \{ return shape.area(); }let main(): f32 \{return area(Circle \{ radius: 2.0 }) + area(Square \{ side: 1.0 });}";
+  assert(checkCodes(dynTraits(), source) == "");
+}
+
+test "rejectsADynTraitWithAMethodThatCannotBeCalledDynamically" {
+  let types = "@dyn trait Make = \{ let make(value: f32): Self; }@dyn trait Consume = \{ let take(this: Self): i32; }@dyn trait Compare = \{ let same(this, other: Self): bool; }@dyn trait Fine = \{ type Item; let area(this): f32; let grow(mut this): Self.Item; }";
+  let diagnostics = checkSource(types, "");
+  assert(codes(diagnostics) == "T0050,T0050,T0050");
+
+  assert(diagnostics[0].message.contains("`make`")
+    && diagnostics[1].message.contains("`take`")
+    && diagnostics[2].message.contains("`same`"));
+}
+
+test "rejectsDynTypesTheTraitDoesNotAllow" {
+  let types = "{dynTraits()} trait Plain = \{ let area(this): f32; }";
+  let source = "{dynBodies()}let a(s: dyn Plain) \{ }let b(s: dyn Circle) \{ }let c(mut s: dyn Stream) \{ }let d(s: dyn Shape2d<Item = i32>) \{ }let e(move s: dyn Shape2d) \{ }let f(): f32 \{let counter: Counter = \{ count: 0; };let shape: View<dyn Shape2d> = counter;return 0.0;}";
+  let diagnostics = checkSource(types, source);
+  // T0002, T0041, T0044, T0048 twice and T0049, in some order.
+  assert(Vec.len(diagnostics) == 6);
+  assert(countCode(diagnostics, "T0002") == 1);
+  assert(countCode(diagnostics, "T0041") == 1);
+  assert(countCode(diagnostics, "T0044") == 1);
+  assert(countCode(diagnostics, "T0048") == 2);
+  assert(countCode(diagnostics, "T0049") == 1);
+}
+
+// A `mut this` method borrows its receiver mutably, so the receiver must be
+// a writable place: a `mut` binding, a `mut` parameter or a `ViewMut`
+// (01 §05.02).
+let bump(): str {
+  return "type Counter = \{ count: i32; }trait Step = \{ let bump(mut this): unit; }@dyn trait Tick = \{ let tick(mut this): unit; }impl Counter = \{ let add(mut this, by: i32): unit; let get(this): i32; }impl Counter = \{ when Step; }impl Counter = \{ when Tick; }";
+}
+
+let bumpBodies(): str {
+  return "impl Counter = \{let add(this, by) \{ this.count = this.count + by; }let get(this) \{ return this.count; }}impl Counter = \{ when Step \{ let bump(this) \{ this.add(1); } } }impl Counter = \{ when Tick \{ let tick(this) \{ this.add(1); } } }";
+}
+
+test "acceptsMutatingMethodsOnWritableReceivers" {
+  let source = "{bumpBodies()}let local(): i32 \{ let mut c = Counter \{ count: 0; }; c.add(2); c.bump(); c.tick(); return c.get(); }let through(mut c: Counter): i32 \{ c.add(1); c.bump(); return c.get(); }let bound<T: Step>(mut s: T): unit \{ s.bump(); }let dynamic(mut t: dyn Tick) \{ t.tick(); }let read(c: Counter): i32 \{ return c.get(); }";
+  assert(checkCodes(bump(), source) == "");
+}
+
+test "rejectsMutatingMethodsOnReceiversThatCannotBeWritten" {
+  let source = "{bumpBodies()}let local() \{ let c = Counter \{ count: 0; }; c.add(2); }let shared(c: Counter) \{ c.add(1); }let bound<T: Step>(s: T): unit \{ s.bump(); }let dynamic(t: dyn Tick) \{ t.tick(); }let inherent(c: Counter) \{ c.bump(); }";
+  assert(checkCodes(bump(), source) == "T0073,T0073,T0073,T0073,T0073");
+}
+
+// Operators on user types go through the prelude's
+// operator traits (01 §05.04).
+let operators(): str {
+  return "type Vec2 = \{ x: f32; y: f32; }type Version = \{ major: i32; }type Grid = \{ cell: i32; }@dyn trait Area = \{ let area(this): f32; }type Plain = \{ value: i32; shape: Box<dyn Area>; }impl Vec2 = \{ when Add \{ type Output = Vec2; } }impl Vec2 = \{ when Mul<f32> \{ type Output = Vec2; } }impl Vec2 = \{ when Neg \{ type Output = Vec2; } }impl Vec2 = \{ when AddAssign; }impl Version = \{ when Eq; }impl Version = \{ when Ord; }impl Grid = \{ when Index<i32> \{ type Output = i32; } }impl Grid = \{ when IndexMut<i32> \{ type Output = i32; } }";
+}
+
+let operatorBodies(): str {
+  return "impl Vec2 = \{ when Add \{ let add(this, other) \{ return Vec2 \{ x: this.x + other.x; y: this.y + other.y; }; } } }impl Vec2 = \{ when Mul<f32> \{ let mul(this, other) \{ return Vec2 \{ x: this.x * other; y: this.y * other; }; } } }impl Vec2 = \{ when Neg \{ let neg(this) \{ return Vec2 \{ x: -this.x; y: -this.y; }; } } }impl Vec2 = \{ when AddAssign \{ let addAssign(this, other) \{ this.x += other.x; this.y += other.y; } } }impl Version = \{ when Eq \{ let eq(this, other) \{ return this.major == other.major; } } }impl Version = \{ when Ord \{ let cmp(this, other) \{if (this.major < other.major) \{ return Ordering.Less; }if (this.major > other.major) \{ return Ordering.Greater; }return Ordering.Equal;} } }impl Grid = \{ when Index<i32> \{ let index(this, at) \{ return this.cell; } } }impl Grid = \{ when IndexMut<i32> \{ let indexMut(this, at) \{ return this.cell; } } }";
+}
+
+test "acceptsOperatorsOnUserTypesThroughTheirImpls" {
+  let source = "{operatorBodies()}let use(move a: Vec2, move b: Vec2, move v: Version, move w: Version, move g: Grid): f32 \{let mut c: Vec2 = a + b;c += Vec2 \{ x: 1.0; y: 1.0; };let d: Vec2 = -c * 2.0;let equal: bool = v == w;let older: bool = v < w && w >= v && v != w;let mut h = g;h[0] = h[1] + 1;let cell: i32 = h[2];return d.x;}let sum<T: Add<Output = T>>(move a: T, move b: T): T \{ return a + b; }let larger<T: Ord + Copy>(a: T, b: T): T \{ if (a < b) \{ return b; } return a; }let same<T: Eq>(a: T, b: T): bool \{ return a == b; }let calls(move v: Version): bool \{let total: Vec2 = sum(Vec2 \{ x: 1.0; y: 2.0; }, Vec2 \{ x: 3.0; y: 4.0; });let n: i32 = sum(1, 2) + larger(3, 4);return same(v, v) && same(n, n);}";
+  assert(checkCodes(operators(), source) == "");
+}
+
+test "rejectsOperatorsAUserTypeDoesNotImplement" {
+  let source = "{operatorBodies()}let missing(move a: Vec2, move p: Plain, move q: Plain, move g: Grid) \{let difference = a - a;let squared = a * a;let same = p == q;let older = p < q;let negated = -p;let read = p[0];}";
+  assert(checkCodes(operators(), source) == "T0051,T0051,T0051,T0051,T0051,T0051");
+}
+
+test "rejectsOperatorsATypeParameterIsNotBoundedFor" {
+  let diagnostics = checkSource("type Version = \{ major: i32; }", "let same<T>(a: T, b: T): bool \{ return a == b; }let sum<T>(move a: T, move b: T): T \{ return a + b; }let call(): bool \{ let v = Version \{ major: 1; }; return same(v, v); }");
+  assert(countCode(diagnostics, "T0036") == 2);
+}
+
+test "rejectsWritingThroughAnIndexWithoutIndexMut" {
+  let types = "type Grid = \{ cell: i32; }impl Grid = \{ when Index<i32> \{ type Output = i32; } }";
+  let source = "impl Grid = \{ when Index<i32> \{ let index(this, at) \{ return this.cell; } } }let write(move g: Grid) \{ let mut h = g; h[0] = 1; }";
+  let diagnostics = checkSource(types, source);
+  assert(codes(diagnostics) == "T0013");
+  assert(diagnostics[0].message.contains("IndexMut"));
+}
+
+// `Copy` and `Clone` for user types.
+let copyTypes(): str {
+  return "type Point = \{ x: i32; y: f32; }impl Point = \{ when Copy; }type Line = \{ start: Point; end: Point; }impl Line = \{ when Copy; }type Dir = | Up | Down | Step \{ by: i32; }impl Dir = \{ when Copy; }type Ticket = \{ id: i32; }impl Ticket = \{ when Clone; }";
+}
+
+test "acceptsCopyAndCloneImplsOnUserTypes" {
+  let source = "impl Ticket = \{ when Clone \{ let clone(this) \{ return Ticket \{ id: this.id; }; } } }let twice<T: Copy>(value: T): T \{ return value; }let copied<T: Clone>(value: T): T \{ return value.clone(); }let use(l: Line, d: Dir, move h: Ticket): i32 \{let p: Point = twice(l.start);let e: Dir = twice(d);let three = 3;let n: i32 = copied(three);let k: Ticket = copied(h);return p.x + n + k.id;}";
+  assert(checkCodes(copyTypes(), source) == "");
+}
+
+test "rejectsCopyImplsOnTypesWithANonCopyFieldOrADrop" {
+  let types = "type Owner = \{ inner: Box<i32>; }impl Owner = \{ when Copy; }type Holder = \{ handle: Ticket; }impl Holder = \{ when Copy; }type Choice = | Empty | Full \{ handle: Ticket; }impl Choice = \{ when Copy; }type Outer = \{ holder: Holder; }impl Outer = \{ when Copy; }type Guard = \{ id: i32; }impl Guard = \{ let drop(mut this): unit; }impl Guard = \{ when Copy; }type Ticket = \{ id: i32; }";
+  let diagnostics = checkSource(types, "impl Guard = \{ let drop(mut this) \{} }");
+  assert(codes(diagnostics) == "T0052,T0052,T0052,T0052,T0052");
+  let mut mentionsDrop = false;
+
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.message.contains("drop")) {
+      mentionsDrop = true;
+    }
+  }
+
+  assert(mentionsDrop);
+}
+
+test "rejectsACopyBoundANonCopyUserTypeMisses" {
+  let source = "let twice<T: Copy>(value: T): T \{ return value; }let use(move h: Ticket): Ticket \{ return twice(move h); }";
+  assert(checkCodes("type Ticket = \{ id: i32; }", source) == "T0037");
+}
+
+test "rejectsArgumentsThatMissAnFnBound" {
+  let source = "{fnGenerics()}let flip(b: bool): bool \{ return !b; }let other<G: Fn(bool) -> bool>(move g: G): i32 \{ return apply(move g, 1); }let main(): i32 \{let a = apply(flip, 1);let b = apply(5, 1);let c = apply((x: i32, y: i32) => \{ return x + y; }, 1);return a + b + c;}";
+  assert(checkCodes("", source) == "T0037,T0037,T0037,T0037");
+}
+
+test "rejectsTwoFnBoundsOnOneParameter" {
+  assert(checkCodes("", "let both<F: Fn(i32) -> i32 + Fn(bool) -> bool>(move f: F): i32 \{ return f(1); }")
+    == "T0053");
+}
+
+test "rejectsImplParametersAnImplDoesNotPin" {
+  let types = "type Pair<T> = \{ a: T; b: T; }type Plain = \{ v: i32; }trait Marker = \{}impl Pair<i32> = \{}impl<T> Plain = \{}impl<T> i32 = \{ when Marker; }impl<T, U> Pair<T> = \{}";
+  let diagnostics = checkSource(types, "");
+  assert(codes(diagnostics) == "T0054,T0055,T0055,T0055");
+  assert(diagnostics[0].message.contains("impl<T> Pair<T>"));
+}
+
+test "acceptsABlanketImplMethodOnABoundedTypeParameter" {
+  let source = "{genericImplBodies()}let shout<T: Echo>(x: T): char \{ return x.loud(); }let main(): char \{ let five: i32 = 5; return shout(five); }";
+  assert(checkCodes(genericImpls(), source) == "");
+}
+
+// A `.sr` body takes the bounds and `where` clause its
+// `.srd` signature gives its type parameters, so it can call through them.
+test "acceptsAMethodBodyCallingThroughItsSignatureBounds" {
+  let types = "type Pair<T> = \{ a: T; b: T; }trait Echo = \{ let echo(this): char; }impl i32 = \{ when Echo; }impl<T> Pair<T> = \{let apply<U, F: Fn(move T) -> U>(move pair: Self, move f: F): U;let twice<F: Fn(i32) -> i32>(this, move f: F): i32;let shown<U>(this, move u: U): char where U: Echo;let shownToo<U: Echo>(this, move u: U): char;}";
+  let source = "impl i32 = \{ when Echo \{ let echo(this) \{ return 'n'; } } }impl<T> Pair<T> = \{let apply<U, F>(pair, f) \{ return f(move pair.a); }let twice<F>(this, f) \{ return f(1); }let shown<U>(this, u) \{ return u.echo(); }let shownToo<U>(this, u) \{ return u.echo(); }}";
+  assert(checkCodes(types, source) == "");
+}
+
+// A builtin type's operator-trait and `Clone` methods
+// can be called by name.
+test "acceptsOperatorTraitMethodsByNameOnBuiltins" {
+  let source = "let main(a: i32, n: i32, x: f32, y: f32): unit \{let o: Ordering = a.cmp(n);let same: bool = x.eq(y);let sum: i32 = a.add(n);let cloned: i32 = n.clone();let negated: f32 = x.neg();let flipped: bool = true.not();}";
+  assert(checkCodes("", source) == "");
+}
+
+test "rejectsAnOperatorTraitMethodABuiltinLacks" {
+  assert(checkCodes("", "let main(): unit \{ let r = true.add(false); }") == "T0006");
+  assert(checkCodes("", "let main(a: i32): unit \{ let o: bool = a.cmp(a); }") == "T0002");
+}
+
+// `addAssign` by name takes `mut this`, so
+// the receiver must be `mut` (T0024, as for any such method).
+test "rejectsAddAssignByNameOnAnImmutableBuiltin" {
+  assert(checkCodes("", "let main(): unit \{ let n = 1; n.addAssign(2); }") == "T0073");
+  assert(checkCodes("", "let main(): unit \{ let mut n = 1; n.addAssign(2); }") == "");
+}
+
+// A generic function bounds on the arithmetic traits.
+test "acceptsABoundOnAnArithmeticTrait" {
+  let double = "let double<T: WrappingArithmetic + Copy>(x: T): T \{ return x.wrappingAdd(x); }";
+  assert(checkCodes("", "{double}let main(a: u16): unit \{ let r: u16 = double(a); }") == "");
+  assert(checkCodes("", "{double}let main(a: f64): unit \{ let r = double(a); }") == "T0037");
+}
+
+// A record field may own a `dyn Trait` whatever order the declarations
+// come in.
+test "acceptsADynTraitInARecordField" {
+  assert(checkCodes("type H = \{ s: Box<dyn Echo>; } @dyn trait Echo = \{ let echo(this): i32; }", "let take(move h: H): unit \{ }")
+    == "");
+}
+
+// Only the outermost type of an impl target may be unsized; a `str`
+// inside it is a view (02 §06.01.07).
+test "acceptsAViewAsATypeArgumentInAnImplTarget" {
+  assert(checkCodes("trait Echo = \{ let echo(this): i32; } impl Option<str> = \{ when Echo; }", "impl Option<str> = \{ when Echo \{ let echo(this) \{ return 0; } } }")
+    == "");
+
+  assert(checkCodes("trait Echo = \{ let echo(this): i32; } impl Option<View<str>> = \{ when Echo; }", "impl Option<View<str>> = \{ when Echo \{ let echo(this) \{ return 0; } } }")
+    == "");
+}
+
+// A tuple of `Copy` elements is `Copy`; one holding a `Vec` moves.
+test "rejectsATupleCopyOnlyWhenEveryElementIs" {
+  assert(checkCodes("", "let main(): i32 \{ let t = (1, true); let u = t; let (a, _) = t; return a; }")
+    == "");
+
+  let diagnostics = checkSource("", "let main(): i32 \{ let v: Vec<i32> = Vec.new(); let t = (1, v); let u = t; let (a, _) = t; return a; }");
+  assert(hasCode(diagnostics, "O0001"));
+}
+
+// Trait default method bodies.
+let defaults(): str {
+  return "type Circle = \{ radius: f32; }type Square = \{ side: f32; }trait Shape2d = \{let area(this): f32;let describe(this): f32 \{ return this.area() * 2.0; }}";
+}
+
+// The body is checked once, in the trait, against `Self: Shape2d`.
+test "acceptsADefaultBodyThatCallsAnotherTraitMethod" {
+  assert(checkCodes(defaults(), "let main(): i32 \{ return 0; }") == "");
+}
+
+test "rejectsADefaultBodyWithATypeError" {
+  let types = "type Circle = \{ radius: f32; }type Square = \{ side: f32; }trait Shape2d = \{let area(this): f32;let describe(this): f32 \{ let flag: bool = this.area(); return 1.0; }}impl Circle = \{ when Shape2d; }impl Square = \{ when Shape2d; }";
+  let source = "impl Circle = \{ when Shape2d \{ let area(this) \{ return this.radius; } } }impl Square = \{ when Shape2d \{ let area(this) \{ return this.side; } } }let main(): f32 \{ let c: Circle = \{ radius: 1.0; }; let s: Square = \{ side: 1.0; }; return c.describe() + s.describe(); }";
+  let diagnostics = checkSource(types, source);
+  // Reported once, however many impls inherit the body.
+  assert(codes(diagnostics) == "T0002");
+  let at = u32.fromLossy(Option.unwrap(types.find("this.area(); return")));
+  assert(diagnostics[0].primary.startByte == at);
+}
+
+test "rejectsADefaultBodyCallingAMethodTheTraitLacks" {
+  let types = "trait Shape2d = \{let area(this): f32;let describe(this): f32 \{ return this.perimeter(); }}";
+  assert(checkCodes(types, "let main(): i32 \{ return 0; }") == "T0036");
+}
+
+// In a default body `Self` is the implementing type as a type parameter, so
+// `Self.unit()` calls the trait's associated function (01 §05.04.01).
+test "acceptsSelfCallInADefaultBody" {
+  let types = "trait Shape = \{let unit(): Self;let area(this): f64;let unitArea(): f64 \{ return Self.unit().area(); }}";
+  assert(checkCodes(types, "let main(): i32 \{ return 0; }") == "");
+}
+
+// The trait knows neither the variants nor the fields of the type it is
+// implemented for (01 §05.04.01).
+test "rejectsSelfVariantInADefaultBody" {
+  let types = "trait Shape = \{let unit(): Self;let pick(): Self \{ return Self.Circle \{ radius: 1.0 }; }let blank(): Self \{ return Self \{ side: 1.0 }; }}";
+  let root = mainRoot(types, "let main(): i32 \{ return 0; }");
+  // `Self.Circle` names no associated type.
+  let resolvedOnly = resolveRoot(root);
+  assert(codes(resolvedOnly.diagnostics) == "R0007");
+  let (resolved, checked) = checkRoot(root);
+  assert(codes(checked.diagnostics) == "R0007,T0008,T0008");
+  // The message says why the record cannot be built.
+  assert(checked.diagnostics[2].message.contains("type parameter"));
+}
+
+// Impls inherit the body.
+test "acceptsAnImplThatLeavesOutADefaultMethod" {
+  let source = "impl Circle = \{ when Shape2d \{ let area(this) \{ return this.radius; } } }let main(): f32 \{let c: Circle = \{ radius: 1.0; };return c.describe();}";
+  assert(checkCodes("{defaults()} impl Circle = \{ when Shape2d \{ } }", source) == "");
+}
+
+test "acceptsAnImplThatOverridesADefaultMethod" {
+  let source = "impl Circle = \{ when Shape2d \{let area(this) \{ return this.radius; }let describe(this) \{ return 0.0; }} }let main(): f32 \{ let c: Circle = \{ radius: 1.0; }; return c.describe() + c.area(); }";
+  assert(checkCodes("{defaults()} impl Circle = \{ when Shape2d \{ } }", source) == "");
+}
+
+test "rejectsAnImplMissingAMethodWithoutADefault" {
+  let diagnostics = checkSource("{defaults()} impl Circle = \{ when Shape2d; }", "let main(): i32 \{ return 0; }");
+  assert(codes(diagnostics) == "T0040");
+  assert(diagnostics[0].message.contains("area"));
+  assert(!diagnostics[0].message.contains("describe"));
+}
+
+test "acceptsCallingAnInheritedMethodThroughABound" {
+  let source = "impl Circle = \{ when Shape2d \{ let area(this) \{ return this.radius; } } }let twice<S: Shape2d>(shape: S): f32 \{ return shape.describe(); }let main(): f32 \{ let c: Circle = \{ radius: 1.0; }; return twice(c); }";
+  assert(checkCodes("{defaults()} impl Circle = \{ when Shape2d \{ } }", source) == "");
+}
+
+test "acceptsAnInheritedMethodOfABlanketImpl" {
+  let types = "type Circle = \{ radius: f32; }trait Echo = \{ let echo(this): i32; }trait Loud = \{ let loud(this): i32; let louder(this): i32 \{ return this.loud() * 2; } }impl Circle = \{ when Echo; }impl<T: Echo> T = \{ when Loud; }";
+  let source = "impl Circle = \{ when Echo \{ let echo(this) \{ return 1; } } }impl<T: Echo> T = \{ when Loud \{ let loud(this) \{ return this.echo(); } } }let main(): i32 \{ let c: Circle = \{ radius: 1.0; }; return c.louder(); }";
+  assert(checkCodes(types, source) == "");
+}
+
+// A call through a generic trait records the trait's
+// arguments, so later stages run the impl the checker picked.
+let twoGrowTypes(): str {
+  return "type Meters = \{ value: i32; }trait Grow<T> = \{let grow(this, move by: T): i32;let growTwice(this, move by: T): i32 \{ return this.grow(move by) * 2; }}impl Meters = \{ when Grow<i32>; }impl Meters = \{ when Grow<bool>; }";
+}
+
+let twoGrowSource(): str {
+  return "impl Meters = \{ when Grow<i32> \{ let grow(this, by) \{ return this.value + by; } } }impl Meters = \{ when Grow<bool> \{ let grow(this, by) \{ return this.value; } } }let main(): i32 \{ let m: Meters = \{ value: 1; }; return m.grow(3) + m.grow(true) + m.growTwice(true); }";
+}
+
+// The kinds of the trait arguments of the call at `needle` in `source`, in
+// the file ending in `path`: `int`, `bool`, `parameter` or `other`, joined
+// by commas.
+let traitArgumentKindsAt(checked: TypeCheckOutput, path: str, source: str, needle: str): String {
+  let start = u32.fromLossy(Option.unwrap(source.find(needle)));
+
+  for (let call in NodeMap.values(checked.methodCalls)) {
+    if (call.range.path.endsWith(path) && call.range.startByte == start) {
+      let mut kinds = String.new();
+
+      for (let argument in call.traitArguments) {
+        if (String.len(kinds) > 0) {
+          String.push(mut kinds, ",");
+        }
+
+        if (argument is .Integer { signed, bits }) {
+          String.push(mut kinds, "int");
+        }
+        else if (argument is .Bool) {
+          String.push(mut kinds, "bool");
+        }
+        else if (argument is .Parameter { node, name, bounds }) {
+          String.push(mut kinds, "parameter");
+        }
+        else {
+          String.push(mut kinds, "other");
+        }
+      }
+
+      return kinds;
+    }
+  }
+
+  panic("no call at {needle}");
+}
+
+test "acceptsRecordingTheImplAnOverloadedCallPicks" {
+  let source = twoGrowSource();
+  let root = mainRoot(twoGrowTypes(), source);
+  let (resolved, checked) = checkRoot(root);
+  assert(codes(checked.diagnostics) == "");
+  assert(traitArgumentKindsAt(checked, "main.sr", source, "m.grow(3)") == "int");
+  assert(traitArgumentKindsAt(checked, "main.sr", source, "m.grow(true)") == "bool");
+  assert(traitArgumentKindsAt(checked, "main.sr", source, "m.growTwice(true)") == "bool");
+}
+
+test "acceptsRecordingTheTraitArgumentsOfABoundCall" {
+  let types = twoGrowTypes();
+  let root = mainRoot(types, twoGrowSource());
+  let (resolved, checked) = checkRoot(root);
+  assert(traitArgumentKindsAt(checked, "main.srd", types, "this.grow(move by)") == "parameter");
+}
+
+let textTrait(): str { return "trait Text = \{ let size(this): usize; }"; }
+
+// A type parameter is sized (02 §07.03), so `View<T>` never stands for
+// `str` or `Slice<U>`: the impls don't overlap.
+test "acceptsAReferenceImplBesideAStrImpl" {
+  let types = "{textTrait()}impl View<str> = \{ when Text \{ } }impl View<Slice<i32>> = \{ when Text \{ } }impl<T: Text> View<T> = \{ when Text \{ } }";
+  let source = "impl View<str> = \{ when Text \{ let size(this) \{ return 1; } } }impl View<Slice<i32>> = \{ when Text \{ let size(this) \{ return 2; } } }impl<T: Text> View<T> = \{ when Text \{ let size(this) \{ return 3; } } }";
+  assert(checkCodes(types, source) == "");
+}
+
+test "rejectsTwoReferenceImplsThatOverlap" {
+  let types = "{textTrait()}impl i32 = \{ when Text \{ } }impl View<i32> = \{ when Text \{ } }impl<T: Text> View<T> = \{ when Text \{ } }";
+  let source = "impl i32 = \{ when Text \{ let size(this) \{ return 0; } } }impl View<i32> = \{ when Text \{ let size(this) \{ return 1; } } }impl<T: Text> View<T> = \{ when Text \{ let size(this) \{ return 3; } } }";
+  // `&T` covers `&i32`.
+  assert(checkCodes(types, source) == "T0047");
+}
+
+// `String.with` needs its value's type to implement `Show` (02 §07.06).
+test "rejectsStringWithForATypeWithoutShow" {
+  let types = "@dyn trait Area = \{ let area(this): f32; }type Point = \{ x: i32; shape: Box<dyn Area>; }";
+
+  assert(checkCodes(types, "let main(p: Point) \{ let s = String.with(String.new(), p); }")
+    == "T0037");
+}
+
+test "rejectsAStaticCallWithTheWrongReceiverType" {
+  let types = "type Circle = \{ pub radius: i32; } type Square = \{ pub side: i32; }impl Circle = \{ let describe(this): i32; }";
+  let source = "impl Circle = \{ let describe(this): i32 \{ return this.radius; } }let main(): i32 \{ let s = Square \{ side: 1; }; return Circle.describe(s); }";
+  let diagnostics = checkSource(types, source);
+  assert(hasCode(diagnostics, "T0002"));
+  assert(!hasCode(diagnostics, "T0005"));
+}
+
+// In an impl for a view, `Self` is the target as written, `View` and
+// all, so `this` is a `View<str>`, a `View<Slice<i32>>` or a `View<P>`
+// (01 §05.04.01).
+test "acceptsThisAsTheWrittenReferenceInAReferenceImpl" {
+  let types = "{textTrait()} type P = \{ pub a: usize; }impl View<str> = \{ when Text \{ } }impl View<Slice<i32>> = \{ when Text \{ } }impl View<P> = \{ when Text \{ } }";
+  let source = "impl View<str> = \{ when Text \{ let size(this) \{ let text: str = this; return String.len(text); } } }impl View<Slice<i32>> = \{ when Text \{ let size(this) \{ let items: Slice<i32> = this; return Slice.len(items); } } }impl View<P> = \{ when Text \{ let size(this) \{ let p: View<P> = this; return p.a; } } }";
+  // `this` is the written target.
+  assert(checkCodes(types, source) == "");
+}
+
+// `Float` is a bound only `f32` and `f64` meet, and it gives what `Number`
+// gives (01 §05.04.09).
+let half(): str { return "let half<T: Float>(x: T, two: T): T \{ return x / two; }"; }
+
+test "acceptsF32AndF64ForAFloatBound" {
+  let source = "{half()}let main(): i32 \{ let a: f32 = half(3.0, 2.0); let b: f64 = half(5.0, 2.0); return i32.fromLossy(b); }";
+  assert(checkCodes("", source) == "");
+}
+
+test "rejectsAnIntegerForAFloatBound" {
+  assert(checkCodes("", "{half()} let main(): i32 \{ return half(4, 2); }") == "T0037");
+}
+
+test "acceptsArithmeticFromAFloatBoundAlone" {
+  assert(checkCodes("", "let double<T: Float>(x: T): T \{ return x + x; }let main(): f64 \{ return double(1.5); }")
+    == "");
+}
+
+// 01 §05.04.09: every float type is signed, so `Float` gives `Neg`.
+test "acceptsNegationFromAFloatBoundAlone" {
+  assert(checkCodes("", "let flip<T: Float>(x: T): T \{ return -x; }let main(): f64 \{ return flip(1.5); }")
+    == "");
+}
+
+// 01 §05.04.02 "How an operator is resolved": an unsuffixed literal on the
+// right takes the `Rhs` of the one impl whose `Rhs` is a number of its
+// kind, through `+`, `+=` and a bound.
+test "acceptsALiteralOperandThatTakesTheImplsRhs" {
+  let types = "type Fraction = \{ num: i64; den: i64; }impl Fraction = \{ when Add \{ type Output = Fraction; } when Add<i64> \{ type Output = Fraction; } when AddAssign<i64>; }";
+  let source = "impl Fraction = \{when Add \{ let add(this, other) \{ return this; } }when Add<i64> \{ let add(this, other) \{ return this; } }when AddAssign<i64> \{ let addAssign(this, other) \{ } }}let bump<T: Add<i64, Output = T>>(move x: T): T \{ return x + 2; }let main(): i64 \{ let mut f = Fraction \{ num: 1; den: 2 } + 2; f += 3; return bump(f).num; }";
+  // Each literal is an `i64`.
+  assert(checkCodes(types, source) == "");
+}
+
+// 01 §05.04.04 rule 3: a typed value given to a read parameter is lent, so
+// it picks the impl whose parameter has its type.
+test "acceptsATypedArgumentPickingAGenericTraitImplByItsReadParameter" {
+  let types = "type Rng = \{ state: u64; }\ntrait Ranged<T> = \{ let range(mut this, low: T, high: T): T; }\nimpl Rng = \{ when Ranged<i32>; when Ranged<u8>; }";
+  let source = "impl Rng = \{\nwhen Ranged<i32> \{ let range(this, low, high) \{ return low; } }\nwhen Ranged<u8> \{ let range(this, low, high) \{ return high; } }\n}\nlet main(): i32 \{\nlet mut r = Rng \{ state: 0; };\nlet x: u8 = 10;\nlet b = r.range(x, x);\nreturn r.range(1i32, 7i32) + i32.from(b);\n}";
+  // Each call picks its impl.
+  assert(checkCodes(types, source) == "");
+}
+
+// A unit variant named like a record of another module is a unit
+// variant: only a schema of the union's own module is adopted
+// (06 §15.05.01), so the union may be `Copy`.
+test "acceptsACopyUnionWhoseUnitVariantNamesAnotherModulesRecord" {
+  let root = freshRoot("acceptsACopyUnionWhoseUnitVariantNamesAnotherModulesRecord");
+  writeFile(root, "types/main.srd", "type Effect =\n  | Block\n  | Io;\n\nimpl Effect = \{\n  when Copy;\n}");
+  writeFile(root, "types/other.srd", "type Block = \{ statements: Vec<i32>; }");
+  writeFile(root, "src/other.sr", "");
+  writeFile(root, "src/main.sr", "let main(): i32 \{ let e = Effect.Block; let f = e; let g = e; return 0; }");
+  let (resolved, checked) = checkRoot(root);
+  let mut errors: usize = 0;
+
+  for (let diagnostic in checked.diagnostics) {
+    if (diagnostic.severity is .Error) {
+      errors = errors + 1;
+    }
+  }
+
+  assert(errors == 0);
+}

@@ -1,0 +1,419 @@
+import effects(argumentMap, effectsFile, extraEffects);
+import effects:generics(projectionParameters);
+import effects:members(statedEffects);
+import ownership(spanRange);
+import typecheck(displayType);
+
+
+// The places that limit effects (03 §09.03).
+
+// The effects a destructor may not have (02 §06.05).
+let destructorForbidden(): Array<Effect, 2> { return [Effect.Alloc, Effect.Block]; }
+
+// `parts` with `between` between them.
+let joined(parts: Vec<String>, between: str): String {
+  let mut text = String.new();
+  let mut first = true;
+
+  for (let part in parts) {
+    if (!first) {
+      String.push(mut text, between);
+    }
+
+    String.push(mut text, part);
+    first = false;
+  }
+
+  return text;
+}
+
+impl EffectsState = {
+  let checkDestructor(this, facts, project, types, body, mut diagnostics) {
+    let module = body.member.module(project);
+
+    for (let fact in body.facts) {
+      let effects = this.factEffects(facts, project, types, body.module, fact);
+      let mut names: Vec<String> = Vec.new();
+      let mut related: Vec<RelatedLocation> = Vec.new();
+      let forbidden = destructorForbidden();
+
+      for (let effect in forbidden) {
+        if (effects.contains(effect)) {
+          let mut links = this.chain(facts, project, types, body.module, fact, effect, Option.Some {
+            value: body.function;
+          });
+
+          let mut chain: Vec<String> = Vec.new();
+          Vec.push(mut chain, body.member.key.name.clone());
+
+          for (let link in Vec.drain(mut links)) {
+            Vec.push(mut chain, link.name.clone());
+            Vec.push(mut related, link.related.clone());
+          }
+
+          let path = joined(chain, " → ");
+          Vec.push(mut names, "{path} ({effect.name()})");
+        }
+      }
+
+      if (Vec.len(names) > 0) {
+        let listed = joined(names, "; ");
+        let message = "a destructor cannot allocate or block: {listed}";
+        let primary = module.source.range(fact.span);
+        let mut diagnostic = Diagnostic.error("O0008", move message, move primary);
+        diagnostic.related = related;
+        Vec.push(mut diagnostics, move diagnostic);
+      }
+    }
+  }
+
+  let checkDefault(this, facts, project, types, body, destructor, mut diagnostics) {
+    let function = body.member.function(project);
+    let module = body.member.module(project);
+    let own = statedEffects(function);
+    let mut allowed = own;
+
+    // A destructor's `alloc` and `block` are O0008's, not O0014's.
+    if (destructor) {
+      let _ = allowed.insert(Effect.Alloc);
+      let _ = allowed.insert(Effect.Block);
+    }
+
+    let mut missing = EffectSet.empty();
+    let mut first: Option<SourceRange> = Option.None;
+    let mut related: Vec<RelatedLocation> = Vec.new();
+
+    for (let fact in body.facts) {
+      let extra = extraEffects(this.factEffects(facts, project, types, body.module, fact), allowed);
+
+      if (!extra.isEmpty()) {
+        let range = module.source.range(fact.span);
+        missing.add(extra);
+
+        if (Option.isNone(first)) {
+          first = Option.Some { value: range.clone() };
+        }
+
+        Vec.push(mut related, RelatedLocation {
+          message: "{fact.what} ({extra.written()})";
+          range: range;
+        });
+      }
+    }
+
+    if (Option.isNone(first)) {
+      return;
+    }
+
+    let primary = Option.unwrap(move first);
+    let message = "`{body.member.key.name}` has effects its `@effects` does not declare: {missing.written()}";
+    let mut diagnostic = Diagnostic.error("O0014", move message, move primary);
+    diagnostic.related = related;
+    let file = effectsFile(project, body.member);
+    let all = own.union(missing);
+    let mut replacement = "@effects({all.written()}) ";
+    let mut span = Span { start: function.attributeStart; end: function.attributeStart };
+
+    if (function.effects is .Some { value: stated }) {
+      replacement = "@effects({all.written()})";
+      span = stated.span;
+    }
+
+    let mut edits: Vec<TextEdit> = Vec.new();
+    Vec.push(mut edits, TextEdit { range: file.source.range(span); replacement: replacement });
+
+    Vec.push(mut diagnostic.repairs, Repair {
+      label: "declare {missing.written()}";
+      certainty: RepairCertainty.Proven;
+      edits: edits;
+    });
+
+    Vec.push(mut diagnostics, move diagnostic);
+  }
+
+  let checkBounded(this, facts, project, types, body, mut diagnostics) {
+    let module = body.member.module(project);
+
+    for (let bounded in body.bounded) {
+      let extra = extraEffects(this.valueEffects(facts, bounded.value), bounded.allowed);
+
+      if (!extra.isEmpty()) {
+        let message = "this callable has effects the `Fn` bound of `{bounded.parameter}` does not state: {extra.written()}";
+        let primary = module.source.range(bounded.span);
+        let mut diagnostic = Diagnostic.error("O0016", move message, move primary);
+        diagnostic.related = this.valueChains(facts, project, types, bounded.value.runs, extra);
+        Vec.push(mut diagnostics, move diagnostic);
+      }
+    }
+  }
+
+  let valueEffects(this, facts, value) {
+    if (value.callable is .Some { value: callable }) {
+      return this.callableEffects(facts, callable);
+    }
+
+    return EffectSet.everything();
+  }
+
+  let checkCallableCoercions(this, facts, lookups, project, types, mut diagnostics) {
+    // `&(y) => \{...}` is checked as a reference and as a closure: one report
+    // per callable, at the widest range.
+    let mut reported: OrderedMap<NodeKey, usize> = OrderedMap.new();
+    let mut found: Vec<Diagnostic> = Vec.new();
+
+    for (let coercion in types.dynamicCoercions) {
+      if (coercion.callable && !lookups.skips(project, types, coercion.node.module, coercion.range.startByte)) {
+        let mut identity: Option<NodeKey> = Option.None;
+        let mut effects = EffectSet.everything();
+        let mut runs: Option<EffectsRuns> = Option.None;
+
+        if (OrderedMap.get(facts.coercions, coercion.node) is .Some { value: known }) {
+          identity = known.identity;
+          effects = this.valueEffects(facts, known.value);
+          runs = known.value.runs.clone();
+        }
+
+        let source: View<Type> = coercion.source;
+
+        if (source is .Closure { lambda, parameters: _, result: _, generics: _ }) {
+          identity = Option.Some { value: lambda };
+          effects = EffectSet.empty();
+
+          if (OrderedMap.get(facts.closureIds, lambda) is .Some { value: closure }) {
+            effects = this.closures[closure].effects;
+          }
+        }
+
+        let extra = extraEffects(effects, coercion.effects);
+
+        if (!extra.isEmpty()) {
+          let message = "this callable has effects its `dyn Fn` type does not state: {extra.written()}";
+          let primary = coercion.range.clone();
+          let mut diagnostic = Diagnostic.error("O0017", move message, move primary);
+          diagnostic.related = this.valueChains(facts, project, types, runs, extra);
+          reportWidest(mut reported, mut found, identity, move diagnostic);
+        }
+      }
+    }
+
+    for (let diagnostic in Vec.drain(mut found)) {
+      Vec.push(mut diagnostics, move diagnostic);
+    }
+  }
+
+  let checkTraitMethod(this, facts, project, types, body, mut diagnostics) {
+    let implemented: View<Option<SymbolKey>> = body.member.traitKey;
+    let .Some { value: traitKey } = implemented else { return; };
+    let module = body.member.module(project);
+    let function = body.member.function(project);
+    let .Some { value: allowed } = facts.traitEffects(traitKey, function.name) else { return; };
+    let mut own = EffectSet.empty();
+
+    if (this.computed[body.function]) {
+      own = this.functions[body.function].effects;
+    }
+
+    let extra = extraEffects(own, allowed);
+
+    if (extra.isEmpty()) {
+      return;
+    }
+
+    // The place in the body where an extra effect enters.
+    let mut first: Option<Span> = Option.None;
+    let mut related: Vec<RelatedLocation> = Vec.new();
+
+    for (let fact in body.facts) {
+      let beyond = extraEffects(this.factEffects(facts, project, types, body.module, fact), allowed);
+      let wanted = beyond.effects();
+
+      if (Option.isNone(first) && !beyond.isEmpty()) {
+        first = Option.Some { value: fact.span };
+      }
+
+      for (let effect in wanted) {
+        let mut links = this.chain(facts, project, types, body.module, fact, effect, Option.Some {
+          value: body.function;
+        });
+
+        for (let link in Vec.drain(mut links)) {
+          Vec.push(mut related, link.related.clone());
+        }
+      }
+    }
+
+    let mut span = function.span;
+
+    if (first is .Some { value: place }) {
+      span = place;
+    }
+
+    let message = "`{body.member.key.name}` has effects trait method `{traitKey.name}.{function.name}` does not declare: {extra.written()}";
+    let primary = module.source.range(span);
+    let mut diagnostic = Diagnostic.error("O0018", move message, move primary);
+    diagnostic.related = related;
+    Vec.push(mut diagnostics, move diagnostic);
+  }
+
+  let checkDropCoercions(this, facts, lookups, project, types, mut diagnostics) {
+    // The checker keeps one coercion per range.
+    for (let coercion in types.dynamicCoercions) {
+      if (coercion.owned && !lookups.skips(project, types, coercion.node.module, coercion.range.startByte)) {
+        let drops = facts.dropSet(project, types, coercion.source);
+        let extra = extraEffects(this.dropEffects(facts, drops), coercion.effects);
+
+        if (!extra.isEmpty()) {
+          let message = "dropping this value has effects its `dyn` type does not state: {extra.written()}; add them, as in `@effects({extra.listed()})`";
+          let primary = coercion.range.clone();
+          Vec.push(mut diagnostics, Diagnostic.error("O0019", move message, move primary));
+        }
+      }
+    }
+  }
+
+  let checkDynInstantiations(this, facts, lookups, project, types, mut diagnostics) {
+    let limits = facts.dynLimits(project, types);
+
+    if (OrderedMap.len(limits.parameters) == 0 && OrderedMap.len(limits.projections) == 0) {
+      return;
+    }
+
+    let mut reported: OrderedSet<(ModuleId, u32, u32)> = OrderedSet.new();
+
+    for (let entry in OrderedMap.entries(facts.functionIds)) {
+      if (facts.functions[entry.value].body is .Some { value: id }) {
+        let body: View<EffectsBody> = facts.bodies[id];
+        let path = lookups.path(project, body.module);
+
+        for (let call in body.instantiations) {
+          if (!lookups.skips(project, types, body.module, call.span.start)) {
+            this.checkInstantiation(facts, project, types, limits, body.module, path, call, mut reported, mut diagnostics);
+          }
+        }
+      }
+    }
+  }
+
+  let checkInstantiation(this, facts, project, types, limits, module, path, call, mut reported, mut diagnostics) {
+    let limited = facts.limitedArguments(project, types, limits, call.arguments);
+
+    for (let entry in limited) {
+      if (entry is (allowed, ty, drops)) {
+        let extra = extraEffects(this.dropEffects(facts, drops), allowed);
+
+        if (!extra.isEmpty()) {
+          if (OrderedSet.insert(mut reported, (module, call.span.start, call.span.end))) {
+            let message = "`{call.name}` makes a `dyn` of the `{displayType(ty)}` passed to it, and dropping it has effects that `dyn` does not state: {extra.written()}; add them, as in `@effects({extra.listed()})`";
+            let primary = spanRange(path, call.span);
+            Vec.push(mut diagnostics, Diagnostic.error("O0019", move message, move primary));
+          }
+        }
+      }
+    }
+  }
+}
+
+impl EffectsFacts = {
+  let dynLimits(this, project, types) {
+    let mut limits = DynLimits { parameters: OrderedMap.new(); projections: OrderedMap.new() };
+
+    for (let coercion in types.dynamicCoercions) {
+      if (coercion.owned) {
+        let drops = this.dropSet(project, types, coercion.source);
+        let _ = limits.limitAll(drops, coercion.effects);
+      }
+    }
+
+    let mut changed =
+      OrderedMap.len(limits.parameters) > 0
+      || OrderedMap.len(limits.projections) > 0;
+
+    while (changed) {
+      changed = false;
+
+      for (let function in this.functions) {
+        if (function.body is .Some { value: body }) {
+          if (this.limitCalls(project, types, body, mut limits)) {
+            changed = true;
+          }
+        }
+      }
+    }
+
+    return limits;
+  }
+
+  let limitCalls(this, project, types, body, mut limits) {
+    let mut changed = false;
+
+    for (let call in this.bodies[body].instantiations) {
+      let limited = this.limitedArguments(project, types, limits, call.arguments);
+
+      for (let entry in limited) {
+        if (entry is (allowed, _, drops)) {
+          if (limits.limitAll(drops, allowed)) {
+            changed = true;
+          }
+        }
+      }
+    }
+
+    return changed;
+  }
+
+  let limitedArguments(this, project, types, limits, arguments) {
+    let mut found: Vec<(EffectSet, Type, DropSet)> = Vec.new();
+
+    for (let argument in arguments) {
+      if (OrderedMap.get(limits.parameters, argument.parameter) is .Some { value: allowed }) {
+        Vec.push(mut found, (allowed, argument.ty.clone(), this.drops[argument.drops].clone()));
+      }
+    }
+
+    if (OrderedMap.len(limits.projections) == 0) {
+      return found;
+    }
+
+    let passed = argumentMap(arguments);
+
+    for (let entry in OrderedMap.entries(limits.projections)) {
+      let mut named: OrderedSet<NodeKey> = OrderedSet.new();
+      projectionParameters(entry.key, mut named);
+      let mut known = OrderedSet.len(named) > 0;
+
+      for (let node in OrderedSet.items(named)) {
+        if (Option.isNone(UnorderedMap.get(passed, node))) {
+          known = false;
+        }
+      }
+
+      if (known) {
+        let ty = types.instantiate(entry.key, passed);
+        let drops = this.dropSet(project, types, ty);
+        Vec.push(mut found, (entry.value, ty, drops));
+      }
+    }
+
+    return found;
+  }
+}
+
+let widthOf(range: SourceRange): u32 { return range.endByte - range.startByte; }
+
+// Adds `diagnostic` to `found`, or puts it in place of a narrower one for
+// the same callable.
+let reportWidest(mut reported: OrderedMap<NodeKey, usize>, mut found: Vec<Diagnostic>, identity: Option<NodeKey>, move diagnostic: Diagnostic): unit {
+  if (identity is .Some { value: node }) {
+    if (OrderedMap.get(reported, node) is .Some { value: index }) {
+      if (widthOf(found[index].primary) < widthOf(diagnostic.primary)) {
+        found[index] = diagnostic;
+      }
+
+      return;
+    }
+
+    OrderedMap.insert(mut reported, node, Vec.len(found));
+  }
+
+  Vec.push(mut found, move diagnostic);
+}

@@ -1,0 +1,148 @@
+// The program of a project's tests, lowered once: each test runs from it
+// (05 §13.08). `TestProgram` names the native one.
+type InterpTestProgram = {
+  pub program: Result<Program, String>;
+  pub map: Option<SourceMap>;
+  // Each test's key and its symbol in `program`.
+  pub tests: Vec<(SymbolKey, String)>;
+}
+
+impl InterpTestProgram = {
+  // Lowers `tests` of `checked`, which checked without errors, and the
+  // functions they reach.
+  let new(checked: CheckedProject, tests: Vec<SymbolKey>): InterpTestProgram;
+  // Runs the test `key` within `limits`.
+  let run(this, checked: CheckedProject, key: SymbolKey, limits: Limits): Run;
+}
+
+// Why a run stopped before its entry returned. A `memory` fault becomes one
+// through `stopOf`.
+type Stop =
+  // The report hook ran (03 §09.05): an abort kind of `runtime`, where, and
+  // what it says.
+  | Abort { kind: u32; site: InterpSite; message: Vec<u8>; index: u64; length: u64 }
+  // `Process.exit(code)`.
+  | Exit { code: i32 }
+  | Unsupported { what: String }
+  | Fault { what: String }
+  // The memory the interpreter holds ran out: out of memory at the
+  // allocation site of the time.
+  | Full
+  | Limit { limit: Limit }
+  // A sealed run reached `what` at `site` (01 §04.01 "Globals").
+  | Refused { what: String; site: InterpSite }
+
+// A step of a run: its value, or why the run stopped.
+type Step<T> = Result<T, Stop>;
+
+// A place an abort names: the runtime's `struck_alloc_site` and
+// `struck_call_site` (04 §11.02). `Site` names another type; Rust borrows
+// the function's symbol, here it is an owned copy.
+type InterpSite =
+  // `?`: the value a thread starts with.
+  | Unknown
+  // Null: a destructor names its own place.
+  | Null
+  // A source location, or without one the function's symbol.
+  | At { loc: Option<Loc>; symbol: String }
+
+// A function's frame: where its locals start, and in a prelude function the
+// place of the call in the program that ran it. `Frame` names another type;
+// Rust borrows the function, here `function` is its index in the module's
+// `functions`, and `info` a copy of the machine's cached one.
+type InterpFrame = {
+  pub function: usize;
+  pub info: FnInfo;
+  pub base: u64;
+  pub site: Option<InterpSite>;
+  pub inlinedAt: Option<Loc>;
+}
+
+// Each local's offset in a frame, the frame's size, and whether the
+// function is written in the prelude.
+type FnInfo = {
+  pub offsets: Vec<u64>;
+  pub size: u64;
+  pub library: bool;
+}
+
+// The interpreter's state over one run. It does not own the module: every
+// method that reads it takes `module: IrModule` as a parameter, as
+// `Emitter` does. The maps keyed by an IR type use its text (`"{ty}"`) as
+// the key; a cached `Layout` or `FnInfo` is handed out as a clone. Rust
+// also caches each place of a local's fields by its address in memory;
+// that cache has no counterpart here.
+type Machine = {
+  pub memory: Memory;
+  // What the writers wrote, as the C runtime writes it.
+  pub out: Vec<u8>;
+  pub printed: usize;
+  pub destroyed: usize;
+  // Each function's and extern's index in the module, by symbol.
+  pub functions: UnorderedMap<String, usize>;
+  pub externs: UnorderedMap<String, usize>;
+  pub infos: Vec<Option<FnInfo>>;
+  pub layouts: UnorderedMap<String, Rc<Layout>>;
+  pub drops: UnorderedMap<String, bool>;
+  // Each global's address and type, by symbol.
+  pub globals: UnorderedMap<String, (u64, IrType)>;
+  pub texts: UnorderedMap<String, u64>;
+  pub vtables: Vec<u64>;
+  pub panicValue: bool;
+  pub programName: String;
+  // A thread's own state, which a thread started puts aside.
+  pub allocSite: InterpSite;
+  pub callSite: InterpSite;
+  pub uncounted: bool;
+  pub reserved: Option<(u64, u64)>;
+  // The run's limits.
+  pub live: u64;
+  pub budget: Option<u64>;
+  pub shortOfMemory: Option<(usize, usize)>;
+  pub stepsLeft: Option<u64>;
+  pub depth: u32;
+  pub depthLimit: Option<u32>;
+  pub reverseParallel: bool;
+  // Computing a global during compilation (01 §04.01 "Globals"): a runtime
+  // function that reaches the host, or math whose last bit may differ from
+  // the target's, stops the run instead of running.
+  pub sealed: bool;
+  pub inputs: Inputs;
+  // `--keep-state` (05 §14.01.04 "Keeping state"): each version of the
+  // program, empty without it; the version and function each call target
+  // names; the version running; the functions running, innermost last; and
+  // the frame layouts and vtables of the versions after the first.
+  pub generations: Vec<Rc<IrModule>>;
+  pub targets: Vec<(u32, usize)>;
+  pub generation: u32;
+  pub running: Vec<(u32, usize)>;
+  pub laterInfos: UnorderedMap<String, FnInfo>;
+  pub laterVtables: Vec<Vec<u64>>;
+}
+
+impl Machine = {
+  let new(module: IrModule, limits: Limits, move inputs: Inputs, move programName: String): Machine;
+  // `struck_entry`: lays out the globals and vtables, runs the entry and
+  // writes its result.
+  let start(mut this, module: IrModule, entry: str): Step<unit>;
+  // The globals' memory and values, and each vtable: its methods'
+  // addresses, its drop slot, then its type's size and alignment.
+  let layOutStatics(mut this, module: IrModule): Step<unit>;
+  let layOutVtables(mut this, module: IrModule): Step<Vec<u64>>;
+  let layOutGlobal(mut this, module: IrModule, global: IrGlobal): Step<unit>;
+  let versionKey(this, move key: String): String;
+  let functionAddress(this, symbol: str): Step<u64>;
+  // The run as the tests read it: the entries the writers wrote, then how
+  // it ended. Rust passes a `locate` closure; here `map` names the places,
+  // as `runLowered`'s closure does.
+  let finish(move this, module: IrModule, move result: Step<unit>, map: Option<SourceMap>): Run;
+  // The text an abort report names a site by, and its source range.
+  let siteText(this, module: IrModule, site: InterpSite, map: Option<SourceMap>): (String, SourceRange);
+  // Counts one step of the run's budget of steps.
+  let step(mut this): Step<unit>;
+  let layout(mut this, module: IrModule, ty: IrType): Step<Rc<Layout>>;
+  let needsDrop(mut this, module: IrModule, ty: IrType): bool;
+  // Writes the start of an entry of `kind`.
+  let begin(mut this, kind: u8): unit;
+  let end(mut this): unit;
+}

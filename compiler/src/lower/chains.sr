@@ -1,0 +1,3526 @@
+// Transformation chains and sequences in lowering (03 §09.04, 02 §07.04–§07.06).
+// Every `Slice`, `Vec` and `Sequence`
+// transformation lowers to one loop at its call, as the interpreter runs
+// it:
+//
+// - A chain the effects pass marked fused runs one element at a time:
+//   each element goes through every step before the next starts, and a
+//   consumer that can stop early stops pulling.
+// - Any other stage is an ordinary call of its prelude body (04 §11.02).
+//   `Slice.zipMut` and `sum` have none: they run alone over their source
+//   here.
+// - A sequence is a chain waiting to be consumed: its source and its
+//   steps' arguments are evaluated where it is made, and its loop is
+//   built where a consumer or a `for` loop takes it, in the same function.
+//
+// Elements a chain never reaches are destroyed after it, in index order,
+// then its steps' functions, then the consumer's.
+
+import lower:common(placeDeref, placeField, usizeConstant, usizeType);
+import project:known(chainRole, isPlaceholderBody, knownTable);
+import project:prelude(preludeModule);
+import semantic:info(functionAt);
+import typecheck(isBox, isPreludeType);
+
+
+// ----- reading a chain operation -----------------------------------------
+
+// The call a stage is: the right side of a pipeline, or `expression` itself.
+let stageCall(expression: Expression): Option<View<Expression>> {
+  let kind: View<ExpressionKind> = expression.kind;
+
+  if (kind is .Binary { operator: pipeline, left: _, right }) {
+    if (pipeline == BinaryOperator.Pipeline) {
+      return Option.Some { value: right };
+    }
+  }
+
+  return Option.Some { value: expression };
+}
+
+// The value piped into the stage, if `expression` is a pipeline.
+let pipedSource(expression: Expression): Option<View<Expression>> {
+  let kind: View<ExpressionKind> = expression.kind;
+
+  if (kind is .Binary { operator: pipeline, left, right: _ }) {
+    if (pipeline == BinaryOperator.Pipeline) {
+      return Option.Some { value: left };
+    }
+  }
+
+  return Option.None;
+}
+
+let unwrapTurbofish(callee: Expression): View<Expression> {
+  let kind: View<ExpressionKind> = callee.kind;
+
+  if (kind is .Turbofish { value, arguments: _ }) {
+    return value;
+  }
+
+  return callee;
+}
+
+let hasPlaceholder(arguments: Vec<Expression>): bool {
+  for (let argument in arguments) {
+    let kind: View<ExpressionKind> = argument.kind;
+
+    if (kind is .Placeholder) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+let isChainNamespace(name: str): bool {
+  return
+    name == "Slice"
+    || name == "Vec"
+    || name == "Sequence"
+    || name == "String"
+    || name == "Table"
+    || name == "Receiver";
+}
+
+// The namespace and operation of a call `Ns.op(source, ...)` or
+// `source |> Ns.op(...)` with a source and no `$`.
+let stageNames(expression: Expression): Option<(String, String)> {
+  let .Some { value: call } = stageCall(expression) else { return Option.None; };
+  let kind: View<ExpressionKind> = call.kind;
+
+  if (kind is .Call { callee, arguments }) {
+    if (hasPlaceholder(arguments)) {
+      return Option.None;
+    }
+
+    if (Option.isNone(pipedSource(expression)) && Vec.len(arguments) == 0) {
+      return Option.None;
+    }
+
+    let target = unwrapTurbofish(callee);
+    let targetKind: View<ExpressionKind> = target.kind;
+
+    if (targetKind is .Field { value, name }) {
+      let valueKind: View<ExpressionKind> = value.kind;
+
+      if (valueKind is .Name { name: owner }) {
+        if (isChainNamespace(owner)) {
+          return Option.Some { value: (owner.clone(), name.clone()) };
+        }
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// `expression` as a chain operation, if it is one. A call with a `$` is
+// an ordinary call. `expression` is the call, or the pipeline that pipes
+// into it: its checked type is the stage's.
+export let chainLink(expression: Expression): Option<LowerChainsLink> {
+  let names = stageNames(expression);
+  let .Some { value: pair } = names else { return Option.None; };
+  let (owner, operation) = pair;
+  let link = LowerChainsLink { namespace: owner; operation: operation };
+
+  let sequenceLike =
+    link.namespace == "Slice"
+    || link.namespace == "Vec"
+    || link.namespace == "Sequence";
+
+  if (sequenceLike && (link.isStep() || link.isConsumer())) {
+    return Option.Some { value: link };
+  }
+
+  if (link.isSource()) {
+    return Option.Some { value: link };
+  }
+
+  return Option.None;
+}
+
+// The stage's source: the piped value, or the call's first argument.
+export let linkSource(expression: Expression): Option<View<Expression>> {
+  let piped = pipedSource(expression);
+
+  if (Option.isSome(piped)) {
+    return piped;
+  }
+
+  let .Some { value: call } = stageCall(expression) else { return Option.None; };
+  let kind: View<ExpressionKind> = call.kind;
+
+  if (kind is .Call { callee: _, arguments }) {
+    if (Vec.len(arguments) > 0) {
+      return Option.Some { value: arguments[0] };
+    }
+  }
+
+  return Option.None;
+}
+
+// The stage's arguments without its source.
+export let linkArguments(expression: Expression): Vec<View<Expression>> {
+  let mut out: Vec<View<Expression>> = Vec.new();
+  let .Some { value: call } = stageCall(expression) else { return out; };
+  let kind: View<ExpressionKind> = call.kind;
+
+  if (kind is .Call { callee: _, arguments }) {
+    let mut skip: usize = 1;
+
+    if (Option.isSome(pipedSource(expression))) {
+      skip = 0;
+    }
+
+    let mut at: usize = 0;
+
+    for (let argument in arguments) {
+      if (at >= skip) {
+        Vec.push(mut out, argument);
+      }
+
+      at = at + 1;
+    }
+  }
+
+  return out;
+}
+
+// The argument at `index`, if there is one.
+let argumentAt(arguments: Vec<View<Expression>>, index: usize): Option<View<Expression>> {
+  if (index < Vec.len(arguments)) {
+    return Option.Some { value: arguments[index] };
+  }
+
+  return Option.None;
+}
+
+impl LowerChainsLink = {
+  let isStep(this): bool {
+    return chainRole(knownTable(), this.namespace, this.operation) == Chain.Step;
+  }
+
+  let isConsumer(this): bool {
+    return chainRole(knownTable(), this.namespace, this.operation) == Chain.Consumer;
+  }
+
+  // A call that makes a sequence from a collection or text.
+  let isSource(this): bool {
+    return chainRole(knownTable(), this.namespace, this.operation) == Chain.Source;
+  }
+}
+
+// ----- small builders ----------------------------------------------------
+
+let placeOf(local: u32): IrPlace { return IrPlace.ofLocal(local); }
+
+let readLocal(local: u32): Operand { return Operand.Copy { place: IrPlace.ofLocal(local) }; }
+
+let copyPlace(move place: IrPlace): Operand { return Operand.Copy { place: place }; }
+
+let movePlace(move place: IrPlace): Operand { return Operand.Move { place: place }; }
+
+let useOf(move operand: Operand): Rvalue { return Rvalue.Use { operand: operand }; }
+
+let compareOf(op: CmpOp, move left: Operand, move right: Operand): Rvalue {
+  return Rvalue.Compare { op: op; left: left; right: right };
+}
+
+let binaryOf(op: BinOp, move left: Operand, move right: Operand): Rvalue {
+  return Rvalue.Binary { op: op; left: left; right: right };
+}
+
+let refOf(mutable: bool, move place: IrPlace): Rvalue {
+  return Rvalue.Ref { mutable: mutable; place: place };
+}
+
+let lengthOf(local: u32): Rvalue { return Rvalue.Length { operand: readLocal(local) }; }
+
+// `place` followed by `projection`.
+let projected(place: IrPlace, move projection: IrProjection): IrPlace {
+  let mut inner = place.clone();
+  Vec.push(mut inner.projections, move projection);
+
+  return inner;
+}
+
+// The element of `place` at the `usize` local `index`.
+let indexed(place: IrPlace, index: u32): IrPlace {
+  return projected(place, IrProjection.Index { local: index });
+}
+
+// Field `index` of the local `local`.
+let fieldOf(local: u32, index: u32): IrPlace { return placeField(IrPlace.ofLocal(local), index); }
+
+// Field `index` of what the reference in `local` points at.
+let derefFieldOf(local: u32, index: u32): IrPlace {
+  return placeField(placeDeref(IrPlace.ofLocal(local)), index);
+}
+
+let branchOn(move condition: Operand, yes: u32, no: u32): TerminatorKind {
+  return TerminatorKind.Branch { condition: condition; then: yes; otherwise: no };
+}
+
+let panicAbort(message: str): AbortKind {
+  return AbortKind.Panic {
+    message: Operand.Const { value: Constant.Str { value: String.from(message) } };
+  };
+}
+
+let floatZero(ty: IrType): Operand {
+  if (ty is .Float { kind }) {
+    return Operand.Const { value: Constant.Float { value: 0.0; kind: kind } };
+  }
+
+  return Operand.Const { value: Constant.Float { value: 0.0; kind: FloatKind.F64 } };
+}
+
+let sliceKind(mutable: bool): SliceKind {
+  if (mutable) {
+    return SliceKind.Mutable;
+  }
+
+  return SliceKind.Shared;
+}
+
+let isScalarKey(ty: IrType): bool {
+  if (ty is .Int { kind: _ }) {
+    return true;
+  }
+
+  if (ty is .Bool) {
+    return true;
+  }
+
+  return ty is .Char;
+}
+
+// The element type of the buffer a `Vec` holds first: a plain or an arena
+// buffer.
+let bufferElement(cx: Lowerer, ty: IrType): Option<IrType> {
+  let first = cx.fieldAt(ty, Option.None, 0);
+
+  if (first is .Some { value: found }) {
+    if (found is .Buffer { element }) {
+      return Option.Some { value: element.clone() };
+    }
+
+    if (found is .ArenaBuffer { element }) {
+      return Option.Some { value: element.clone() };
+    }
+  }
+
+  return Option.None;
+}
+
+// Whether a `Vec` of type `ty` holds a plain buffer.
+let hasPlainBuffer(cx: Lowerer, ty: IrType): bool {
+  let first = cx.fieldAt(ty, Option.None, 0);
+
+  if (first is .Some { value: found }) {
+    return found is .Buffer { element: _ };
+  }
+
+  return false;
+}
+
+// Whether a `Vec` of type `ty` holds an arena buffer.
+let hasArenaBuffer(cx: Lowerer, ty: IrType): bool {
+  let first = cx.fieldAt(ty, Option.None, 0);
+
+  if (first is .Some { value: found }) {
+    return found is .ArenaBuffer { element: _ };
+  }
+
+  return false;
+}
+
+let pointerTarget(ty: IrType): Option<IrType> {
+  if (ty is .Ptr { mutable: _, target }) {
+    return Option.Some { value: target.clone() };
+  }
+
+  return Option.None;
+}
+
+// The result type of a function value's checked type, through any
+// references or box.
+let callableResult(ty: Type): Option<Type> {
+  if (ty is .Reference { mutable: _, target }) {
+    return callableResult(target);
+  }
+
+  if (ty is .Named { key, arguments }) {
+    if (isBox(key.clone()) && Vec.len(arguments) > 0) {
+      return callableResult(arguments[0]);
+    }
+
+    return Option.None;
+  }
+
+  if (ty is .Function { parameters: _, result }) {
+    return Option.Some { value: result.clone() };
+  }
+
+  if (ty is .Closure { lambda: _, parameters: _, result, generics: _ }) {
+    return Option.Some { value: result.clone() };
+  }
+
+  if (ty is .DynamicFunction { parameters: _, result, effects: _, capabilities: _ }) {
+    return Option.Some { value: result.clone() };
+  }
+
+  return Option.None;
+}
+
+// The parameter types of a function value's checked type.
+let callableParameters(ty: Type): Option<Vec<Type>> {
+  if (ty is .Reference { mutable: _, target }) {
+    return callableParameters(target);
+  }
+
+  if (ty is .Named { key, arguments }) {
+    if (isBox(key.clone()) && Vec.len(arguments) > 0) {
+      return callableParameters(arguments[0]);
+    }
+
+    return Option.None;
+  }
+
+  if (ty is .Function { parameters, result: _ }) {
+    return Option.Some { value: parameters.clone() };
+  }
+
+  if (ty is .Closure { lambda: _, parameters, result: _, generics: _ }) {
+    return Option.Some { value: parameters.clone() };
+  }
+
+  if (ty is .DynamicFunction { parameters, result: _, effects: _, capabilities: _ }) {
+    return Option.Some { value: parameters.clone() };
+  }
+
+  return Option.None;
+}
+
+// The type a call of a function value steps into: through a reference or a
+// box, unless what is behind is a `dyn Fn`.
+let callableInner(ty: Type): Option<Type> {
+  if (ty is .Reference { mutable: _, target }) {
+    let inner: View<Type> = target;
+
+    if (!(inner is .DynamicFunction { parameters: _, result: _, effects: _, capabilities: _ })) {
+      return Option.Some { value: target.clone() };
+    }
+
+    return Option.None;
+  }
+
+  if (ty is .Named { key, arguments }) {
+    if (isBox(key.clone())) {
+      if (Vec.len(arguments) > 0) {
+        let first: View<Type> = arguments[0];
+
+        if (first is .DynamicFunction { parameters: _, result: _, effects: _, capabilities: _ }) {
+          return Option.None;
+        }
+
+        return Option.Some { value: first.clone() };
+      }
+
+      return Option.Some { value: Type.Error };
+    }
+  }
+
+  return Option.None;
+}
+
+// Whether the sequence type `ty` is a `Sequence<T>`.
+let isSequenceType(ty: Option<Type>): bool {
+  if (ty is .Some { value: found }) {
+    if (found is .Named { key, arguments: _ }) {
+      return isPreludeType(key.clone(), "Sequence");
+    }
+  }
+
+  return false;
+}
+
+// Drops the entries of `stack` past `mark`.
+let truncateStack(mut stack: Vec<(u32, bool)>, mark: usize): unit {
+  while (Vec.len(stack) > mark) {
+    let last = Vec.len(stack) - 1;
+    let _ = Vec.remove(mut stack, last);
+  }
+}
+
+let stepCount(count: Option<u32>): u32 {
+  if (count is .Some { value: found }) {
+    return found;
+  }
+
+  panic("an opened step");
+}
+
+let mappedLocal(map: UnorderedMap<u32, u32>, local: u32): u32 {
+  let found = UnorderedMap.get(map, local);
+
+  if (found is .Some { value: mapped }) {
+    return mapped;
+  }
+
+  panic("a local the plan keeps");
+}
+
+let remappedCallable(callable: Callable, map: UnorderedMap<u32, u32>): Callable {
+  return Callable { local: mappedLocal(map, callable.local); ty: callable.ty.clone() };
+}
+
+let remappedSource(source: LowerChainsSource, map: UnorderedMap<u32, u32>): LowerChainsSource {
+  return match (source) {
+    | Refs { view, mutable } => {
+        LowerChainsSource.Refs { view: mappedLocal(map, view); mutable: mutable }
+      }
+    | Owned { vec } => {
+        LowerChainsSource.Owned { vec: mappedLocal(map, vec) }
+      }
+    | Drained { vec, count } => {
+        LowerChainsSource.Drained { vec: mappedLocal(map, vec); count: mappedLocal(map, count) }
+      }
+    | Chunks { view, size, mutable, windows } => {
+        LowerChainsSource.Chunks {
+          view: mappedLocal(map, view);
+          size: mappedLocal(map, size);
+          mutable: mutable;
+          windows: windows;
+        }
+      }
+    | Groups { view, key, span } => {
+        LowerChainsSource.Groups {
+          view: mappedLocal(map, view);
+          key: Box.new(GroupKey {
+            function: remappedCallable(key.function, map);
+            ty: key.ty.clone();
+            ir: key.ir.clone();
+          });
+          span: span;
+        }
+      }
+    | Text { text, decode } => {
+        LowerChainsSource.Text { text: mappedLocal(map, text); decode: decode.clone() }
+      }
+    | Parts { text, separator } => {
+        remappedParts(text, separator, map)
+      }
+    | Rows { tableArgument, view } => {
+        LowerChainsSource.Rows { tableArgument: mappedLocal(map, tableArgument); view: view }
+      }
+    | Dynamic { seq } => {
+        LowerChainsSource.Dynamic { seq: mappedLocal(map, seq) }
+      }
+    | Count { first, last } => {
+        LowerChainsSource.Count { first: mappedLocal(map, first); last: mappedLocal(map, last) }
+      }
+    | Received { receiver, next, option } => {
+        LowerChainsSource.Received {
+          receiver: mappedLocal(map, receiver);
+          next: next.clone();
+          option: Box.new(option.clone());
+        }
+      }
+    | Unfold { source: origin, state, step, option, byValue } => {
+        LowerChainsSource.Unfold {
+          source: mappedLocal(map, origin);
+          state: mappedLocal(map, state);
+          step: Box.new(remappedCallable(step, map));
+          option: Box.new(option.clone());
+          byValue: byValue;
+        }
+      }
+  };
+}
+
+let remappedParts(text: u32, separator: Option<u32>, map: UnorderedMap<u32, u32>): LowerChainsSource {
+  let mut mapped: Option<u32> = Option.None;
+
+  if (separator is .Some { value: found }) {
+    mapped = Option.Some { value: mappedLocal(map, found) };
+  }
+
+  return LowerChainsSource.Parts { text: mappedLocal(map, text); separator: mapped };
+}
+
+let remappedStep(step: LowerChainsStep, map: UnorderedMap<u32, u32>): LowerChainsStep {
+  return match (step) {
+    | Map { function, result } => {
+        LowerChainsStep.Map { function: remappedCallable(function, map); result: result.clone() }
+      }
+    | Filter { predicate, byElement } => {
+        LowerChainsStep.Filter { predicate: remappedCallable(predicate, map); byElement: byElement }
+      }
+    | ZipRefs { view } => {
+        LowerChainsStep.ZipRefs { view: mappedLocal(map, view) }
+      }
+    | ZipOwned { vec, at } => {
+        LowerChainsStep.ZipOwned { vec: mappedLocal(map, vec); at: mappedLocal(map, at) }
+      }
+    | ZipChain { other } => {
+        remappedZip(other, map)
+      }
+    | Enumerate => {
+        LowerChainsStep.Enumerate
+      }
+    | TakeWhile { predicate } => {
+        LowerChainsStep.TakeWhile { predicate: remappedCallable(predicate, map) }
+      }
+  };
+}
+
+let remappedZip(other: LowerChainsPlan, map: UnorderedMap<u32, u32>): LowerChainsStep {
+  let mut inner: LowerChainsPlan = other.clone();
+  inner.remap(map);
+
+  return LowerChainsStep.ZipChain { other: Box.new(move inner) };
+}
+
+// The locals a step keeps its state in.
+let stepLocals(step: LowerChainsStep, mut out: Vec<u32>): unit {
+  match (step) {
+    | Map { function, result: _ } => {
+        Vec.push(mut out, function.local);
+      }
+    | Filter { predicate, byElement: _ } => {
+        Vec.push(mut out, predicate.local);
+      }
+    | ZipRefs { view } => {
+        Vec.push(mut out, view);
+      }
+    | ZipOwned { vec, at } => {
+        Vec.push(mut out, vec);
+        Vec.push(mut out, at);
+      }
+    | ZipChain { other } => {
+        other.locals(mut out);
+      }
+    | Enumerate => {}
+    | TakeWhile { predicate } => {
+        Vec.push(mut out, predicate.local);
+      }
+  };
+}
+
+impl LowerChainsPlan = {
+  // Every local an opened plan keeps its state in, in a fixed order:
+  // what a sequence that leaves its function carries with it.
+  let locals(this, mut out: Vec<u32>): unit {
+    let source: View<LowerChainsSource> = this.source;
+
+    match (source) {
+      | Refs { view, mutable: _ } => {
+          Vec.push(mut out, view);
+        }
+      | Chunks { view, size, mutable: _, windows: _ } => {
+          Vec.push(mut out, view);
+          Vec.push(mut out, size);
+        }
+      | Groups { view, key, span: _ } => {
+          Vec.push(mut out, view);
+          Vec.push(mut out, key.function.local);
+        }
+      | Owned { vec } => {
+          Vec.push(mut out, vec);
+        }
+      | Drained { vec, count } => {
+          Vec.push(mut out, vec);
+          Vec.push(mut out, count);
+        }
+      | Text { text, decode: _ } => {
+          Vec.push(mut out, text);
+        }
+      | Parts { text, separator } => {
+          Vec.push(mut out, text);
+
+          if (separator is .Some { value: found }) {
+            Vec.push(mut out, found);
+          }
+        }
+      | Rows { tableArgument, view: _ } => {
+          Vec.push(mut out, tableArgument);
+        }
+      | Dynamic { seq } => {
+          Vec.push(mut out, seq);
+        }
+      | Count { first, last } => {
+          Vec.push(mut out, first);
+          Vec.push(mut out, last);
+        }
+      | Unfold { source: origin, state, step, option: _, byValue: _ } => {
+          Vec.push(mut out, origin);
+          Vec.push(mut out, state);
+          Vec.push(mut out, step.local);
+        }
+      | Received { receiver, next: _, option: _ } => {
+          Vec.push(mut out, receiver);
+        }
+    };
+
+    for (let entry in this.steps) {
+      if (entry is (step, count)) {
+        stepLocals(step, mut out);
+
+        if (count is .Some { value: counted }) {
+          Vec.push(mut out, counted);
+        }
+      }
+    }
+
+    let cursor: View<Option<(u32, u32)>> = this.cursor;
+
+    if (cursor is .Some { value: pair }) {
+      if (pair is (index, length)) {
+        Vec.push(mut out, index);
+        Vec.push(mut out, length);
+      }
+    }
+  }
+
+  // How a `parallel for` reaches the source's elements by index: `Some(None)`
+  // one at each index, `Some(Some(size))` a chunk of the `size` local's
+  // count at every `size`th; `None` for a source it can't split.
+  let parallelStride(this): Option<Option<u32>> {
+    if (Vec.len(this.steps) > 0) {
+      return Option.None;
+    }
+
+    let source: View<LowerChainsSource> = this.source;
+    let none: Option<u32> = Option.None;
+
+    if (source is .Refs { view: _, mutable: _ }) {
+      return Option.Some { value: none };
+    }
+
+    if (source is .Rows { tableArgument: _, view: _ }) {
+      return Option.Some { value: none };
+    }
+
+    if (source is .Chunks { view: _, size, mutable: _, windows }) {
+      if (!windows) {
+        let sized: Option<u32> = Option.Some { value: size };
+
+        return Option.Some { value: sized };
+      }
+    }
+
+    return Option.None;
+  }
+
+  // An opened plan's next index and its length.
+  let cursor(this): (u32, u32) {
+    let cursor: View<Option<(u32, u32)>> = this.cursor;
+
+    if (cursor is .Some { value: pair }) {
+      if (pair is (index, length)) {
+        return (index, length);
+      }
+    }
+
+    panic("an opened plan");
+  }
+
+  // The same plan over other locals, `map` giving each one's new local.
+  let remap(mut this, map: UnorderedMap<u32, u32>): unit {
+    let source = remappedSource(this.source.clone(), map);
+    this.source = source;
+
+    let mut steps: Vec<(LowerChainsStep, Option<u32>)> = Vec.new();
+
+    for (let entry in this.steps) {
+      if (entry is (step, count)) {
+        let mut mappedCount: Option<u32> = Option.None;
+
+        if (count is .Some { value: found }) {
+          mappedCount = Option.Some { value: mappedLocal(map, found) };
+        }
+
+        Vec.push(mut steps, (remappedStep(step, map), mappedCount));
+      }
+    }
+
+    this.steps = steps;
+
+    let cursor: View<Option<(u32, u32)>> = this.cursor;
+    let mut mappedCursor: Option<(u32, u32)> = Option.None;
+
+    if (cursor is .Some { value: pair }) {
+      if (pair is (index, length)) {
+        mappedCursor = Option.Some { value: (mappedLocal(map, index), mappedLocal(map, length)) };
+      }
+    }
+
+    this.cursor = mappedCursor;
+  }
+
+  // A plan over a sequence made elsewhere, held in `seq`.
+  let dynamic(seq: u32, move element: IrType): LowerChainsPlan {
+    return LowerChainsPlan {
+      source: LowerChainsSource.Dynamic { seq: seq };
+      element: element;
+      steps: Vec.new();
+      cursor: Option.None;
+    };
+  }
+
+  // Whether the chain owns elements it must destroy when it stops.
+  let owns(this): bool {
+    let source: View<LowerChainsSource> = this.source;
+
+    if (source is .Owned { vec: _ }) {
+      return true;
+    }
+
+    if (source is .Drained { vec: _, count: _ }) {
+      return true;
+    }
+
+    if (source is .Dynamic { seq: _ }) {
+      return true;
+    }
+
+    if (source is .Unfold { source: _, state: _, step: _, option: _, byValue: _ }) {
+      return true;
+    }
+
+    for (let entry in this.steps) {
+      if (entry is (step, count)) {
+        if (step is .ZipOwned { vec: _, at: _ }) {
+          return true;
+        }
+
+        if (step is .ZipChain { other }) {
+          if (other.owns()) {
+            return true;
+          }
+        }
+      }
+    }
+
+    return false;
+  }
+}
+
+// The first of `types`.
+let firstOf(types: Option<Vec<Type>>): Option<Type> {
+  if (types is .Some { value: list }) {
+    if (Vec.len(list) > 0) {
+      return Option.Some { value: list[0].clone() };
+    }
+  }
+
+  return Option.None;
+}
+
+// Whether a step that takes `wanted` takes the value `pointer` points at.
+let takesPointee(wanted: IrType, pointer: IrType): bool {
+  if (pointer is .Ptr { mutable: _, target }) {
+    let pointee: View<IrType> = target;
+
+    return wanted == pointee && wanted != pointer;
+  }
+
+  return false;
+}
+
+impl FnLowerer = {
+  // The chain operation `expression` lowered as a loop, or `None` when
+  // it isn't one. A sequence that isn't consumed here is an error: only
+  // a binding, a consumer or a `for` loop takes one.
+  let chainValue(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression): Lowered<Option<LowerValue>> {
+    let found = chainLink(expression);
+    let .Some { value: stage } = found else { return Result.Ok { value: Option.None }; };
+
+    let .Some { value: source } = linkSource(expression) else {
+      return Result.Ok { value: Option.None };
+    };
+
+    if (stage.namespace == "Sequence" && stage.isConsumer()) {
+      // A consumer written in Struck is an ordinary call: its sequence is a
+      // value (04 §11.02).
+      if (this.hasPreludeBody(checked, cx, expression, stage)) {
+        return Result.Ok { value: Option.None };
+      }
+
+      let planned = this.planOf(checked, mut cx, source, true) |> try;
+      let .Some { value: plan } = planned else { return this.divergedChain(); };
+      let value = this.consume(checked, mut cx, expression, stage, move plan) |> try;
+
+      return Result.Ok { value: Option.Some { value: value } };
+    }
+
+    if (stage.isSource() || stage.namespace == "Sequence") {
+      return this.boxedChain(checked, mut cx, expression);
+    }
+
+    let key = this.key(checked, expression.id);
+    let fused = UnorderedSet.contains(cx.index.fused, key);
+
+    // A stage alone whose prelude body does the work is an ordinary call
+    // (04 §11.02).
+    if (!fused && this.hasPreludeBody(checked, cx, expression, stage)) {
+      return Result.Ok { value: Option.None };
+    }
+
+    if (stage.isConsumer()) {
+      let mut sourcePlan: Option<LowerChainsPlan> = Option.None;
+
+      if (fused) {
+        sourcePlan = this.planOf(checked, mut cx, source, true) |> try;
+      }
+      else {
+        sourcePlan = this.planOfValue(checked, mut cx, expression, stage) |> try;
+      }
+
+      let .Some { value: plan } = sourcePlan else { return this.divergedChain(); };
+      let value = this.consume(checked, mut cx, expression, stage, move plan) |> try;
+
+      return Result.Ok { value: Option.Some { value: value } };
+    }
+
+    // A step alone: its elements collected into a new `Vec`.
+    let planned = this.planOfValue(checked, mut cx, expression, stage) |> try;
+    let .Some { value: first } = planned else { return this.divergedChain(); };
+    let mut plan = first;
+    let pushed = this.pushStep(checked, mut cx, mut plan, expression, stage) |> try;
+
+    if (!pushed) {
+      return this.divergedChain();
+    }
+
+    let value = this.consume(checked, mut cx, expression, stage, move plan) |> try;
+
+    return Result.Ok { value: Option.Some { value: value } };
+  }
+
+  // The chain operation whose code diverged: `Some(None)`.
+  let divergedChain(this): Lowered<Option<LowerValue>> {
+    let diverged: LowerValue = Option.None;
+
+    return Result.Ok { value: Option.Some { value: diverged } };
+  }
+
+  // A sequence that leaves where it is made: a value.
+  let boxedChain(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression): Lowered<Option<LowerValue>> {
+    let key = this.key(checked, expression.id);
+    let found = this.checkedType(checked, cx, key);
+
+    let .Some { value: ty } = found else {
+      return Result.Err {
+        error: this.error(checked, cx, expression.span, String.from("a sequence with no checked type"));
+      };
+    };
+
+    let planned = this.planOf(checked, mut cx, expression, true) |> try;
+    let .Some { value: plan } = planned else { return this.divergedChain(); };
+    let operand = this.boxSequence(checked, mut cx, move plan, ty, expression.span) |> try;
+    let value: LowerValue = Option.Some { value: operand };
+
+    return Result.Ok { value: Option.Some { value: value } };
+  }
+
+  // Whether the prelude's body of the stage's operation is a real one.
+  let hasPreludeBody(this, checked: CheckedProject, cx: Lowerer, stage: Expression, link: LowerChainsLink): bool {
+    let key = SymbolKey {
+      module: Vec.from([String.from(preludeModule())]);
+      name: link.namespace.clone();
+      kind: SymbolKind.Type;
+    };
+
+    let method = OrderedMap.get(cx.index.methods, (key, link.operation.clone()));
+    let .Some { value: found } = method else { return false; };
+    let body = functionAt(checked.resolved, found.body);
+    let .Some { value: function } = body else { return false; };
+
+    return !isPlaceholderBody(function);
+  }
+
+  // `let q = sequence`: the sequence's plan, kept until it is consumed.
+  // `None` when the binding isn't a sequence.
+  let sequenceBinding(mut this, checked: CheckedProject, mut cx: Lowerer, id: NodeId, value: Expression): Lowered<Option<bool>> {
+    let key = this.key(checked, id);
+    let ty = this.checkedType(checked, cx, key.clone());
+
+    if (!isSequenceType(ty)) {
+      return Result.Ok { value: Option.None };
+    }
+
+    let planned = this.planOf(checked, mut cx, value, true) |> try;
+
+    let .Some { value: plan } = planned else {
+      return Result.Ok { value: Option.Some { value: false } };
+    };
+
+    if (plan.owns()) {
+      Vec.push(mut this.sequences, (Vec.len(this.stack), key.clone()));
+    }
+
+    let _ = UnorderedMap.insert(mut this.plans, key, move plan);
+
+    return Result.Ok { value: Option.Some { value: true } };
+  }
+
+  // Whether `for` over `iterable` runs a chain: a fused chain of steps,
+  // or a sequence.
+  let isChainLoop(this, checked: CheckedProject, cx: Lowerer, iterable: Expression): bool {
+    let found = chainLink(iterable);
+
+    if (found is .Some { value: stage }) {
+      return stage.isSource() || stage.isStep();
+    }
+
+    return
+      Option.isSome(this.sequenceLocal(checked, cx, iterable))
+      || Option.isSome(this.sequenceElement(checked, cx, iterable));
+  }
+
+  // `T` when `expression` is a `Sequence<T>`.
+  let sequenceElement(this, checked: CheckedProject, cx: Lowerer, expression: Expression): Option<Type> {
+    let key = this.key(checked, expression.id);
+    let ty = this.checkedType(checked, cx, key);
+
+    if (ty is .Some { value: found }) {
+      if (found is .Named { key: named, arguments }) {
+        if (isPreludeType(named.clone(), "Sequence") && Vec.len(arguments) > 0) {
+          return Option.Some { value: arguments[0].clone() };
+        }
+      }
+    }
+
+    return Option.None;
+  }
+
+  // The binding a name reads, when it holds a sequence's plan.
+  let sequenceLocal(this, checked: CheckedProject, cx: Lowerer, expression: Expression): Option<NodeKey> {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (!(kind is .Name { name: _ })) {
+      return Option.None;
+    }
+
+    let key = this.key(checked, expression.id);
+    let target = NodeMap.get(checked.resolved.referenceIndex, key);
+
+    if (target is .Some { value: reference }) {
+      if (reference is .Local { name: _, declaration: _, node }) {
+        if (UnorderedMap.contains(this.plans, node.clone())) {
+          return Option.Some { value: node.clone() };
+        }
+      }
+    }
+
+    return Option.None;
+  }
+
+  // `for (let name in iterable)` over a chain: the body runs with each
+  // element, bound by value.
+  let chainLoop(mut this, checked: CheckedProject, mut cx: Lowerer, bindingId: NodeId, name: str, iterable: Expression, body: Block, span: Span): Lowered<bool> {
+    let mut collected = false;
+    let found = chainLink(iterable);
+
+    if (found is .Some { value: stage }) {
+      if (stage.isStep() && stage.namespace != "Sequence") {
+        let iterableKey = this.key(checked, iterable.id);
+        collected = !UnorderedSet.contains(cx.index.fused, iterableKey);
+      }
+    }
+
+    let mut planned: Option<LowerChainsPlan> = Option.None;
+
+    if (collected) {
+      // A step alone runs first; the loop takes its new `Vec`'s elements by
+      // value.
+      planned = this.collectedPlan(checked, mut cx, iterable) |> try;
+    }
+    else {
+      planned = this.planOf(checked, mut cx, iterable, true) |> try;
+    }
+
+    let .Some { value: first } = planned else { return Result.Ok { value: false }; };
+    let mut plan = first;
+    let loc = this.loc(checked, mut cx, span);
+    this.open(cx, mut plan, loc);
+
+    // A `return` from the body destroys what the chain hasn't reached.
+    let owning = plan.owns();
+
+    if (owning) {
+      Vec.push(mut this.chains, (Vec.len(this.stack), plan.clone()));
+    }
+
+    let head = this.newBlock();
+    let exit = this.newBlock();
+    this.goto(head, loc);
+    this.switchTo(head);
+
+    let next = this.nextOf(checked, mut cx, plan, exit, loc) |> try;
+    let (value, ty) = next;
+    let variable = this.local(ty.clone(), Option.Some { value: String.from(name) });
+    let element = this.take(cx, value, ty);
+    this.assign(placeOf(variable), useOf(move element), loc);
+
+    let key = this.key(checked, bindingId);
+    let _ = UnorderedMap.insert(mut this.vars, key, variable);
+
+    let mark = Vec.len(this.stack);
+    this.own(cx, variable, true);
+    let inside = this.block(checked, mut cx, body) |> try;
+
+    if (Option.isSome(inside)) {
+      this.closeScope(cx, mark, loc);
+      this.goto(head, loc);
+    }
+    else {
+      truncateStack(mut this.stack, mark);
+    }
+
+    if (owning) {
+      let last = Vec.len(this.chains) - 1;
+      let _ = Vec.remove(mut this.chains, last);
+    }
+
+    this.switchTo(exit);
+    this.close(cx, move plan, loc);
+
+    return Result.Ok { value: true };
+  }
+
+  // ----- plans --------------------------------------------------------
+
+  // The plan over the elements of the `Vec` the step `iterable` makes.
+  let collectedPlan(mut this, checked: CheckedProject, mut cx: Lowerer, iterable: Expression): Lowered<Option<LowerChainsPlan>> {
+    let loc = this.loc(checked, mut cx, iterable.span);
+    let chained = this.chainValue(checked, mut cx, iterable) |> try;
+    let mut produced: LowerValue = Option.None;
+
+    if (Option.isSome(chained)) {
+      let inner: LowerValue = Option.unwrap(move chained);
+      produced = inner;
+    }
+    else {
+      let evaluated = this.expression(checked, mut cx, iterable) |> try;
+      produced = evaluated;
+    }
+
+    let .Some { value: operand } = produced else { return Result.Ok { value: Option.None }; };
+    let ty = this.typeOf(checked, mut cx, iterable) |> try;
+    let vec = this.local(move ty, Option.None);
+    this.assign(placeOf(vec), useOf(move operand), loc);
+    let element = this.vecElement(cx, vec);
+
+    return Result.Ok {
+      value: Option.Some {
+        value: LowerChainsPlan {
+          source: LowerChainsSource.Owned { vec: vec };
+          element: element;
+          steps: Vec.new();
+          cursor: Option.None;
+        };
+      };
+    };
+  }
+
+  // The plan of the chain `expression` makes: a sequence local's, or
+  // one built from its stages, evaluating the source and then each
+  // step's arguments in source order. `fused` follows `Slice`/`Vec`
+  // steps back to their source; otherwise a `Slice`/`Vec` value is the
+  // source.
+  let planOf(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, fused: bool): Lowered<Option<LowerChainsPlan>> {
+    let local = this.sequenceLocal(checked, cx, expression);
+
+    if (local is .Some { value: key }) {
+      return Result.Ok { value: UnorderedMap.remove(mut this.plans, key.clone()) };
+    }
+
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is .Range { start, end }) {
+      return this.rangePlan(checked, mut cx, start, end, expression.span);
+    }
+
+    let found = chainLink(expression);
+
+    let .Some { value: stage } = found else {
+      // A sequence made elsewhere: its value, pulled through its method.
+      return this.dynamicPlan(checked, mut cx, expression);
+    };
+
+    if (stage.isSource()) {
+      return this.sourcePlan(checked, mut cx, expression, stage);
+    }
+
+    if (!stage.isStep()) {
+      return Result.Err {
+        error: this.unsupported(checked, cx, expression.span, "a chain without a step");
+      };
+    }
+
+    let .Some { value: source } = linkSource(expression) else {
+      return Result.Err {
+        error: this.error(checked, cx, expression.span, String.from("a stage without its source"));
+      };
+    };
+
+    let mut inner: Option<LowerChainsPlan> = Option.None;
+
+    if (this.followsSource(checked, cx, source, fused)) {
+      inner = this.planOf(checked, mut cx, source, fused) |> try;
+    }
+    else {
+      inner = this.planOfValue(checked, mut cx, expression, stage) |> try;
+    }
+
+    let .Some { value: first } = inner else { return Result.Ok { value: Option.None }; };
+    let mut plan = first;
+    let pushed = this.pushStep(checked, mut cx, mut plan, expression, stage) |> try;
+
+    if (!pushed) {
+      return Result.Ok { value: Option.None };
+    }
+
+    return Result.Ok { value: Option.Some { value: plan } };
+  }
+
+  // The plan over a sequence made elsewhere: its value, pulled through its
+  // method.
+  let dynamicPlan(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression): Lowered<Option<LowerChainsPlan>> {
+    let elementType = this.sequenceElement(checked, cx, expression);
+
+    let .Some { value: checkedElement } = elementType else {
+      return Result.Err {
+        error: this.unsupported(checked, cx, expression.span, "a chain over this value");
+      };
+    };
+
+    let element = this.irType(checked, mut cx, checkedElement, expression.span) |> try;
+    let produced = this.expression(checked, mut cx, expression) |> try;
+    let .Some { value: operand } = produced else { return Result.Ok { value: Option.None }; };
+    let ty = this.typeOf(checked, mut cx, expression) |> try;
+    let seq = this.local(move ty, Option.None);
+    let loc = this.loc(checked, mut cx, expression.span);
+    this.assign(placeOf(seq), useOf(move operand), loc);
+
+    return Result.Ok { value: Option.Some { value: LowerChainsPlan.dynamic(seq, move element) } };
+  }
+
+  // Whether a step's source is itself a chain or a sequence the plan follows.
+  let followsSource(this, checked: CheckedProject, cx: Lowerer, source: Expression, fused: bool): bool {
+    let found = chainLink(source);
+
+    if (found is .Some { value: inner }) {
+      if (inner.isSource() || inner.namespace == "Sequence" || (fused && inner.isStep())) {
+        return true;
+      }
+    }
+
+    return
+      Option.isSome(this.sequenceLocal(checked, cx, source))
+      || Option.isSome(this.sequenceElement(checked, cx, source));
+  }
+
+  // A plan over the value `stage.source` evaluates to: references into
+  // a slice for a `Slice` stage, the elements of a consumed `Vec` for a
+  // `Vec` one.
+  let planOfValue(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, link: LowerChainsLink): Lowered<Option<LowerChainsPlan>> {
+    let .Some { value: source } = linkSource(stage) else {
+      return Result.Err {
+        error: this.error(checked, cx, stage.span, String.from("a stage without its source"));
+      };
+    };
+
+    let span = source.span;
+    let loc = this.loc(checked, mut cx, span);
+    let produced = this.expression(checked, mut cx, source) |> try;
+    let .Some { value: operand } = produced else { return Result.Ok { value: Option.None }; };
+    let ty = this.typeOf(checked, mut cx, source) |> try;
+
+    if (link.namespace == "Slice") {
+      return this.sliceValuePlan(checked, cx, link, move operand, ty, span, loc);
+    }
+
+    return this.vecValuePlan(checked, cx, move operand, move ty, span, loc);
+  }
+
+  // The plan over a slice view `value` of type `ty`.
+  let sliceValuePlan(mut this, checked: CheckedProject, cx: Lowerer, link: LowerChainsLink, move value: Operand, ty: IrType, span: Span, loc: Loc): Lowered<Option<LowerChainsPlan>> {
+    if (ty is .Ptr { mutable: pointerMutable, target }) {
+      let pointee: View<IrType> = target;
+
+      if (pointee is .Slice { element }) {
+        let mutable = pointerMutable && link.operation == "zipMut";
+        let view = this.local(ty.clone(), Option.None);
+        this.assign(placeOf(view), useOf(move value), loc);
+
+        return Result.Ok {
+          value: Option.Some {
+            value: LowerChainsPlan {
+              source: LowerChainsSource.Refs { view: view; mutable: mutable };
+              element: IrType.pointer(mutable, element.clone());
+              steps: Vec.new();
+              cursor: Option.None;
+            };
+          };
+        };
+      }
+
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("a slice stage over a value that isn't a slice"));
+      };
+    }
+
+    return Result.Err {
+      error: this.error(checked, cx, span, String.from("a slice stage over a value that isn't a view"));
+    };
+  }
+
+  // The plan over the elements of a consumed `Vec` in `value` of type `ty`.
+  let vecValuePlan(mut this, checked: CheckedProject, cx: Lowerer, move value: Operand, move ty: IrType, span: Span, loc: Loc): Lowered<Option<LowerChainsPlan>> {
+    if (hasArenaBuffer(cx, ty.clone())) {
+      return Result.Err {
+        error: this.unsupported(checked, cx, span, "a transformation of a `Vec` in an arena");
+      };
+    }
+
+    let found = bufferElement(cx, ty.clone());
+
+    let .Some { value: element } = found else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("a `Vec` stage over a value that isn't a `Vec`"));
+      };
+    };
+
+    let vec = this.local(move ty, Option.None);
+    this.assign(placeOf(vec), useOf(move value), loc);
+
+    return Result.Ok {
+      value: Option.Some {
+        value: LowerChainsPlan {
+          source: LowerChainsSource.Owned { vec: vec };
+          element: element;
+          steps: Vec.new();
+          cursor: Option.None;
+        };
+      };
+    };
+  }
+
+  // The plan of `(a..b)`: both ends evaluated, in order, and counted
+  // from `a` (02 §07.06.04 "Sequences").
+  let rangePlan(mut this, checked: CheckedProject, mut cx: Lowerer, start: Expression, end: Expression, span: Span): Lowered<Option<LowerChainsPlan>> {
+    let low = this.expression(checked, mut cx, start) |> try;
+    let .Some { value: lowOperand } = low else { return Result.Ok { value: Option.None }; };
+    let first = this.usizeLocal(checked, mut cx, move lowOperand, span);
+    let high = this.expression(checked, mut cx, end) |> try;
+    let .Some { value: highOperand } = high else { return Result.Ok { value: Option.None }; };
+    let last = this.usizeLocal(checked, mut cx, move highOperand, span);
+
+    return Result.Ok {
+      value: Option.Some {
+        value: LowerChainsPlan {
+          source: LowerChainsSource.Count { first: first; last: last };
+          element: usizeType();
+          steps: Vec.new();
+          cursor: Option.None;
+        };
+      };
+    };
+  }
+
+  // `(a..b)` as a value that leaves where it is made: a boxed sequence.
+  let rangeValue(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression): Lowered<LowerValue> {
+    let key = this.key(checked, expression.id);
+    let found = this.checkedType(checked, cx, key);
+
+    let .Some { value: ty } = found else {
+      return Result.Err {
+        error: this.unsupported(checked, cx, expression.span, "a range outside a `for` loop");
+      };
+    };
+
+    let planned = this.planOf(checked, mut cx, expression, true) |> try;
+    let .Some { value: plan } = planned else { return Result.Ok { value: Option.None }; };
+    let operand = this.boxSequence(checked, mut cx, move plan, ty, expression.span) |> try;
+
+    return Result.Ok { value: Option.Some { value: operand } };
+  }
+
+  // The plan of a call that makes a sequence: its arguments evaluated.
+  let sourcePlan(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, link: LowerChainsLink): Lowered<Option<LowerChainsPlan>> {
+    let span = stage.span;
+    let loc = this.loc(checked, mut cx, span);
+
+    if (link.namespace == "Sequence" && link.operation == "unfold") {
+      return this.unfoldPlan(checked, mut cx, stage, link);
+    }
+
+    let .Some { value: source } = linkSource(stage) else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("a stage without its source"));
+      };
+    };
+
+    let produced = this.expression(checked, mut cx, source) |> try;
+    let .Some { value: operand } = produced else { return Result.Ok { value: Option.None }; };
+    let ty = this.typeOf(checked, mut cx, source) |> try;
+    let holder = this.local(ty.clone(), Option.None);
+    this.assign(placeOf(holder), useOf(move operand), loc);
+
+    let pointee = pointerTarget(ty);
+
+    let .Some { value: target } = pointee else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("a sequence over a value that isn't a reference"));
+      };
+    };
+
+    let made = this.sourceOf(checked, mut cx, stage, link, holder, target, span, loc) |> try;
+    let .Some { value: pair } = made else { return Result.Ok { value: Option.None }; };
+    let (chainSource, element) = pair;
+
+    return Result.Ok {
+      value: Option.Some {
+        value: LowerChainsPlan {
+          source: chainSource;
+          element: element;
+          steps: Vec.new();
+          cursor: Option.None;
+        };
+      };
+    };
+  }
+
+  // The source and element type of the call `link`, whose source value is
+  // in `holder`.
+  let sourceOf(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, link: LowerChainsLink, holder: u32, target: IrType, span: Span, loc: Loc): Lowered<Option<ChainsMade>> {
+    let owner = link.namespace.clone();
+    let operation = link.operation.clone();
+
+    if (owner == "Slice" && (operation == "sequence" || operation == "sequenceMut")) {
+      return this.refsSource(checked, cx, link, holder, target, span);
+    }
+
+    if (owner == "Slice" && (operation == "chunks" || operation == "chunksMut" || operation == "windows")) {
+      return this.chunksSource(checked, mut cx, stage, link, holder, target, span, loc);
+    }
+
+    if (owner == "Slice" && operation == "groupBy") {
+      return this.groupsSource(checked, mut cx, stage, holder, target, span);
+    }
+
+    if (owner == "String" && (operation == "bytes" || operation == "chars")) {
+      return this.textSource(checked, mut cx, link, holder, span);
+    }
+
+    if (owner == "String" && operation == "split") {
+      return this.splitSource(checked, mut cx, stage, holder, span, loc);
+    }
+
+    if (owner == "String" && operation == "lines") {
+      let made: ChainsMade = (LowerChainsSource.Parts {
+        text: holder;
+        separator: Option.None;
+      }, IrType.pointer(false, IrType.Str));
+
+      return Result.Ok { value: Option.Some { value: made } };
+    }
+
+    if (owner == "Table" && (operation == "rows" || operation == "rowsMut")) {
+      return this.rowsSource(checked, mut cx, stage, holder, span);
+    }
+
+    if (owner == "Vec" && operation == "drain") {
+      return this.drainSource(checked, mut cx, holder, target, span, loc);
+    }
+
+    if (owner == "Receiver" && operation == "sequence") {
+      return this.receivedSource(checked, mut cx, stage, holder, span);
+    }
+
+    return Result.Err {
+      error: this.error(checked, cx, span, String.from("an unknown sequence source"));
+    };
+  }
+
+  // `receiver.sequence()`: each pull calls the prelude's `channelNext` for
+  // the element type, which waits for a value (03 §10.01.07).
+  let receivedSource(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, holder: u32, span: Span): Lowered<Option<ChainsMade>> {
+    let element = this.elementOf(checked, mut cx, stage) |> try;
+    let found = this.checkedType(checked, cx, this.key(checked, stage.id));
+
+    let .Some { value: Type.Named { key: _, arguments } } = found else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("a receiver's sequence without its type"));
+      };
+    };
+
+    let key = SymbolKey {
+      module: Vec.from([String.from(preludeModule())]);
+      name: String.from("channelNext");
+      kind: SymbolKind.Function;
+    };
+
+    let next = this.functionSymbolAt(checked, mut cx, key, arguments.clone(), span) |> try;
+
+    let optionType = Type.Named {
+      key: SymbolKey {
+        module: Vec.from([String.from(preludeModule())]);
+        name: String.from("Option");
+        kind: SymbolKind.Type;
+      };
+      arguments: arguments.clone();
+    };
+
+    let option = this.irType(checked, mut cx, optionType, span) |> try;
+
+    let made: ChainsMade = (LowerChainsSource.Received {
+      receiver: holder;
+      next: next;
+      option: Box.new(move option);
+    }, element);
+
+    return Result.Ok { value: Option.Some { value: made } };
+  }
+
+  let refsSource(this, checked: CheckedProject, cx: Lowerer, link: LowerChainsLink, holder: u32, target: IrType, span: Span): Lowered<Option<ChainsMade>> {
+    let mutable = link.operation.endsWith("Mut");
+
+    let pointee: View<IrType> = target;
+
+    if (pointee is .Slice { element }) {
+      let made: ChainsMade = (LowerChainsSource.Refs {
+        view: holder;
+        mutable: mutable;
+      }, IrType.pointer(mutable, element.clone()));
+
+      return Result.Ok { value: Option.Some { value: made } };
+    }
+
+    return Result.Err {
+      error: this.error(checked, cx, span, String.from("a sequence over a value that isn't a slice"));
+    };
+  }
+
+  let chunksSource(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, link: LowerChainsLink, holder: u32, target: IrType, span: Span, loc: Loc): Lowered<Option<ChainsMade>> {
+    let mutable = link.operation.endsWith("Mut");
+    let windows = link.operation == "windows";
+
+    if (!(target is .Slice { element: _ })) {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("chunks of a value that isn't a slice"));
+      };
+    }
+
+    let arguments = linkArguments(stage);
+
+    if (Vec.len(arguments) == 0) {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("chunks without a size"));
+      };
+    }
+
+    let produced = this.expression(checked, mut cx, arguments[0]) |> try;
+    let .Some { value: sizeOperand } = produced else { return Result.Ok { value: Option.None }; };
+    let size = this.usizeLocal(checked, mut cx, move sizeOperand, span);
+
+    // A size of 0 aborts where the chunks are made (02 §07.06).
+    let zero = this.temp(cx, IrType.Bool, compareOf(CmpOp.Eq, readLocal(size), usizeConstant(0)), loc);
+
+    let message = if (windows) {
+      "a window size of 0"
+    }
+    else {
+      "a chunk size of 0"
+    };
+
+    this.abortIf(move zero, panicAbort(message), loc);
+
+    let pointee: View<IrType> = target;
+
+    if (pointee is .Slice { element }) {
+      let made: ChainsMade = (LowerChainsSource.Chunks {
+        view: holder;
+        size: size;
+        mutable: mutable;
+        windows: windows;
+      }, IrType.pointer(mutable, IrType.Slice { element: Box.new(element.clone()) }));
+
+      return Result.Ok { value: Option.Some { value: made } };
+    }
+
+    return Result.Ok { value: Option.None };
+  }
+
+  let groupsSource(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, holder: u32, target: IrType, span: Span): Lowered<Option<ChainsMade>> {
+    if (!(target is .Slice { element: _ })) {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("runs of a value that isn't a slice"));
+      };
+    }
+
+    let arguments = linkArguments(stage);
+    let callable = this.callable(checked, mut cx, argumentAt(arguments, 0), span) |> try;
+    let .Some { value: key } = callable else { return Result.Ok { value: Option.None }; };
+    let keyResult = callableResult(key.ty);
+
+    let .Some { value: keyType } = keyResult else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("a key function with no result type"));
+      };
+    };
+
+    let keyIr = this.irType(checked, mut cx, keyType, span) |> try;
+
+    let pointee: View<IrType> = target;
+
+    if (pointee is .Slice { element }) {
+      let made: ChainsMade = (LowerChainsSource.Groups {
+        view: holder;
+        key: Box.new(GroupKey { function: key; ty: keyType; ir: keyIr });
+        span: span;
+      }, IrType.pointer(false, IrType.Slice { element: Box.new(element.clone()) }));
+
+      return Result.Ok { value: Option.Some { value: made } };
+    }
+
+    return Result.Ok { value: Option.None };
+  }
+
+  let textSource(mut this, checked: CheckedProject, mut cx: Lowerer, link: LowerChainsLink, holder: u32, span: Span): Lowered<Option<ChainsMade>> {
+    let mut decode: Option<String> = Option.None;
+    let mut element: IrType = IrType.Int { kind: IntKind.U8 };
+
+    if (link.operation == "chars") {
+      let key = SymbolKey {
+        module: Vec.from([String.from(preludeModule())]);
+        name: String.from("utf8CharNext");
+        kind: SymbolKind.Function;
+      };
+
+      let symbol = this.functionSymbolAt(checked, mut cx, key, Vec.new(), span) |> try;
+      decode = Option.Some { value: symbol };
+      element = IrType.Char;
+    }
+
+    let made: ChainsMade = (LowerChainsSource.Text { text: holder; decode: decode }, element);
+
+    return Result.Ok { value: Option.Some { value: made } };
+  }
+
+  let splitSource(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, holder: u32, span: Span, loc: Loc): Lowered<Option<ChainsMade>> {
+    let arguments = linkArguments(stage);
+
+    if (Vec.len(arguments) == 0) {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("a split without a separator"));
+      };
+    }
+
+    let produced = this.expression(checked, mut cx, arguments[0]) |> try;
+    let .Some { value: separator } = produced else { return Result.Ok { value: Option.None }; };
+    let textType = IrType.pointer(false, IrType.Str);
+    let local = this.local(textType.clone(), Option.None);
+    this.assign(placeOf(local), useOf(move separator), loc);
+
+    // An empty separator aborts where the parts are made (02 §07.06.15).
+    let length = this.temp(cx, usizeType(), lengthOf(local), loc);
+    let empty = this.temp(cx, IrType.Bool, compareOf(CmpOp.Eq, move length, usizeConstant(0)), loc);
+    this.abortIf(move empty, panicAbort("an empty separator"), loc);
+
+    let made: ChainsMade = (LowerChainsSource.Parts {
+      text: holder;
+      separator: Option.Some { value: local };
+    }, textType);
+
+    return Result.Ok { value: Option.Some { value: made } };
+  }
+
+  let rowsSource(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, holder: u32, span: Span): Lowered<Option<ChainsMade>> {
+    let key = this.key(checked, stage.id);
+    let found = this.checkedType(checked, cx, key);
+
+    let .Some { value: sequenceType } = found else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("rows without a sequence type"));
+      };
+    };
+
+    if (sequenceType is .Named { key: _, arguments }) {
+      if (Vec.len(arguments) == 0) {
+        return Result.Err {
+          error: this.error(checked, cx, span, String.from("rows without their view type"));
+        };
+      }
+
+      let view = this.irType(checked, mut cx, arguments[0], span) |> try;
+
+      if (view is .Named { index }) {
+        let made: ChainsMade = (LowerChainsSource.Rows {
+          tableArgument: holder;
+          view: index;
+        }, IrType.Named { index: index });
+
+        return Result.Ok { value: Option.Some { value: made } };
+      }
+
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("a row view that isn't a record"));
+      };
+    }
+
+    return Result.Err {
+      error: this.error(checked, cx, span, String.from("rows without a sequence type"));
+    };
+  }
+
+  let drainSource(mut this, checked: CheckedProject, mut cx: Lowerer, holder: u32, target: IrType, span: Span, loc: Loc): Lowered<Option<ChainsMade>> {
+    // The elements move out now; the `Vec` keeps its buffer, empty
+    // (02 §07.04).
+    let found = bufferElement(cx, target);
+
+    let .Some { value: element } = found else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("a drain of a value that isn't a `Vec`"));
+      };
+    };
+
+    let countPlace = derefFieldOf(holder, 1);
+    let count = this.usizeLocal(checked, mut cx, copyPlace(countPlace.clone()), span);
+    this.assign(move countPlace, useOf(usizeConstant(0)), loc);
+
+    let made: ChainsMade = (LowerChainsSource.Drained { vec: holder; count: count }, element);
+
+    return Result.Ok { value: Option.Some { value: made } };
+  }
+
+  // `functionSymbol` with an error placed at `span`.
+  let functionSymbolAt(mut this, checked: CheckedProject, mut cx: Lowerer, key: SymbolKey, arguments: Vec<Type>, span: Span): Lowered<String> {
+    let resolved = cx.functionSymbol(checked, key.clone(), arguments.clone());
+
+    return match (resolved) {
+      | Ok { value: symbol }   => { Result.Ok { value: symbol } }
+      | Err { error: failure } => { Result.Err { error: this.at(checked, cx, span, move failure) } }
+    };
+  }
+
+  // `methodSymbol` with an error placed at `span`.
+  let methodSymbolAt(mut this, checked: CheckedProject, mut cx: Lowerer, ty: SymbolKey, name: str, arguments: Vec<Type>, span: Span): Lowered<String> {
+    let resolved = cx.methodSymbol(checked, ty.clone(), name, arguments.clone());
+
+    return match (resolved) {
+      | Ok { value: symbol }   => { Result.Ok { value: symbol } }
+      | Err { error: failure } => { Result.Err { error: this.at(checked, cx, span, move failure) } }
+    };
+  }
+
+  // A local that points at the value an `unfold` reads.
+  let unfoldSource(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, span: Span, loc: Loc): Lowered<Option<u32>> {
+    let .Some { value: sourceExpression } = linkSource(stage) else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("an unfold without its source"));
+      };
+    };
+
+    let placed = this.placeOrTemporary(checked, mut cx, sourceExpression, loc) |> try;
+    let .Some { value: located } = placed else { return Result.Ok { value: Option.None }; };
+    let (place, ty) = located;
+    let mut pointer: Rvalue = useOf(copyPlace(place.clone()));
+    let mut pointerType: IrType = ty.clone();
+
+    if (!(ty is .Ptr { mutable: _, target: _ })) {
+      pointer = refOf(false, place.clone());
+      pointerType = IrType.pointer(false, ty.clone());
+    }
+
+    let source = this.local(move pointerType, Option.None);
+    this.assign(placeOf(source), move pointer, loc);
+
+    return Result.Ok { value: Option.Some { value: source } };
+  }
+
+  // `Sequence.unfold(source, state, step)`: a pointer to the source,
+  // the state moved in, and the step (02 §07.06.04).
+  let unfoldPlan(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, link: LowerChainsLink): Lowered<Option<LowerChainsPlan>> {
+    let span = stage.span;
+    let loc = this.loc(checked, mut cx, span);
+    let element = this.elementOf(checked, mut cx, stage) |> try;
+    let opened = this.unfoldSource(checked, mut cx, stage, span, loc) |> try;
+    let .Some { value: source } = opened else { return Result.Ok { value: Option.None }; };
+
+    let arguments = linkArguments(stage);
+
+    if (Vec.len(arguments) == 0) {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("an unfold without its state"));
+      };
+    }
+
+    let produced = this.expression(checked, mut cx, arguments[0]) |> try;
+    let .Some { value: stateValue } = produced else { return Result.Ok { value: Option.None }; };
+    let stateType = this.typeOf(checked, mut cx, arguments[0]) |> try;
+    let state = this.local(move stateType, Option.None);
+    this.assign(placeOf(state), useOf(move stateValue), loc);
+
+    let callable = this.callable(checked, mut cx, argumentAt(arguments, 1), span) |> try;
+    let .Some { value: step } = callable else { return Result.Ok { value: Option.None }; };
+    let stepResult = callableResult(step.ty);
+
+    let .Some { value: result } = stepResult else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("a step with no result type"));
+      };
+    };
+
+    let option = this.irType(checked, mut cx, result, span) |> try;
+
+    // The source goes as the step's parameter takes it: the pointer, or the
+    // value it points at.
+    let parameters = callableParameters(step.ty);
+    let pointerNow = this.chainLocalType(source);
+    let mut byValue = false;
+
+    if (firstOf(parameters) is .Some { value: taken }) {
+      let wanted = this.irType(checked, mut cx, taken, span) |> try;
+      byValue = takesPointee(wanted, pointerNow);
+    }
+
+    return Result.Ok {
+      value: Option.Some {
+        value: LowerChainsPlan {
+          source: LowerChainsSource.Unfold {
+            source: source;
+            state: state;
+            step: Box.new(move step);
+            option: Box.new(move option);
+            byValue: byValue;
+          };
+          element: element;
+          steps: Vec.new();
+          cursor: Option.None;
+        };
+      };
+    };
+  }
+
+  // The step's next element, or a jump to `end` when it gives `None`.
+  let unfoldNext(mut this, cx: Lowerer, source: LowerChainsSource, element: IrType, end: u32, loc: Loc): Lowered<u32> {
+    let .Unfold { source: origin, state, step, option, byValue } = source else {
+      return Result.Err { error: this.errorAt(loc, "a plan over an unfold") };
+    };
+
+    let mut at = placeOf(origin);
+
+    if (byValue) {
+      at = placeDeref(at);
+    }
+
+    let first = copyPlace(move at);
+    let stateType = this.chainLocalType(state);
+    let lent = this.temp(cx, IrType.pointer(true, move stateType), refOf(true, placeOf(state)), loc);
+    let optionType: View<IrType> = option;
+    let got = this.callValue(cx, step, Vec.from([first, lent]), optionType.clone(), loc);
+    return Result.Ok { value: this.someOrEnd(cx, move got, optionType.clone(), element, end, loc) };
+  }
+
+  // The payload of the `Option` `got`, of type `option`, in a new local, or
+  // a jump to `end` when it is `None`.
+  let someOrEnd(mut this, cx: Lowerer, move got: Operand, option: IrType, element: IrType, end: u32, loc: Loc): u32 {
+    let gotPlace = this.operandPlace(move got, option.clone(), loc);
+    let some = Option.unwrapOr(cx.variant(option, "Some"), 1u32);
+
+    let tag = this.temp(cx, IrType.Int { kind: IntKind.U32 }, Rvalue.Discriminant {
+      place: gotPlace.clone();
+    }, loc);
+
+    let isSome = this.temp(cx, IrType.Bool, compareOf(CmpOp.Eq, move tag, Operand.Const {
+      value: Constant.Int { value: i128.fromLossy(some); kind: IntKind.U32 };
+    }), loc);
+
+    let inside = this.newBlock();
+    this.terminate(branchOn(move isSome, inside, end), loc);
+    this.switchTo(inside);
+
+    let value = this.local(element.clone(), Option.None);
+    let variantPlace = projected(gotPlace, IrProjection.Variant { index: some });
+    let payload = projected(variantPlace, IrProjection.Field { index: 0 });
+    let mut read: Operand = movePlace(payload.clone());
+
+    if (cx.isCopy(element.clone())) {
+      read = copyPlace(payload.clone());
+    }
+
+    this.assign(placeOf(value), useOf(move read), loc);
+
+    return value;
+  }
+
+  // Evaluates `stage`'s arguments and adds it to `plan`. `false` when
+  // the code diverged.
+  let pushStep(mut this, checked: CheckedProject, mut cx: Lowerer, mut plan: LowerChainsPlan, stage: Expression, link: LowerChainsLink): Lowered<bool> {
+    let span = stage.span;
+    let loc = this.loc(checked, mut cx, span);
+    let arguments = linkArguments(stage);
+    let operation = link.operation.clone();
+    let mut step: LowerChainsStep = LowerChainsStep.Enumerate;
+
+    if (operation == "map" || operation == "filter" || operation == "takeWhile") {
+      let made = this.callable(checked, mut cx, argumentAt(arguments, 0), span) |> try;
+      let .Some { value: function } = made else { return Result.Ok { value: false }; };
+
+      if (operation == "map") {
+        let out = this.elementOf(checked, mut cx, stage) |> try;
+        step = LowerChainsStep.Map { function: function; result: out };
+      }
+      else if (operation == "filter") {
+        step = LowerChainsStep.Filter { predicate: function; byElement: link.namespace == "Slice" };
+      }
+      else {
+        step = LowerChainsStep.TakeWhile { predicate: function };
+      }
+    }
+    else if (operation == "zip" || operation == "zipMut") {
+      let zipped = this.zipStep(checked, mut cx, link, argumentAt(arguments, 0), span, loc) |> try;
+      let .Some { value: added } = zipped else { return Result.Ok { value: false }; };
+      step = added;
+    }
+
+    Vec.push(mut plan.steps, (step, Option.None));
+
+    return Result.Ok { value: true };
+  }
+
+  // The step a `zip` or `zipMut` adds, with its other source evaluated.
+  let zipStep(mut this, checked: CheckedProject, mut cx: Lowerer, link: LowerChainsLink, argument: Option<View<Expression>>, span: Span, loc: Loc): Lowered<Option<LowerChainsStep>> {
+    let .Some { value: other } = argument else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("`zip` without its other source"));
+      };
+    };
+
+    if (link.namespace == "Sequence") {
+      let planned = this.planOf(checked, mut cx, other, true) |> try;
+      let .Some { value: otherPlan } = planned else { return Result.Ok { value: Option.None }; };
+      let step = LowerChainsStep.ZipChain { other: Box.new(move otherPlan) };
+
+      return Result.Ok { value: Option.Some { value: step } };
+    }
+
+    let produced = this.expression(checked, mut cx, other) |> try;
+    let .Some { value: operand } = produced else { return Result.Ok { value: Option.None }; };
+    let ty = this.typeOf(checked, mut cx, other) |> try;
+
+    if (link.namespace == "Slice") {
+      let view = this.local(move ty, Option.None);
+      this.assign(placeOf(view), useOf(move operand), loc);
+      let step = LowerChainsStep.ZipRefs { view: view };
+
+      return Result.Ok { value: Option.Some { value: step } };
+    }
+
+    if (!hasPlainBuffer(cx, ty.clone())) {
+      return Result.Err {
+        error: this.unsupported(checked, cx, span, "a `zip` with a `Vec` in an arena");
+      };
+    }
+
+    let vec = this.local(move ty, Option.None);
+    this.assign(placeOf(vec), useOf(move operand), loc);
+    let at = this.usizeLocal(checked, mut cx, usizeConstant(0), span);
+    let step = LowerChainsStep.ZipOwned { vec: vec; at: at };
+
+    return Result.Ok { value: Option.Some { value: step } };
+  }
+
+  // The function value `argument` evaluates to, in a local.
+  let callable(mut this, checked: CheckedProject, mut cx: Lowerer, argument: Option<View<Expression>>, span: Span): Lowered<Option<Callable>> {
+    let .Some { value: expression } = argument else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("a step without its function"));
+      };
+    };
+
+    let key = this.key(checked, expression.id);
+    let found = this.checkedType(checked, cx, key);
+
+    let .Some { value: ty } = found else {
+      return Result.Err {
+        error: this.error(checked, cx, expression.span, String.from("a function with no checked type"));
+      };
+    };
+
+    let loc = this.loc(checked, mut cx, expression.span);
+    let produced = this.expression(checked, mut cx, expression) |> try;
+    let .Some { value: operand } = produced else { return Result.Ok { value: Option.None }; };
+    let ir = this.typeOf(checked, mut cx, expression) |> try;
+    let local = this.local(move ir, Option.None);
+    this.assign(placeOf(local), useOf(move operand), loc);
+
+    return Result.Ok { value: Option.Some { value: Callable { local: local; ty: ty } } };
+  }
+
+  // The element type of the `Vec<T>` or `Sequence<T>` a stage gives.
+  let elementOf(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression): Lowered<IrType> {
+    let key = this.key(checked, expression.id);
+    let found = this.checkedType(checked, cx, key);
+
+    if (found is .Some { value: ty }) {
+      if (ty is .Named { key: _, arguments }) {
+        if (Vec.len(arguments) == 0) {
+          return Result.Err {
+            error: this.error(checked, cx, expression.span, String.from("a stage without its element type"));
+          };
+        }
+
+        return this.irType(checked, mut cx, arguments[0], expression.span);
+      }
+    }
+
+    return Result.Err {
+      error: this.error(checked, cx, expression.span, String.from("a stage that isn't a collection"));
+    };
+  }
+
+  // ----- loops --------------------------------------------------------
+
+  // Makes the plan's counters: the source's next index and length, and
+  // each step's count.
+  let open(mut this, cx: Lowerer, mut plan: LowerChainsPlan, loc: Loc): unit {
+    let source = plan.source.clone();
+    let index = this.local(usizeType(), Option.None);
+    let mut start: Operand = usizeConstant(0);
+
+    if (source is .Count { first, last: _ }) {
+      start = readLocal(first);
+    }
+
+    this.assign(placeOf(index), useOf(move start), loc);
+
+    let length = this.local(usizeType(), Option.None);
+    let len = this.openLength(cx, source.clone(), loc);
+    this.assign(placeOf(length), move len, loc);
+
+    if (source is .Chunks { view: _, size, mutable: _, windows }) {
+      if (windows) {
+        this.windowCount(cx, length, size, loc);
+      }
+    }
+
+    plan.cursor = Option.Some { value: (index, length) };
+
+    let mut old = Mem.replace(mut plan.steps, Vec.new());
+    let mut opened: Vec<(LowerChainsStep, Option<u32>)> = Vec.new();
+
+    for (let entry in Vec.drain(mut old)) {
+      let (step, _) = entry;
+      let mut current = step;
+      this.openStep(cx, mut current, loc);
+      let local = this.local(usizeType(), Option.None);
+      this.assign(placeOf(local), useOf(usizeConstant(0)), loc);
+      Vec.push(mut opened, (current, Option.Some { value: local }));
+    }
+
+    plan.steps = opened;
+  }
+
+  // Opens the plan inside a `zip` step.
+  let openStep(mut this, cx: Lowerer, mut step: LowerChainsStep, loc: Loc): unit {
+    match (step) {
+      | ZipChain { other: mut inner }         => { this.open(cx, mut inner, loc); }
+      | Map { function: _, result: _ }        => {}
+      | Filter { predicate: _, byElement: _ } => {}
+      | ZipRefs { view: _ }                   => {}
+      | ZipOwned { vec: _, at: _ }            => {}
+      | Enumerate                             => {}
+      | TakeWhile { predicate: _ }            => {}
+    };
+  }
+
+  // The length a plan's source starts with.
+  let openLength(mut this, cx: Lowerer, source: LowerChainsSource, loc: Loc): Rvalue {
+    return match (source) {
+      | Refs { view, mutable: _ } => {
+          lengthOf(view)
+        }
+      | Chunks { view, size: _, mutable: _, windows: _ } => {
+          lengthOf(view)
+        }
+      | Groups { view, key: _, span: _ } => {
+          lengthOf(view)
+        }
+      | Text { text, decode: _ } => {
+          lengthOf(text)
+        }
+      | Parts { text, separator } => {
+          this.partsLength(cx, text, separator, loc)
+        }
+      | Owned { vec } => {
+          useOf(copyPlace(fieldOf(vec, 1)))
+        }
+      | Drained { vec: _, count } => {
+          useOf(readLocal(count))
+        }
+      | Rows { tableArgument, view: _ } => {
+          useOf(copyPlace(derefFieldOf(tableArgument, 1)))
+        }
+      | Dynamic { seq: _ } => {
+          useOf(usizeConstant(0))
+        }
+      | Unfold { source: _, state: _, step: _, option: _, byValue: _ } => {
+          useOf(usizeConstant(0))
+        }
+      | Received { receiver: _, next: _, option: _ } => {
+          useOf(usizeConstant(0))
+        }
+      | Count { first: _, last } => {
+          useOf(readLocal(last))
+        }
+    };
+  }
+
+  let partsLength(mut this, cx: Lowerer, text: u32, separator: Option<u32>, loc: Loc): Rvalue {
+    if (Option.isNone(separator)) {
+      return lengthOf(text);
+    }
+
+    let bytes = this.temp(cx, usizeType(), lengthOf(text), loc);
+
+    return binaryOf(BinOp.Add, move bytes, usizeConstant(1));
+  }
+
+  // `windows`' count of windows into `length`, which holds the slice's
+  // length: `length - size + 1`, or 0 when the slice is shorter.
+  let windowCount(mut this, cx: Lowerer, length: u32, size: u32, loc: Loc): unit {
+    let short = this.temp(cx, IrType.Bool, compareOf(CmpOp.Lt, readLocal(length), readLocal(size)), loc);
+    let none = this.newBlock();
+    let some = this.newBlock();
+    let join = this.newBlock();
+    this.terminate(branchOn(move short, none, some), loc);
+    this.switchTo(none);
+    this.assign(placeOf(length), useOf(usizeConstant(0)), loc);
+    this.goto(join, loc);
+    this.switchTo(some);
+
+    let rest = this.temp(cx, usizeType(), binaryOf(BinOp.Sub, readLocal(length), readLocal(size)), loc);
+    this.assign(placeOf(length), binaryOf(BinOp.Add, move rest, usizeConstant(1)), loc);
+    this.goto(join, loc);
+    this.switchTo(join);
+  }
+
+  // Emits the code that takes the plan's next element through its
+  // steps: it goes on with the element's local and type, or jumps to
+  // `end` once the source or a `zip` runs out.
+  let nextOf(mut this, checked: CheckedProject, mut cx: Lowerer, plan: LowerChainsPlan, end: u32, loc: Loc): Lowered<(u32, IrType)> {
+    let (index, length) = plan.cursor();
+    let head = this.newBlock();
+    this.goto(head, loc);
+    this.switchTo(head);
+
+    let ty = plan.element.clone();
+    let value = this.sourceNext(checked, mut cx, plan.source.clone(), index, length, ty.clone(), end, loc) |> try;
+
+    return this.nextSteps(checked, mut cx, plan, head, end, value, move ty, loc);
+  }
+
+  // The next element of any source, or a jump to `end`.
+  let sourceNext(mut this, checked: CheckedProject, mut cx: Lowerer, source: LowerChainsSource, index: u32, length: u32, ty: IrType, end: u32, loc: Loc): Lowered<u32> {
+    if (source is .Dynamic { seq }) {
+      return this.dynamicNext(cx, seq, ty.clone(), end, loc);
+    }
+
+    if (source is .Unfold { source: _, state: _, step: _, option: _, byValue: _ }) {
+      return this.unfoldNext(cx, source.clone(), ty.clone(), end, loc);
+    }
+
+    if (source is .Received { receiver, next, option }) {
+      let optionType: View<IrType> = option;
+
+      let got = this.callDirectCallee(cx, Callee.Direct { symbol: next.clone() }, Vec.from([
+        readLocal(receiver),
+      ]), optionType.clone(), loc);
+
+      return Result.Ok {
+        value: this.someOrEnd(cx, move got, optionType.clone(), ty.clone(), end, loc);
+      };
+    }
+
+    if (source is .Groups { view: _, key: _, span: _ }) {
+      return this.groupNext(checked, mut cx, source.clone(), index, length, end, loc);
+    }
+
+    let value = this.indexedNext(mut cx, source.clone(), index, length, ty.clone(), end, loc);
+
+    return Result.Ok { value: value };
+  }
+
+  // The next element of an indexed source, or a jump to `end`.
+  let indexedNext(mut this, mut cx: Lowerer, source: LowerChainsSource, index: u32, length: u32, ty: IrType, end: u32, loc: Loc): u32 {
+    let more = this.temp(cx, IrType.Bool, compareOf(CmpOp.Lt, readLocal(index), readLocal(length)), loc);
+    let inside = this.newBlock();
+    this.terminate(branchOn(move more, inside, end), loc);
+    this.switchTo(inside);
+
+    let value = this.local(ty.clone(), Option.None);
+    let item = this.sourceItem(mut cx, source.clone(), index, length, ty.clone(), loc);
+    this.assign(placeOf(value), move item, loc);
+
+    // The decoder or the runtime moves the index past a character or a
+    // part itself.
+    let mut advances = true;
+
+    if (source is .Text { text: _, decode }) {
+      if (Option.isSome(decode)) {
+        advances = false;
+      }
+    }
+
+    if (source is .Parts { text: _, separator: _ }) {
+      advances = false;
+    }
+
+    if (advances) {
+      this.increment(index, loc);
+    }
+
+    return value;
+  }
+
+  // Takes the element in `value` through the plan's steps.
+  let nextSteps(mut this, checked: CheckedProject, mut cx: Lowerer, plan: LowerChainsPlan, head: u32, end: u32, value: u32, move ty: IrType, loc: Loc): Lowered<(u32, IrType)> {
+    let mut currentValue = value;
+    let mut currentType = ty;
+
+    for (let entry in plan.steps) {
+      if (entry is (step, counted)) {
+        let count = stepCount(counted.clone());
+        let moved = this.stepNext(checked, mut cx, step.clone(), count, head, end, currentValue, currentType.clone(), loc) |> try;
+        let (nextValue, nextType) = moved;
+        currentValue = nextValue;
+        currentType = nextType;
+        this.increment(count, loc);
+      }
+    }
+
+    return Result.Ok { value: (currentValue, currentType) };
+  }
+
+  // Takes the element through one step.
+  let stepNext(mut this, checked: CheckedProject, mut cx: Lowerer, step: LowerChainsStep, count: u32, head: u32, end: u32, value: u32, ty: IrType, loc: Loc): Lowered<(u32, IrType)> {
+    return match (step) {
+      | Map { function, result } => {
+          Result.Ok { value: this.stepMap(cx, function, result.clone(), value, ty, loc) }
+        }
+      | Filter { predicate, byElement } => {
+          Result.Ok { value: this.stepFilter(cx, predicate, byElement, head, value, ty, loc) }
+        }
+      | TakeWhile { predicate } => {
+          Result.Ok { value: this.stepTakeWhile(cx, predicate, end, value, ty, loc) }
+        }
+      | ZipRefs { view } => {
+          this.stepZipRefs(cx, view, count, end, value, ty, loc)
+        }
+      | ZipOwned { vec, at } => {
+          Result.Ok { value: this.stepZipOwned(cx, vec, at, end, value, ty, loc) }
+        }
+      | ZipChain { other } => {
+          this.stepZipChain(checked, mut cx, other, end, value, ty, loc)
+        }
+      | Enumerate => {
+          Result.Ok { value: this.stepEnumerate(cx, count, value, ty, loc) }
+        }
+    };
+  }
+
+  let stepMap(mut this, cx: Lowerer, function: Callable, out: IrType, value: u32, ty: IrType, loc: Loc): (u32, IrType) {
+    let argument = this.take(cx, value, ty);
+    let result = this.callValue(cx, function, Vec.from([argument]), out.clone(), loc);
+    let mapped = this.local(out.clone(), Option.None);
+    this.assign(placeOf(mapped), useOf(move result), loc);
+
+    return (mapped, out.clone());
+  }
+
+  let stepFilter(mut this, cx: Lowerer, predicate: Callable, borrowed: bool, head: u32, value: u32, ty: IrType, loc: Loc): (u32, IrType) {
+    let holds = this.predicate(cx, predicate, value, ty, !borrowed, loc);
+    let keep = this.newBlock();
+    let skip = this.newBlock();
+    this.terminate(branchOn(move holds, keep, skip), loc);
+    this.switchTo(skip);
+    this.destroy(cx, value, ty, loc);
+    this.goto(head, loc);
+    this.switchTo(keep);
+
+    return (value, ty.clone());
+  }
+
+  let stepTakeWhile(mut this, cx: Lowerer, predicate: Callable, end: u32, value: u32, ty: IrType, loc: Loc): (u32, IrType) {
+    let holds = this.predicate(cx, predicate, value, ty, true, loc);
+    let keep = this.newBlock();
+    let stop = this.newBlock();
+    this.terminate(branchOn(move holds, keep, stop), loc);
+    this.switchTo(stop);
+    this.destroy(cx, value, ty, loc);
+    this.goto(end, loc);
+    this.switchTo(keep);
+
+    return (value, ty.clone());
+  }
+
+  let stepZipRefs(mut this, cx: Lowerer, view: u32, count: u32, end: u32, value: u32, ty: IrType, loc: Loc): Lowered<(u32, IrType)> {
+    let otherLength = this.temp(cx, usizeType(), lengthOf(view), loc);
+    this.until(cx, count, move otherLength, value, ty, end, loc);
+
+    let viewType = this.chainLocalType(view);
+
+    if (viewType is .Ptr { mutable: _, target }) {
+      let pointee: View<IrType> = target;
+
+      if (pointee is .Slice { element }) {
+        let at = indexed(placeDeref(placeOf(view)), count);
+        let paired = this.temp(cx, IrType.pointer(false, element.clone()), refOf(false, move at), loc);
+        let first = this.take(cx, value, ty);
+
+        let pairType = IrType.Tuple {
+          elements: Vec.from([ty.clone(), IrType.pointer(false, element.clone())]);
+        };
+
+        let made = this.chainPair(move first, move paired, pairType.clone(), loc);
+
+        return Result.Ok { value: (made, pairType) };
+      }
+
+      return Result.Err { error: this.errorAt(loc, "a zip over a value that isn't a slice") };
+    }
+
+    return Result.Err { error: this.errorAt(loc, "a zip over a value that isn't a view") };
+  }
+
+  let stepZipOwned(mut this, cx: Lowerer, vec: u32, at: u32, end: u32, value: u32, ty: IrType, loc: Loc): (u32, IrType) {
+    let otherLength = copyPlace(fieldOf(vec, 1));
+    this.until(cx, at, move otherLength, value, ty, end, loc);
+
+    let element = this.vecElement(cx, vec);
+    let slot = indexed(fieldOf(vec, 0), at);
+    let paired = this.local(element.clone(), Option.None);
+    this.assign(placeOf(paired), useOf(movePlace(move slot)), loc);
+    this.increment(at, loc);
+
+    let first = this.take(cx, value, ty);
+    let second = this.take(cx, paired, element.clone());
+    let pairType = IrType.Tuple { elements: Vec.from([ty.clone(), element.clone()]) };
+    let made = this.chainPair(move first, move second, pairType.clone(), loc);
+
+    return (made, pairType);
+  }
+
+  let stepZipChain(mut this, checked: CheckedProject, mut cx: Lowerer, other: LowerChainsPlan, end: u32, value: u32, ty: IrType, loc: Loc): Lowered<(u32, IrType)> {
+    let ranOut = this.newBlock();
+    let got = this.nextOf(checked, mut cx, other, ranOut, loc) |> try;
+    let (paired, pairedType) = got;
+    let after = this.current;
+    this.switchTo(ranOut);
+    this.destroy(cx, value, ty, loc);
+    this.goto(end, loc);
+    this.switchTo(after);
+
+    let first = this.take(cx, value, ty);
+    let second = this.take(cx, paired, pairedType.clone());
+    let pairType = IrType.Tuple { elements: Vec.from([ty.clone(), pairedType.clone()]) };
+    let made = this.chainPair(move first, move second, pairType.clone(), loc);
+
+    return Result.Ok { value: (made, pairType) };
+  }
+
+  let stepEnumerate(mut this, cx: Lowerer, count: u32, value: u32, ty: IrType, loc: Loc): (u32, IrType) {
+    let first = this.take(cx, value, ty);
+    let pairType = IrType.Tuple { elements: Vec.from([usizeType(), ty.clone()]) };
+    let made = this.chainPair(readLocal(count), move first, pairType.clone(), loc);
+
+    return (made, pairType);
+  }
+
+  // A new local holding the pair `first`, `second` of type `pairType`.
+  let chainPair(mut this, move first: Operand, move second: Operand, move pairType: IrType, loc: Loc): u32 {
+    let made = this.local(move pairType, Option.None);
+
+    this.assign(placeOf(made), Rvalue.Aggregate {
+      kind: AggregateKind.Tuple;
+      operands: Vec.from([first, second]);
+    }, loc);
+
+    return made;
+  }
+
+  // The next run of a `Slice.groupBy`, or a jump to `end`: the cursor
+  // moves past each neighbour whose key equals the run's first one.
+  let groupNext(mut this, checked: CheckedProject, mut cx: Lowerer, source: LowerChainsSource, index: u32, length: u32, end: u32, loc: Loc): Lowered<u32> {
+    let .Groups { view, key, span } = source else {
+      return Result.Err { error: this.errorAt(loc, "a plan over runs") };
+    };
+
+    let keyIr: IrType = key.ir.clone();
+    let more = this.below(cx, index, length, loc);
+    let inside = this.newBlock();
+    this.terminate(branchOn(move more, inside, end), loc);
+    this.switchTo(inside);
+
+    let low = this.usizeLocal(checked, mut cx, readLocal(index), span);
+    let first = this.local(keyIr.clone(), Option.None);
+    let computed = this.keyAt(cx, key.function, view, index, keyIr.clone(), loc);
+    this.assign(placeOf(first), useOf(move computed), loc);
+    this.increment(index, loc);
+
+    let scan = this.newBlock();
+    let body = this.newBlock();
+    let done = this.newBlock();
+    this.goto(scan, loc);
+    this.switchTo(scan);
+
+    let another = this.below(cx, index, length, loc);
+    this.terminate(branchOn(move another, body, done), loc);
+    this.switchTo(body);
+
+    let next = this.local(keyIr.clone(), Option.None);
+    let computedNext = this.keyAt(cx, key.function, view, index, keyIr.clone(), loc);
+    this.assign(placeOf(next), useOf(move computedNext), loc);
+
+    let same = this.groupSame(checked, mut cx, first, next, key.ty.clone(), keyIr.clone(), span, loc) |> try;
+    let equal = this.newBlock();
+    let differ = this.newBlock();
+    this.terminate(branchOn(move same, equal, differ), loc);
+    this.switchTo(differ);
+    this.destroy(cx, next, keyIr, loc);
+    this.goto(done, loc);
+    this.switchTo(equal);
+    this.destroy(cx, next, keyIr, loc);
+    this.increment(index, loc);
+    this.goto(scan, loc);
+    this.switchTo(done);
+    this.destroy(cx, first, keyIr, loc);
+
+    let count = this.temp(cx, usizeType(), binaryOf(BinOp.Sub, readLocal(index), readLocal(low)), loc);
+    let start = indexed(placeDeref(placeOf(view)), low);
+    let element = this.chainLocalType(view);
+    let value = this.local(move element, Option.None);
+
+    this.assign(placeOf(value), Rvalue.MakeSlice {
+      kind: SliceKind.Shared;
+      start: start;
+      length: count;
+    }, loc);
+
+    return Result.Ok { value: value };
+  }
+
+  // The comparison of two group keys: an operand that is `true` when they
+  // are equal.
+  let groupSame(mut this, checked: CheckedProject, mut cx: Lowerer, first: u32, next: u32, keyType: Type, keyIr: IrType, span: Span, loc: Loc): Lowered<Operand> {
+    if (isScalarKey(keyIr)) {
+      let same = this.temp(cx, IrType.Bool, compareOf(CmpOp.Eq, readLocal(first), readLocal(next)), loc);
+
+      return Result.Ok { value: same };
+    }
+
+    let leftSide = this.derefAll(placeOf(first), keyIr.clone());
+    let rightSide = this.derefAll(placeOf(next), keyIr.clone());
+    let (a, ty) = leftSide;
+    let (b, _) = rightSide;
+
+    let compared = this.comparePlaces(checked, mut cx, BinaryOperator.Equal, move a, move b, move ty, Option.Some {
+      value: keyType.clone();
+    }, span, loc) |> try;
+
+    let .Some { value: same } = compared else {
+      return Result.Err { error: this.errorAt(loc, "a key comparison that diverges") };
+    };
+
+    return Result.Ok { value: same };
+  }
+
+  // `index < length`, for two `usize` locals.
+  let below(mut this, cx: Lowerer, index: u32, length: u32, loc: Loc): Operand {
+    return this.temp(cx, IrType.Bool, compareOf(CmpOp.Lt, readLocal(index), readLocal(length)), loc);
+  }
+
+  // The key function's result for a reference to the slice element at
+  // `index`.
+  let keyAt(mut this, cx: Lowerer, key: Callable, view: u32, index: u32, ty: IrType, loc: Loc): Operand {
+    let viewType = this.chainLocalType(view);
+    let mut element: IrType = IrType.Unit;
+
+    if (viewType is .Ptr { mutable: _, target }) {
+      let pointee: View<IrType> = target;
+
+      if (pointee is .Slice { element: inner }) {
+        element = inner.clone();
+      }
+      else {
+        panic("runs of a slice view");
+      }
+    }
+    else {
+      panic("runs of a slice view");
+    }
+
+    let at = indexed(placeDeref(placeOf(view)), index);
+    let argument = this.temp(cx, IrType.pointer(false, move element), refOf(false, move at), loc);
+
+    return this.callValue(cx, key, Vec.from([argument]), ty.clone(), loc);
+  }
+
+  // Ends the chain at `end` when `at` has reached `length`, destroying
+  // the element in hand.
+  let until(mut this, cx: Lowerer, at: u32, move length: Operand, value: u32, ty: IrType, end: u32, loc: Loc): unit {
+    let more = this.temp(cx, IrType.Bool, compareOf(CmpOp.Lt, readLocal(at), move length), loc);
+    let go = this.newBlock();
+    let stop = this.newBlock();
+    this.terminate(branchOn(move more, go, stop), loc);
+    this.switchTo(stop);
+    this.destroy(cx, value, ty, loc);
+    this.goto(end, loc);
+    this.switchTo(go);
+  }
+
+  // The source's element at `index`.
+  let sourceItem(mut this, mut cx: Lowerer, source: LowerChainsSource, index: u32, length: u32, ty: IrType, loc: Loc): Rvalue {
+    return match (source) {
+      | Dynamic { seq: _ } => {
+          panic("a sequence made elsewhere isn't indexed")
+        }
+      | Groups { view: _, key: _, span: _ } => {
+          panic("runs are found as they are pulled")
+        }
+      | Unfold { source: _, state: _, step: _, option: _, byValue: _ } => {
+          panic("an unfolded sequence isn't indexed")
+        }
+      | Received { receiver: _, next: _, option: _ } => {
+          panic("a receiver's values aren't indexed")
+        }
+      | Count { first: _, last: _ } => {
+          useOf(readLocal(index))
+        }
+      | Refs { view, mutable } => {
+          refOf(mutable, indexed(placeDeref(placeOf(view)), index))
+        }
+      | Owned { vec } => {
+          useOf(movePlace(indexed(fieldOf(vec, 0), index)))
+        }
+      | Drained { vec, count: _ } => {
+          useOf(movePlace(indexed(derefFieldOf(vec, 0), index)))
+        }
+      | Text { text, decode } => {
+          this.textItem(cx, text, decode.clone(), index, ty, loc)
+        }
+      | Parts { text, separator } => {
+          this.partsItem(mut cx, text, separator.clone(), index, loc)
+        }
+      | Chunks { view, size, mutable, windows } => {
+          this.chunkItem(cx, view, size, mutable, windows, index, length, ty, loc)
+        }
+      | Rows { tableArgument, view } => {
+          this.tableView(cx, placeDeref(placeOf(tableArgument)), view, index, loc)
+        }
+    };
+  }
+
+  let textItem(mut this, cx: Lowerer, text: u32, decode: Option<String>, index: u32, ty: IrType, loc: Loc): Rvalue {
+    let .Some { value: symbol } = decode else {
+      return useOf(copyPlace(indexed(placeDeref(placeOf(text)), index)));
+    };
+
+    // `utf8CharNext` decodes the character at the byte `index` of the
+    // text's bytes and moves the index past it.
+    let zero = this.local(usizeType(), Option.None);
+    this.assign(placeOf(zero), useOf(usizeConstant(0)), loc);
+    let start = indexed(placeDeref(placeOf(text)), zero);
+    let count = this.temp(cx, usizeType(), lengthOf(text), loc);
+
+    let bytesType = IrType.pointer(false, IrType.Slice {
+      element: Box.new(IrType.Int { kind: IntKind.U8 });
+    });
+
+    let bytes = this.temp(cx, move bytesType, Rvalue.MakeSlice {
+      kind: SliceKind.Shared;
+      start: start;
+      length: count;
+    }, loc);
+
+    let at = this.temp(cx, IrType.pointer(true, usizeType()), refOf(true, placeOf(index)), loc);
+    let code = this.local(IrType.Int { kind: IntKind.U32 }, Option.None);
+    let following = this.newBlock();
+
+    this.terminate(TerminatorKind.Call {
+      callee: Callee.Direct { symbol: symbol.clone() };
+      args: Vec.from([bytes, at]);
+      destination: Option.Some { value: placeOf(code) };
+      next: Option.Some { value: following };
+    }, loc);
+
+    this.switchTo(following);
+
+    return Rvalue.Cast { kind: CastKind.IntToInt; operand: readLocal(code); target: ty.clone() };
+  }
+
+  let partsItem(mut this, mut cx: Lowerer, text: u32, separator: Option<u32>, index: u32, loc: Loc): Rvalue {
+    // The runtime gives the part's length from the byte `index` and moves
+    // the index past the part and its separator.
+    let low = this.local(usizeType(), Option.None);
+    this.assign(placeOf(low), useOf(readLocal(index)), loc);
+    let at = this.temp(cx, IrType.pointer(true, usizeType()), refOf(true, placeOf(index)), loc);
+    let textType = IrType.pointer(false, IrType.Str);
+    let mut args: Vec<(Operand, IrType)> = Vec.new();
+    Vec.push(mut args, (readLocal(text), textType.clone()));
+    let mut symbol: String = String.from("struck_text_line");
+
+    if (separator is .Some { value: separatorLocal }) {
+      Vec.push(mut args, (readLocal(separatorLocal), textType.clone()));
+      symbol = String.from("struck_text_part");
+    }
+
+    Vec.push(mut args, (at, IrType.pointer(true, usizeType())));
+
+    let length = this.runtimeCall(mut cx, symbol, move args, usizeType(), loc);
+    let start = indexed(placeDeref(placeOf(text)), low);
+
+    return Rvalue.MakeSlice { kind: SliceKind.Text; start: start; length: length };
+  }
+
+  let chunkItem(mut this, cx: Lowerer, view: u32, size: u32, mutable: bool, windows: bool, index: u32, length: u32, ty: IrType, loc: Loc): Rvalue {
+    if (windows) {
+      let start = indexed(placeDeref(placeOf(view)), index);
+
+      return Rvalue.MakeSlice { kind: sliceKind(mutable); start: start; length: readLocal(size) };
+    }
+
+    let rest = this.temp(cx, usizeType(), binaryOf(BinOp.Sub, readLocal(length), readLocal(index)), loc);
+    let short = this.temp(cx, IrType.Bool, compareOf(CmpOp.Lt, rest.clone(), readLocal(size)), loc);
+    let taken = this.local(usizeType(), Option.None);
+    let one = this.newBlock();
+    let other = this.newBlock();
+    let join = this.newBlock();
+    this.terminate(branchOn(move short, one, other), loc);
+    this.switchTo(one);
+    this.assign(placeOf(taken), useOf(move rest), loc);
+    this.goto(join, loc);
+    this.switchTo(other);
+    this.assign(placeOf(taken), useOf(readLocal(size)), loc);
+    this.goto(join, loc);
+    this.switchTo(join);
+
+    let start = indexed(placeDeref(placeOf(view)), index);
+
+    // The index steps over the chunk, less the one the caller adds.
+    let skip = this.temp(cx, usizeType(), binaryOf(BinOp.Sub, readLocal(taken), usizeConstant(1)), loc);
+    let chunk = this.local(ty.clone(), Option.None);
+
+    this.assign(placeOf(chunk), Rvalue.MakeSlice {
+      kind: sliceKind(mutable);
+      start: start;
+      length: readLocal(taken);
+    }, loc);
+
+    this.assign(placeOf(index), binaryOf(BinOp.Add, readLocal(index), move skip), loc);
+
+    return useOf(readLocal(chunk));
+  }
+
+  // After the loop: the elements the chain still owns, in index order,
+  // then its steps' functions; a consumed `Vec`'s buffer is freed.
+  // A sequence binding's chain that nothing consumed: every element it
+  // owns is destroyed, in index order.
+  let closeUnconsumed(mut this, cx: Lowerer, move mut plan: LowerChainsPlan, loc: Loc): unit {
+    this.open(cx, mut plan, loc);
+    this.close(cx, move plan, loc);
+  }
+
+  let close(mut this, cx: Lowerer, move plan: LowerChainsPlan, loc: Loc): unit {
+    let (index, length) = plan.cursor();
+    let source = plan.source.clone();
+    let mut functions: Vec<u32> = Vec.new();
+
+    match (source) {
+      | Owned { vec } => {
+          let at = indexed(fieldOf(vec, 0), index);
+          this.destroyRest(cx, move at, plan.element.clone(), index, readLocal(length), loc);
+          this.assign(fieldOf(vec, 1), useOf(usizeConstant(0)), loc);
+          this.dropLocal(vec, loc);
+        }
+      | Drained { vec, count: _ } => {
+          let at = indexed(derefFieldOf(vec, 0), index);
+          this.destroyRest(cx, move at, plan.element.clone(), index, readLocal(length), loc);
+        }
+      | Dynamic { seq } => {
+          this.dropLocal(seq, loc);
+        }
+      | Unfold { source: _, state, step, option: _, byValue: _ } => {
+          this.dropLocal(state, loc);
+          Vec.push(mut functions, step.local);
+        }
+      | Groups { view: _, key, span: _ } => {
+          Vec.push(mut functions, key.function.local);
+        }
+      | Received { receiver: _, next: _, option: _ } => {}
+      | Refs { view: _, mutable: _ } => {}
+      | Chunks { view: _, size: _, mutable: _, windows: _ } => {}
+      | Text { text: _, decode: _ } => {}
+      | Parts { text: _, separator: _ } => {}
+      | Rows { tableArgument: _, view: _ } => {}
+      | Count { first: _, last: _ } => {}
+    };
+
+    for (let entry in plan.steps) {
+      if (entry is (step, counted)) {
+        this.closeStep(cx, step.clone(), loc, mut functions);
+      }
+    }
+
+    for (let function in functions) {
+      this.dropLocal(function, loc);
+    }
+  }
+
+  // Destroys the elements at `at` (an index projection by `index`) from
+  // `index` up to `length`, in index order.
+  let destroyRest(mut this, cx: Lowerer, move at: IrPlace, element: IrType, index: u32, move length: Operand, loc: Loc): unit {
+    if (!cx.module.needsDrop(element.clone())) {
+      return;
+    }
+
+    let head = this.newBlock();
+    let inside = this.newBlock();
+    let done = this.newBlock();
+    this.goto(head, loc);
+    this.switchTo(head);
+
+    let more = this.temp(cx, IrType.Bool, compareOf(CmpOp.Lt, readLocal(index), move length), loc);
+    this.terminate(branchOn(move more, inside, done), loc);
+    this.switchTo(inside);
+
+    let gone = this.local(element.clone(), Option.None);
+    this.assign(placeOf(gone), useOf(movePlace(move at)), loc);
+    this.dropLocal(gone, loc);
+    this.increment(index, loc);
+    this.goto(head, loc);
+    this.switchTo(done);
+  }
+
+  // ----- consumers ----------------------------------------------------
+
+  // Runs `plan` into the consumer (or collecting step) `stage`.
+  let consume(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, link: LowerChainsLink, move mut plan: LowerChainsPlan): Lowered<LowerValue> {
+    let span = stage.span;
+    let loc = this.loc(checked, mut cx, span);
+
+    // A `Slice` consumer alone gives its function the element (a
+    // reference); any other a reference to the element.
+    let lend = !(link.namespace == "Slice" && Vec.len(plan.steps) == 0);
+    let result = this.typeOf(checked, mut cx, stage) |> try;
+    let made = this.sinkFor(checked, mut cx, stage, link, result.clone(), lend, span, loc) |> try;
+    let .Some { value: sink } = made else { return Result.Ok { value: Option.None }; };
+
+    this.open(cx, mut plan, loc);
+
+    let head = this.newBlock();
+    let exit = this.newBlock();
+    this.goto(head, loc);
+    this.switchTo(head);
+
+    let next = this.nextOf(checked, mut cx, plan, exit, loc) |> try;
+    let (value, ty) = next;
+    this.sink(cx, sink.clone(), value, ty, exit, loc);
+    this.goto(head, loc);
+    this.switchTo(exit);
+    this.close(cx, move plan, loc);
+
+    let finished = this.sinkValue(cx, move sink, result, loc);
+    let held = this.hold(cx, finished);
+
+    return Result.Ok { value: Option.Some { value: held } };
+  }
+
+  // The consumer `link` makes of `stage`, its arguments evaluated; `None`
+  // when the code diverged.
+  let sinkFor(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, link: LowerChainsLink, result: IrType, lend: bool, span: Span, loc: Loc): Lowered<Option<ChainsSink>> {
+    let operation = link.operation.clone();
+    let arguments = linkArguments(stage);
+
+    if (operation == "fold") {
+      return this.foldSink(checked, mut cx, stage, result, span, loc);
+    }
+
+    if (operation == "tryFold" || operation == "tryForEach") {
+      return this.trySink(checked, mut cx, stage, link, result, span, loc);
+    }
+
+    if (operation == "forEach") {
+      let made = this.callable(checked, mut cx, argumentAt(arguments, 0), span) |> try;
+      let .Some { value: f } = made else { return Result.Ok { value: Option.None }; };
+      let sink = ChainsSink.ForEach { f: f };
+
+      return Result.Ok { value: Option.Some { value: sink } };
+    }
+
+    if (operation == "sum") {
+      let total = this.sumState(result.clone(), loc);
+      let sink = ChainsSink.Sum { total: total };
+
+      return Result.Ok { value: Option.Some { value: sink } };
+    }
+
+    if (operation == "count") {
+      let count = this.usizeLocal(checked, mut cx, usizeConstant(0), span);
+      let sink = ChainsSink.Count { count: count };
+
+      return Result.Ok { value: Option.Some { value: sink } };
+    }
+
+    if (operation == "any" || operation == "all") {
+      return this.testSink(checked, mut cx, stage, link, lend, span, loc);
+    }
+
+    if (operation == "find") {
+      return this.findSink(checked, mut cx, stage, result, lend, span, loc);
+    }
+
+    // `collect`, or a step alone: a new `Vec` in `Global`.
+    return this.collectSink(checked, mut cx, stage, result, span, loc);
+  }
+
+  let foldSink(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, result: IrType, span: Span, loc: Loc): Lowered<Option<ChainsSink>> {
+    let arguments = linkArguments(stage);
+
+    if (Vec.len(arguments) == 0) {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("`fold` without its first value"));
+      };
+    }
+
+    let produced = this.expression(checked, mut cx, arguments[0]) |> try;
+    let .Some { value: init } = produced else { return Result.Ok { value: Option.None }; };
+    let acc = this.local(result.clone(), Option.None);
+    this.assign(placeOf(acc), useOf(move init), loc);
+
+    let made = this.callable(checked, mut cx, argumentAt(arguments, 1), span) |> try;
+    let .Some { value: f } = made else { return Result.Ok { value: Option.None }; };
+    let sink = ChainsSink.Fold { acc: acc; f: f };
+
+    return Result.Ok { value: Option.Some { value: sink } };
+  }
+
+  let trySink(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, link: LowerChainsLink, result: IrType, span: Span, loc: Loc): Lowered<Option<ChainsSink>> {
+    let arguments = linkArguments(stage);
+    let folds = link.operation == "tryFold";
+    let okVariant = cx.variant(result.clone(), "Ok");
+
+    if (!(result is .Named { index: _ }) || Option.isNone(okVariant)) {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("a `tryFold` that isn't a `Result`"));
+      };
+    }
+
+    let .Named { index: union } = result else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("a `tryFold` that isn't a `Result`"));
+      };
+    };
+
+    let .Some { value: ok } = okVariant else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("a `tryFold` that isn't a `Result`"));
+      };
+    };
+
+    let slot = cx.field(result.clone(), Option.Some { value: ok }, "value");
+
+    let .Some { value: valueSlot } = slot else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("a `Result` without its `value`"));
+      };
+    };
+
+    let mut first: Operand = Operand.Const { value: Constant.Unit };
+
+    if (folds) {
+      if (Vec.len(arguments) == 0) {
+        return Result.Err {
+          error: this.error(checked, cx, span, String.from("`tryFold` without its first value"));
+        };
+      }
+
+      let produced = this.expression(checked, mut cx, arguments[0]) |> try;
+      let .Some { value: init } = produced else { return Result.Ok { value: Option.None }; };
+      first = init;
+    }
+
+    let out = this.local(result.clone(), Option.None);
+
+    this.assign(placeOf(out), Rvalue.Aggregate {
+      kind: AggregateKind.Variant { ty: union; variant: ok };
+      operands: Vec.from([first]);
+    }, loc);
+
+    let mut position: usize = 0;
+
+    if (folds) {
+      position = 1;
+    }
+
+    let made = this.callable(checked, mut cx, argumentAt(arguments, position), span) |> try;
+    let .Some { value: f } = made else { return Result.Ok { value: Option.None }; };
+    let sink = ChainsSink.Try { folds: folds; f: f; out: out; ok: ok; value: valueSlot };
+
+    return Result.Ok { value: Option.Some { value: sink } };
+  }
+
+  let testSink(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, link: LowerChainsLink, lend: bool, span: Span, loc: Loc): Lowered<Option<ChainsSink>> {
+    let arguments = linkArguments(stage);
+    let made = this.callable(checked, mut cx, argumentAt(arguments, 0), span) |> try;
+    let .Some { value: predicate } = made else { return Result.Ok { value: Option.None }; };
+    let any = link.operation == "any";
+    let flag = this.local(IrType.Bool, Option.None);
+    this.assign(placeOf(flag), useOf(Operand.Const { value: Constant.Bool { value: !any } }), loc);
+    let sink = ChainsSink.Test { predicate: predicate; any: any; lend: lend; result: flag };
+
+    return Result.Ok { value: Option.Some { value: sink } };
+  }
+
+  let findSink(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, result: IrType, lend: bool, span: Span, loc: Loc): Lowered<Option<ChainsSink>> {
+    let arguments = linkArguments(stage);
+    let made = this.callable(checked, mut cx, argumentAt(arguments, 0), span) |> try;
+    let .Some { value: predicate } = made else { return Result.Ok { value: Option.None }; };
+    let someVariant = cx.variant(result.clone(), "Some");
+    let noneVariant = cx.variant(result.clone(), "None");
+
+    let .Some { value: some } = someVariant else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("`find` that isn't an `Option`"));
+      };
+    };
+
+    let .Some { value: none } = noneVariant else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("`find` that isn't an `Option`"));
+      };
+    };
+
+    let .Named { index: option } = result else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("`find` that isn't an `Option`"));
+      };
+    };
+
+    let found = this.local(result.clone(), Option.None);
+
+    this.assign(placeOf(found), Rvalue.Aggregate {
+      kind: AggregateKind.Variant { ty: option; variant: none };
+      operands: Vec.new();
+    }, loc);
+
+    let sink = ChainsSink.Find {
+      predicate: predicate;
+      lend: lend;
+      found: found;
+      some: (option, some);
+    };
+
+    return Result.Ok { value: Option.Some { value: sink } };
+  }
+
+  let collectSink(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, result: IrType, span: Span, loc: Loc): Lowered<Option<ChainsSink>> {
+    let key = this.key(checked, stage.id);
+    let found = this.checkedType(checked, cx, key);
+
+    let .Some { value: collection } = found else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("a collection with no checked type"));
+      };
+    };
+
+    let .Named { key: vecKey, arguments } = collection else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("a collection with no checked type"));
+      };
+    };
+
+    if (Vec.len(arguments) == 0) {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("a collection without its element type"));
+      };
+    }
+
+    let element = arguments[0].clone();
+
+    if (!hasPlainBuffer(cx, result.clone())) {
+      return Result.Err {
+        error: this.unsupported(checked, cx, span, "a transformation into a `Vec` in an arena");
+      };
+    }
+
+    let new = this.methodSymbolAt(checked, mut cx, vecKey.clone(), "new", Vec.from([
+      element,
+    ]), span) |> try;
+
+    let push = this.methodSymbolAt(checked, mut cx, vecKey.clone(), "push", arguments.clone(), span) |> try;
+    let out = this.local(result.clone(), Option.None);
+    let following = this.newBlock();
+
+    this.terminate(TerminatorKind.Call {
+      callee: Callee.Direct { symbol: new };
+      args: Vec.new();
+      destination: Option.Some { value: placeOf(out) };
+      next: Option.Some { value: following };
+    }, loc);
+
+    this.switchTo(following);
+
+    let sink = ChainsSink.Collect { out: out; push: push };
+
+    return Result.Ok { value: Option.Some { value: sink } };
+  }
+
+  // The value a finished consumer gives.
+  let sinkValue(mut this, cx: Lowerer, move sink: ChainsSink, result: IrType, loc: Loc): u32 {
+    return match (sink) {
+      | Fold { acc, f } => {
+          this.dropLocal(f.local, loc);
+          acc
+        }
+      | Try { folds: _, f, out, ok: _, value: _ } => {
+          this.dropLocal(f.local, loc);
+          out
+        }
+      | ForEach { f } => {
+          this.dropLocal(f.local, loc);
+          let unit = this.local(IrType.Unit, Option.None);
+          this.assign(placeOf(unit), useOf(Operand.Const { value: Constant.Unit }), loc);
+          unit
+        }
+      | Sum { total } => {
+          this.sumTotal(cx, move total, result, loc)
+        }
+      | Count { count } => {
+          count
+        }
+      | Test { predicate, any: _, lend: _, result: flag } => {
+          this.dropLocal(predicate.local, loc);
+          flag
+        }
+      | Find { predicate, lend: _, found, some: _ } => {
+          this.dropLocal(predicate.local, loc);
+          found
+        }
+      | Collect { out, push: _ } => {
+          out
+        }
+    };
+  }
+
+  // One element into the consumer: it goes on to the next element, or
+  // jumps to `exit` when the consumer stops.
+  let sink(mut this, cx: Lowerer, sink: ChainsSink, value: u32, ty: IrType, exit: u32, loc: Loc): unit {
+    match (sink) {
+      | Fold { acc, f } => {
+          this.sinkFold(cx, acc, f, value, ty, loc);
+        }
+      | Try { folds, f, out, ok, value: slot } => {
+          this.sinkTry(cx, folds, f, out, ok, slot, value, ty, exit, loc);
+        }
+      | ForEach { f } => {
+          this.sinkForEach(cx, f, value, ty, loc);
+        }
+      | Sum { total } => {
+          let item = this.number(cx, value, ty, loc);
+          this.sumAdd(cx, total, move item, loc);
+        }
+      | Count { count } => {
+          this.destroy(cx, value, ty, loc);
+          this.increment(count, loc);
+        }
+      | Test { predicate, any, lend, result } => {
+          this.sinkTest(cx, predicate, any, lend, result, value, ty, exit, loc);
+        }
+      | Find { predicate, lend, found, some } => {
+          this.sinkFind(cx, predicate, lend, found, some, value, ty, exit, loc);
+        }
+      | Collect { out, push } => {
+          this.sinkCollect(cx, out, push.clone(), value, ty, loc);
+        }
+    };
+  }
+
+  let sinkFold(mut this, cx: Lowerer, acc: u32, f: Callable, value: u32, ty: IrType, loc: Loc): unit {
+    let accType = this.chainLocalType(acc);
+    let last = this.take(cx, acc, accType.clone());
+    let item = this.take(cx, value, ty);
+    let next = this.callValue(cx, f, Vec.from([last, item]), move accType, loc);
+    this.assign(placeOf(acc), useOf(move next), loc);
+  }
+
+  let sinkTry(mut this, cx: Lowerer, folds: bool, f: Callable, out: u32, ok: u32, slot: (u32, IrType), value: u32, ty: IrType, exit: u32, loc: Loc): unit {
+    let result = this.chainLocalType(out);
+    let mut arguments: Vec<Operand> = Vec.new();
+
+    if (folds) {
+      if (slot is (index, accType)) {
+        let variantPlace = projected(placeOf(out), IrProjection.Variant { index: ok });
+        let acc = projected(variantPlace, IrProjection.Field { index: index });
+        let current = this.read(cx, move acc, accType.clone(), loc);
+        Vec.push(mut arguments, move current);
+      }
+    }
+
+    let taken = this.take(cx, value, ty);
+    Vec.push(mut arguments, move taken);
+
+    let next = this.callValue(cx, f, move arguments, move result, loc);
+    this.assign(placeOf(out), useOf(move next), loc);
+
+    let stop = this.newBlock();
+    this.checkVariant(cx, placeOf(out), ok, stop, loc);
+
+    let go = this.newBlock();
+    this.goto(go, loc);
+    this.switchTo(stop);
+    this.goto(exit, loc);
+    this.switchTo(go);
+  }
+
+  let sinkForEach(mut this, cx: Lowerer, f: Callable, value: u32, ty: IrType, loc: Loc): unit {
+    let item = this.take(cx, value, ty);
+    let done = this.callValue(cx, f, Vec.from([item]), IrType.Unit, loc);
+    let _ = this.temp(cx, IrType.Unit, useOf(move done), loc);
+  }
+
+  let sinkTest(mut this, cx: Lowerer, predicate: Callable, any: bool, lend: bool, result: u32, value: u32, ty: IrType, exit: u32, loc: Loc): unit {
+    let holds = this.predicate(cx, predicate, value, ty, lend, loc);
+    this.destroy(cx, value, ty, loc);
+
+    let mut hit = holds.clone();
+
+    if (!any) {
+      hit = this.temp(cx, IrType.Bool, Rvalue.Unary { op: UnOp.Not; operand: holds }, loc);
+    }
+
+    let stop = this.newBlock();
+    let go = this.newBlock();
+    this.terminate(branchOn(move hit, stop, go), loc);
+    this.switchTo(stop);
+    this.assign(placeOf(result), useOf(Operand.Const { value: Constant.Bool { value: any } }), loc);
+    this.goto(exit, loc);
+    this.switchTo(go);
+  }
+
+  let sinkFind(mut this, cx: Lowerer, predicate: Callable, lend: bool, found: u32, some: (u32, u32), value: u32, ty: IrType, exit: u32, loc: Loc): unit {
+    let holds = this.predicate(cx, predicate, value, ty, lend, loc);
+    let stop = this.newBlock();
+    let go = this.newBlock();
+    this.terminate(branchOn(move holds, stop, go), loc);
+    this.switchTo(stop);
+
+    let item = this.take(cx, value, ty);
+
+    if (some is (option, variant)) {
+      this.assign(placeOf(found), Rvalue.Aggregate {
+        kind: AggregateKind.Variant { ty: option; variant: variant };
+        operands: Vec.from([item]);
+      }, loc);
+    }
+
+    this.goto(exit, loc);
+    this.switchTo(go);
+    this.destroy(cx, value, ty, loc);
+  }
+
+  let sinkCollect(mut this, cx: Lowerer, out: u32, push: String, value: u32, ty: IrType, loc: Loc): unit {
+    let outType = this.chainLocalType(out);
+    let target = this.temp(cx, IrType.pointer(true, move outType), refOf(true, placeOf(out)), loc);
+    let item = this.take(cx, value, ty);
+    let _ = this.callSymbol(cx, push.clone(), Vec.from([target, item]), IrType.Unit, loc);
+  }
+
+  // Closes one step's state: a `zip` over a `Vec` destroys the elements it
+  // never paired, and a `zip` over a sequence closes it; the functions the
+  // steps call are collected into `functions` to drop last.
+  let closeStep(mut this, cx: Lowerer, step: LowerChainsStep, loc: Loc, mut functions: Vec<u32>): unit {
+    match (step) {
+      | ZipOwned { vec, at } => {
+          let element = this.vecElement(cx, vec);
+          let slot = indexed(fieldOf(vec, 0), at);
+          this.destroyRest(cx, move slot, element, at, copyPlace(fieldOf(vec, 1)), loc);
+          this.assign(fieldOf(vec, 1), useOf(usizeConstant(0)), loc);
+          this.dropLocal(vec, loc);
+        }
+      | ZipChain { other } => {
+          this.close(cx, other.clone(), loc);
+        }
+      | Map { function, result: _ } => {
+          Vec.push(mut functions, function.local);
+        }
+      | Filter { predicate, byElement: _ } => {
+          Vec.push(mut functions, predicate.local);
+        }
+      | TakeWhile { predicate } => {
+          Vec.push(mut functions, predicate.local);
+        }
+      | ZipRefs { view: _ } => {}
+      | Enumerate => {}
+    };
+  }
+
+  // Switches the allocation budget's counting off or back on
+  // (`struck_uncounted`), around memory the interpreter doesn't count.
+  let counting(mut this, mut cx: Lowerer, on: bool, loc: Loc): unit {
+    let mut flag: i128 = 1;
+
+    if (on) {
+      flag = 0;
+    }
+
+    let args: Vec<(Operand, IrType)> = Vec.from([
+      (Operand.Const { value: Constant.Int { value: flag; kind: IntKind.I32 } }, IrType.Int {
+        kind: IntKind.I32;
+      }),
+    ]);
+
+    let _ = this.runtimeCall(mut cx, "struck_uncounted", move args, IrType.Unit, loc);
+  }
+
+  // ----- sums ---------------------------------------------------------
+
+  let sumState(mut this, ty: IrType, loc: Loc): ChainsSumState {
+    if (ty is .Float { kind: _ }) {
+      let zero = floatZero(ty);
+
+      let stack = this.local(IrType.Array {
+        element: Box.new(ty.clone());
+        length: 65;
+      }, Option.None);
+
+      let mut zeros: Vec<Operand> = Vec.new();
+
+      for (let at in 0..65) {
+        Vec.push(mut zeros, zero.clone());
+      }
+
+      this.assign(placeOf(stack), Rvalue.Aggregate {
+        kind: AggregateKind.Array { element: ty.clone() };
+        operands: zeros;
+      }, loc);
+
+      let depth = this.local(usizeType(), Option.None);
+      this.assign(placeOf(depth), useOf(usizeConstant(0)), loc);
+      let count = this.local(usizeType(), Option.None);
+      this.assign(placeOf(count), useOf(usizeConstant(0)), loc);
+
+      return ChainsSumState.Float { stack: stack; depth: depth; count: count; ty: ty.clone() };
+    }
+
+    if (ty is .Int { kind }) {
+      let total = this.local(ty.clone(), Option.None);
+
+      this.assign(placeOf(total), useOf(Operand.Const {
+        value: Constant.Int { value: 0; kind: kind };
+      }), loc);
+
+      return ChainsSumState.Int { local: total };
+    }
+
+    panic("a sum of numbers");
+  }
+
+  // Adds `item` to the running sum. A float goes on the stack; then the
+  // top two partial sums merge once for each trailing zero of the new
+  // count, so each holds a power of two of the elements.
+  let sumAdd(mut this, cx: Lowerer, total: ChainsSumState, move item: Operand, loc: Loc): unit {
+    match (total) {
+      | Int { local: slot } => {
+          let ty = this.chainLocalType(slot);
+          let sum = this.checked(BinOp.Add, move ty, readLocal(slot), move item, loc);
+          this.assign(placeOf(slot), useOf(move sum), loc);
+        }
+      | Float { stack, depth, count, ty } => {
+          this.sumAddFloat(cx, stack, depth, count, ty.clone(), move item, loc);
+        }
+    };
+  }
+
+  let sumAddFloat(mut this, cx: Lowerer, stack: u32, depth: u32, count: u32, ty: IrType, move item: Operand, loc: Loc): unit {
+    let top = indexed(placeOf(stack), depth);
+    this.assign(move top, useOf(move item), loc);
+    this.increment(depth, loc);
+    this.increment(count, loc);
+
+    let bits = this.copyOf(count, loc);
+    let head = this.newBlock();
+    let merge = this.newBlock();
+    let done = this.newBlock();
+    this.goto(head, loc);
+    this.switchTo(head);
+
+    let low = this.temp(cx, usizeType(), binaryOf(BinOp.And, readLocal(bits), usizeConstant(1)), loc);
+    let even = this.temp(cx, IrType.Bool, compareOf(CmpOp.Eq, move low, usizeConstant(0)), loc);
+    this.terminate(branchOn(move even, merge, done), loc);
+    this.switchTo(merge);
+    this.mergeTop(cx, stack, depth, ty, loc);
+    this.assign(placeOf(bits), binaryOf(BinOp.Shr, readLocal(bits), usizeConstant(1)), loc);
+    this.goto(head, loc);
+    this.switchTo(done);
+  }
+
+  // `stack[depth - 2] = stack[depth - 2] + stack[depth - 1]`, one fewer.
+  let mergeTop(mut this, cx: Lowerer, stack: u32, depth: u32, ty: IrType, loc: Loc): unit {
+    this.assign(placeOf(depth), binaryOf(BinOp.Sub, readLocal(depth), usizeConstant(1)), loc);
+
+    let below = this.local(usizeType(), Option.None);
+    this.assign(placeOf(below), binaryOf(BinOp.Sub, readLocal(depth), usizeConstant(1)), loc);
+
+    let upper = indexed(placeOf(stack), depth);
+    let lower = indexed(placeOf(stack), below);
+    let sum = this.temp(cx, ty.clone(), binaryOf(BinOp.Add, copyPlace(lower.clone()), copyPlace(move upper)), loc);
+    this.assign(move lower, useOf(move sum), loc);
+  }
+
+  // The sum: an integer's total, or the float stack combined from the
+  // top down, each partial sum added to the one below it.
+  let sumTotal(mut this, cx: Lowerer, move total: ChainsSumState, ty: IrType, loc: Loc): u32 {
+    if (total is .Int { local: slot }) {
+      return slot;
+    }
+
+    let .Float { stack, depth, count: _, ty: _ } = total else { panic("a sum of numbers"); };
+    let head = this.newBlock();
+    let merge = this.newBlock();
+    let done = this.newBlock();
+    this.goto(head, loc);
+    this.switchTo(head);
+
+    let more = this.temp(cx, IrType.Bool, compareOf(CmpOp.Gt, readLocal(depth), usizeConstant(1)), loc);
+    this.terminate(branchOn(move more, merge, done), loc);
+    this.switchTo(merge);
+    this.mergeTop(cx, stack, depth, ty.clone(), loc);
+    this.goto(head, loc);
+    this.switchTo(done);
+
+    // An empty sum is the stack's zero.
+    let result = this.local(ty.clone(), Option.None);
+    let zero = this.local(usizeType(), Option.None);
+    this.assign(placeOf(zero), useOf(usizeConstant(0)), loc);
+
+    let first = indexed(placeOf(stack), zero);
+    this.assign(placeOf(result), useOf(copyPlace(move first)), loc);
+
+    return result;
+  }
+
+  // The number an element is: itself, or what it refers to.
+  let number(mut this, cx: Lowerer, value: u32, ty: IrType, loc: Loc): Operand {
+    let mut place = placeOf(value);
+    let mut current = ty.clone();
+    let mut more = true;
+
+    while (more) {
+      let inner = pointerTarget(current.clone());
+
+      if (inner is .Some { value: pointee }) {
+        place = placeDeref(place);
+        current = pointee.clone();
+      }
+      else {
+        more = false;
+      }
+    }
+
+    return this.temp(cx, move current, useOf(copyPlace(move place)), loc);
+  }
+
+  // ----- helpers ------------------------------------------------------
+
+  // The IR type of local `local`.
+  let chainLocalType(this, local: u32): IrType {
+    return this.locals[usize.fromLossy(local)].ty.clone();
+  }
+
+  // The value in `local`, moved unless it is `Copy`.
+  let take(mut this, cx: Lowerer, local: u32, ty: IrType): Operand {
+    if (cx.isCopy(ty.clone())) {
+      return readLocal(local);
+    }
+
+    return movePlace(placeOf(local));
+  }
+
+  // Destroys the value in `local`.
+  let destroy(mut this, cx: Lowerer, local: u32, ty: IrType, loc: Loc): unit {
+    if (cx.module.needsDrop(ty.clone())) {
+      this.dropLocal(local, loc);
+    }
+  }
+
+  // A new `usize` local holding the value of `local`.
+  let copyOf(mut this, local: u32, loc: Loc): u32 {
+    let held = this.local(usizeType(), Option.None);
+    this.assign(placeOf(held), useOf(readLocal(local)), loc);
+
+    return held;
+  }
+
+  let increment(mut this, local: u32, loc: Loc): unit {
+    this.assign(placeOf(local), binaryOf(BinOp.Add, readLocal(local), usizeConstant(1)), loc);
+  }
+
+  // The element type of the `Vec` in `vec`.
+  let vecElement(this, cx: Lowerer, vec: u32): IrType {
+    let found = bufferElement(cx, this.chainLocalType(vec));
+
+    if (found is .Some { value: element }) {
+      return element.clone();
+    }
+
+    return IrType.Unit;
+  }
+
+  // Calls the predicate with the element, or a reference to it.
+  let predicate(mut this, cx: Lowerer, testArgument: Callable, value: u32, ty: IrType, lend: bool, loc: Loc): Operand {
+    // A view of a sub-slice or of text is the view itself (02
+    // §06.01.07 rule 2).
+    let mut unsizedView = false;
+
+    if (ty is .Ptr { mutable, target }) {
+      let pointee: View<IrType> = target;
+
+      if (!mutable) {
+        unsizedView = pointee is .Slice { element: _ } || pointee is .Str;
+      }
+    }
+
+    let mut argument: Operand = readLocal(value);
+
+    if (lend && !unsizedView) {
+      argument = this.temp(cx, IrType.pointer(false, ty.clone()), refOf(false, placeOf(value)), loc);
+    }
+
+    return this.callValue(cx, testArgument, Vec.from([argument]), IrType.Bool, loc);
+  }
+
+  // Calls the function value `f` with `args`: a closure's lambda with
+  // its environment, a function pointer, or a `dyn Fn` through its
+  // vtable, through any references or box.
+  let callValue(mut this, cx: Lowerer, f: Callable, move args: Vec<Operand>, move result: IrType, loc: Loc): Operand {
+    let mut place = placeOf(f.local);
+    let mut current: Type = f.ty.clone();
+    let mut peeling = true;
+
+    while (peeling) {
+      let inner = callableInner(current.clone());
+
+      if (inner is .Some { value: stepped }) {
+        place = placeDeref(place);
+        current = stepped.clone();
+      }
+      else {
+        peeling = false;
+      }
+    }
+
+    let prepared = this.callableTarget(cx, move place, current, loc);
+    let .Some { value: pair } = prepared else { return Operand.Const { value: Constant.Unit }; };
+    let (callee, leading) = pair;
+    let mut all = leading;
+    Vec.extend(mut all, move args);
+
+    return this.callDirectCallee(cx, move callee, move all, move result, loc);
+  }
+
+  // The callee and leading arguments of a call of the function value of
+  // type `ty` at `place`; `None` for a closure that was never made.
+  let callableTarget(mut this, cx: Lowerer, move place: IrPlace, ty: Type, loc: Loc): Option<(Callee, Vec<Operand>)> {
+    if (ty is .Closure { lambda: _, parameters: _, result: _, generics: _ }) {
+      let info = OrderedMap.get(cx.closures, ty.clone());
+      let .Some { value: closure } = info else { return Option.None; };
+      let envType = this.placeType(cx, place.clone());
+      let env = this.temp(cx, IrType.pointer(closure.mutable, move envType), refOf(closure.mutable, move place), loc);
+
+      let pair: (Callee, Vec<Operand>) = (Callee.Direct {
+        symbol: closure.symbol.clone();
+      }, Vec.from([env]));
+
+      return Option.Some { value: pair };
+    }
+
+    // `&dyn Fn`, or a box of one: the fat pointer.
+    if (ty is .Reference { mutable: _, target: _ }) {
+      let pair: (Callee, Vec<Operand>) = (Callee.Dynamic { slot: 0 }, Vec.from([
+        copyPlace(move place),
+      ]));
+
+      return Option.Some { value: pair };
+    }
+
+    if (ty is .Named { key: _, arguments: _ }) {
+      let inner = placeDeref(place);
+      let target = this.placeType(cx, inner.clone());
+      let pointer = this.temp(cx, IrType.pointer(false, move target), refOf(false, move inner), loc);
+      let pair: (Callee, Vec<Operand>) = (Callee.Dynamic { slot: 0 }, Vec.from([pointer]));
+
+      return Option.Some { value: pair };
+    }
+
+    let pair: (Callee, Vec<Operand>) = (Callee.Indirect {
+      pointer: copyPlace(move place);
+    }, Vec.new());
+
+    return Option.Some { value: pair };
+  }
+
+  let callSymbol(mut this, cx: Lowerer, move symbol: String, move args: Vec<Operand>, move result: IrType, loc: Loc): Operand {
+    return this.callDirectCallee(cx, Callee.Direct { symbol: symbol }, move args, move result, loc);
+  }
+
+  let callDirectCallee(mut this, cx: Lowerer, move callee: Callee, move args: Vec<Operand>, move result: IrType, loc: Loc): Operand {
+    let loaded = this.loadedCopyReads(cx, callee.clone(), move args, loc);
+    let (loadedArgs, lent) = loaded;
+    let mut destination: Option<u32> = Option.None;
+
+    if (!(result is .Unit)) {
+      destination = Option.Some { value: this.local(move result, Option.None) };
+    }
+
+    let mut place: Option<IrPlace> = Option.None;
+
+    if (destination is .Some { value: held }) {
+      place = Option.Some { value: placeOf(held) };
+    }
+
+    let following = this.newBlock();
+
+    this.terminate(TerminatorKind.Call {
+      callee: callee;
+      args: loadedArgs;
+      destination: place;
+      next: Option.Some { value: following };
+    }, loc);
+
+    this.switchTo(following);
+
+    for (let lentPlace in lent) {
+      this.statementKind(StatementKind.Drop { place: lentPlace.clone() }, loc);
+    }
+
+    if (destination is .Some { value: local }) {
+      let ty = this.chainLocalType(local);
+
+      return this.take(cx, local, ty);
+    }
+
+    return Operand.Const { value: Constant.Unit };
+  }
+
+  let errorAt(this, loc: Loc, message: str): LowerError {
+    return LowerError { range: Option.None; message: String.from(message) };
+  }
+}

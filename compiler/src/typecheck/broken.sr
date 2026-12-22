@@ -1,0 +1,236 @@
+// What an error switches off (04 §11.01): the code the later passes
+// (ownership, effects, FFI) skip, because what they would report about it
+// is not certain.
+//
+// - A function is skipped when an error lies inside it, or when the
+//   checker could not type something in it: an expression there has the
+//   error type, as a call of a function with a broken signature does. (A
+//   range `a..b` has no type of its own and does not count.)
+// - A file is skipped whole when it has a lexer or parse error (its tree
+//   is incomplete) or an error outside every function (a global, an
+//   import, a declaration: any function of the file may use it).
+//
+// A function here is a top-level function or a method; its nested
+// functions and lambdas are part of it.
+
+// The range of `spans` (sorted, not overlapping) that holds `offset`.
+let containing(spans: Vec<(u32, u32)>, offset: u32): Option<(u32, u32)> {
+  // How many spans start at or before `offset`.
+  let mut low: usize = 0;
+  let mut high: usize = Vec.len(spans);
+
+  while (low < high) {
+    let middle = low + (high - low) / 2;
+
+    let (middleStart, middleEnd) = spans[middle];
+
+    if (middleStart <= offset) {
+      low = middle + 1;
+    }
+    else {
+      high = middle;
+    }
+  }
+
+  if (low == 0) {
+    return Option.None;
+  }
+
+  let span = spans[low - 1];
+  let (spanStart, spanEnd) = span;
+
+  if (offset < spanEnd) {
+    return Option.Some { value: span };
+  }
+
+  return Option.None;
+}
+
+// Whether any of `types` has the error type in it.
+let anyContainsError(types: Vec<Type>): bool {
+  let mut found = false;
+
+  for (let ty in types) {
+    if (containsError(ty)) {
+      found = true;
+    }
+  }
+
+  return found;
+}
+
+// Whether `ty` has the error type in it.
+export let containsError(ty: Type): bool {
+  if (ty is Error) {
+    return true;
+  }
+
+  if (ty is Function { parameters, result }) {
+    return anyContainsError(parameters) || containsError(result);
+  }
+
+  if (ty is Closure { lambda: _, parameters, result, generics: _ }) {
+    return anyContainsError(parameters) || containsError(result);
+  }
+
+  if (ty is DynamicFunction { parameters, result, effects: _, capabilities: _ }) {
+    return anyContainsError(parameters) || containsError(result);
+  }
+
+  if (ty is Reference { mutable: _, target }) {
+    return containsError(target);
+  }
+
+  if (ty is Named { key: _, arguments }) {
+    return anyContainsError(arguments);
+  }
+
+  if (ty is Tuple { elements }) {
+    return anyContainsError(elements);
+  }
+
+  if (ty is DynamicTrait { traitKey: _, arguments, associated, effects: _, capabilities: _ }) {
+    if (anyContainsError(arguments)) {
+      return true;
+    }
+
+    for (let pair in associated) {
+      if (pair is (pairName, pairType)) {
+        if (containsError(pairType)) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+// Adds `span` to the skipped functions of the file at `path`.
+let addFunction(mut functions: OrderedMap<String, Vec<(u32, u32)>>, path: str, span: (u32, u32)): unit {
+  let key = String.from(path);
+
+  if (!OrderedMap.contains(functions, key.clone())) {
+    OrderedMap.insert(mut functions, key.clone(), Vec.new());
+  }
+
+  if (OrderedMap.getMut(mut functions, key) is .Some(found)) {
+    Vec.push(mut found, span);
+  }
+}
+
+// Marks the function of the file at `path` that holds `offset`, or the
+// whole file when no function does and `wholeFile` says so.
+let markBroken(mut broken: Broken, spans: OrderedMap<String, Vec<(u32, u32)>>, path: str, offset: u32, wholeFile: bool): unit {
+  let mut inside: Option<(u32, u32)> = Option.None;
+
+  if (OrderedMap.get(spans, String.from(path)) is .Some(functions)) {
+    inside = containing(functions, offset);
+  }
+
+  if (inside is .Some { value: span }) {
+    addFunction(mut broken.functions, path, span);
+  }
+  else if (wholeFile) {
+    let _ = OrderedSet.insert(mut broken.files, String.from(path));
+  }
+}
+
+impl Broken = {
+  let new(): Broken { return Broken { files: OrderedSet.new(); functions: OrderedMap.new() }; }
+  let file(this, path: str): bool { return OrderedSet.contains(this.files, String.from(path)); }
+
+  let at(this, path: str, offset: u32): bool {
+    let key = String.from(path);
+
+    if (OrderedSet.contains(this.files, key)) {
+      return true;
+    }
+
+    if (OrderedMap.get(this.functions, key) is .Some(spans)) {
+      return Option.isSome(containing(spans, offset));
+    }
+
+    return false;
+  }
+
+  let find(project: ResolvedProject, diagnostics: Vec<Diagnostic>, expressions: Vec<TypedExpression>, ranges: NodeSet): Broken {
+    // Every function's range, by file.
+    let mut spans: OrderedMap<String, Vec<(u32, u32)>> = OrderedMap.new();
+
+    for (let module in project.modules) {
+      if (!OrderedMap.contains(spans, module.sourcePath.clone())) {
+        OrderedMap.insert(mut spans, module.sourcePath.clone(), Vec.new());
+      }
+
+      if (OrderedMap.getMut(mut spans, module.sourcePath.clone()) is .Some(found)) {
+        for (let declaration in module.ast.declarations) {
+          let kind: View<DeclarationKind> = declaration.kind;
+
+          if (kind is Function { function }) {
+            Vec.push(mut found, (function.span.start, function.span.end));
+          }
+          else if (kind is Impl { declaration: implementation }) {
+            for (let method in implementation.methods) {
+              Vec.push(mut found, (method.span.start, method.span.end));
+            }
+          }
+        }
+
+        Vec.sort(mut found);
+      }
+    }
+
+    let mut broken = Broken.new();
+
+    for (let diagnostic in project.diagnostics) {
+      noteDiagnostic(diagnostic, spans, mut broken);
+    }
+
+    for (let diagnostic in diagnostics) {
+      noteDiagnostic(diagnostic, spans, mut broken);
+    }
+
+    for (let expression in expressions) {
+      if (containsError(expression.ty) && !NodeSet.contains(ranges, expression.node)) {
+        markBroken(mut broken, spans, expression.range.path, expression.range.startByte, false);
+      }
+    }
+
+    let mut paths: Vec<String> = Vec.new();
+
+    for (let path in OrderedMap.keys(broken.functions)) {
+      Vec.push(mut paths, path.clone());
+    }
+
+    for (let path in paths) {
+      if (OrderedMap.getMut(mut broken.functions, path.clone()) is .Some(found)) {
+        Vec.sort(mut found);
+        Vec.dedup(mut found);
+      }
+    }
+
+    return broken;
+  }
+}
+
+// What one diagnostic switches off: a lexer or parse error its file, an
+// ownership error nothing, any other error the function it lies in or, with
+// none, its file.
+let noteDiagnostic(diagnostic: Diagnostic, spans: OrderedMap<String, Vec<(u32, u32)>>, mut broken: Broken): unit {
+  if (diagnostic.severity != Severity.Error) {
+    return;
+  }
+
+  if (diagnostic.code.startsWith("L") || diagnostic.code.startsWith("P")) {
+    let _ = OrderedSet.insert(mut broken.files, diagnostic.primary.path.clone());
+  }
+  else if (diagnostic.code.startsWith("O")) {
+    // An ownership rule the types decide (O0010 out of a view) leaves the
+    // rest of the function to the ownership pass, so its other errors show
+    // too (04 §11.01 "What an error switches off").
+  }
+  else {
+    markBroken(mut broken, spans, diagnostic.primary.path, diagnostic.primary.startByte, true);
+  }
+}

@@ -1,0 +1,1904 @@
+import ast(joinTexts);
+import driver:type_text(debugString);
+import interp:ir(externBits, functionBits, noDrop, stopOf);
+import interp:ir:memory(word, wordFrom);
+import interp:ir:scalar(binary, checked, compare, float, floatBytes, floatToInt, int, intBytes, intCast, intLike, intToFloat, unary, unsigned);
+import project:prelude(preludeCodePath);
+import runtime(abortAssert, abortBoundary, abortBounds, abortDivideByZero, abortOutOfMemory, abortOverflow, abortPanic, abortUnreachable, entryAssertLeft, entryAssertRight);
+
+
+// Places, operands, statements and terminators, as the native backend runs
+// them (04 §11.02): every local is bytes in its frame, and an aggregate is
+// written a field at a time.
+
+// `a op b` on two values of type `ty`, as `scalar`'s `binary`; a division
+// by zero lowering didn't check, or an operator the type has none of, is a
+// fault.
+let binaryStep(op: BinOp, ty: IrType, a: Slice<u8>, b: Slice<u8>): Step<Vec<u8>> {
+  let result = binary(op, ty, a, b);
+
+  if (Option.isSome(result)) {
+    return Result.Ok { value: Option.unwrap(move result) };
+  }
+
+  if (ty is .Int { kind: _ }) {
+    return fault(String.from("a division by zero lowering didn't check"));
+  }
+
+  return fault("`{variantName(op.name())}` of a `{typeDebug(ty)}`");
+}
+
+// A memory access as a step of the run.
+let mem<T>(move result: Result<T, Fault>): Step<T> {
+  return Result.mapErr(move result, (failure) => stopOf(move failure));
+}
+
+let fault<T>(move what: String): Step<T> { return Result.Err { error: Stop.Fault { what: what } }; }
+
+// The `count` low bytes of `value`, little-endian.
+let leBytes(value: u64, count: usize): Vec<u8> {
+  let mut bytes: Vec<u8> = Vec.new();
+  let mut rest = value;
+  let mut at: usize = 0;
+
+  while (at < count) {
+    Vec.push(mut bytes, u8.fromLossy(rest & 255));
+    rest = rest >> 8;
+    at = at + 1;
+  }
+
+  return bytes;
+}
+
+// The first `count` bytes of `bytes`, padded with zeros.
+let resized(bytes: Slice<u8>, count: usize): Vec<u8> {
+  let mut out: Vec<u8> = Vec.new();
+  let mut at: usize = 0;
+
+  while (at < count) {
+    if (at < Slice.len(bytes)) {
+      Vec.push(mut out, bytes[at]);
+    }
+    else {
+      Vec.push(mut out, 0u8);
+    }
+
+    at = at + 1;
+  }
+
+  return out;
+}
+
+// `bytes` from `start` to `end`.
+let between(bytes: Slice<u8>, start: usize, end: usize): Vec<u8> {
+  let mut out: Vec<u8> = Vec.new();
+  let mut at = start;
+
+  while (at < end) {
+    Vec.push(mut out, bytes[at]);
+    at = at + 1;
+  }
+
+  return out;
+}
+
+let flagBytes(flag: bool): Vec<u8> {
+  if (flag) {
+    return Vec.from([1u8]);
+  }
+
+  return Vec.from([0u8]);
+}
+
+let textBytes(text: str): Vec<u8> {
+  let mut bytes: Vec<u8> = Vec.new();
+
+  for (let byte in String.bytes(text)) {
+    Vec.push(mut bytes, byte);
+  }
+
+  return bytes;
+}
+
+// An alignment of at least one.
+let atLeastOne(value: u64): u64 {
+  if (value > 1) {
+    return value;
+  }
+
+  return 1;
+}
+
+let globalType(module: IrModule, symbol: String): Step<IrType> {
+  for (let global in module.globals) {
+    if (global.symbol == symbol) {
+      return Result.Ok { value: global.ty.clone() };
+    }
+  }
+
+  return fault("no global `{symbol}`");
+}
+
+// The type a pointer or a box points to.
+let pointee(ty: IrType): Option<IrType> {
+  if (ty is .Ptr { mutable: _, target }) {
+    return Option.Some { value: target.clone() };
+  }
+
+  if (ty is .Box { value }) {
+    return Option.Some { value: value.clone() };
+  }
+
+  if (ty is .ArenaBox { value }) {
+    return Option.Some { value: value.clone() };
+  }
+
+  return Option.None;
+}
+
+// The element an index into `ty` reaches, and whether `ty` is a buffer,
+// whose memory is its first word.
+let indexed(ty: IrType): Option<(IrType, bool)> {
+  if (ty is .Array { element, length: _ }) {
+    return Option.Some { value: (element.clone(), false) };
+  }
+
+  if (ty is .Slice { element }) {
+    return Option.Some { value: (element.clone(), false) };
+  }
+
+  if (ty is .Str) {
+    return Option.Some { value: (IrType.Int { kind: IntKind.U8 }, false) };
+  }
+
+  if (ty is .Buffer { element }) {
+    return Option.Some { value: (element.clone(), true) };
+  }
+
+  if (ty is .ArenaBuffer { element }) {
+    return Option.Some { value: (element.clone(), true) };
+  }
+
+  return Option.None;
+}
+
+// An arena buffer's memory is its first word.
+let arenaMemory(ty: IrType, index: u32): Option<IrType> {
+  if (index == 0) {
+    if (ty is .ArenaBuffer { element }) {
+      return Option.Some { value: IrType.Buffer { element: Box.new(element.clone()) } };
+    }
+  }
+
+  return Option.None;
+}
+
+let isText(ty: IrType): bool {
+  if (ty is .Ptr { mutable: _, target }) {
+    return target == IrType.Str;
+  }
+
+  return false;
+}
+
+// The offset of field `index` of `fields`.
+let offsetOf(fields: Vec<(IrType, u64)>, index: usize): u64 {
+  let entry: View<(IrType, u64)> = fields[index];
+
+  if (entry is (fieldType, offset)) {
+    return offset;
+  }
+
+  return 0;
+}
+
+let atomicBinOp(op: AtomicOp): BinOp {
+  return match (op) {
+    | Add  => { BinOp.Add }
+    | Sub  => { BinOp.Sub }
+    | And  => { BinOp.And }
+    | Or   => { BinOp.Or }
+    | Xchg => { BinOp.Add }
+  };
+}
+
+// `0x` and the lowercase hexadecimal digits of `value`, as Rust's `{:#x}`.
+let hexText(value: u64): String {
+  let digits: Array<u8, 16> = [
+    48u8,
+    49u8,
+    50u8,
+    51u8,
+    52u8,
+    53u8,
+    54u8,
+    55u8,
+    56u8,
+    57u8,
+    97u8,
+    98u8,
+    99u8,
+    100u8,
+    101u8,
+    102u8,
+  ];
+
+  let mut reversed: Vec<u8> = Vec.new();
+  let mut rest = value;
+
+  Vec.push(mut reversed, digits[usize.fromLossy(rest & 15)]);
+  rest = rest >> 4;
+
+  while (rest > 0) {
+    Vec.push(mut reversed, digits[usize.fromLossy(rest & 15)]);
+    rest = rest >> 4;
+  }
+
+  Vec.reverse(mut reversed);
+
+  return "0x{String.fromUtf8Lossy(reversed)}";
+}
+
+// A snake-case name as Rust's `Debug` names the variant: `int_to_int` is
+// `IntToInt`.
+let variantName(name: str): String {
+  let mut out: Vec<u8> = Vec.new();
+  let mut upper = true;
+
+  for (let byte in String.bytes(name)) {
+    if (byte == 95u8) {
+      upper = true;
+    }
+    else if (upper && byte >= 97u8 && byte <= 122u8) {
+      Vec.push(mut out, byte - 32u8);
+      upper = false;
+    }
+    else {
+      Vec.push(mut out, byte);
+      upper = false;
+    }
+  }
+
+  return String.fromUtf8Lossy(out);
+}
+
+// The forms below write IR values as Rust's `Debug` writes them, for the
+// texts of faults.
+let typeDebug(ty: IrType): String {
+  return match (ty) {
+    | Unit                      => { String.from("Unit") }
+    | Never                     => { String.from("Never") }
+    | Bool                      => { String.from("Bool") }
+    | Char                      => { String.from("Char") }
+    | Int { kind }              => { "Int({variantName(kind.name())})" }
+    | Float { kind }            => { "Float({variantName(kind.name())})" }
+    | Ptr { mutable, target }   => { "Ptr \{ mutable: {mutable}, target: {typeDebug(target)} }" }
+    | Array { element, length } => { "Array({typeDebug(element)}, {length})" }
+    | Slice { element }         => { "Slice({typeDebug(element)})" }
+    | Str                       => { String.from("Str") }
+    | Tuple { elements }        => { "Tuple({typesDebug(elements)})" }
+    | Fn { signature }          => { "Fn({signatureDebug(signature)})" }
+    | Named { index }           => { "Named({index})" }
+    | Box { value }             => { "Box({typeDebug(value)})" }
+    | ArenaBox { value }        => { "ArenaBox({typeDebug(value)})" }
+    | Dyn { index }             => { "Dyn({index})" }
+    | Buffer { element }        => { "Buffer({typeDebug(element)})" }
+    | ArenaBuffer { element }   => { "ArenaBuffer({typeDebug(element)})" }
+  };
+}
+
+let typesDebug(types: Vec<IrType>): String {
+  let mut parts: Vec<String> = Vec.new();
+
+  for (let ty in types) {
+    Vec.push(mut parts, typeDebug(ty));
+  }
+
+  let joined = joinTexts(parts, ", ");
+
+  return "[{joined}]";
+}
+
+let signatureDebug(signature: IrSignature): String {
+  return "Signature \{ params: {typesDebug(signature.params)}, result: {typeDebug(signature.result)} }";
+}
+
+let rootDebug(root: Root): String {
+  return match (root) {
+    | Local { index }   => { "Local({index})" }
+    | Global { symbol } => { "Global({debugString(symbol)})" }
+  };
+}
+
+let projectionDebug(projection: IrProjection): String {
+  return match (projection) {
+    | Field { index }   => { "Field({index})" }
+    | Variant { index } => { "Variant({index})" }
+    | Deref             => { String.from("Deref") }
+    | Index { local }   => { "Index({local})" }
+  };
+}
+
+let placeDebug(place: IrPlace): String {
+  let mut parts: Vec<String> = Vec.new();
+
+  for (let projection in place.projections) {
+    Vec.push(mut parts, projectionDebug(projection));
+  }
+
+  let joined = joinTexts(parts, ", ");
+
+  return "Place \{ root: {rootDebug(place.root)}, projections: [{joined}] }";
+}
+
+let constantDebug(constant: Constant): String {
+  return match (constant) {
+    | Unit => {
+        String.from("Unit")
+      }
+    | Bool { value } => {
+        "Bool({value})"
+      }
+    | Char { value } => {
+        "Char('{value}')"
+      }
+    | Int { value, kind } => {
+        "Int({value}, {variantName(kind.name())})"
+      }
+    | Float { value, kind } => {
+        "Float({value}, {variantName(kind.name())})"
+      }
+    | Str { value } => {
+        "Str({debugString(value)})"
+      }
+    | Bytes { value } => {
+        "Bytes({bytesDebug(value)})"
+      }
+    | Function { symbol } => {
+        "Function({debugString(symbol)})"
+      }
+    | Image { bytes, relocations } => {
+        "Image({Vec.len(bytes)} bytes, {Vec.len(relocations)} relocations)"
+      }
+  };
+}
+
+let bytesDebug(bytes: Vec<u8>): String {
+  let mut parts: Vec<String> = Vec.new();
+
+  for (let byte in bytes) {
+    Vec.push(mut parts, "{byte}");
+  }
+
+  let joined = joinTexts(parts, ", ");
+
+  return "[{joined}]";
+}
+
+let operandDebug(operand: Operand): String {
+  return match (operand) {
+    | Copy { place }  => { "Copy({placeDebug(place)})" }
+    | Move { place }  => { "Move({placeDebug(place)})" }
+    | Const { value } => { "Const({constantDebug(value)})" }
+  };
+}
+
+let operandsDebug(operands: Vec<Operand>): String {
+  let mut parts: Vec<String> = Vec.new();
+
+  for (let operand in operands) {
+    Vec.push(mut parts, operandDebug(operand));
+  }
+
+  let joined = joinTexts(parts, ", ");
+
+  return "[{joined}]";
+}
+
+let optionalOperandDebug(operand: Option<Operand>): String {
+  if (operand is .Some(given)) {
+    return "Some({operandDebug(given)})";
+  }
+
+  return String.from("None");
+}
+
+let aggregateKindDebug(kind: AggregateKind): String {
+  return match (kind) {
+    | Record { ty }           => { "Record({ty})" }
+    | Tuple                   => { String.from("Tuple") }
+    | Variant { ty, variant } => { "Variant({ty}, {variant})" }
+    | Array { element }       => { "Array({typeDebug(element)})" }
+    | Box                     => { String.from("Box") }
+  };
+}
+
+let sliceKindDebug(kind: SliceKind): String {
+  return match (kind) {
+    | Shared  => { String.from("Shared") }
+    | Mutable => { String.from("Mutable") }
+    | Text    => { String.from("Text") }
+  };
+}
+
+let rvalueDebug(rvalue: Rvalue): String {
+  return match (rvalue) {
+    | Use { operand } => {
+        "Use({operandDebug(operand)})"
+      }
+    | Binary { op, left, right } => {
+        "Binary({variantName(op.name())}, {operandDebug(left)}, {operandDebug(right)})"
+      }
+    | Checked { op, left, right } => {
+        "Checked({variantName(op.name())}, {operandDebug(left)}, {operandDebug(right)})"
+      }
+    | Unary { op, operand } => {
+        "Unary({variantName(op.name())}, {operandDebug(operand)})"
+      }
+    | Compare { op, left, right } => {
+        "Compare({variantName(op.name())}, {operandDebug(left)}, {operandDebug(right)})"
+      }
+    | Cast { kind, operand, target } => {
+        "Cast({variantName(kind.name())}, {operandDebug(operand)}, {typeDebug(target)})"
+      }
+    | Ref { mutable, place } => {
+        "Ref \{ mutable: {mutable}, place: {placeDebug(place)} }"
+      }
+    | Aggregate { kind, operands } => {
+        "Aggregate({aggregateKindDebug(kind)}, {operandsDebug(operands)})"
+      }
+    | Repeat { operand, count } => {
+        "Repeat({operandDebug(operand)}, {count})"
+      }
+    | Discriminant { place } => {
+        "Discriminant({placeDebug(place)})"
+      }
+    | MakeDyn { pointer, vtable } => {
+        "MakeDyn \{ pointer: {operandDebug(pointer)}, vtable: {vtable} }"
+      }
+    | Length { operand } => {
+        "Length({operandDebug(operand)})"
+      }
+    | EmptyBuffer { element, arena } => {
+        "EmptyBuffer({typeDebug(element)}, {optionalOperandDebug(arena)})"
+      }
+    | Reserve { ty, arena } => {
+        "Reserve({typeDebug(ty)}, {optionalOperandDebug(arena)})"
+      }
+    | MakeSlice { kind, start, length } => {
+        "MakeSlice \{ kind: {sliceKindDebug(kind)}, start: {placeDebug(start)}, length: {operandDebug(length)} }"
+      }
+    | AtomicLoad { place } => {
+        "AtomicLoad({placeDebug(place)})"
+      }
+    | AtomicRmw { op, place, operand } => {
+        "AtomicRmw({variantName(op.name())}, {placeDebug(place)}, {operandDebug(operand)})"
+      }
+    | CompareExchange { place, expected, new: replacement } => {
+        "CompareExchange \{ place: {placeDebug(place)}, expected: {operandDebug(expected)}, new: {operandDebug(replacement)} }"
+      }
+    | Column { row, column, columns, capacity } => {
+        "Column \{ row: {row}, column: {column}, columns: {operandDebug(columns)}, capacity: {operandDebug(capacity)} }"
+      }
+  };
+}
+
+impl Machine = {
+  // Function `index`'s frame layout, computed once.
+  let info(mut this, module: IrModule, index: usize): Step<FnInfo> {
+    let later = "{this.generation}:{index}";
+
+    if (this.generation > 0) {
+      if (UnorderedMap.get(this.laterInfos, later.clone()) is .Some(cached)) {
+        return Result.Ok { value: cached.clone() };
+      }
+    }
+    else if (this.infos[index] is .Some(cached)) {
+      return Result.Ok { value: cached.clone() };
+    }
+
+    let function: View<IrFunction> = module.functions[index];
+    let mut offsets: Vec<u64> = Vec.new();
+    let mut size: u64 = 0;
+
+    for (let local in function.locals) {
+      if (local.ty == IrType.Never) {
+        Vec.push(mut offsets, size);
+      }
+      else {
+        let layout = this.layout(module, local.ty) |> try;
+        let align = atLeastOne(layout.align);
+
+        size = (size + align - 1) / align * align;
+        Vec.push(mut offsets, size);
+        size = size + layout.size;
+      }
+    }
+
+    let mut library = false;
+
+    if (function.loc is .Some(loc)) {
+      let file = Vec.get(module.files, usize.fromLossy(loc.file));
+
+      if (file is .Some(path)) {
+        library = path == String.from(preludeCodePath());
+      }
+    }
+
+    let info = FnInfo { offsets: offsets; size: size; library: library };
+
+    if (this.generation > 0) {
+      UnorderedMap.insert(mut this.laterInfos, move later, info.clone());
+    }
+    else {
+      this.infos[index] = Option.Some { value: info.clone() };
+    }
+
+    return Result.Ok { value: info };
+  }
+
+  // Calls the function at `address`: one of the module's, an extern, or the
+  // drop slot of a type that drops nothing.
+  let callAddress(mut this, module: IrModule, address: u64, move args: Vec<Vec<u8>>): Step<Vec<u8>> {
+    let low: u64 = 0xffff_ffff;
+    let high = address & functionBits();
+    let index = usize.fromLossy(address & low);
+
+    if (high == functionBits()) {
+      return this.callFunction(module, index, move args);
+    }
+
+    if (high == externBits()) {
+      return this.callExtern(module, index, move args);
+    }
+
+    if (high == noDrop()) {
+      return Result.Ok { value: Vec.new() };
+    }
+
+    return fault("a call of {hexText(address)}, which is no function");
+  }
+
+  let callFunction(mut this, module: IrModule, index: usize, move args: Vec<Vec<u8>>): Step<Vec<u8>> {
+    if (Vec.len(this.generations) == 0) {
+      return this.callIn(module, index, move args);
+    }
+
+    // A run that keeps its state (05 §14.01.04 "Keeping state"): a call
+    // takes a new version first, then runs the version its target names; a
+    // frame already running finishes in its own.
+    this.adoptSwap() |> try;
+    let (version, local) = this.targets[index];
+    let current = this.generations[usize.fromLossy(version)].clone();
+    let saved = this.generation;
+    this.generation = version;
+    Vec.push(mut this.running, (version, local));
+    let result = this.callIn(current, local, move args);
+    let _ = Vec.remove(mut this.running, Vec.len(this.running) - 1);
+    this.generation = saved;
+    return result;
+  }
+
+  // `callFunction` of function `index` of `module`, the version running.
+  let callIn(mut this, module: IrModule, index: usize, move args: Vec<Vec<u8>>): Step<Vec<u8>> {
+    this.step() |> try;
+
+    if (this.depthLimit is .Some(limit)) {
+      if (this.depth >= limit) {
+        return Result.Err { error: Stop.Limit { limit: Limit.Depth } };
+      }
+    }
+
+    let info = this.info(module, index) |> try;
+    let base = this.memory.allocate(info.size);
+    let mut at: usize = 0;
+
+    for (let arg in args) {
+      mem(this.memory.write(base + info.offsets[at], arg)) |> try;
+      at = at + 1;
+    }
+
+    let mut site: Option<InterpSite> = Option.None;
+
+    if (info.library) {
+      site = Option.Some { value: this.allocSite.clone() };
+    }
+
+    let mut frame = InterpFrame {
+      function: index;
+      info: info;
+      base: base;
+      site: site;
+      inlinedAt: Option.None;
+    };
+
+    this.depth = this.depth + 1;
+
+    let result = this.blocks(module, mut frame);
+
+    this.depth = this.depth - 1;
+    mem(this.memory.release(base)) |> try;
+    return result;
+  }
+
+  // Runs the frame's blocks from the first until one returns; the value it
+  // returns.
+  let blocks(mut this, module: IrModule, mut frame: InterpFrame): Step<Vec<u8>> {
+    let function: View<IrFunction> = module.functions[frame.function];
+    let mut current: u32 = 0;
+
+    while (true) {
+      let found = Vec.get(function.blocks, usize.fromLossy(current));
+      let .Some { value: block } = found else { return fault("no block {current}"); };
+
+      frame.inlinedAt = block.inlinedAt;
+
+      for (let statement in block.statements) {
+        this.step() |> try;
+
+        let ended = this.statement(module, frame, statement);
+
+        if (Result.isErr(ended)) {
+          let stop = Option.unwrap(Result.err(move ended));
+
+          if (stop is .Full) {
+            let site = this.allocationSite(module, frame, statement.loc);
+
+            return Result.Err { error: this.outOfMemory(move site) };
+          }
+
+          return Result.Err { error: stop };
+        }
+      }
+
+      this.step() |> try;
+
+      let next = this.terminator(module, frame, block.terminator) |> try;
+
+      if (next is .Return { value: _ }) {
+        let .Return { value: bytes } = next else {
+          return fault(String.from("a return without a value"));
+        };
+
+        return Result.Ok { value: bytes };
+      }
+
+      if (next is .Block { index }) {
+        current = index;
+      }
+    }
+
+    return fault("no block {current}");
+  }
+
+  let rootType(this, module: IrModule, frame: InterpFrame, root: Root): Step<IrType> {
+    return match (root) {
+      | Local { index } => {
+          Result.Ok {
+            value: module.functions[frame.function].locals[usize.fromLossy(index)].ty.clone();
+          }
+        }
+      | Global { symbol } => {
+          globalType(module, symbol)
+        }
+    };
+  }
+
+  // A place's address and type.
+  let address(mut this, module: IrModule, frame: InterpFrame, place: IrPlace): Step<(u64, IrType)> {
+    // A local's field path is at the same offset in every frame.
+    let mut simple = place.root is .Local { index: _ };
+
+    for (let projection in place.projections) {
+      if (projection is .Deref || projection is .Index { local: _ }) {
+        simple = false;
+      }
+    }
+
+    let (address, ty) = this.resolve(module, frame, place) |> try;
+
+    if (simple) {
+      this.layout(module, ty) |> try;
+    }
+
+    return Result.Ok { value: (address, ty) };
+  }
+
+  let resolve(mut this, module: IrModule, frame: InterpFrame, place: IrPlace): Step<(u64, IrType)> {
+    let mut address: u64 = 0;
+    let root: View<Root> = place.root;
+
+    if (root is .Local { index }) {
+      address = frame.base + frame.info.offsets[usize.fromLossy(index)];
+    }
+
+    if (root is .Global { symbol }) {
+      let mut known: Option<u64> = Option.None;
+
+      if (UnorderedMap.get(this.globals, symbol) is .Some(entry)) {
+        if (entry is (at, kept)) {
+          known = Option.Some { value: at };
+        }
+      }
+
+      if (Option.isNone(known)) {
+        return Result.Err {
+          error: Stop.Unsupported { what: "the global `{symbol}`, which another object defines" };
+        };
+      }
+
+      address = Option.unwrap(move known);
+    }
+
+    let mut ty = this.rootType(module, frame, root) |> try;
+    let mut variant: Option<u32> = Option.None;
+
+    for (let projection in place.projections) {
+      if (projection is .Field { index }) {
+        let buffer = arenaMemory(ty, index);
+
+        if (Option.isSome(buffer)) {
+          ty = Option.unwrap(move buffer);
+        }
+        else {
+          let taken = variant;
+
+          variant = Option.None;
+
+          let fields = this.fields(module, ty, taken) |> try;
+          let found = Vec.get(fields, usize.fromLossy(index));
+
+          if (Option.isNone(found)) {
+            return fault("no field {index} of `{typeDebug(ty)}`");
+          }
+
+          let entry: View<(IrType, u64)> = fields[usize.fromLossy(index)];
+
+          if (entry is (field, offset)) {
+            address = address.wrappingAdd(offset);
+            ty = field.clone();
+          }
+        }
+      }
+      else if (projection is .Variant { index }) {
+        variant = Option.Some { value: index };
+      }
+      else if (projection is .Deref) {
+        let target = pointee(ty);
+
+        if (Option.isNone(target)) {
+          return fault("a dereference of `{typeDebug(ty)}`");
+        }
+
+        address = mem(this.memory.word(address)) |> try;
+        ty = Option.unwrap(move target);
+      }
+      else if (projection is .Index { local }) {
+        let reached = indexed(ty);
+
+        if (Option.isNone(reached)) {
+          return fault("an index into `{typeDebug(ty)}`");
+        }
+
+        let (element, buffer) = Option.unwrap(move reached);
+
+        if (buffer) {
+          address = mem(this.memory.word(address)) |> try;
+        }
+
+        let layout = this.layout(module, element) |> try;
+        let size = layout.size;
+        let at = frame.base + frame.info.offsets[usize.fromLossy(local)];
+        let index = mem(this.memory.word(at)) |> try;
+
+        address = address.wrappingAdd(index.wrappingMul(size));
+        ty = element;
+      }
+    }
+
+    return Result.Ok { value: (address, ty) };
+  }
+
+  let operandType(mut this, module: IrModule, frame: InterpFrame, operand: Operand): Step<IrType> {
+    if (operand is .Copy { place }) {
+      let (address, ty) = this.address(module, frame, place) |> try;
+
+      return Result.Ok { value: ty };
+    }
+
+    if (operand is .Move { place }) {
+      let (address, ty) = this.address(module, frame, place) |> try;
+
+      return Result.Ok { value: ty };
+    }
+
+    let .Const { value: constant } = operand else { return fault(String.from("no operand")); };
+
+    return match (constant) {
+      | Unit => {
+          Result.Ok { value: IrType.Unit }
+        }
+      | Bool { value: _ } => {
+          Result.Ok { value: IrType.Bool }
+        }
+      | Char { value: _ } => {
+          Result.Ok { value: IrType.Char }
+        }
+      | Int { value: _, kind } => {
+          Result.Ok { value: IrType.Int { kind: kind } }
+        }
+      | Float { value: _, kind } => {
+          Result.Ok { value: IrType.Float { kind: kind } }
+        }
+      | Str { value: _ } => {
+          Result.Ok { value: IrType.pointer(false, IrType.Str) }
+        }
+      | Bytes { value } => {
+          Result.Ok {
+            value: IrType.Array {
+              element: Box.new(IrType.Int { kind: IntKind.U8 });
+              length: u64.fromLossy(Vec.len(value));
+            };
+          }
+        }
+      | Function { symbol } => {
+          this.functionType(module, symbol)
+        }
+      | Image { bytes, relocations: _ } => {
+          Result.Ok {
+            value: IrType.Array {
+              element: Box.new(IrType.Int { kind: IntKind.U8 });
+              length: u64.fromLossy(Vec.len(bytes));
+            };
+          }
+        }
+    };
+  }
+
+  // The type of the function `symbol` as a function pointer.
+  let functionType(this, module: IrModule, symbol: str): Step<IrType> {
+    let signature = this.signature(module, symbol) |> try;
+
+    return Result.Ok { value: IrType.Fn { signature: Box.new(move signature) } };
+  }
+
+  let signature(this, module: IrModule, symbol: str): Step<IrSignature> {
+    let key = String.from(symbol);
+
+    if (UnorderedMap.get(this.functions, key) is .Some(index)) {
+      // A run that keeps its state: the index names a version's function.
+      if (Vec.len(this.generations) > 0) {
+        let (version, local) = this.targets[index];
+        let owner = this.generations[usize.fromLossy(version)].clone();
+        return Result.Ok { value: owner.functions[local].signature() };
+      }
+
+      return Result.Ok { value: module.functions[index].signature() };
+    }
+
+    if (UnorderedMap.get(this.externs, key) is .Some(index)) {
+      return Result.Ok { value: module.externs[index].signature.clone() };
+    }
+
+    return fault("no function `{symbol}`");
+  }
+
+  // An operand's bytes.
+  let operand(mut this, module: IrModule, frame: InterpFrame, operand: Operand): Step<Vec<u8>> {
+    if (operand is .Copy { place }) {
+      let (address, ty) = this.address(module, frame, place) |> try;
+      let layout = this.layout(module, ty) |> try;
+
+      return mem(this.memory.read(address, layout.size));
+    }
+
+    if (operand is .Move { place }) {
+      let (address, ty) = this.address(module, frame, place) |> try;
+      let layout = this.layout(module, ty) |> try;
+
+      return mem(this.memory.read(address, layout.size));
+    }
+
+    let .Const { value: constant } = operand else { return fault(String.from("no operand")); };
+
+    return this.constant(module, constant);
+  }
+
+  let constant(mut this, module: IrModule, constant: Constant): Step<Vec<u8>> {
+    if (constant is .Str { value: text }) {
+      let mut known: Option<u64> = Option.None;
+
+      if (UnorderedMap.get(this.texts, text) is .Some(at)) {
+        known = Option.Some { value: at };
+      }
+
+      let mut address: u64 = 0;
+
+      if (Option.isSome(known)) {
+        address = Option.unwrap(move known);
+      }
+      else {
+        address = this.memory.allocate(u64.fromLossy(String.len(text)));
+        mem(this.memory.write(address, textBytes(text))) |> try;
+        UnorderedMap.insert(mut this.texts, text.clone(), address);
+      }
+
+      let mut bytes = leBytes(address, 8);
+
+      Vec.extend(mut bytes, leBytes(u64.fromLossy(String.len(text)), 8));
+      return Result.Ok { value: bytes };
+    }
+
+    if (constant is .Function { symbol }) {
+      let address = this.functionAddress(symbol) |> try;
+
+      return Result.Ok { value: leBytes(address, 8) };
+    }
+
+    return match (constant) {
+      | Unit => {
+          Result.Ok { value: Vec.new() }
+        }
+      | Bool { value } => {
+          Result.Ok { value: flagBytes(value) }
+        }
+      | Char { value } => {
+          Result.Ok { value: leBytes(u64.from(u32.from(value)), 4) }
+        }
+      | Int { value, kind } => {
+          Result.Ok { value: intBytes(value, kind) }
+        }
+      | Float { value, kind } => {
+          Result.Ok { value: floatBytes(value, kind) }
+        }
+      | Str { value: _ } => {
+          Result.Ok { value: Vec.new() }
+        }
+      | Bytes { value } => {
+          Result.Ok { value: value.clone() }
+        }
+      | Function { symbol: _ } => {
+          Result.Ok { value: Vec.new() }
+        }
+      | Image { bytes, relocations } => {
+          this.imageBytes(bytes, relocations)
+        }
+    };
+  }
+
+  // An image's bytes with each relocation's address written in: the
+  // globals it names are laid out before it (01 §04.01 "Globals").
+  let imageBytes(this, bytes: Vec<u8>, relocations: Vec<Relocation>): Step<Vec<u8>> {
+    let mut written = bytes.clone();
+
+    for (let relocation in relocations) {
+      let .Some(found) = UnorderedMap.get(this.globals, relocation.symbol.clone()) else {
+        return Result.Err {
+          error: Stop.Fault {
+            what: "an image names `{relocation.symbol}`, which isn't laid out before it";
+          };
+        };
+      };
+
+      let (address, _) = found.clone();
+      let value = leBytes(address + relocation.addend, 8);
+      let at = usize.fromLossy(relocation.offset);
+
+      for (let index in 0..8) {
+        written[at + index] = value[index];
+      }
+    }
+
+    return Result.Ok { value: written };
+  }
+
+  // Writes `bytes` at a place.
+  let store(mut this, module: IrModule, frame: InterpFrame, place: IrPlace, bytes: Slice<u8>): Step<unit> {
+    let (address, ty) = this.address(module, frame, place) |> try;
+
+    return mem(this.memory.write(address, bytes));
+  }
+
+  let statement(mut this, module: IrModule, frame: InterpFrame, statement: IrStatement): Step<unit> {
+    let loc = statement.loc;
+    let kind: View<StatementKind> = statement.kind;
+
+    if (kind is .Assign { place, value }) {
+      return this.assign(module, frame, place, value, loc);
+    }
+
+    if (kind is .Free { place }) {
+      let (address, ty) = this.address(module, frame, place) |> try;
+      let mut target: Option<IrType> = Option.None;
+
+      if (ty is .Box { value }) {
+        target = Option.Some { value: value.clone() };
+      }
+
+      if (Option.isNone(target)) {
+        return fault("`free` of a `{typeDebug(ty)}`");
+      }
+
+      let pointer = mem(this.memory.word(address)) |> try;
+      let layout = this.layout(module, Option.unwrap(move target)) |> try;
+
+      return this.free(pointer, layout.size);
+    }
+
+    if (kind is .Resize { buffer, old, new: grown, ok }) {
+      let (address, ty) = this.address(module, frame, buffer) |> try;
+      let mut element: Option<IrType> = Option.None;
+      let mut arena: Option<u64> = Option.None;
+
+      if (ty is .Buffer { element: inner }) {
+        element = Option.Some { value: inner.clone() };
+      }
+      else if (ty is .ArenaBuffer { element: inner }) {
+        element = Option.Some { value: inner.clone() };
+
+        let at = mem(this.memory.word(address + 8)) |> try;
+
+        arena = Option.Some { value: at };
+      }
+
+      if (Option.isNone(element)) {
+        return fault("`resize` of a `{typeDebug(ty)}`");
+      }
+
+      let layout = this.layout(module, Option.unwrap(move element)) |> try;
+      let size = layout.size;
+      let align = atLeastOne(layout.align);
+      let oldBytes = this.operand(module, frame, old) |> try;
+      let oldCount = word(oldBytes);
+      let newBytes = this.operand(module, frame, grown) |> try;
+      let newCount = word(newBytes);
+      let pointer = mem(this.memory.word(address)) |> try;
+      let mut moved: Option<u64> = Option.None;
+
+      if (arena is .Some(arenaAddress)) {
+        moved = this.arenaResize(arenaAddress, pointer, oldCount, newCount, size, align) |> try;
+      }
+      else {
+        moved = this.resize(pointer, oldCount, newCount, size, align) |> try;
+      }
+
+      if (ok is .Some(okPlace)) {
+        if (moved is .Some(at)) {
+          mem(this.memory.setWord(address, at)) |> try;
+        }
+
+        return this.store(module, frame, okPlace, flagBytes(Option.isSome(moved)));
+      }
+
+      if (moved is .Some(at)) {
+        return mem(this.memory.setWord(address, at));
+      }
+
+      let site = this.allocationSite(module, frame, loc);
+
+      return Result.Err { error: this.outOfMemory(move site) };
+    }
+
+    if (kind is .TableResize { row, columns, count, old, new: grown, ok }) {
+      let (address, ty) = this.address(module, frame, columns) |> try;
+      let mut arena: Option<u64> = Option.None;
+
+      if (ty is .ArenaBuffer { element: _ }) {
+        let at = mem(this.memory.word(address + 8)) |> try;
+
+        arena = Option.Some { value: at };
+      }
+      else if (!(ty is .Buffer { element: _ })) {
+        return fault("a table's memory of type `{typeDebug(ty)}`");
+      }
+
+      let countBytes = this.operand(module, frame, count) |> try;
+      let rows = word(countBytes);
+      let oldBytes = this.operand(module, frame, old) |> try;
+      let oldCount = word(oldBytes);
+      let newBytes = this.operand(module, frame, grown) |> try;
+      let newCount = word(newBytes);
+      let done = this.tableResize(module, address, arena, rows, oldCount, newCount, row) |> try;
+
+      if (ok is .Some(okPlace)) {
+        return this.store(module, frame, okPlace, flagBytes(done));
+      }
+
+      if (done) {
+        return Result.Ok { value: () };
+      }
+
+      let site = this.allocationSite(module, frame, loc);
+
+      return Result.Err { error: this.outOfMemory(move site) };
+    }
+
+    if (kind is .MoveSlots { source, target, count }) {
+      let (start, ty) = this.address(module, frame, source) |> try;
+      let (destination, kept) = this.address(module, frame, target) |> try;
+      let countBytes = this.operand(module, frame, count) |> try;
+      let slots = word(countBytes);
+      let layout = this.layout(module, ty) |> try;
+
+      return mem(this.memory.copyBytes(destination, start, slots.wrappingMul(layout.size)));
+    }
+
+    if (kind is .AtomicStore { place, value }) {
+      let bytes = this.operand(module, frame, value) |> try;
+
+      return this.store(module, frame, place, bytes);
+    }
+
+    if (kind is .Drop { place }) {
+      let (address, ty) = this.address(module, frame, place) |> try;
+
+      if (this.needsDrop(module, ty)) {
+        // A destructor a drop in the program runs names its own place
+        // (03 §09.05).
+        if (Option.isNone(frame.site)) {
+          this.allocSite = InterpSite.Null;
+        }
+
+        this.dropValue(module, ty, address) |> try;
+      }
+
+      return Result.Ok { value: () };
+    }
+
+    return fault(String.from("no statement"));
+  }
+
+  let assign(mut this, module: IrModule, frame: InterpFrame, place: IrPlace, rvalue: Rvalue, loc: Option<Loc>): Step<unit> {
+    if (rvalue is .Aggregate { kind, operands }) {
+      if (kind is .Box) {
+        let count = Vec.len(operands);
+
+        if (count != 1 && count != 2) {
+          return fault(String.from("a box holds one value"));
+        }
+
+        let ty = this.operandType(module, frame, operands[0]) |> try;
+        let layout = this.layout(module, ty) |> try;
+        let site = this.allocationSite(module, frame, loc);
+        let mut pointer: u64 = 0;
+
+        if (count == 1) {
+          pointer = this.alloc(module, layout.size, layout.align, move site) |> try;
+        }
+        else {
+          let arenaBytes = this.operand(module, frame, operands[1]) |> try;
+          let arena = word(arenaBytes);
+          let got = this.arenaAlloc(arena, layout.size, layout.align) |> try;
+
+          if (Option.isNone(got)) {
+            return Result.Err { error: this.outOfMemory(move site) };
+          }
+
+          pointer = Option.unwrap(move got);
+        }
+
+        let value = this.operand(module, frame, operands[0]) |> try;
+
+        mem(this.memory.write(pointer, value)) |> try;
+        return this.store(module, frame, place, leBytes(pointer, 8));
+      }
+
+      let (address, ty) = this.address(module, frame, place) |> try;
+      let mut variant: Option<u32> = Option.None;
+
+      if (kind is .Variant { ty: _, variant: chosen }) {
+        variant = Option.Some { value: chosen };
+      }
+
+      if (kind is .Array { element }) {
+        let layout = this.layout(module, element) |> try;
+        let size = layout.size;
+        let mut at: u64 = 0;
+
+        for (let operand in operands) {
+          let value = this.operand(module, frame, operand) |> try;
+
+          mem(this.memory.write(address + at * size, value)) |> try;
+          at = at + 1;
+        }
+
+        return Result.Ok { value: () };
+      }
+
+      let fields = this.fields(module, ty, variant) |> try;
+      let mut index: usize = 0;
+
+      while (index < Vec.len(operands) && index < Vec.len(fields)) {
+        let value = this.operand(module, frame, operands[index]) |> try;
+
+        mem(this.memory.write(address + offsetOf(fields, index), value)) |> try;
+        index = index + 1;
+      }
+
+      if (variant is .Some(picked)) {
+        this.setVariant(module, address, ty, picked) |> try;
+      }
+
+      return Result.Ok { value: () };
+    }
+
+    if (rvalue is .Repeat { operand, count }) {
+      let (address, ty) = this.address(module, frame, place) |> try;
+      let mut element: Option<IrType> = Option.None;
+
+      if (ty is .Array { element: inner, length: _ }) {
+        element = Option.Some { value: inner.clone() };
+      }
+
+      if (Option.isNone(element)) {
+        return fault("a repeat into `{typeDebug(ty)}`");
+      }
+
+      let layout = this.layout(module, Option.unwrap(move element)) |> try;
+      let size = layout.size;
+
+      if (!this.memory.hasRoom(count.saturatingMul(size))) {
+        return Result.Err { error: Stop.Full };
+      }
+
+      let mut at: u64 = 0;
+
+      while (at < count) {
+        let value = this.operand(module, frame, operand) |> try;
+
+        mem(this.memory.write(address + at * size, value)) |> try;
+        at = at + 1;
+      }
+
+      return Result.Ok { value: () };
+    }
+
+    if (rvalue is .Checked { op, left, right }) {
+      let leftType = this.operandType(module, frame, left) |> try;
+      let mut intKind: Option<IntKind> = Option.None;
+
+      if (leftType is .Int { kind }) {
+        intKind = Option.Some { value: kind };
+      }
+
+      if (Option.isNone(intKind)) {
+        return fault(String.from("a checked operation on no integer"));
+      }
+
+      let a = this.operand(module, frame, left) |> try;
+      let b = this.operand(module, frame, right) |> try;
+      let (value, overflowed) = checked(op, Option.unwrap(move intKind), a, b);
+      let (address, ty) = this.address(module, frame, place) |> try;
+      let fields = this.fields(module, ty, Option.None) |> try;
+
+      mem(this.memory.write(address + offsetOf(fields, 0), value)) |> try;
+      mem(this.memory.write(address + offsetOf(fields, 1), flagBytes(overflowed))) |> try;
+      return Result.Ok { value: () };
+    }
+
+    if (rvalue is .CompareExchange { place: atomic, expected, new: replacement }) {
+      let (target, ty) = this.address(module, frame, atomic) |> try;
+      let layout = this.layout(module, ty) |> try;
+      let expectedBytes = this.operand(module, frame, expected) |> try;
+      let newBytes = this.operand(module, frame, replacement) |> try;
+      let old = mem(this.memory.read(target, layout.size)) |> try;
+      let same = old == expectedBytes;
+
+      if (same) {
+        mem(this.memory.write(target, newBytes)) |> try;
+      }
+
+      let (address, result) = this.address(module, frame, place) |> try;
+      let fields = this.fields(module, result, Option.None) |> try;
+
+      mem(this.memory.write(address + offsetOf(fields, 0), old)) |> try;
+      mem(this.memory.write(address + offsetOf(fields, 1), flagBytes(same))) |> try;
+      return Result.Ok { value: () };
+    }
+
+    if (rvalue is .Discriminant { place: source }) {
+      let (start, ty) = this.address(module, frame, source) |> try;
+      let index = this.discriminant(module, start, ty) |> try;
+
+      return this.store(module, frame, place, leBytes(u64.from(index), 4));
+    }
+
+    if (rvalue is .Ref { mutable: _, place: target }) {
+      // A borrow of a `dyn` value, text or a slice is the fat pointer that
+      // reaches it.
+      let count = Vec.len(target.projections);
+      let mut fat = false;
+
+      if (count > 0) {
+        if (target.projections[count - 1] is .Deref) {
+          let (reached, ty) = this.address(module, frame, target) |> try;
+
+          fat = ty is .Dyn { index: _ } || ty is .Str || ty is .Slice { element: _ };
+        }
+      }
+
+      if (fat) {
+        let mut holder = target.clone();
+
+        Vec.remove(mut holder.projections, count - 1);
+
+        let (start, kept) = this.resolve(module, frame, holder) |> try;
+        let bytes = mem(this.memory.read(start, 16)) |> try;
+
+        return this.store(module, frame, place, bytes);
+      }
+
+      let (pointer, ty) = this.address(module, frame, target) |> try;
+
+      return this.store(module, frame, place, leBytes(pointer, 8));
+    }
+
+    let value = this.rvalue(module, frame, rvalue) |> try;
+
+    return this.store(module, frame, place, value);
+  }
+
+  // A register rvalue's bytes.
+  let rvalue(mut this, module: IrModule, frame: InterpFrame, rvalue: Rvalue): Step<Vec<u8>> {
+    if (rvalue is .Use { operand }) {
+      return this.operand(module, frame, operand);
+    }
+
+    if (rvalue is .AtomicLoad { place: atomic }) {
+      let (address, ty) = this.address(module, frame, atomic) |> try;
+      let layout = this.layout(module, ty) |> try;
+
+      return mem(this.memory.read(address, layout.size));
+    }
+
+    if (rvalue is .AtomicRmw { op, place: atomic, operand }) {
+      let (address, ty) = this.address(module, frame, atomic) |> try;
+      let layout = this.layout(module, ty) |> try;
+      let old = mem(this.memory.read(address, layout.size)) |> try;
+      let value = this.operand(module, frame, operand) |> try;
+      let mut replaced: Vec<u8> = Vec.new();
+
+      if (op is .Xchg) {
+        replaced = value;
+      }
+      else {
+        replaced = binaryStep(atomicBinOp(op), ty, old, value) |> try;
+      }
+
+      mem(this.memory.write(address, replaced)) |> try;
+      return Result.Ok { value: old };
+    }
+
+    if (rvalue is .Binary { op, left, right }) {
+      let ty = this.operandType(module, frame, left) |> try;
+      let a = this.operand(module, frame, left) |> try;
+      let b = this.operand(module, frame, right) |> try;
+
+      return binaryStep(op, ty, a, b);
+    }
+
+    if (rvalue is .Unary { op, operand }) {
+      let ty = this.operandType(module, frame, operand) |> try;
+      let a = this.operand(module, frame, operand) |> try;
+      let result = unary(op, ty, a);
+
+      if (Option.isNone(result)) {
+        return fault("`{variantName(op.name())}` of a `{typeDebug(ty)}`");
+      }
+
+      return Result.Ok { value: Option.unwrap(move result) };
+    }
+
+    if (rvalue is .Compare { op, left, right }) {
+      let ty = this.operandType(module, frame, left) |> try;
+      let a = this.operand(module, frame, left) |> try;
+      let b = this.operand(module, frame, right) |> try;
+      let mut result = false;
+
+      if (isText(ty)) {
+        let leftText = this.text(a) |> try;
+        let rightText = this.text(b) |> try;
+        let same = leftText == rightText;
+
+        result = if (op is .Ne) {
+          !same
+        }
+        else {
+          same
+        };
+      }
+      else {
+        result = compare(op, ty, a, b);
+      }
+
+      return Result.Ok { value: flagBytes(result) };
+    }
+
+    if (rvalue is .Cast { kind, operand, target }) {
+      let source = this.operandType(module, frame, operand) |> try;
+      let value = this.operand(module, frame, operand) |> try;
+
+      return this.cast(module, kind, source, target, move value);
+    }
+
+    if (rvalue is .MakeDyn { pointer, vtable }) {
+      let pointerBytes = this.operand(module, frame, pointer) |> try;
+      let mut bytes = resized(pointerBytes, Math.min(8, Vec.len(pointerBytes)));
+      let mut found: Option<u64> = Option.None;
+
+      if (this.generation > 0) {
+        let tables: View<Vec<u64>> = this.laterVtables[usize.fromLossy(this.generation) - 1];
+
+        if (Vec.get(tables, usize.fromLossy(vtable)) is .Some(at)) {
+          found = Option.Some { value: at };
+        }
+      }
+      else if (Vec.get(this.vtables, usize.fromLossy(vtable)) is .Some(at)) {
+        found = Option.Some { value: at };
+      }
+
+      if (Option.isNone(found)) {
+        return fault("no vtable {vtable}");
+      }
+
+      Vec.extend(mut bytes, leBytes(Option.unwrap(move found), 8));
+      return Result.Ok { value: bytes };
+    }
+
+    if (rvalue is .Length { operand }) {
+      let fat = this.operand(module, frame, operand) |> try;
+
+      if (Vec.len(fat) < 16) {
+        return fault(String.from("the length of a thin pointer"));
+      }
+
+      return Result.Ok { value: between(fat, 8, 16) };
+    }
+
+    // No slots: the address is the alignment, never dereferenced.
+    if (rvalue is .EmptyBuffer { element, arena }) {
+      let layout = this.layout(module, element) |> try;
+      let align = atLeastOne(layout.align);
+      let mut bytes = leBytes(align, 8);
+
+      if (arena is .Some(given)) {
+        let arenaBytes = this.operand(module, frame, given) |> try;
+
+        Vec.extend(mut bytes, leBytes(word(arenaBytes), 8));
+      }
+
+      return Result.Ok { value: bytes };
+    }
+
+    if (rvalue is .Reserve { ty, arena }) {
+      let layout = this.layout(module, ty) |> try;
+      let mut done = false;
+
+      if (Option.isNone(arena)) {
+        done = this.reserve(layout.size, layout.align) |> try;
+      }
+      else {
+        done = !this.overBudget();
+      }
+
+      return Result.Ok { value: flagBytes(done) };
+    }
+
+    if (rvalue is .MakeSlice { kind: _, start, length }) {
+      let (data, ty) = this.address(module, frame, start) |> try;
+      let lengthBytes = this.operand(module, frame, length) |> try;
+      let mut bytes = leBytes(data, 8);
+
+      Vec.extend(mut bytes, leBytes(word(lengthBytes), 8));
+      return Result.Ok { value: bytes };
+    }
+
+    if (rvalue is .Column { row, column, columns, capacity }) {
+      let columnsBytes = this.operand(module, frame, columns) |> try;
+      let memory = word(columnsBytes);
+      let capacityBytes = this.operand(module, frame, capacity) |> try;
+      let rows = word(capacityBytes);
+      let offset = this.columnOffset(module, row, column, rows) |> try;
+
+      return Result.Ok { value: leBytes(memory.wrappingAdd(offset), 8) };
+    }
+
+    return fault("the rvalue `{rvalueDebug(rvalue)}` in a register");
+  }
+
+  let cast(mut this, module: IrModule, kind: CastKind, source: IrType, target: IrType, move value: Vec<u8>): Step<Vec<u8>> {
+    let failed = "the cast `{variantName(kind.name())}` of `{typeDebug(source)}` to `{typeDebug(target)}`";
+
+    if (kind is .IntToInt) {
+      let result = intCast(source, target, value);
+
+      if (Option.isNone(result)) {
+        return fault(move failed);
+      }
+
+      return Result.Ok { value: Option.unwrap(move result) };
+    }
+
+    if (kind is .IntToFloat) {
+      if (source is .Int { kind: sourceKind }) {
+        if (target is .Float { kind: targetKind }) {
+          return Result.Ok { value: intToFloat(sourceKind, targetKind, value) };
+        }
+      }
+    }
+
+    if (kind is .FloatToInt) {
+      if (source is .Float { kind: sourceKind }) {
+        if (target is .Int { kind: targetKind }) {
+          return Result.Ok { value: floatToInt(sourceKind, targetKind, value) };
+        }
+      }
+    }
+
+    if (kind is .FloatToFloat) {
+      if (source is .Float { kind: sourceKind }) {
+        if (target is .Float { kind: targetKind }) {
+          return Result.Ok { value: floatBytes(float(value, sourceKind), targetKind) };
+        }
+      }
+    }
+
+    if (kind is .Address || kind is .Bits) {
+      let layout = this.layout(module, target) |> try;
+
+      return Result.Ok { value: resized(value, usize.fromLossy(layout.size)) };
+    }
+
+    return fault(move failed);
+  }
+
+  // The bytes a `&str`'s fat pointer reaches.
+  let text(mut this, fat: Slice<u8>): Step<Vec<u8>> {
+    let data = word(fat);
+    let length = wordFrom(fat, 8);
+
+    return mem(this.memory.read(data, length));
+  }
+
+  let terminator(mut this, module: IrModule, frame: InterpFrame, terminator: IrTerminator): Step<Next> {
+    let loc = terminator.loc;
+    let kind: View<TerminatorKind> = terminator.kind;
+
+    if (kind is .Goto { target }) {
+      return Result.Ok { value: Next.Block { index: target } };
+    }
+
+    if (kind is .Branch { condition, then: onTrue, otherwise: onFalse }) {
+      let value = this.operand(module, frame, condition) |> try;
+      let mut taken = onFalse;
+
+      if (Vec.len(value) > 0) {
+        if (value[0] & 1u8 == 1u8) {
+          taken = onTrue;
+        }
+      }
+
+      return Result.Ok { value: Next.Block { index: taken } };
+    }
+
+    if (kind is .Switch { value: scrutinee, cases, default: fallback }) {
+      let ty = this.operandType(module, frame, scrutinee) |> try;
+      let bytes = this.operand(module, frame, scrutinee) |> try;
+      let mut number: i128 = 0;
+
+      if (ty is .Int { kind: intKind }) {
+        number = int(bytes, intKind);
+      }
+      else {
+        let like = intLike(ty);
+
+        if (Option.isNone(like)) {
+          return fault("a switch on a `{typeDebug(ty)}`");
+        }
+
+        let (bits, signed) = Option.unwrap(move like);
+
+        number = i128.fromLossy(unsigned(bytes, Math.max(bits, 8u32)));
+      }
+
+      if (ty is .Bool) {
+        number = number & 1;
+      }
+
+      let mut taken = fallback;
+      let mut found = false;
+
+      for (let entry in cases) {
+        if (entry is (caseValue, caseTarget)) {
+          if (!found && caseValue == number) {
+            taken = caseTarget;
+            found = true;
+          }
+        }
+      }
+
+      return Result.Ok { value: Next.Block { index: taken } };
+    }
+
+    if (kind is .Call { callee, args, destination, next }) {
+      this.call(module, frame, callee, args, destination, loc) |> try;
+
+      if (next is .Some(following)) {
+        return Result.Ok { value: Next.Block { index: following } };
+      }
+
+      return fault(String.from("a call of a function that never returns returned"));
+    }
+
+    if (kind is .Return { value: returned }) {
+      let bytes = this.operand(module, frame, returned) |> try;
+
+      return Result.Ok { value: Next.Return { value: bytes } };
+    }
+
+    let .Abort { kind: abort } = kind else { return fault(String.from("no terminator")); };
+    // In a prelude function, the call in the program that ran it
+    // (03 §09.05).
+    let site = this.allocationSite(module, frame, loc);
+    let mut code = abortOverflow();
+    let mut message: Vec<u8> = Vec.new();
+    let mut index: u64 = 0;
+    let mut length: u64 = 0;
+
+    if (abort is .DivideByZero) {
+      code = abortDivideByZero();
+    }
+    else if (abort is .Bounds { index: at, length: limit }) {
+      code = abortBounds();
+
+      let atBytes = this.operand(module, frame, at) |> try;
+
+      index = word(atBytes);
+
+      let limitBytes = this.operand(module, frame, limit) |> try;
+
+      length = word(limitBytes);
+    }
+    else if (abort is .Panic { message: said }) {
+      let fat = this.operand(module, frame, said) |> try;
+
+      code = abortPanic();
+      message = this.text(fat) |> try;
+    }
+    else if (abort is .Boundary { offset }) {
+      code = abortBoundary();
+
+      let offsetBytes = this.operand(module, frame, offset) |> try;
+
+      index = word(offsetBytes);
+    }
+    else if (abort is .Unreachable) {
+      code = abortUnreachable();
+    }
+    else if (abort is .Assert { sides }) {
+      if (sides is .Some(pair)) {
+        if (pair is (left, right)) {
+          this.assertSide(module, frame, entryAssertLeft(), left) |> try;
+          this.assertSide(module, frame, entryAssertRight(), right) |> try;
+        }
+      }
+
+      code = abortAssert();
+    }
+
+    return Result.Err {
+      error: Stop.Abort { kind: code; site: site; message: message; index: index; length: length };
+    };
+  }
+
+  // Writes a false `assert`'s side as an entry of `kind` (05 §13.08).
+  let assertSide(mut this, module: IrModule, frame: InterpFrame, kind: u8, side: Operand): Step<unit> {
+    let ty = this.operandType(module, frame, side) |> try;
+    let value = this.operand(module, frame, side) |> try;
+    let slot = this.memory.allocate(u64.fromLossy(Vec.len(value)));
+
+    mem(this.memory.write(slot, value)) |> try;
+    this.begin(kind);
+    this.show(module, ty, slot) |> try;
+    this.end();
+    return mem(this.memory.release(slot));
+  }
+
+  let call(mut this, module: IrModule, frame: InterpFrame, callee: Callee, args: Vec<Operand>, destination: Option<IrPlace>, loc: Option<Loc>): Step<unit> {
+    let mut receiver: Option<u64> = Option.None;
+    let mut target: u64 = 0;
+    let mut never = false;
+
+    if (callee is .Direct { symbol }) {
+      target = this.functionAddress(symbol) |> try;
+
+      // A prelude function reads the place of this call on entry.
+      let mut known: Option<usize> = Option.None;
+
+      if (UnorderedMap.get(this.functions, symbol) is .Some(index)) {
+        known = Option.Some { value: index };
+      }
+
+      if (known is .Some(index)) {
+        let info = this.info(module, index) |> try;
+
+        if (info.library) {
+          this.allocSite = this.allocationSite(module, frame, loc);
+        }
+      }
+      else if (this.sealed) {
+        // An extern a sealed run may refuse names this call's place in
+        // the program (01 §04.01 "Globals").
+        this.allocSite = this.allocationSite(module, frame, loc);
+      }
+
+      let signature = this.signature(module, symbol) |> try;
+
+      never = signature.result == IrType.Never;
+    }
+    else if (callee is .Indirect { pointer }) {
+      // A function pointer; it may be `panic`, whose abort names this
+      // call's place.
+      let ty = this.operandType(module, frame, pointer) |> try;
+      let mut isFunction = false;
+
+      if (ty is .Fn { signature }) {
+        isFunction = true;
+        never = signature.result == IrType.Never;
+      }
+
+      if (!isFunction) {
+        return fault(String.from("an indirect call of no function"));
+      }
+
+      if (this.panicValue) {
+        this.callSite = this.location(module, frame, loc);
+      }
+
+      let bytes = this.operand(module, frame, pointer) |> try;
+
+      target = word(bytes);
+    }
+    else if (callee is .Dynamic { slot }) {
+      // The slot's function, from the vtable next to the address.
+      if (Vec.len(args) == 0) {
+        return fault(String.from("a dynamic call without a receiver"));
+      }
+
+      let fat = this.operand(module, frame, args[0]) |> try;
+      let vtableAddress = wordFrom(fat, 8);
+
+      receiver = Option.Some { value: word(fat) };
+      target = mem(this.memory.word(vtableAddress + u64.from(slot) * 8)) |> try;
+    }
+
+    let mut values: Vec<Vec<u8>> = Vec.new();
+    let mut index: usize = 0;
+
+    for (let arg in args) {
+      let mut pushed = false;
+
+      if (index == 0) {
+        if (receiver is .Some(address)) {
+          Vec.push(mut values, leBytes(address, 8));
+          pushed = true;
+        }
+      }
+
+      if (!pushed) {
+        let value = this.operand(module, frame, arg) |> try;
+
+        Vec.push(mut values, move value);
+      }
+
+      index = index + 1;
+    }
+
+    let result = this.callAddress(module, target, move values) |> try;
+
+    if (never) {
+      return fault(String.from("a call of a function that never returns returned"));
+    }
+
+    if (destination is .Some(place)) {
+      this.store(module, frame, place, result) |> try;
+    }
+
+    return Result.Ok { value: () };
+  }
+
+  // The place a failed allocation or an abort names, as the native
+  // backend's `allocation_site` gives it (04 §11.02).
+  let allocationSite(this, module: IrModule, frame: InterpFrame, loc: Option<Loc>): InterpSite {
+    let mut inProgram = false;
+
+    if (loc is .Some(at)) {
+      inProgram = true;
+
+      let file = Vec.get(module.files, usize.fromLossy(at.file));
+
+      if (file is .Some(path)) {
+        inProgram = path != String.from(preludeCodePath());
+      }
+    }
+
+    let site: View<Option<InterpSite>> = frame.site;
+
+    if (site is .Some(given)) {
+      if (!inProgram) {
+        if (given is .Null) {
+          return this.location(module, frame, loc);
+        }
+
+        return given.clone();
+      }
+
+      return this.location(module, frame, loc);
+    }
+
+    if (Option.isSome(loc) && !inProgram && Option.isSome(frame.inlinedAt)) {
+      return this.location(module, frame, frame.inlinedAt);
+    }
+
+    return this.location(module, frame, loc);
+  }
+
+  let location(this, module: IrModule, frame: InterpFrame, loc: Option<Loc>): InterpSite {
+    return InterpSite.At { loc: loc; symbol: module.functions[frame.function].symbol.clone() };
+  }
+
+  let outOfMemory(this, move site: InterpSite): Stop {
+    return Stop.Abort {
+      kind: abortOutOfMemory();
+      site: site;
+      message: Vec.new();
+      index: 0;
+      length: 0;
+    };
+  }
+
+  // Column `column`'s offset in a table of `row` holding `capacity` rows:
+  // each column starts where the one before ends, rounded up to its
+  // alignment.
+  let columnOffset(mut this, module: IrModule, row: u32, column: u32, capacity: u64): Step<u64> {
+    let columns = this.columns(module, row) |> try;
+    let mut offset: u64 = 0;
+    let mut at: usize = 0;
+
+    for (let entry in columns) {
+      if (entry is (columnType, size, align)) {
+        offset = offset.wrappingAdd(align - 1) & (0u64).wrappingSub(align);
+
+        if (at == usize.fromLossy(column)) {
+          return Result.Ok { value: offset };
+        }
+
+        offset = offset.wrappingAdd(capacity.wrappingMul(size));
+      }
+
+      at = at + 1;
+    }
+
+    return fault("a table's row type has no column {column}");
+  }
+
+  // Each column of a table of `row`: its type, size and alignment.
+  let columns(mut this, module: IrModule, row: u32): Step<Vec<(IrType, u64, u64)>> {
+    let found = module.tableColumns(row);
+
+    if (Option.isNone(found)) {
+      return fault("a table whose row %#{row} isn't a record");
+    }
+
+    let list = Option.unwrap(move found);
+    let mut result: Vec<(IrType, u64, u64)> = Vec.new();
+
+    for (let column in list) {
+      let layout = this.layout(module, column.ty) |> try;
+
+      Vec.push(mut result, (column.ty.clone(), layout.size, atLeastOne(layout.align)));
+    }
+
+    return Result.Ok { value: result };
+  }
+}

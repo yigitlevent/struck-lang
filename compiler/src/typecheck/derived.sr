@@ -1,0 +1,651 @@
+// Derived impls (01 §05.04.07): a record, a union or a tuple has `Clone`,
+// `Eq`, `Hash`, `Ord` and `Show` when it has no impl of the trait and every
+// part has it. The rule is answered where built-in impls are, on demand; a
+// type being answered is assumed to have the trait, so a recursive type
+// qualifies. `@derive(…)` is not an attribute, and is reported where it is
+// written from habit.
+import project:known(derivedAttributeNames, derivingPreludeTypes);
+import project:prelude(preludeModule);
+import typecheck(displayType, nominalField, unwrapReferenceType);
+import typecheck:generics(substitute);
+import typecheck:operators(preludeTrait);
+
+
+// The traits a type has from its parts.
+let derivedTraits(): Array<str, 5> { return ["Clone", "Eq", "Hash", "Ord", "Show"]; }
+
+// Whether the prelude holds the type `key`.
+let inPrelude(key: SymbolKey): bool {
+  return Vec.len(key.module) == 1 && key.module[0] == preludeModule();
+}
+
+// Whether a part name is an element index, `0`, `1`, … : a tuple's.
+let isIndexName(name: String): bool {
+  let first = String.from(name.slice(0, 1) |> Option.unwrapOr(""));
+
+  return
+    first == "0"
+    || first == "1"
+    || first == "2"
+    || first == "3"
+    || first == "4"
+    || first == "5"
+    || first == "6"
+    || first == "7"
+    || first == "8"
+    || first == "9";
+}
+
+// A `dyn Trait`'s arguments, then its associated types; empty for every
+// other type.
+let dynamicTraitTypes(ty: Type): Vec<Type> {
+  let mut types: Vec<Type> = Vec.new();
+
+  if (ty is DynamicTrait { traitKey: _, arguments: arguments, associated: associated, effects: _, capabilities: _ }) {
+    for (let argument in arguments) {
+      Vec.push(mut types, argument.clone());
+    }
+
+    for (let entry in associated) {
+      let (_, associatedType) = entry.clone();
+      Vec.push(mut types, move associatedType);
+    }
+  }
+
+  return types;
+}
+
+// Whether every type of `types` is plain.
+let allPlain(types: Vec<Type>): bool {
+  for (let ty in types) {
+    if (!plain(ty.clone())) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+// Whether the answer for `ty` holds wherever it is asked: no inference
+// variable a later step may bind, no closure whose captures may grow, and
+// no type parameter or projection, whose bounds depend on where the
+// question is asked.
+let plain(ty: Type): bool {
+  if (ty is Variable { id: _ } || ty is Closure { lambda: _, parameters: _, result: _, generics: _ } || ty is Parameter { node: _, name: _, bounds: _ } || ty is Projection { base: _, traitKey: _, arguments: _, associated: _ }) {
+    return false;
+  }
+
+  if (ty is Function { parameters: parameters, result: result }) {
+    return allPlain(parameters.clone()) && plain(result);
+  }
+
+  if (ty is DynamicFunction { parameters: parameters, result: result, effects: _, capabilities: _ }) {
+    return allPlain(parameters.clone()) && plain(result);
+  }
+
+  if (ty is Reference { mutable: _, target: target }) {
+    return plain(target);
+  }
+
+  if (ty is DynamicTrait { traitKey: _, arguments: _, associated: _, effects: _, capabilities: _ }) {
+    return allPlain(dynamicTraitTypes(ty));
+  }
+
+  if (ty is Named { key: _, arguments: arguments }) {
+    return allPlain(arguments.clone());
+  }
+
+  if (ty is Tuple { elements: elements }) {
+    return allPlain(elements.clone());
+  }
+
+  return true;
+}
+
+// Whether `key` is a type the rule reaches: one outside the prelude, or
+// one of the prelude's listed types.
+let derives(key: SymbolKey): bool {
+  if (!inPrelude(key)) {
+    return true;
+  }
+
+  let listed = derivingPreludeTypes();
+
+  for (let name in listed) {
+    if (name == key.name) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+impl DerivedPart = {
+  // How a message names the part: "its field `tags`".
+  let describe(this, ty: Type): String {
+    let shown = displayType(ty);
+
+    if (this.variant is .Some(variant)) {
+      return "its variant `{variant}`'s field `{this.name}` (`{shown}`)";
+    }
+
+    if (this.name == nominalField()) {
+      return "its base type `{shown}`";
+    }
+
+    if (isIndexName(this.name.clone())) {
+      return "its element {this.name} (`{shown}`)";
+    }
+
+    return "its field `{this.name}` (`{shown}`)";
+  }
+}
+
+impl TypeChecker = {
+  // Records each type's parts, converted once, after the impls are known;
+  // and reports `@derive` (W0005, T0095).
+  let collectDerivedParts(mut this, project: ResolvedProject): unit {
+    let mut keys: Vec<SymbolKey> = Vec.new();
+
+    for (let key in OrderedMap.keys(this.declarations.typeDefinitions)) {
+      if (derives(key.clone())) {
+        Vec.push(mut keys, key.clone());
+      }
+    }
+
+    for (let key in keys) {
+      let entry = OrderedMap.get(this.declarations.typeDefinitions, key.clone());
+      let mut moduleIndex: usize = 0;
+      let mut found = false;
+
+      if (entry is .Some(pair)) {
+        let (index, pairPart1) = pair.clone();
+        moduleIndex = index;
+        found = true;
+      }
+
+      if (found) {
+        let module: View<ResolvedModule> = project.modules[moduleIndex];
+
+        for (let item in module.ast.declarations) {
+          let kind: View<DeclarationKind> = item.kind;
+
+          if (kind is Type { declaration: declaration }) {
+            if (declaration.name == key.name) {
+              let parts = this.derivedPartsOf(project, moduleIndex, declaration);
+              let declared = this.declared();
+              OrderedMap.insert(mut declared.derivedParts, key.clone(), move parts);
+            }
+          }
+        }
+      }
+    }
+
+    this.reportDeriveAttributes(project);
+  }
+
+  // The parts of one type declaration: its fields, its variants' fields, or
+  // its base.
+  let derivedPartsOf(mut this, project: ResolvedProject, moduleIndex: usize, declaration: TypeDeclaration): Vec<DerivedPart> {
+    let mut parts: Vec<DerivedPart> = Vec.new();
+    let definition: View<TypeDefinition> = declaration.definition;
+
+    if (definition is Record { fields: fields }) {
+      for (let field in fields) {
+        let ty = this.declaredType(project, moduleIndex, field.ty);
+        Vec.push(mut parts, DerivedPart { variant: Option.None; name: field.name.clone(); ty: ty });
+      }
+    }
+    else if (definition is Schema { fields: fields }) {
+      for (let field in fields) {
+        let ty = this.declaredType(project, moduleIndex, field.ty);
+        Vec.push(mut parts, DerivedPart { variant: Option.None; name: field.name.clone(); ty: ty });
+      }
+    }
+    else if (definition is Nominal { ty: base }) {
+      // Its base is its one part; `Show` is not derived for it (01 §05.07).
+      let ty = this.declaredType(project, moduleIndex, base);
+
+      Vec.push(mut parts, DerivedPart {
+        variant: Option.None;
+        name: String.from(nominalField());
+        ty: ty;
+      });
+    }
+    else if (definition is Union { variants: variants }) {
+      for (let variant in variants) {
+        let found = this.variantFields(variant);
+
+        if (found is .Some(pair)) {
+          let (declaredIn, fields) = pair.clone();
+
+          for (let field in fields) {
+            let ty = this.declaredType(project, declaredIn, field.ty);
+
+            Vec.push(mut parts, DerivedPart {
+              variant: Option.Some(variant.name.clone());
+              name: field.name.clone();
+              ty: ty;
+            });
+          }
+        }
+      }
+    }
+
+    return parts;
+  }
+
+  // `@derive(…)` on a type: W0005 when it names only derived traits, T0095
+  // for `copy` or any other name.
+  let reportDeriveAttributes(mut this, project: ResolvedProject): unit {
+    let known = derivedAttributeNames();
+
+    for (let module in project.modules) {
+      for (let declaration in module.ast.declarations) {
+        let kind: View<DeclarationKind> = declaration.kind;
+
+        if (kind is Type { declaration: ty }) {
+          for (let attribute in declaration.attributes) {
+            if (attribute.name == "derive") {
+              this.reportDerive(module, ty, attribute, known);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // One `@derive` attribute of the type `ty`.
+  let reportDerive(mut this, module: ResolvedModule, ty: TypeDeclaration, attribute: Attribute, known: Vec<String>): unit {
+    let range = module.source.range(attribute.span);
+    let typeName = ty.name.clone();
+    let mut names: Vec<String> = Vec.new();
+
+    for (let argument in attribute.arguments) {
+      if (argument is Identifier { name: name }) {
+        Vec.push(mut names, name.clone());
+      }
+      else {
+        Vec.push(mut names, String.from(""));
+      }
+    }
+
+    let mut copies = false;
+    let mut other: Option<String> = Option.None;
+
+    for (let name in names) {
+      if (name == "copy") {
+        copies = true;
+      }
+
+      if (Option.isNone(other) && !Slice.contains(known, name.clone())) {
+        other = Option.Some(name.clone());
+      }
+    }
+
+    if (copies) {
+      this.error("T0095", "`Copy` is stated with `when Copy;` in `{typeName}`'s block, not with `@derive` (01 §05.04.07)", move range);
+    }
+    else if (Option.isSome(other)) {
+      let name = Option.unwrap(move other);
+      let mut shown = name.clone();
+
+      if (name == "") {
+        shown = String.from("a literal");
+      }
+
+      this.error("T0095", "`@derive` is not an attribute, and `{shown}` is not a derived trait; `{typeName}` has `Clone`, `Eq`, `Hash`, `Ord` and `Show` from its parts, with nothing written (01 §05.04.07)", move range);
+    }
+    else {
+      let mut diagnostic = Diagnostic.error("W0005", "`{typeName}` has these traits from its parts, with nothing written; remove `@derive` (01 §05.04.07)", move range);
+      diagnostic.severity = Severity.Warning;
+
+      // Remove the attribute and the space after it.
+      let mut end: u32 = attribute.span.end;
+      let mut more = true;
+
+      while (more) {
+        more = false;
+
+        if (module.source.slice(Span { start: end; end: end + 1 }) is .Some(character)) {
+          if (character == " " || character == "\n" || character == "\t" || character == "\r") {
+            end = end + 1;
+            more = true;
+          }
+        }
+      }
+
+      let mut edits: Vec<TextEdit> = Vec.new();
+
+      Vec.push(mut edits, TextEdit {
+        range: module.source.range(Span { start: attribute.span.start; end: end });
+        replacement: String.from("");
+      });
+
+      Vec.push(mut diagnostic.repairs, Repair {
+        label: String.from("remove `@derive`");
+        certainty: RepairCertainty.Proven;
+        edits: edits;
+      });
+
+      Vec.push(mut this.output.diagnostics, move diagnostic);
+    }
+  }
+
+  // Whether `ty` has the trait `name` from its parts.
+  let derived(this, project: ResolvedProject, ty: Type, name: str): Derived {
+    let names = derivedTraits();
+    let mut listed = false;
+
+    for (let candidate in names) {
+      if (candidate == name) {
+        listed = true;
+      }
+    }
+
+    if (!listed) {
+      return Derived.Outside;
+    }
+
+    let mut parts: Vec<(DerivedPart, Type)> = Vec.new();
+
+    if (ty is Tuple { elements: elements }) {
+      let mut index: usize = 0;
+
+      for (let element in elements) {
+        let part = DerivedPart { variant: Option.None; name: "{index}"; ty: element.clone() };
+        Vec.push(mut parts, (part, element.clone()));
+        index = index + 1;
+      }
+    }
+    else if (ty is Named { key: key, arguments: arguments }) {
+      let mut owner = key.clone();
+      let parent = this.variantParentKey(key.clone());
+
+      if (Option.isSome(parent)) {
+        owner = Option.unwrap(move parent);
+      }
+
+      if (!derives(owner.clone())) {
+        return Derived.Outside;
+      }
+
+      // A nominal type shows itself only through its own impl.
+      if (name == "Show" && OrderedMap.contains(this.declarations.nominalBases, owner.clone())) {
+        return Derived.Outside;
+      }
+
+      let known = OrderedMap.get(this.declarations.derivedParts, owner.clone());
+
+      if (Option.isNone(known)) {
+        return Derived.Outside;
+      }
+
+      let map = this.typeSubstitution(project, owner.clone(), arguments.clone());
+
+      for (let part in Option.unwrap(move known)) {
+        Vec.push(mut parts, (part.clone(), substitute(part.ty.clone(), map.clone())));
+      }
+    }
+    else {
+      return Derived.Outside;
+    }
+
+    let assumed = (ty.clone(), String.from(name));
+
+    if (assumedHolds(this.derivedAssumed, assumed.clone())) {
+      return Derived.Has;
+    }
+
+    let isPlain = plain(ty.clone());
+
+    if (isPlain) {
+      if (derivedMemoLookup(this.derivedMemo, assumed.clone()) is .Some(decided)) {
+        return decided.clone();
+      }
+    }
+
+    pushAssumed(this.derivedAssumed, assumed.clone());
+    let mut lacking: Option<(DerivedPart, Type)> = Option.None;
+
+    for (let entry in parts) {
+      let (part, partType) = entry.clone();
+
+      if (Option.isNone(lacking) && !this.hasOperator(project, partType.clone(), name)) {
+        lacking = Option.Some((part, partType));
+      }
+    }
+
+    let outermost = popAssumed(this.derivedAssumed);
+    let mut result: Derived = Derived.Has;
+
+    if (Option.isSome(lacking)) {
+      let (part, partType) = Option.unwrap(move lacking);
+      result = Derived.Lacks { part: Box.new(move part); ty: partType };
+    }
+
+    derivedMemoSettle(this.derivedMemo, move assumed, result.clone(), outermost, isPlain);
+    return result;
+  }
+
+  // Why a derived trait is missing: "its field `tags` (`Vec<Tag>`) has
+  // none", followed down to the first part that is not derived itself.
+  let derivedBlocker(this, project: ResolvedProject, ty: Type, name: str): Option<String> {
+    let base = unwrapReferenceType(this.resolveType(project, ty));
+    let result = this.derived(project, base, name);
+
+    if (result is Lacks { part: part, ty: partType }) {
+      return Option.Some("{part.describe(partType.clone())} has none");
+    }
+
+    return Option.None;
+  }
+
+  // The variant keys of a union are reached through their union.
+  let isDerivedNamed(this, key: SymbolKey): bool {
+    let mut owner = key.clone();
+
+    if (key.kind is .Variant) {
+      let parent = this.variantParentKey(key.clone());
+
+      if (Option.isSome(parent)) {
+        owner = Option.unwrap(move parent);
+      }
+    }
+
+    return derives(owner.clone()) && OrderedMap.contains(this.declarations.derivedParts, owner);
+  }
+
+  // Each type's derived traits: the five the rule gives, except those an
+  // impl writes. A generic type is asked with every argument `i32`, so it
+  // has a trait where its arguments do.
+  let derivedTraitsOfTypes(this, project: ResolvedProject): OrderedMap<SymbolKey, Vec<DerivedTrait>> {
+    let mut keys: Vec<SymbolKey> = Vec.new();
+
+    for (let key in OrderedMap.keys(this.declarations.derivedParts)) {
+      Vec.push(mut keys, key.clone());
+    }
+
+    let mut found: OrderedMap<SymbolKey, Vec<DerivedTrait>> = OrderedMap.new();
+
+    for (let key in keys) {
+      let mut count: usize = 0;
+      let generics = this.typeGenerics(project, key.clone());
+
+      if (generics is .Some(pair)) {
+        let (pairPart0, parameters) = pair.clone();
+        count = Vec.len(parameters);
+      }
+
+      let mut arguments: Vec<Type> = Vec.new();
+      let mut at: usize = 0;
+
+      while (at < count) {
+        Vec.push(mut arguments, Type.Integer { signed: true; bits: 32 });
+        at = at + 1;
+      }
+
+      let ty = Type.Named { key: key.clone(); arguments: arguments };
+      let names = derivedTraits();
+      let mut traits: Vec<DerivedTrait> = Vec.new();
+
+      for (let name in names) {
+        let implementations = this.instantiatedImplementations(project, ty.clone(), preludeTrait(name), Option.None, 0);
+
+        if (Vec.len(implementations) == 0) {
+          let answer = this.derived(project, ty.clone(), name);
+
+          if (answer is .Has) {
+            Vec.push(mut traits, DerivedTrait { name: String.from(name); blockedBy: Option.None });
+          }
+          else if (answer is Lacks { part: part, ty: partType }) {
+            let reason = "{part.describe(partType.clone())} has none";
+
+            Vec.push(mut traits, DerivedTrait {
+              name: String.from(name);
+              blockedBy: Option.Some(reason);
+            });
+          }
+        }
+      }
+
+      OrderedMap.insert(mut found, key.clone(), move traits);
+    }
+
+    return found;
+  }
+
+  // What a T0037 adds when the bound is a derived trait the type lacks:
+  // ": its field `shape` (`Box<dyn Area>`) has none"; or, for an integer
+  // where `Float` is bound, the conversion to write.
+  let derivedBoundNote(this, project: ResolvedProject, ty: Type, traitKey: SymbolKey): String {
+    if (!inPrelude(traitKey)) {
+      return String.from("");
+    }
+
+    // An integer converts to a float by name (06 §15.09).
+    if (traitKey.name == "Float") {
+      let resolved = this.resolveType(project, ty.clone());
+
+      if (resolved is Integer { signed: _, bits: _ } || resolved is .Isize || resolved is .Usize) {
+        return String.from("; convert the integer first, as in `f64.from(n)`");
+      }
+    }
+
+    let blocker = this.derivedBlocker(project, ty, traitKey.name.clone());
+
+    if (Option.isSome(blocker)) {
+      let reason = Option.unwrap(move blocker);
+      return ": {reason}";
+    }
+
+    return String.from("");
+  }
+
+  // What a T0006 adds when `name` is the method of a derived trait the type
+  // lacks: "; `main:Plain` has no `Clone`: its field `shape` (…) has none".
+  let derivedMethodNote(this, project: ResolvedProject, ty: Type, name: str): String {
+    let mut traitName = String.from("");
+
+    if (name == "clone") {
+      traitName = String.from("Clone");
+    }
+    else if (name == "eq") {
+      traitName = String.from("Eq");
+    }
+    else if (name == "hash") {
+      traitName = String.from("Hash");
+    }
+    else if (name == "cmp") {
+      traitName = String.from("Ord");
+    }
+    else if (name == "show") {
+      traitName = String.from("Show");
+    }
+    else {
+      return String.from("");
+    }
+
+    let blocker = this.derivedBlocker(project, ty.clone(), traitName.clone());
+
+    if (Option.isSome(blocker)) {
+      let reason = Option.unwrap(move blocker);
+      let shown = displayType(ty);
+      return "; `{shown}` has no `{traitName}`: {reason}";
+    }
+
+    return String.from("");
+  }
+}
+
+// Whether `assumed` is being decided further out, and so holds.
+let assumedHolds(cell: RefCell<Vec<(Type, String)>>, assumed: (Type, String)): bool {
+  let held = RefCell.borrow(cell);
+  return Slice.contains(held, assumed);
+}
+
+let pushAssumed(cell: RefCell<Vec<(Type, String)>>, move assumed: (Type, String)) {
+  let mut held = RefCell.borrowMut(cell);
+  Vec.push(mut held, move assumed);
+}
+
+// Drops the latest assumption; true when none is left.
+let popAssumed(cell: RefCell<Vec<(Type, String)>>): bool {
+  let mut held = RefCell.borrowMut(cell);
+  let last = Vec.len(held) - 1;
+  let _ = Vec.remove(mut held, last);
+  return Vec.len(held) == 0;
+}
+
+// What the memo says of `assumed`: decided, or `Has` while provisional.
+let derivedMemoLookup(cell: RefCell<DerivedMemo>, assumed: (Type, String)): Option<Derived> {
+  let memo = RefCell.borrow(cell);
+
+  if (OrderedMap.get(memo.decided, assumed.clone()) is .Some(decided)) {
+    return Option.Some(decided.clone());
+  }
+
+  if (OrderedSet.contains(memo.provisional, assumed)) {
+    return Option.Some(Derived.Has);
+  }
+
+  return Option.None;
+}
+
+// Keeps what was decided of `assumed`. A `Has` inside a cycle stays
+// provisional until the outermost decision, which settles them all.
+let derivedMemoSettle(cell: RefCell<DerivedMemo>, move assumed: (Type, String), move result: Derived, outermost: bool, isPlain: bool) {
+  let mut memo = RefCell.borrowMut(cell);
+
+  if (result is .Has) {
+    if (outermost) {
+      let mut found: Vec<(Type, String)> = Vec.new();
+
+      for (let item in OrderedSet.items(memo.provisional)) {
+        Vec.push(mut found, item.clone());
+      }
+
+      memo.provisional = OrderedSet.new();
+
+      for (let item in found) {
+        OrderedMap.insert(mut memo.decided, item.clone(), Derived.Has);
+      }
+
+      if (isPlain) {
+        OrderedMap.insert(mut memo.decided, move assumed, Derived.Has);
+      }
+    }
+    else if (isPlain) {
+      OrderedSet.insert(mut memo.provisional, move assumed);
+    }
+  }
+  else {
+    if (outermost) {
+      memo.provisional = OrderedSet.new();
+    }
+
+    if (isPlain) {
+      OrderedMap.insert(mut memo.decided, move assumed, move result);
+    }
+  }
+}

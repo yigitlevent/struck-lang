@@ -1,0 +1,2076 @@
+import ast(joinTexts);
+import project:path(normalizeSourcePath);
+import sai:handlers(applyOverlays);
+import sai:imports(jsonArray, jsonAsItems, jsonAsText, jsonCheckObject, jsonInvalidType, jsonNumber, jsonObject, jsonOptional, jsonPut, jsonRanges, jsonReadItems, jsonReadOptionalText, jsonReadOverlays, jsonReadText, jsonReadU32, jsonRequired, jsonText, jsonTexts);
+import semantic:info(functionAt, functionForSymbol, signatureFrom, symbolKind, typeExprFromType);
+import typecheck:texts(isTextFunction, unionTexts);
+
+
+impl SymbolAtParams = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "path", jsonText(this.path));
+    jsonPut(mut fields, "offset", jsonNumber(u64.from(this.offset)));
+    jsonPut(mut fields, "sources", overlaysOrNull(this.sources));
+
+    if (this.expectedSnapshot is .Some(snapshot)) {
+      jsonPut(mut fields, "expected_snapshot", jsonText(snapshot));
+    }
+
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<SymbolAtParams, String> {
+    jsonCheckObject(value, "SymbolAtParams", "path offset sources expected_snapshot") |> try;
+
+    return Result.Ok(SymbolAtParams {
+      path: jsonReadText(value, "path") |> try;
+      offset: jsonReadU32(value, "offset") |> try;
+      sources: jsonReadOverlays(value, "sources") |> try;
+      expectedSnapshot: jsonReadOptionalText(value, "expected_snapshot") |> try;
+    });
+  }
+}
+
+impl SymbolAtResult = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+
+    if (this.target is .Some(target)) {
+      jsonPut(mut fields, "target", target.toJson());
+    }
+    else {
+      jsonPut(mut fields, "target", Json.Null);
+    }
+
+    jsonPut(mut fields, "meta", this.meta.toJson());
+
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<SymbolAtResult, String> {
+    jsonCheckObject(value, "SymbolAtResult", "target meta") |> try;
+    let mut target: Option<SymbolAt> = Option.None;
+
+    if (jsonOptional(value, "target") is .Some(found)) {
+      target = Option.Some(SymbolAt.fromJson(found) |> try);
+    }
+
+    let metaJson = jsonRequired(value, "meta") |> try;
+    return Result.Ok(SymbolAtResult { target: target; meta: ResultMeta.fromJson(metaJson) |> try });
+  }
+}
+
+impl SymbolAt = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "name", jsonText(this.name));
+    jsonPut(mut fields, "kind", this.kind.toJson());
+    jsonPut(mut fields, "range", this.range.toJson());
+
+    if (this.symbol is .Some(symbol)) {
+      jsonPut(mut fields, "symbol", symbol.toJson());
+    }
+    else {
+      jsonPut(mut fields, "symbol", Json.Null);
+    }
+
+    if (this.typeExpr is .Some(written)) {
+      jsonPut(mut fields, "type", written.toJson());
+    }
+    else {
+      jsonPut(mut fields, "type", Json.Null);
+    }
+
+    jsonPut(mut fields, "declarations", jsonRanges(this.declarations));
+
+    if (Vec.len(this.effects) > 0) {
+      jsonPut(mut fields, "effects", jsonTexts(this.effects));
+    }
+
+    if (this.binding is .Some(binding)) {
+      jsonPut(mut fields, "binding", binding.toJson());
+    }
+
+    if (this.mode is .Some(mode)) {
+      jsonPut(mut fields, "mode", mode.toJson());
+    }
+
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<SymbolAt, String> {
+    jsonCheckObject(value, "SymbolAt", "name kind range symbol type declarations effects binding mode") |> try;
+    let mut symbol: Option<SymbolRef> = Option.None;
+
+    if (jsonOptional(value, "symbol") is .Some(found)) {
+      symbol = Option.Some(SymbolRef.fromJson(found) |> try);
+    }
+
+    let mut written: Option<TypeExpr> = Option.None;
+
+    if (jsonOptional(value, "type") is .Some(found)) {
+      written = Option.Some(TypeExpr.fromJson(found) |> try);
+    }
+
+    let mut declarations: Vec<SourceRange> = Vec.new();
+    let declared = jsonReadItems(value, "declarations") |> try;
+
+    for (let item in declared) {
+      Vec.push(mut declarations, SourceRange.fromJson(item) |> try);
+    }
+
+    let mut effects: Vec<String> = Vec.new();
+
+    if (value.get("effects") is .Some(found)) {
+      let listed = jsonAsItems(found) |> try;
+
+      for (let item in listed) {
+        Vec.push(mut effects, jsonAsText(item) |> try);
+      }
+    }
+
+    let mut binding: Option<AtLocalBinding> = Option.None;
+
+    if (jsonOptional(value, "binding") is .Some(found)) {
+      binding = Option.Some(AtLocalBinding.fromJson(found) |> try);
+    }
+
+    let mut mode: Option<ParameterModeName> = Option.None;
+
+    if (jsonOptional(value, "mode") is .Some(found)) {
+      mode = Option.Some(ParameterModeName.fromJson(found) |> try);
+    }
+
+    let kindJson = jsonRequired(value, "kind") |> try;
+    let rangeJson = jsonRequired(value, "range") |> try;
+
+    return Result.Ok(SymbolAt {
+      name: jsonReadText(value, "name") |> try;
+      kind: SymbolAtKind.fromJson(kindJson) |> try;
+      range: SourceRange.fromJson(rangeJson) |> try;
+      symbol: symbol;
+      typeExpr: written;
+      declarations: declarations;
+      effects: effects;
+      effectsComputed: false;
+      derivedSignature: Option.None;
+      derivedTraits: Vec.new();
+      receiverFields: Option.None;
+      binding: binding;
+      mode: mode;
+      global: Option.None;
+    });
+  }
+}
+
+impl AtLocalBinding = {
+  let toJson(this): Json {
+    return match (this) {
+      | View      => { jsonText("view") }
+      | Value     => { jsonText("value") }
+      | Parameter => { jsonText("parameter") }
+    };
+  }
+
+  let fromJson(value: Json): Result<AtLocalBinding, String> {
+    let .Some(name) = value.asText() else {
+      return Result.Err(jsonInvalidType(value, "enum LocalBinding"));
+    };
+
+    if (name == "view") {
+      return Result.Ok(AtLocalBinding.View);
+    }
+
+    if (name == "value") {
+      return Result.Ok(AtLocalBinding.Value);
+    }
+
+    if (name == "parameter") {
+      return Result.Ok(AtLocalBinding.Parameter);
+    }
+
+    return Result.Err(unknownVariant(name, "`view`, `value`, `parameter`"));
+  }
+}
+
+impl SymbolAtKind = {
+  let toJson(this): Json {
+    return match (this) {
+      | Type     => { jsonText("type") }
+      | Function => { jsonText("function") }
+      | Value    => { jsonText("value") }
+      | Method   => { jsonText("method") }
+      | Variant  => { jsonText("variant") }
+      | Trait    => { jsonText("trait") }
+      | Local    => { jsonText("local") }
+      | Field    => { jsonText("field") }
+      | Test     => { jsonText("test") }
+      | Keyword  => { jsonText("keyword") }
+    };
+  }
+
+  let fromJson(value: Json): Result<SymbolAtKind, String> {
+    let .Some(name) = value.asText() else {
+      return Result.Err(jsonInvalidType(value, "enum SymbolAtKind"));
+    };
+
+    let kinds: Vec<SymbolAtKind> = Vec.from([
+      SymbolAtKind.Type,
+      SymbolAtKind.Function,
+      SymbolAtKind.Value,
+      SymbolAtKind.Method,
+      SymbolAtKind.Variant,
+      SymbolAtKind.Trait,
+      SymbolAtKind.Local,
+      SymbolAtKind.Field,
+      SymbolAtKind.Test,
+      SymbolAtKind.Keyword,
+    ]);
+
+    for (let kind in kinds) {
+      let written = kind.toJson();
+
+      if (written.asText() is .Some(text)) {
+        if (text == name) {
+          return Result.Ok(kind);
+        }
+      }
+    }
+
+    return Result.Err(unknownVariant(name, "`type`, `function`, `value`, `method`, `variant`, `trait`, `local`, `field`, `test`"));
+  }
+}
+
+impl AtRecordFields = {
+  let new(): AtRecordFields { return AtRecordFields { found: UnorderedMap.new() }; }
+
+  let add(mut this, literal: Span, variant: Option<String>, fields: Vec<RecordInitializer>): unit {
+    for (let field in fields) {
+      if (field is Field { name: _, nameSpan, value: _ }) {
+        if (nameSpan.end > nameSpan.start) {
+          let _ = UnorderedMap.insert(mut this.found, usize.fromLossy(nameSpan.start), (literal, variant.clone()));
+        }
+      }
+    }
+  }
+
+  let visitFunction(mut this, function: Function): unit {
+    if (function.body is .Some(body)) {
+      this.visitBlock(body);
+    }
+  }
+
+  let visitBlock(mut this, block: Block): unit {
+    for (let statement in block.statements) {
+      this.visitStatement(statement);
+    }
+
+    if (block.tail is .Some(tail)) {
+      this.visitExpression(tail);
+    }
+  }
+
+  let visitStatement(mut this, statement: Statement): unit {
+    match (statement) {
+      | Binding { binding } => {
+          this.visitExpression(binding.value);
+        }
+      | Destructure { pattern: _, value, span: _ } => {
+          this.visitExpression(value);
+        }
+      | Function { function } => {
+          this.visitFunction(function);
+        }
+      | Return { value, span: _ } => {
+          if (value is .Some { value: inner }) {
+            this.visitExpression(inner);
+          }
+        }
+      | Assignment { target, value, span: _ } => {
+          this.visitExpression(target);
+          this.visitExpression(value);
+        }
+      | CompoundAssignment { operator: _, target, value, span: _ } => {
+          this.visitExpression(target);
+          this.visitExpression(value);
+        }
+      | Expression { expression, discarded: _, span: _ } => {
+          this.visitExpression(expression);
+        }
+      | Unsafe { block, span: _ } => {
+          this.visitBlock(block);
+        }
+      | If { condition, thenBlock, elseBlock, span: _ } => {
+          this.visitExpression(condition);
+          this.visitBlock(thenBlock);
+
+          if (elseBlock is .Some { value: otherwise }) {
+            this.visitBlock(otherwise);
+          }
+        }
+      | ForEach { bindingId: _, binding: _, bindingSpan: _, mutable: _, iterable, body, isParallel: _, span: _ } => {
+          this.visitExpression(iterable);
+          this.visitBlock(body);
+        }
+      | ForC { statement: step } => {
+          this.visitExpression(step.binding.value);
+          this.visitExpression(step.condition);
+          this.visitExpression(step.updateTarget);
+          this.visitExpression(step.updateValue);
+          this.visitBlock(step.body);
+        }
+      | While { condition, body, span: _ } => {
+          this.visitExpression(condition);
+          this.visitBlock(body);
+        }
+      | FieldLoop { bindingId: _, binding: _, bindingSpan: _, ty: _, body, span: _ } => {
+          this.visitBlock(body);
+        }
+    };
+  }
+
+  let visitExpression(mut this, expression: Expression): unit {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is Record { typePath, fields }) {
+      let mut variant: Option<String> = Option.None;
+
+      if (typePath is .Some(path)) {
+        if (Vec.len(path) > 1) {
+          variant = Option.Some(path[Vec.len(path) - 1].clone());
+        }
+      }
+
+      this.add(expression.span, variant, fields);
+    }
+
+    if (kind is Variant { name, payload }) {
+      if (payload is Record { fields }) {
+        this.add(expression.span, Option.Some(name.clone()), fields);
+      }
+    }
+
+    match (kind) {
+      | Name { name: _ } => {}
+      | Literal { literal: _ } => {}
+      | Placeholder => {}
+      | Call { callee, arguments } => {
+          this.visitExpression(callee);
+
+          for (let argument in arguments) {
+            this.visitExpression(argument);
+          }
+        }
+      | Unary { operator: _, operand } => {
+          this.visitExpression(operand);
+        }
+      | Field { value, name: _ } => {
+          this.visitExpression(value);
+        }
+      | Turbofish { value, arguments: _ } => {
+          this.visitExpression(value);
+        }
+      | Index { value, index } => {
+          this.visitExpression(value);
+          this.visitExpression(index);
+        }
+      | Range { start, end } => {
+          this.visitExpression(start);
+          this.visitExpression(end);
+        }
+      | Binary { operator: _, left, right } => {
+          this.visitExpression(left);
+          this.visitExpression(right);
+        }
+      | Tuple { elements } => {
+          for (let element in elements) {
+            this.visitExpression(element);
+          }
+        }
+      | ArrayLiteral { elements } => {
+          for (let element in elements) {
+            this.visitExpression(element);
+          }
+        }
+      | Record { typePath: _, fields } => {
+          this.visitInitializers(fields);
+        }
+      | If { condition, thenBlock, elseBlock } => {
+          this.visitExpression(condition);
+          this.visitBlock(thenBlock);
+          this.visitBlock(elseBlock);
+        }
+      | Match { scrutinee, arms } => {
+          this.visitExpression(scrutinee);
+
+          for (let arm in arms) {
+            if (arm.guard is .Some { value: guard }) {
+              this.visitExpression(guard);
+            }
+
+            this.visitBlock(arm.block);
+          }
+        }
+      | Variant { name: _, payload } => {
+          match (payload) {
+            | None => {}
+            | Positional { arguments } => {
+                for (let argument in arguments) {
+                  this.visitExpression(argument);
+                }
+              }
+            | Record { fields } => {
+                this.visitInitializers(fields);
+              }
+          };
+        }
+      | Is { value, pattern: _ } => {
+          this.visitExpression(value);
+        }
+      | Lambda { isMove: _, parameters: _, body, parameterSpans: _ } => {
+          this.visitBlock(body);
+        }
+    };
+  }
+
+  let visitInitializers(mut this, fields: Vec<RecordInitializer>): unit {
+    for (let field in fields) {
+      match (field) {
+        | Field { name: _, nameSpan: _, value } => { this.visitExpression(value); }
+        | Update { value }                      => { this.visitExpression(value); }
+      };
+    }
+  }
+}
+
+impl Finder = {
+  let new(): Finder {
+    return Finder { file: Option.None; declarations: Option.None; brief: false };
+  }
+
+  let brief(): Finder {
+    return Finder { file: Option.None; declarations: Option.None; brief: true };
+  }
+
+  let declarationsOf(mut this, checked: CheckedProject, key: SymbolKey): Vec<SourceRange> {
+    if (Option.isNone(this.declarations)) {
+      let resolved: View<ResolvedProject> = checked.resolved;
+      let mut signatures: UnorderedMap<(String, u32, u32), Vec<SourceRange>> = UnorderedMap.new();
+
+      for (let pair in resolved.methodSignatures) {
+        if (pair is (body, signature)) {
+          let at = (body.path.clone(), body.startByte, body.endByte);
+
+          if (UnorderedMap.getMut(mut signatures, at.clone()) is .Some(listed)) {
+            Vec.push(mut listed, signature.clone());
+          }
+          else {
+            let mut listed: Vec<SourceRange> = Vec.new();
+            Vec.push(mut listed, signature.clone());
+            let _ = UnorderedMap.insert(mut signatures, move at, move listed);
+          }
+        }
+      }
+
+      let mut index: OrderedMap<SymbolKey, Vec<SourceRange>> = OrderedMap.new();
+
+      for (let symbol in resolved.symbols) {
+        if (symbol.declaration is .Some(declaration)) {
+          if (!OrderedMap.contains(index, symbol.key.clone())) {
+            let _ = OrderedMap.insert(mut index, symbol.key.clone(), Vec.new());
+          }
+
+          if (OrderedMap.getMut(mut index, symbol.key.clone()) is .Some(entry)) {
+            Vec.push(mut entry, declaration.clone());
+            let at = (declaration.path.clone(), declaration.startByte, declaration.endByte);
+
+            if (UnorderedMap.get(signatures, at) is .Some(found)) {
+              pushAll(mut entry, found);
+            }
+          }
+        }
+      }
+
+      this.declarations = Option.Some(index);
+    }
+
+    if (this.declarations is .Some(index)) {
+      if (OrderedMap.get(index, key.clone()) is .Some(found)) {
+        return found.clone();
+      }
+    }
+
+    return Vec.new();
+  }
+
+  let file(mut this, checked: CheckedProject, path: str, text: str): unit {
+    if (Option.isSome(this.file)) {
+      return;
+    }
+
+    let mut expressions: Vec<ExpressionInfo> = Vec.new();
+
+    for (let expression in FileVec.items(checked.model.expressions)) {
+      if (expression.range.path == path) {
+        Vec.push(mut expressions, expression.clone());
+      }
+    }
+
+    let mut expressionAt: UnorderedMap<(u32, u32), usize> = UnorderedMap.new();
+    let mut position: usize = 0;
+
+    while (position < Vec.len(expressions)) {
+      let key = (expressions[position].range.startByte, expressions[position].range.endByte);
+
+      if (!UnorderedMap.contains(expressionAt, key)) {
+        let _ = UnorderedMap.insert(mut expressionAt, key, position);
+      }
+
+      position = position + 1;
+    }
+
+    let mut references: Vec<ResolvedReference> = Vec.new();
+
+    for (let reference in checked.resolved.references) {
+      if (reference.range.path == path) {
+        Vec.push(mut references, reference.clone());
+      }
+    }
+
+    let length = String.len(text);
+    let mut referencesAt: UnorderedMap<usize, Vec<usize>> = UnorderedMap.new();
+    let mut referenceIndex: usize = 0;
+
+    while (referenceIndex < Vec.len(references)) {
+      let fromAt = usize.fromLossy(references[referenceIndex].range.startByte);
+      let mut to = usize.fromLossy(references[referenceIndex].range.endByte);
+
+      if (to > length) {
+        to = length;
+      }
+
+      let mut at = fromAt;
+
+      while (at < to) {
+        if (isWordByte(String.byteAt(text, at)) && (at == 0 || !isWordByte(String.byteAt(text, at - 1)))) {
+          if (UnorderedMap.getMut(mut referencesAt, at) is .Some(listed)) {
+            Vec.push(mut listed, referenceIndex);
+          }
+          else {
+            let mut listed: Vec<usize> = Vec.new();
+            Vec.push(mut listed, referenceIndex);
+            let _ = UnorderedMap.insert(mut referencesAt, at, move listed);
+          }
+        }
+
+        at = at + 1;
+      }
+
+      referenceIndex = referenceIndex + 1;
+    }
+
+    let mut recordFields = AtRecordFields.new();
+
+    if (moduleIndexOf(checked, path) is .Some(index)) {
+      let module: View<ResolvedModule> = checked.resolved.modules[index];
+
+      for (let declaration in module.ast.declarations) {
+        let kind: View<DeclarationKind> = declaration.kind;
+
+        if (kind is Function { function }) {
+          recordFields.visitFunction(function);
+        }
+
+        if (kind is Binding { binding }) {
+          recordFields.visitExpression(binding.value);
+        }
+
+        if (kind is Impl { declaration: implementation }) {
+          for (let method in implementation.methods) {
+            recordFields.visitFunction(method);
+          }
+        }
+
+        if (kind is Trait { declaration: declared }) {
+          for (let method in declared.methods) {
+            recordFields.visitFunction(method);
+          }
+        }
+      }
+    }
+
+    let mut methodCalls: Vec<MethodCall> = Vec.new();
+
+    for (let call in NodeMap.values(checked.analysis.types.methodCalls)) {
+      if (call.range.path == path) {
+        Vec.push(mut methodCalls, call.clone());
+      }
+    }
+
+    let mut pipelineNames: Vec<PipelineName> = Vec.new();
+
+    for (let stage in NodeMap.values(checked.analysis.types.pipelineNames)) {
+      if (stage.range.path == path) {
+        Vec.push(mut pipelineNames, stage.clone());
+      }
+    }
+
+    let mut symbols: Vec<ResolverSymbol> = Vec.new();
+
+    for (let symbol in checked.resolved.symbols) {
+      if (symbol.declaration is .Some(declaration)) {
+        if (declaration.path == path) {
+          Vec.push(mut symbols, symbol.clone());
+        }
+      }
+    }
+
+    this.file = Option.Some(FileRecords {
+      references: references;
+      referencesAt: referencesAt;
+      expressions: expressions;
+      expressionAt: expressionAt;
+      methodCalls: methodCalls;
+      pipelineNames: pipelineNames;
+      symbols: symbols;
+      recordFields: recordFields.found;
+    });
+  }
+
+  let at(mut this, checked: CheckedProject, path: str, text: str, offset: usize): Option<SymbolAt> {
+    let testAt = this.testName(checked, path, text, offset);
+
+    if (Option.isSome(testAt)) {
+      return testAt;
+    }
+
+    let (start, end) = wordAt(text, offset) |> try;
+    let word = String.from(text[start..end]);
+
+    let range = SourceRange {
+      path: String.from(path);
+      startByte: u32.fromLossy(start);
+      endByte: u32.fromLossy(end);
+    };
+
+    let fromReference = this.reference(checked, path, text, start, end, word, range);
+
+    if (Option.isSome(fromReference)) {
+      return fromReference;
+    }
+
+    let fromStage = this.pipelineStage(checked, path, text, word, range);
+
+    if (Option.isSome(fromStage)) {
+      return fromStage;
+    }
+
+    let fromCall = this.methodCall(checked, path, text, start, end, word, range);
+
+    if (Option.isSome(fromCall)) {
+      return fromCall;
+    }
+
+    let fromAccess = this.fieldAccess(checked, path, text, start, end, word, range);
+
+    if (Option.isSome(fromAccess)) {
+      return fromAccess;
+    }
+
+    let fromBuiltin = this.builtinPath(checked, path, text, start, end, word, range);
+
+    if (Option.isSome(fromBuiltin)) {
+      return fromBuiltin;
+    }
+
+    let fromText = this.textFunctionPath(checked, path, text, start, word, range);
+
+    if (Option.isSome(fromText)) {
+      return fromText;
+    }
+
+    let fromRecord = this.recordField(checked, path, text, start, word, range);
+
+    if (Option.isSome(fromRecord)) {
+      return fromRecord;
+    }
+
+    return this.declaredHere(checked, path, text, start, end, word, range);
+  }
+
+  let testName(mut this, checked: CheckedProject, path: str, text: str, offset: usize): Option<SymbolAt> {
+    let index = moduleIndexOf(checked, path) |> try;
+    let module: View<ResolvedModule> = checked.resolved.modules[index];
+
+    for (let declaration in module.ast.declarations) {
+      let kind: View<DeclarationKind> = declaration.kind;
+
+      if (kind is Function { function }) {
+        if (function.testName is .Some(testAt)) {
+          if (testAt is (name, span)) {
+            if (usize.fromLossy(span.start) <= offset && offset < usize.fromLossy(span.end)) {
+              let key = SymbolKey {
+                module: module.modulePath.clone();
+                name: function.name.clone();
+                kind: SymbolKind.Function;
+              };
+
+              let range = SourceRange {
+                path: String.from(path);
+                startByte: span.start;
+                endByte: span.end;
+              };
+
+              let mut target = this.global(checked, path, text, key, name, range, Option.None);
+              target.name = name.clone();
+              target.kind = SymbolAtKind.Test;
+              target.symbol = Option.None;
+
+              return Option.Some(target);
+            }
+          }
+        }
+      }
+    }
+
+    return Option.None;
+  }
+
+  let reference(mut this, checked: CheckedProject, path: str, text: str, start: usize, end: usize, word: str, range: SourceRange): Option<SymbolAt> {
+    this.file(checked, path, text);
+    let mut best: Option<ResolvedReference> = Option.None;
+    let mut bestLength: u32 = 0;
+
+    if (this.file is .Some(records)) {
+      if (UnorderedMap.get(records.referencesAt, start) is .Some(indexes)) {
+        for (let index in indexes) {
+          let reference: View<ResolvedReference> = records.references[index];
+
+          if (this.holds(path, reference.range, start, end) && hasSegment(reference.name, word)) {
+            let length = reference.range.endByte - reference.range.startByte;
+
+            if (Option.isNone(best) || length < bestLength) {
+              best = Option.Some(reference.clone());
+              bestLength = length;
+            }
+          }
+        }
+      }
+    }
+
+    let .Some(reference) = best else { return Option.None; };
+
+    let ty = this.expressionType(checked, path, text, reference.range);
+    let target: View<ReferenceTarget> = reference.target;
+
+    if (target is Global { key }) {
+      return Option.Some(this.global(checked, path, text, key, word, range, move ty));
+    }
+
+    if (target is GlobalVariant { module: owner, variant }) {
+      let name = SymbolKey.memberName(owner, variant);
+      let mut found: Option<SymbolKey> = Option.None;
+
+      for (let symbol in checked.resolved.symbols) {
+        if (Option.isNone(found) && symbol.key.kind == SymbolKind.Variant && symbol.key.name == name) {
+          found = Option.Some(symbol.key.clone());
+        }
+      }
+
+      let .Some(key) = found else { return Option.None; };
+
+      return Option.Some(this.global(checked, path, text, key, word, range, move ty));
+    }
+
+    if (target is Local { name, declaration, node }) {
+      let mut localType = this.localType(checked, node);
+
+      if (Option.isNone(localType)) {
+        localType = ty;
+      }
+
+      let mut local = plainAt(name.clone(), SymbolAtKind.Local, range.clone());
+      local.typeExpr = localType;
+      Vec.push(mut local.declarations, declaration.clone());
+
+      return Option.Some(local);
+    }
+
+    return Option.None;
+  }
+
+  let pipelineStage(mut this, checked: CheckedProject, path: str, text: str, word: str, range: SourceRange): Option<SymbolAt> {
+    this.file(checked, path, text);
+    let mut owner: Option<SymbolKey> = Option.None;
+
+    if (this.file is .Some(records)) {
+      for (let stage in records.pipelineNames) {
+        if (Option.isNone(owner) && stage.range == range) {
+          owner = Option.Some(stage.owner.clone());
+        }
+      }
+    }
+
+    let .Some(found) = owner else { return Option.None; };
+
+    let key = found.member(word, SymbolKind.Method);
+    let ty = this.expressionType(checked, path, text, range);
+
+    return Option.Some(this.global(checked, path, text, key, word, range, move ty));
+  }
+
+  let methodCall(mut this, checked: CheckedProject, path: str, text: str, start: usize, end: usize, word: str, range: SourceRange): Option<SymbolAt> {
+    this.file(checked, path, text);
+    let mut callStart: Option<u32> = Option.None;
+
+    if (this.file is .Some(records)) {
+      for (let call in records.methodCalls) {
+        if (Option.isNone(callStart) && call.range.path == path && usize.fromLossy(call.range.endByte) == end && call.name == word) {
+          callStart = Option.Some(call.range.startByte);
+        }
+      }
+    }
+
+    let .Some(fromAt) = callStart else { return Option.None; };
+
+    let receiver = SourceRange {
+      path: String.from(path);
+      startByte: fromAt;
+      endByte: u32.fromLossy(start - 1);
+    };
+
+    let receiverType = this.expressionType(checked, path, text, receiver);
+    let mut symbolKey: Option<SymbolKey> = Option.None;
+
+    if (Option.isSome(receiverType)) {
+      let owner = named(Option.unwrap(move receiverType));
+
+      if (owner is .Some(pair)) {
+        if (pair is (module, ownerName)) {
+          symbolKey = methodNamed(checked, module, SymbolKey.memberName(ownerName, word));
+        }
+      }
+    }
+
+    if (symbolKey is .Some(key)) {
+      return Option.Some(this.global(checked, path, text, key, word, range, Option.None));
+    }
+
+    return Option.Some(plainAt(String.from(word), SymbolAtKind.Method, range.clone()));
+  }
+
+  let fieldAccess(mut this, checked: CheckedProject, path: str, text: str, start: usize, end: usize, word: str, range: SourceRange): Option<SymbolAt> {
+    if (start == 0 || String.byteAt(text, start - 1) != b'.') {
+      return Option.None;
+    }
+
+    this.file(checked, path, text);
+    let mut candidates: Vec<ExpressionInfo> = Vec.new();
+
+    if (this.file is .Some(records)) {
+      for (let expression in records.expressions) {
+        let fromAt = usize.fromLossy(expression.range.startByte);
+
+        if (expression.range.path == path && usize.fromLossy(expression.range.endByte) == end && fromAt < start) {
+          Vec.push(mut candidates, expression.clone());
+        }
+      }
+    }
+
+    // `s + p.x` ends where `p.x` does: the access is the one whose
+    // receiver, before the `.`, is a typed expression.
+    let mut found: Option<(ExpressionInfo, String, String)> = Option.None;
+
+    for (let candidate in candidates) {
+      if (Option.isNone(found) && !isClosure(candidate.typeName)) {
+        let fromAt = usize.fromLossy(candidate.range.startByte);
+
+        // A field shorthand's parameter is written as its dot
+        // (06 §15.08 "Field shorthand").
+        let receiverEnd = if (fromAt + 1 == start) {
+          start
+        }
+        else {
+          start - 1
+        };
+
+        let receiver = SourceRange {
+          path: String.from(path);
+          startByte: candidate.range.startByte;
+          endByte: u32.fromLossy(receiverEnd);
+        };
+
+        let receiverType = this.expressionType(checked, path, text, receiver);
+
+        if (Option.isSome(receiverType)) {
+          let owner = named(Option.unwrap(move receiverType));
+
+          if (owner is .Some(pair)) {
+            if (pair is (module, ownerName)) {
+              found = Option.Some((candidate.clone(), module.clone(), ownerName.clone()));
+            }
+          }
+        }
+      }
+    }
+
+    let .Some(triple) = found else { return Option.None; };
+
+    let (access, module, owner) = triple;
+    let subTable = this.subTableVariant(checked, path, text, access.typeName, word);
+
+    if (subTable is .Some(variant)) {
+      return Option.Some(this.global(checked, path, text, variant, word, range, access.typeName.clone()));
+    }
+
+    let variantKey = this.variantPath(checked, path, text, access, start, word);
+
+    if (variantKey is .Some(variant)) {
+      return Option.Some(this.global(checked, path, text, variant, word, range, access.typeName.clone()));
+    }
+
+    let declaration = this.fieldDeclaration(checked, path, text, module, owner, word);
+    let mut target = plainAt(String.from(word), SymbolAtKind.Field, range.clone());
+    target.typeExpr = access.typeName.clone();
+
+    if (Option.isSome(declaration)) {
+      Vec.push(mut target.declarations, Option.unwrap(move declaration));
+    }
+
+    return Option.Some(target);
+  }
+
+  let recordField(mut this, checked: CheckedProject, path: str, text: str, start: usize, word: str, range: SourceRange): Option<SymbolAt> {
+    this.file(checked, path, text);
+    let mut entry: Option<(Span, Option<String>)> = Option.None;
+
+    if (this.file is .Some(records)) {
+      if (UnorderedMap.get(records.recordFields, start) is .Some(found)) {
+        entry = Option.Some(found.clone());
+      }
+    }
+
+    let .Some(pair) = entry else { return Option.None; };
+
+    let (literal, variant) = pair;
+
+    let literalRange = SourceRange {
+      path: String.from(path);
+      startByte: literal.start;
+      endByte: literal.end;
+    };
+
+    let ty = this.expressionType(checked, path, text, literalRange);
+
+    let .Some(written) = ty else { return Option.None; };
+
+    let .Some(names) = named(move written) else { return Option.None; };
+
+    let (module, owner) = names;
+    // A variant's literal has the variant's type, `Shape.Circle`.
+    let key = SymbolKey { module: Vec.new(); name: owner.clone(); kind: SymbolKind.Variant };
+    let split = key.splitMember();
+
+    if (split is .Some(parts) && parts is (unionName, variantName)) {
+      let .Some(declared) = this.variantFieldDeclaration(checked, path, text, module, unionName, variantName, word) else {
+        return Option.None;
+      };
+
+      return Option.Some(this.fieldAt(checked, path, text, word, range, move declared));
+    }
+
+    let mut declaration: Option<SourceRange> = Option.None;
+
+    if (variant is .Some(variantName)) {
+      declaration = this.variantFieldDeclaration(checked, path, text, module, owner, variantName, word);
+    }
+
+    if (Option.isNone(declaration)) {
+      declaration = this.fieldDeclaration(checked, path, text, module, owner, word);
+    }
+
+    let .Some(found) = declaration else { return Option.None; };
+
+    return Option.Some(this.fieldAt(checked, path, text, word, range, move found));
+  }
+
+  let fieldAt(mut this, checked: CheckedProject, path: str, text: str, word: str, range: SourceRange, move declaration: SourceRange): SymbolAt {
+    let mut target = plainAt(String.from(word), SymbolAtKind.Field, range.clone());
+    Vec.push(mut target.declarations, move declaration);
+
+    return target;
+  }
+
+  let variantPath(mut this, checked: CheckedProject, path: str, text: str, access: ExpressionInfo, start: usize, word: str): Option<SymbolKey> {
+    let fromAt = usize.fromLossy(access.range.startByte);
+    this.file(checked, path, text);
+    let mut owner: Option<SymbolKey> = Option.None;
+    let mut seen = false;
+
+    if (this.file is .Some(records)) {
+      if (UnorderedMap.get(records.referencesAt, fromAt) is .Some(indexes)) {
+        for (let index in indexes) {
+          let reference: View<ResolvedReference> = records.references[index];
+
+          if (!seen && usize.fromLossy(reference.range.endByte) + 1 == start) {
+            seen = true;
+            let target: View<ReferenceTarget> = reference.target;
+
+            if (target is Global { key }) {
+              owner = Option.Some(key.clone());
+            }
+          }
+        }
+      }
+    }
+
+    let .Some(ownerKey) = owner else { return Option.None; };
+
+    if (ownerKey.kind != SymbolKind.Type) {
+      return Option.None;
+    }
+
+    let variant = ownerKey.member(word, SymbolKind.Variant);
+    let mut declared = false;
+
+    for (let symbol in checked.resolved.symbols) {
+      if (symbol.key == variant) {
+        declared = true;
+      }
+    }
+
+    if (declared) {
+      return Option.Some(variant);
+    }
+
+    return Option.None;
+  }
+
+  let subTableVariant(mut this, checked: CheckedProject, path: str, text: str, ty: Option<TypeExpr>, word: str): Option<SymbolKey> {
+    let .Some(row) = tableRow(ty) else { return Option.None; };
+
+    let (rowModule, rowName) = row;
+
+    for (let symbol in checked.resolved.symbols) {
+      if (symbol.key.kind == SymbolKind.Variant && symbol.key.name == rowName && joinTexts(symbol.key.module, ":") == rowModule) {
+        let split = symbol.key.splitMember();
+
+        if (split is .Some(parts)) {
+          if (parts is (_, variant) && variant == word) {
+            return Option.Some(symbol.key.clone());
+          }
+        }
+      }
+    }
+
+    return Option.None;
+  }
+
+  let textFunctionPath(mut this, checked: CheckedProject, path: str, text: str, start: usize, word: str, range: SourceRange): Option<SymbolAt> {
+    if (!isTextFunction(word) || start == 0) {
+      return Option.None;
+    }
+
+    let ownerEnd = start - 1;
+
+    if (String.byteAt(text, ownerEnd) != b'.') {
+      return Option.None;
+    }
+
+    let (ownerStart, ownerWordEnd) = wordAt(text, ownerEnd) |> try;
+    this.file(checked, path, text);
+    let mut found: Option<SymbolKey> = Option.None;
+
+    if (this.file is .Some(records)) {
+      for (let reference in records.references) {
+        let target: View<ReferenceTarget> = reference.target;
+
+        if (target is Global { key }) {
+          if (Option.isNone(found) && reference.range.path == path && usize.fromLossy(reference.range.startByte) == ownerStart && key.kind == SymbolKind.Type) {
+            found = Option.Some(key.clone());
+          }
+        }
+      }
+    }
+
+    let .Some(key) = found else { return Option.None; };
+
+    let mut hasTexts = false;
+
+    for (let module in checked.resolved.modules) {
+      if (module.modulePath == key.module && hasUnionTexts(module, key.name)) {
+        hasTexts = true;
+      }
+    }
+
+    if (!hasTexts) {
+      return Option.None;
+    }
+
+    let owner = key.name.clone();
+
+    let signature: String = if (word == "toText") {
+      "let {owner}.toText(value: {owner}): str"
+    }
+    else {
+      "let {owner}.tryFromText(text: str): Option<{owner}>"
+    };
+
+    let member = key.member(word, SymbolKind.Function);
+    let mut target = plainAt(String.from(word), SymbolAtKind.Function, range.clone());
+
+    target.symbol = Option.Some(SymbolRef {
+      module: joinTexts(member.module, ":");
+      name: member.name.clone();
+      kind: SemanticSymbolKind.Function;
+    });
+
+    target.derivedSignature = Option.Some(signature);
+
+    return Option.Some(target);
+  }
+
+  let builtinPath(mut this, checked: CheckedProject, path: str, text: str, start: usize, end: usize, word: str, range: SourceRange): Option<SymbolAt> {
+    if (start == 0) {
+      return Option.None;
+    }
+
+    let ownerEnd = start - 1;
+
+    if (String.byteAt(text, ownerEnd) != b'.') {
+      return Option.None;
+    }
+
+    let (ownerStart, ownerWordEnd) = wordAt(text, ownerEnd) |> try;
+    let owner = String.from(text[ownerStart..ownerEnd]);
+    this.file(checked, path, text);
+    let mut builtin = false;
+
+    if (this.file is .Some(records)) {
+      for (let reference in records.references) {
+        let target: View<ReferenceTarget> = reference.target;
+
+        if (target is Global { key }) {
+          if (reference.range.path == path && usize.fromLossy(reference.range.startByte) == ownerStart && Vec.len(key.module) == 1 && key.module[0] == "builtin") {
+            builtin = true;
+          }
+        }
+      }
+    }
+
+    if (!builtin) {
+      return Option.None;
+    }
+
+    // The checker types the call and its argument, not the callee:
+    // `Fn(argument) -> call`.
+    let length = String.len(text);
+
+    if (end >= length || String.byteAt(text, end) != b'(') {
+      return Option.None;
+    }
+
+    let rest = String.from(text[end + 1..length]);
+    let inside = end + 1 + (String.len(rest) - String.len(rest.trimStart()));
+    let mut callEnd: u32 = 0;
+    let mut callType: Option<TypeExpr> = Option.None;
+    let mut hasCall = false;
+    let mut argument: Option<TypeExpr> = Option.None;
+
+    if (this.file is .Some(records)) {
+      for (let expression in records.expressions) {
+        if (!hasCall && expression.range.path == path && usize.fromLossy(expression.range.startByte) == ownerStart && usize.fromLossy(expression.range.endByte) > end) {
+          hasCall = true;
+          callEnd = expression.range.endByte;
+          callType = expression.typeName.clone();
+        }
+      }
+
+      let mut widest: u32 = 0;
+      let mut any = false;
+
+      for (let expression in records.expressions) {
+        if (hasCall && expression.range.path == path && usize.fromLossy(expression.range.startByte) == inside && expression.range.endByte < callEnd) {
+          if (!any || expression.range.endByte >= widest) {
+            any = true;
+            widest = expression.range.endByte;
+            argument = expression.typeName.clone();
+          }
+        }
+      }
+    }
+
+    if (!hasCall) {
+      return Option.None;
+    }
+
+    let .Some(result) = callType else { return Option.None; };
+
+    let mut parameters: Vec<TypeExpr> = Vec.new();
+
+    if (Option.isSome(argument)) {
+      Vec.push(mut parameters, Option.unwrap(move argument));
+    }
+
+    let mut target = plainAt(String.from(word), SymbolAtKind.Function, range.clone());
+
+    target.symbol = Option.Some(SymbolRef {
+      module: String.from("builtin");
+      name: "{owner}.{word}";
+      kind: SemanticSymbolKind.Function;
+    });
+
+    target.typeExpr = Option.Some(TypeExpr.Function {
+      parameters: parameters;
+      result: Box.new(move result);
+    });
+
+    return Option.Some(target);
+  }
+
+  let declaredHere(mut this, checked: CheckedProject, path: str, text: str, start: usize, end: usize, word: str, range: SourceRange): Option<SymbolAt> {
+    let method = this.traitMethodHere(checked, path, text, start, word, range);
+
+    if (Option.isSome(method)) {
+      return method;
+    }
+
+    this.file(checked, path, text);
+    let mut best: Option<SymbolKey> = Option.None;
+    let mut bestSize: u32 = 0;
+
+    if (this.file is .Some(records)) {
+      for (let symbol in records.symbols) {
+        if (lastSegment(symbol.key.name) == word) {
+          if (symbol.declaration is .Some(declaration)) {
+            let size = declaration.endByte - declaration.startByte;
+
+            if (isAt(this.firstIn(path, text, declaration, word), start) && (Option.isNone(best) || size < bestSize)) {
+              best = Option.Some(symbol.key.clone());
+              bestSize = size;
+            }
+          }
+        }
+      }
+    }
+
+    if (best is .Some(key)) {
+      return Option.Some(this.global(checked, path, text, key, word, range, Option.None));
+    }
+
+    // A method's `.srd` signature: the resolver keeps the body's symbol.
+    let resolved: View<ResolvedProject> = checked.resolved;
+    let mut bodyKey: Option<SymbolKey> = Option.None;
+
+    for (let pair in resolved.methodSignatures) {
+      if (pair is (body, signature)) {
+        if (Option.isNone(bodyKey) && isAt(this.firstIn(path, text, signature, word), start)) {
+          bodyKey = symbolDeclaredAt(resolved, body);
+        }
+      }
+    }
+
+    if (bodyKey is .Some(key)) {
+      return Option.Some(this.global(checked, path, text, key, word, range, Option.None));
+    }
+
+    let field = this.recordFieldAt(checked, path, text, start, word);
+
+    if (Option.isSome(field)) {
+      let mut target = plainAt(String.from(word), SymbolAtKind.Field, range.clone());
+      Vec.push(mut target.declarations, Option.unwrap(move field));
+
+      return Option.Some(target);
+    }
+
+    let mut local: Option<(String, SourceRange, NodeKey)> = Option.None;
+
+    if (this.file is .Some(records)) {
+      for (let reference in records.references) {
+        let target: View<ReferenceTarget> = reference.target;
+
+        if (target is Local { name, declaration, node }) {
+          if (Option.isNone(local) && name == word && isAt(this.firstIn(path, text, declaration, word), start)) {
+            local = Option.Some((name.clone(), declaration.clone(), node));
+          }
+        }
+      }
+    }
+
+    if (Option.isNone(local)) {
+      // A local nothing uses is declared all the same.
+      for (let binding in resolved.locals) {
+        if (Option.isNone(local) && binding.name == word && isAt(this.firstIn(path, text, binding.declaration, word), start)) {
+          local = Option.Some((binding.name.clone(), binding.declaration.clone(), binding.node));
+        }
+      }
+    }
+
+    let .Some(found) = local else { return Option.None; };
+
+    let (name, declaration, node) = found;
+    let mut target = plainAt(move name, SymbolAtKind.Local, range.clone());
+    target.typeExpr = this.localType(checked, node);
+    Vec.push(mut target.declarations, move declaration);
+
+    return Option.Some(target);
+  }
+
+  let traitMethodHere(mut this, checked: CheckedProject, path: str, text: str, start: usize, word: str, range: SourceRange): Option<SymbolAt> {
+    let index = moduleIndexOf(checked, path) |> try;
+    let module: View<ResolvedModule> = checked.resolved.modules[index];
+
+    for (let declaration in module.ast.declarations) {
+      let kind: View<DeclarationKind> = declaration.kind;
+
+      if (kind is Trait { declaration: declared }) {
+        for (let method in declared.methods) {
+          let methodRange = module.source.range(method.span);
+
+          if (method.name == word && isAt(this.firstIn(path, text, methodRange, word), start)) {
+            let mut target = plainAt(String.from(word), SymbolAtKind.Method, range.clone());
+
+            target.symbol = Option.Some(SymbolRef {
+              module: joinTexts(module.modulePath, ":");
+              name: SymbolKey.memberName(declared.name, word);
+              kind: SemanticSymbolKind.Method;
+            });
+
+            Vec.push(mut target.declarations, move methodRange);
+
+            return Option.Some(target);
+          }
+        }
+      }
+    }
+
+    return Option.None;
+  }
+
+  let global(mut this, checked: CheckedProject, path: str, text: str, key: SymbolKey, word: str, range: SourceRange, move ty: Option<TypeExpr>): SymbolAt {
+    // With a method's `.srd` signature, which the resolver pairs with its
+    // body.
+    let mut declarations = this.declarationsOf(checked, key);
+    Vec.sortBy(mut declarations, (declaration) => !declaration.path.endsWith(".srd"));
+    Vec.dedup(mut declarations);
+    let kind = symbolKind(key.kind);
+
+    let symbol = SymbolRef {
+      module: joinTexts(key.module, ":");
+      name: key.name.clone();
+      kind: kind;
+    };
+
+    let mut effects: Vec<String> = Vec.new();
+    let mut effectsComputed = false;
+    let mut receiverFields: Option<ReceiverFields> = Option.None;
+
+    if (!this.brief) {
+      let mut found = false;
+
+      for (let info in checked.model.symbols) {
+        if (!found && info.symbol == symbol) {
+          found = true;
+          effects = info.effects.names.clone();
+          effectsComputed = info.effectsComputed;
+          receiverFields = info.ownership.receiverFields.clone();
+        }
+      }
+    }
+
+    let mut derivedTraits: Vec<DerivedTraitInfo> = Vec.new();
+
+    if (!this.brief && kind == SemanticSymbolKind.Type) {
+      let mut found = false;
+
+      for (let info in checked.model.types) {
+        if (!found && info.typeName.module == symbol.module && info.typeName.name == symbol.name) {
+          found = true;
+          derivedTraits = info.derivedTraits.clone();
+        }
+      }
+    }
+
+    let mut shownType: Option<TypeExpr> = Option.None;
+
+    if (kind != SemanticSymbolKind.Type && kind != SemanticSymbolKind.Trait) {
+      shownType = ty;
+    }
+
+    let mut derivedSignature: Option<String> = Option.None;
+
+    if (!this.brief) {
+      derivedSignature = this.derivedSignature(checked, path, text, key);
+    }
+
+    let mut global: Option<GlobalInfo> = Option.None;
+
+    if (!this.brief && OrderedMap.get(checked.globals, key.clone()) is .Some(outcome)) {
+      global = Option.Some { value: GlobalInfo.of(outcome.clone()) };
+    }
+
+    return SymbolAt {
+      name: String.from(word);
+      kind: symbolAtKind(kind);
+      range: range.clone();
+      symbol: Option.Some(symbol);
+      typeExpr: shownType;
+      declarations: declarations;
+      effects: effects;
+      effectsComputed: effectsComputed;
+      derivedSignature: derivedSignature;
+      derivedTraits: derivedTraits;
+      receiverFields: receiverFields;
+      binding: Option.None;
+      mode: Option.None;
+      global: global;
+    };
+  }
+
+  let derivedSignature(mut this, checked: CheckedProject, path: str, text: str, key: SymbolKey): Option<String> {
+    let resolved: View<ResolvedProject> = checked.resolved;
+    let fromAt = signatureFrom(resolved, key) |> try;
+    let site = functionForSymbol(resolved, key) |> try;
+    let function = functionAt(resolved, site) |> try;
+    let mut parameters: Vec<String> = Vec.new();
+
+    for (let parameter in function.parameters) {
+      let mut written = String.new();
+
+      if (parameter.mode == ParameterMode.Mut) {
+        String.push(mut written, "mut ");
+      }
+      else if (parameter.mode == ParameterMode.Move) {
+        String.push(mut written, "move ");
+      }
+
+      String.push(mut written, parameter.name);
+
+      if (parameter.ty is .Some(ty)) {
+        String.push(mut written, ": ");
+
+        if (parameter.mode == ParameterMode.Mut) {
+          String.push(mut written, writtenWithoutLastReference(ty));
+        }
+        else {
+          String.push(mut written, ty.written());
+        }
+      }
+
+      Vec.push(mut parameters, move written);
+    }
+
+    let mut result = String.new();
+
+    if (function.result is .Some(written)) {
+      String.push(mut result, ": ");
+      String.push(mut result, written.written());
+    }
+
+    let name = function.name.clone();
+    let listed = joinTexts(parameters, ", ");
+    let traitName = fromAt.name.clone();
+
+    return Option.Some("let {name}({listed}){result} // from `{traitName}`");
+  }
+
+  let fieldDeclaration(mut this, checked: CheckedProject, path: str, text: str, module: str, owner: str, name: str): Option<SourceRange> {
+    for (let candidate in checked.resolved.modules) {
+      if (joinTexts(candidate.modulePath, ":") == module) {
+        let found = recordFieldIn(candidate, owner, name);
+
+        if (Option.isSome(found)) {
+          return found;
+        }
+      }
+    }
+
+    return Option.None;
+  }
+
+  let variantFieldDeclaration(mut this, checked: CheckedProject, path: str, text: str, module: str, owner: str, variant: str, name: str): Option<SourceRange> {
+    for (let candidate in checked.resolved.modules) {
+      if (joinTexts(candidate.modulePath, ":") == module) {
+        let found = variantFieldIn(candidate, owner, variant, name);
+
+        if (Option.isSome(found)) {
+          return found;
+        }
+      }
+    }
+
+    return Option.None;
+  }
+
+  let recordFieldAt(mut this, checked: CheckedProject, path: str, text: str, start: usize, word: str): Option<SourceRange> {
+    let index = moduleIndexOf(checked, path) |> try;
+    let module: View<ResolvedModule> = checked.resolved.modules[index];
+
+    for (let declaration in module.ast.declarations) {
+      let kind: View<DeclarationKind> = declaration.kind;
+
+      if (kind is Type { declaration: declared }) {
+        let definition: View<TypeDefinition> = declared.definition;
+
+        if (definition is Record { fields }) {
+          for (let field in fields) {
+            let range = module.source.range(field.span);
+
+            if (field.name == word && usize.fromLossy(range.startByte) == start) {
+              return Option.Some(range);
+            }
+          }
+        }
+      }
+    }
+
+    return Option.None;
+  }
+
+  let withBinding(mut this, checked: CheckedProject, path: str, text: str, move mut target: SymbolAt, reported: bool): SymbolAt {
+    if (!reported || target.kind != SymbolAtKind.Local || Vec.len(target.declarations) == 0) {
+      return target;
+    }
+
+    this.file(checked, path, text);
+    let mut node: Option<NodeKey> = Option.None;
+
+    if (this.file is .Some(records)) {
+      for (let reference in records.references) {
+        let referenced: View<ReferenceTarget> = reference.target;
+
+        if (referenced is Local { name: _, declaration: declared, node: declaring }) {
+          if (Option.isNone(node) && declared == target.declarations[0]) {
+            node = Option.Some(declaring);
+          }
+        }
+      }
+    }
+
+    let .Some(found) = node else { return target; };
+
+    let mut binding: AtLocalBinding = AtLocalBinding.Value;
+
+    if (NodeMap.get(checked.analysis.types.parameterModes, found) is .Some(mode)) {
+      binding = AtLocalBinding.Parameter;
+      target.mode = Option.Some(modeNameOf(mode));
+    }
+    else if (NodeMap.get(checked.analysis.types.elaborations, found) is .Some(elaboration)) {
+      if (elaboration is ViewBinding) {
+        binding = AtLocalBinding.View;
+      }
+    }
+
+    target.binding = Option.Some(binding);
+
+    return target;
+  }
+
+  let localType(mut this, checked: CheckedProject, node: NodeKey): Option<TypeExpr> {
+    let ty = NodeMap.get(checked.analysis.types.localTypes, node) |> try;
+
+    return typeExprFromType(checked.analysis.types, ty);
+  }
+
+  let expressionType(mut this, checked: CheckedProject, path: str, text: str, range: SourceRange): Option<TypeExpr> {
+    if (range.path != path) {
+      return Option.None;
+    }
+
+    this.file(checked, path, text);
+
+    if (this.file is .Some(records)) {
+      if (UnorderedMap.get(records.expressionAt, (range.startByte, range.endByte)) is .Some(index)) {
+        return records.expressions[index].typeName.clone();
+      }
+    }
+
+    return Option.None;
+  }
+
+  let holds(this, path: str, range: SourceRange, start: usize, end: usize): bool {
+    return
+      range.path == path
+      && usize.fromLossy(range.startByte) <= start
+      && end <= usize.fromLossy(range.endByte);
+  }
+
+  let firstIn(this, path: str, text: str, range: SourceRange, word: str): Option<usize> {
+    if (range.path != path) {
+      return Option.None;
+    }
+
+    let fromAt = usize.fromLossy(range.startByte);
+    let mut to = usize.fromLossy(range.endByte);
+
+    if (to > String.len(text)) {
+      to = String.len(text);
+    }
+
+    if (fromAt > to || Option.isNone(text.slice(fromAt, to))) {
+      return Option.None;
+    }
+
+    let wordLength = String.len(word);
+
+    if (wordLength == 0) {
+      return Option.None;
+    }
+
+    let mut at = fromAt;
+
+    while (at + wordLength <= to) {
+      if (matchesAt(text, at, word)) {
+        if (wordAt(text, at) is .Some(bounds)) {
+          if (bounds is (wordStart, wordEnd)) {
+            if (wordStart == at && wordEnd == at + wordLength) {
+              return Option.Some(at);
+            }
+          }
+        }
+
+        at = at + wordLength;
+      }
+      else {
+        at = at + 1;
+      }
+    }
+
+    return Option.None;
+  }
+}
+
+export let symbolAt(session: SaiSession, move params: SymbolAtParams): Result<SymbolAtResult, SaiCallError> {
+  let (checked, snapshot, target) = targetAt(session, move params) |> try;
+
+  return Result.Ok(SymbolAtResult {
+    target: target;
+    meta: ResultMeta {
+      truncated: false;
+      continuation: Option.None;
+      snapshot: session.metaSnapshot(snapshot);
+    };
+  });
+}
+
+export let targetAt(session: SaiSession, move params: SymbolAtParams): Result<(Arc<CheckedProject>, String, Option<SymbolAt>), SaiCallError> {
+  let mut project = session.loadProject() |> try;
+
+  if (params.sources is .Some(overlays)) {
+    applyOverlays(mut project, overlays.clone()) |> try;
+  }
+
+  let (checked, snapshot) = session.checkUnrecorded(move project, params.expectedSnapshot.clone()) |> try;
+  let target = targetIn(session, checked, params.path, params.offset) |> try;
+  return Result.Ok((checked, snapshot, target));
+}
+
+// The symbol at `offset` of the file at `written` in a project already
+// checked.
+export let targetIn(session: SaiSession, checked: Arc<CheckedProject>, written: str, offset: u32): Result<Option<SymbolAt>, SaiCallError> {
+  let mut found = targetsIn(session, checked, written, Vec.from([offset])) |> try;
+  return Result.Ok(Vec.remove(mut found, 0));
+}
+
+// The symbols at `offsets` of the file at `written` in a project already
+// checked, one finder reading the file's records for all of them.
+export let targetsIn(session: SaiSession, checked: Arc<CheckedProject>, written: str, offsets: Vec<u32>): Result<Vec<Option<SymbolAt>>, SaiCallError> {
+  let path = Result.unwrapOr(normalizeSourcePath(written), String.from(written));
+  let mut moduleText: Option<String> = Option.None;
+
+  for (let module in checked.resolved.modules) {
+    if (Option.isNone(moduleText) && module.sourcePath == path) {
+      moduleText = Option.Some(String.from(module.source.text()));
+    }
+  }
+
+  let .Some(text) = moduleText else {
+    return Result.Err(SaiCallError.Operation {
+      error: SaiError.notFound("file.not_found", "path", jsonText(written));
+    });
+  };
+
+  let mut finder = Finder.new();
+  let reported = session.atLeast("1.20.0");
+  let mut targets: Vec<Option<SymbolAt>> = Vec.new();
+
+  for (let offset in offsets) {
+    let mut target = finder.at(checked, path, text, usize.fromLossy(offset));
+
+    if (Option.isSome(target)) {
+      target = Option.Some(finder.withBinding(checked, path, text, Option.unwrap(move target), reported));
+    }
+
+    Vec.push(mut targets, move target);
+  }
+
+  return Result.Ok(targets);
+}
+
+// The identifier around `offset`, or ending at it.
+export let wordAt(text: str, offset: usize): Option<(usize, usize)> {
+  let length = String.len(text);
+
+  if (offset > length) {
+    return Option.None;
+  }
+
+  let mut start = offset;
+
+  while (start > 0 && isWordByte(String.byteAt(text, start - 1))) {
+    start = start - 1;
+  }
+
+  let mut end = offset;
+
+  while (end < length && isWordByte(String.byteAt(text, end))) {
+    end = end + 1;
+  }
+
+  if (start >= length) {
+    return Option.None;
+  }
+
+  let first = String.byteAt(text, start);
+
+  if (start < end && !(first >= b'0' && first <= b'9')) {
+    return Option.Some((start, end));
+  }
+
+  return Option.None;
+}
+
+// The module and name of a named type, through any references.
+export let named(move ty: TypeExpr): Option<(String, String)> {
+  if (ty is Named { module, name, arguments: _ }) {
+    return Option.Some((module.clone(), name.clone()));
+  }
+
+  if (ty is Primitive { name }) {
+    return Option.Some((String.from("builtin"), name.clone()));
+  }
+
+  if (ty is Reference { mutable: _, target }) {
+    let inner: View<TypeExpr> = target;
+
+    return named(inner.clone());
+  }
+
+  return Option.None;
+}
+
+// What a hover calls a symbol of the semantic model.
+export let symbolAtKind(kind: SemanticSymbolKind): SymbolAtKind {
+  return match (kind) {
+    | Type     => { SymbolAtKind.Type }
+    | Function => { SymbolAtKind.Function }
+    | Value    => { SymbolAtKind.Value }
+    | Method   => { SymbolAtKind.Method }
+    | Variant  => { SymbolAtKind.Variant }
+    | Trait    => { SymbolAtKind.Trait }
+  };
+}
+
+// A target with only its name, kind and range.
+let plainAt(move name: String, kind: SymbolAtKind, move range: SourceRange): SymbolAt {
+  return SymbolAt {
+    name: name;
+    kind: kind;
+    range: range;
+    symbol: Option.None;
+    typeExpr: Option.None;
+    declarations: Vec.new();
+    effects: Vec.new();
+    effectsComputed: false;
+    derivedSignature: Option.None;
+    derivedTraits: Vec.new();
+    receiverFields: Option.None;
+    binding: Option.None;
+    mode: Option.None;
+    global: Option.None;
+  };
+}
+
+// The overlays, or `null` when there are none.
+let overlaysOrNull(value: Option<Vec<SourceOverlay>>): Json {
+  if (value is .Some(overlays)) {
+    let mut items: Vec<Json> = Vec.new();
+
+    for (let overlay in overlays) {
+      Vec.push(mut items, overlay.toJson());
+    }
+
+    return jsonArray(move items);
+  }
+
+  return Json.Null;
+}
+
+// serde's text for a variant name no unit variant has.
+let unknownVariant(name: str, expected: str): String {
+  return "unknown variant `{name}`, expected one of {expected}";
+}
+
+// The index of the module whose source is `path`.
+let moduleIndexOf(checked: CheckedProject, path: str): Option<usize> {
+  let mut index: usize = 0;
+
+  while (index < Vec.len(checked.resolved.modules)) {
+    if (checked.resolved.modules[index].sourcePath == path) {
+      return Option.Some(index);
+    }
+
+    index = index + 1;
+  }
+
+  return Option.None;
+}
+
+let isWordByte(byte: u8): bool {
+  return
+    (byte >= b'a' && byte <= b'z')
+    || (byte >= b'A' && byte <= b'Z')
+    || (byte >= b'0' && byte <= b'9')
+    || byte == b'_';
+}
+
+// Whether `word` is one of the `.`-separated segments of `name`.
+let hasSegment(name: str, word: str): bool {
+  for (let segment in name.split(".")) {
+    if (segment == word) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The text after the last `.` of `name`, or all of it.
+let lastSegment(name: str): String {
+  let length = String.len(name);
+  let mut start = length;
+
+  while (start > 0 && String.byteAt(name, start - 1) != b'.') {
+    start = start - 1;
+  }
+
+  return String.from(name[start..length]);
+}
+
+// Whether `found` is `start`.
+let isAt(found: Option<usize>, start: usize): bool {
+  if (found is .Some(at)) {
+    return at == start;
+  }
+
+  return false;
+}
+
+// Whether `word` is written at byte `at` of `text`.
+let matchesAt(text: str, at: usize, word: str): bool {
+  let length = String.len(word);
+
+  if (at + length > String.len(text)) {
+    return false;
+  }
+
+  let mut index: usize = 0;
+
+  while (index < length) {
+    if (String.byteAt(text, at + index) != String.byteAt(word, index)) {
+      return false;
+    }
+
+    index = index + 1;
+  }
+
+  return true;
+}
+
+let isClosure(ty: Option<TypeExpr>): bool {
+  if (ty is .Some(written)) {
+    if (written is Closure { lambda: _, parameters: _, result: _ }) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// `ty` as written, without its last reference: `mut x: T` is `&mut T`
+// in the tree (02 §06.01.06).
+let writtenWithoutLastReference(ty: TypeExpression): String {
+  let full = ty.written();
+  let count = Vec.len(ty.references);
+
+  if (count == 0) {
+    return full;
+  }
+
+  let mut kept = String.new();
+  let mut prefix: usize = 0;
+  let mut index: usize = 0;
+
+  for (let reference in ty.references) {
+    let piece = if (reference == ReferenceKind.Shared) {
+      "&"
+    }
+    else {
+      "&mut "
+    };
+
+    if (index + 1 < count) {
+      String.push(mut kept, piece);
+    }
+
+    prefix = prefix + String.len(piece);
+    index = index + 1;
+  }
+
+  String.push(mut kept, full[prefix..String.len(full)]);
+
+  return kept;
+}
+
+let modeNameOf(mode: ParameterMode): ParameterModeName {
+  return match (mode) {
+    | Read => { ParameterModeName.Read }
+    | Mut  => { ParameterModeName.Mut }
+    | Move => { ParameterModeName.Move }
+  };
+}
+
+// The declaration of the symbol whose body starts at `body`.
+let symbolDeclaredAt(resolved: ResolvedProject, body: SourceRange): Option<SymbolKey> {
+  for (let symbol in resolved.symbols) {
+    if (symbol.declaration is .Some(declaration)) {
+      if (declaration == body) {
+        return Option.Some(symbol.key.clone());
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+let fieldIn(candidate: ResolvedModule, fields: Vec<FieldDeclaration>, name: str): Option<SourceRange> {
+  for (let field in fields) {
+    if (field.name == name) {
+      return Option.Some(candidate.source.range(field.span));
+    }
+  }
+
+  return Option.None;
+}
+
+let recordFieldIn(candidate: ResolvedModule, owner: str, name: str): Option<SourceRange> {
+  for (let declaration in candidate.ast.declarations) {
+    let kind: View<DeclarationKind> = declaration.kind;
+
+    if (kind is Type { declaration: declared }) {
+      let definition: View<TypeDefinition> = declared.definition;
+
+      if (declared.name == owner && definition is Record { fields }) {
+        return fieldIn(candidate, fields, name);
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+let variantFieldIn(candidate: ResolvedModule, owner: str, variant: str, name: str): Option<SourceRange> {
+  for (let declaration in candidate.ast.declarations) {
+    let kind: View<DeclarationKind> = declaration.kind;
+
+    if (kind is Type { declaration: declared }) {
+      let definition: View<TypeDefinition> = declared.definition;
+
+      if (declared.name == owner && definition is Union { variants }) {
+        return variantFieldOf(candidate, variants, variant, name);
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+let variantFieldOf(candidate: ResolvedModule, variants: Vec<VariantDeclaration>, variant: str, name: str): Option<SourceRange> {
+  for (let declared in variants) {
+    if (declared.name == variant) {
+      if (declared.fields is .Some(fields)) {
+        return fieldIn(candidate, fields, name);
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// The row type of a `Table<Row>`: its module and name.
+let tableRow(ty: Option<TypeExpr>): Option<(String, String)> {
+  if (ty is .Some(written)) {
+    if (written is Named { module: _, name, arguments }) {
+      if (name == "Table" && Vec.len(arguments) > 0) {
+        let first: View<TypeArgument> = arguments[0];
+
+        return rowNamed(first);
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+let rowNamed(argument: TypeArgument): Option<(String, String)> {
+  if (argument is Type { typeExpr: row }) {
+    if (row is Named { module: rowModule, name: rowName, arguments: _ }) {
+      return Option.Some((rowModule.clone(), rowName.clone()));
+    }
+  }
+
+  return Option.None;
+}
+
+// Whether a type named `name` in `module` is a union of text variants.
+let hasUnionTexts(module: ResolvedModule, name: str): bool {
+  for (let declaration in module.ast.declarations) {
+    let kind: View<DeclarationKind> = declaration.kind;
+
+    if (kind is Type { declaration: declared }) {
+      let definition: View<TypeDefinition> = declared.definition;
+
+      if (declared.name == name && Vec.len(declared.typeParameters) == 0 && definition is Union { variants }) {
+        return Option.isSome(unionTexts(variants));
+      }
+    }
+  }
+
+  return false;
+}
+
+let pushAll(mut entry: Vec<SourceRange>, found: Vec<SourceRange>) {
+  for (let signature in found) {
+    Vec.push(mut entry, signature.clone());
+  }
+}
+
+// A method named `name`: the one in `module` first, else the first declared.
+let methodNamed(checked: CheckedProject, module: str, name: String): Option<SymbolKey> {
+  let mut first: Option<SymbolKey> = Option.None;
+
+  for (let symbol in checked.resolved.symbols) {
+    if (symbol.key.kind == SymbolKind.Method && symbol.key.name == name) {
+      if (joinTexts(symbol.key.module, ":") == module) {
+        return Option.Some(symbol.key.clone());
+      }
+
+      if (Option.isNone(first)) {
+        first = Option.Some(symbol.key.clone());
+      }
+    }
+  }
+
+  return first;
+}

@@ -1,0 +1,1285 @@
+// Tables (02 §07.01, §07.02): row types, columns, flattened fields, row
+// views and handles.
+//
+// `t.f` on a `Table<T>` is the column of `f`, an unsized `Slice<F>` place:
+// it is indexed, borrowed or iterated, never used whole. A `@flatten` field
+// names no column; `t.f.x` is one, and `t.f[i]` is an element gathered from
+// its subfields, read whole only when `Copy` and never borrowed.
+
+import ast(joinTexts);
+import project:known(actsOnWholeUnionTable, sortedRole);
+import project:prelude(preludeModule);
+import typecheck(displayType, isPreludeType, unwrapReferenceType);
+import typecheck:closures(isCopyType);
+
+
+// The operations a table without `@handles` lacks (02 §07.02).
+let isHandleOperation(name: str): bool {
+  let names: Array<str, 7> = [
+    "pushHandle",
+    "tryPushHandle",
+    "get",
+    "getMut",
+    "removeHandle",
+    "addHandle",
+    "tryAddHandle",
+  ];
+
+  for (let candidate in names) {
+    if (candidate == name) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Whether `key` is one of the prelude types whose first argument is a row
+// type.
+let isRowType(key: SymbolKey): bool {
+  let names: Array<str, 4> = ["Table", "Row", "RowMut", "Handle"];
+
+  for (let candidate in names) {
+    if (isPreludeType(key, candidate)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Whether `found` holds `node`.
+export let nodeIs(found: Option<NodeKey>, node: NodeKey): bool {
+  if (found is .Some { value: held }) {
+    return held == node;
+  }
+
+  return false;
+}
+
+// The text of `span` in `module`, or `fallback` when the span is outside it.
+export let sliceOr(module: ResolvedModule, span: Span, fallback: str): String {
+  if (module.source.slice(span) is .Some { value: sliced }) {
+    return String.from(sliced);
+  }
+
+  return String.from(fallback);
+}
+
+// `ty` (references followed) as a table or row view, with its row type.
+export let tableView(ty: Type): Option<(TableView, Type)> {
+  let unwrapped = unwrapReferenceType(ty.clone());
+  let .Named { key: key, arguments: arguments } = unwrapped else { return Option.None; };
+  let mut view: TableView = TableView.Table;
+
+  if (isPreludeType(key, "Table")) {
+    view = TableView.Table;
+  }
+  else if (isPreludeType(key, "Row")) {
+    view = TableView.Row;
+  }
+  else if (isPreludeType(key, "RowMut")) {
+    view = TableView.RowMut;
+  }
+  else {
+    return Option.None;
+  }
+
+  if (Vec.len(arguments) == 0) {
+    return Option.None;
+  }
+
+  return Option.Some { value: (view, arguments[0].clone()) };
+}
+
+// The prelude type `name` applied to `arguments`.
+let preludeType(name: str, move arguments: Vec<Type>): Type {
+  let mut modulePath: Vec<String> = Vec.new();
+  Vec.push(mut modulePath, String.from(preludeModule()));
+  let key = SymbolKey { module: modulePath; name: String.from(name); kind: SymbolKind.Type };
+  return Type.Named { key: key; arguments: arguments };
+}
+
+// Whether `module` is the prelude.
+let isPreludeModule(module: ResolvedModule): bool {
+  return Vec.len(module.modulePath) == 1 && module.modulePath[0] == preludeModule();
+}
+
+// The row type of the first table `ty` mentions: a table operation's
+// signature names its table as a parameter or result.
+let tableRowIn(ty: Type): Option<Type> {
+  if (ty is .Named { key: key, arguments: arguments }) {
+    if (isPreludeType(key, "Table") && Vec.len(arguments) > 0) {
+      return Option.Some { value: arguments[0].clone() };
+    }
+
+    return firstTableRow(arguments);
+  }
+
+  if (ty is .Tuple { elements: elements }) {
+    return firstTableRow(elements);
+  }
+
+  if (ty is .Reference { target: target }) {
+    return tableRowIn(target);
+  }
+
+  if (ty is .Function { parameters: parameters, result: result }) {
+    let found = firstTableRow(parameters);
+
+    if (Option.isSome(found)) {
+      return found;
+    }
+
+    return tableRowIn(result);
+  }
+
+  return Option.None;
+}
+
+// The first row type any of `types` mentions.
+let firstTableRow(types: Vec<Type>): Option<Type> {
+  for (let ty in types) {
+    let found = tableRowIn(ty);
+
+    if (Option.isSome(found)) {
+      return found;
+    }
+  }
+
+  return Option.None;
+}
+
+// The index of the first variant with no name to select a sub-table with:
+// an anonymous record or a literal (02 §07.01).
+let unnamedVariant(variants: Vec<VariantDeclaration>): Option<usize> {
+  let mut at: usize = 0;
+
+  while (at < Vec.len(variants)) {
+    let form: View<VariantForm> = variants[at].form;
+
+    if (form is .AnonymousRecord || form is .LiteralValue) {
+      return Option.Some { value: at };
+    }
+
+    at = at + 1;
+  }
+
+  return Option.None;
+}
+
+// The code and message for a variant of a table's union that has no name.
+// The message holds `{row}`, which the caller fills.
+let unnamedVariantProblem(variant: VariantDeclaration): (String, String) {
+  let mut what = String.from("a literal variant");
+  let form: View<VariantForm> = variant.form;
+
+  if (form is .AnonymousRecord) {
+    what = String.from("an anonymous record variant");
+  }
+
+  let name = variant.name.clone();
+  let message = "a table of `\{row}` keeps one sub-table per variant, selected by its name, but `{name}` is {what} with no name; name it, as in `| Name \{ … }`";
+  return (String.from("T0063"), message);
+}
+
+// Whether a key column named `name` is among `key`.
+let hasColumn(key: Vec<(String, Type)>, name: str): bool {
+  for (let column in key) {
+    let (columnName, _) = column.clone();
+
+    if (columnName == name) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+impl TypeChecker = {
+  // Runs `run` with `node` marked as used as `using`.
+  let withPlaceUse<T>(mut this, node: NodeKey, using: PlaceUse, run: dyn Fn(mut TypeChecker) -> T @effects(alloc)): T {
+    let previous: Option<(NodeKey, PlaceUse)> = this.state.placeUse;
+    this.state.placeUse = Option.Some { value: (node, using) };
+    let result = run(mut this);
+    this.state.placeUse = previous;
+    return result;
+  }
+
+  let usedAs(this, node: NodeKey, using: PlaceUse): bool {
+    if (this.state.placeUse is .Some { value: current }) {
+      let (at, kind) = current;
+      return at == node && kind == using;
+    }
+
+    return false;
+  }
+
+  // The declared field `name` of the row type `row`, with whether it is
+  // flattened.
+  let rowField(mut this, project: ResolvedProject, row: Type, name: str): Option<(Type, bool)> {
+    let .Some { value: fields } = this.fieldsForType(project, row) else { return Option.None; };
+
+    for (let field in fields) {
+      if (field.name == name) {
+        let ty = this.typeFromExpressionForField(project, row, field);
+        return Option.Some { value: (ty, field.flatten) };
+      }
+    }
+
+    return Option.None;
+  }
+
+  // The type of `receiver.name` when the receiver is a table (a column,
+  // `Slice<F>`) or a row view (the field's type), or none for any other
+  // receiver. `Type.Error` when the row has no such field.
+  let tableFieldType(mut this, project: ResolvedProject, receiver: Type, name: str): Option<Type> {
+    let .Some { value: found } = tableView(receiver) else { return Option.None; };
+    let (view, row) = found;
+
+    if (view is .Table) {
+      let subTable = this.subTableType(receiver, row, name);
+
+      if (Option.isSome(subTable)) {
+        return subTable;
+      }
+    }
+
+    let .Some { value: field } = this.rowField(project, row, name) else {
+      return Option.Some { value: Type.Error };
+    };
+
+    let (ty, _) = field;
+
+    if (view is .Table) {
+      return Option.Some { value: preludeType("Slice", Vec.from([ty])) };
+    }
+
+    return Option.Some { value: ty };
+  }
+
+  // `shapes.Circle` on a `Table<Shape>` of a union: the sub-table of the
+  // variant, a `Table<Shape.Circle>` with the same allocator (02 §07.01).
+  let subTableType(this, receiver: Type, row: Type, name: str): Option<Type> {
+    let .Named { key: union, arguments: rowArguments } = row else { return Option.None; };
+
+    if (!(union.kind is .Type) || Vec.len(rowArguments) != 0) {
+      return Option.None;
+    }
+
+    let .Some { value: entry } = OrderedMap.get(this.declarations.typeDefinitions, union.clone()) else {
+      return Option.None;
+    };
+
+    let (_, declaration) = entry.clone();
+    let definition: View<TypeDefinition> = declaration.definition;
+    let .Union { variants: variants } = definition else { return Option.None; };
+    let mut named = false;
+
+    for (let variant in variants) {
+      if (variant.name == name) {
+        named = true;
+      }
+    }
+
+    if (!named) {
+      return Option.None;
+    }
+
+    let .Named { key: tableKey, arguments: tableArguments } = unwrapReferenceType(receiver.clone()) else {
+      return Option.None;
+    };
+
+    if (Vec.len(tableArguments) == 0) {
+      return Option.None;
+    }
+
+    let mut arguments: Vec<Type> = Vec.new();
+
+    Vec.push(mut arguments, Type.Named {
+      key: union.member(name, SymbolKind.Variant);
+      arguments: Vec.new();
+    });
+
+    let mut at: usize = 1;
+
+    while (at < Vec.len(tableArguments)) {
+      Vec.push(mut arguments, tableArguments[at].clone());
+      at = at + 1;
+    }
+
+    return Option.Some { value: Type.Named { key: tableKey; arguments: arguments } };
+  }
+
+  // Checks `expression`, a field access `value.name` already typed: a
+  // column is used only as a place, and a flattened field only in the ways
+  // a gathered element allows.
+  let checkTableField(mut this, project: ResolvedProject, moduleIndex: usize, expression: Expression, receiver: Type, name: str): unit {
+    let module = project.modules[moduleIndex];
+    let node = module.key(expression.id);
+    let .Some { value: found } = tableView(this.resolveType(project, receiver)) else { return; };
+    let (view, row) = found;
+    let .Some { value: field } = this.rowField(project, row, name) else { return; };
+    let (ty, flatten) = field;
+    let range = module.source.range(expression.span);
+    let text = sliceOr(module, expression.span, name);
+
+    if (view is .Table && flatten) {
+      NodeSet.insert(mut this.output.flattenedColumns, node);
+
+      if (!this.usedAs(node, PlaceUse.Base)) {
+        this.reportFlattened(range, "`{text}` is a flattened field: it names no column of its own; use a subfield column such as `{text}.x`, or an element `{text}[i]`");
+      }
+    }
+    else if (view is .Table) {
+      this.checkColumnUse(node, range, text);
+    }
+    else if (flatten) {
+      this.checkFlattenedElement(project, node, ty, range, text);
+    }
+  }
+
+  // `t.f.x`: a subfield column of the flattened field `t.f`.
+  let flattenedSubcolumn(mut this, project: ResolvedProject, moduleIndex: usize, expression: Expression, receiver: Type, name: str): Type {
+    let module = project.modules[moduleIndex];
+    let node = module.key(expression.id);
+    let range = module.source.range(expression.span);
+    let text = sliceOr(module, expression.span, name);
+    let mut element = Type.Error;
+    let resolved = this.resolveType(project, receiver);
+
+    if (resolved is .Named { arguments: arguments }) {
+      if (Vec.len(arguments) > 0) {
+        element = arguments[0].clone();
+      }
+    }
+
+    let .Some { value: field } = this.rowField(project, element, name) else {
+      let shown = displayType(element);
+      this.error("T0006", "type `{shown}` has no field `{name}`", move range);
+      return Type.Error;
+    };
+
+    let (ty, _) = field;
+    this.checkColumnUse(node, range, text);
+    return preludeType("Slice", Vec.from([ty]));
+  }
+
+  // T0061 for a column used whole: it is only indexed, borrowed, lent to a
+  // call (02 §06.01.06) or iterated (02 §07.02).
+  let checkColumnUse(mut this, node: NodeKey, range: SourceRange, text: str): unit {
+    let place =
+      nodeIs(this.state.borrowedOperand, node)
+      || nodeIs(this.state.argument, node)
+      || this.usedAs(node, PlaceUse.Base)
+      || this.usedAs(node, PlaceUse.Iterated);
+
+    if (!place) {
+      this.error("T0061", "the column `{text}` has no size of its own; index it as `{text}[i]`, give it to a call, or bind it as a view: `let column: View<Slice<T>> = {text};`", range.clone());
+    }
+  }
+
+  // `t.f[i]` or `row.f` of a flattened field `f`: no `F` is stored, so it
+  // is read whole only when `Copy`, written whole, or reached through a
+  // subfield, and never borrowed (02 §07.02).
+  let checkFlattenedElement(mut this, project: ResolvedProject, node: NodeKey, element: Type, range: SourceRange, text: str): unit {
+    let resolved = this.resolveType(project, element);
+    let name = displayType(resolved);
+    let mut problem = String.new();
+
+    if (nodeIs(this.state.borrowedOperand, node)) {
+      problem = "`{text}` is a flattened field: no `{name}` is stored to view; view a subfield such as `{text}.x`";
+    }
+    else if (this.usedAs(node, PlaceUse.Receiver)) {
+      problem = "`{text}` is a flattened field: a method call needs a reference to a whole `{name}`, which is not stored; work on its subfields";
+    }
+    else if (this.usedAs(node, PlaceUse.CompoundAssign)) {
+      problem = "`{text}` is a flattened field: a compound assignment writes a whole `{name}`, which is not stored; update its subfields";
+    }
+    else if (this.usedAs(node, PlaceUse.Iterated)) {
+      problem = "`{text}` is a flattened field: it names no column to iterate; iterate a subfield column such as `{text}.x`";
+    }
+    else if (this.usedAs(node, PlaceUse.Base) || this.usedAs(node, PlaceUse.Assign) || isCopyType(resolved, this.declarations.copyTypes)) {
+      return;
+    }
+    else {
+      problem = "`{text}` is a flattened field: reading it whole gathers a copy, but `{name}` is not `Copy`; read its subfields";
+    }
+
+    this.reportFlattened(range, move problem);
+  }
+
+  let reportFlattened(mut this, range: SourceRange, move message: String): unit {
+    this.error("T0066", move message, move range.clone());
+  }
+
+  // T0067: `t[i]` on a table (02 §07.02).
+  let reportTableIndex(mut this, move range: SourceRange): unit {
+    this.error("T0067", String.from("a table is not indexed: reach a row through `Table.row(t, i)` or an element through a column, `t.f[i]`"), move range);
+  }
+
+  // Records a written `Table<X>`, `Row<X>`, `RowMut<X>` or `Handle<X>` for
+  // the row-type check.
+  let noteRowType(mut this, module: ResolvedModule, key: SymbolKey, ty: Type, expression: TypeExpression): unit {
+    if (!isRowType(key)) {
+      return;
+    }
+
+    let .Named { arguments: arguments } = ty else { return; };
+
+    if (Vec.len(arguments) == 0) {
+      return;
+    }
+
+    let mut span = expression.span;
+
+    if (Vec.len(expression.arguments) > 0) {
+      span = expression.arguments[0].span;
+    }
+
+    Vec.push(mut this.deferred.rowChecks, RowCheck {
+      ty: arguments[0].clone();
+      range: module.source.range(span);
+      prelude: isPreludeModule(module);
+      inferred: false;
+    });
+  }
+
+  // Records a call `Table.name(…)` for the checks once its types are
+  // known.
+  let noteTableCall(mut this, project: ResolvedProject, moduleIndex: usize, call: Expression, callee: Expression, arguments: Vec<Expression>): unit {
+    let module = project.modules[moduleIndex];
+    let calleeKind: View<ExpressionKind> = callee.kind;
+    let .Field { value: value, name: name } = calleeKind else { return; };
+
+    if (!this.namesTable(project, module, value)) {
+      return;
+    }
+
+    let mut nodes: Vec<NodeKey> = Vec.new();
+    Vec.push(mut nodes, module.key(call.id));
+
+    for (let argument in arguments) {
+      Vec.push(mut nodes, module.key(argument.id));
+    }
+
+    let mut tableText: Option<String> = Option.None;
+
+    if (Vec.len(arguments) > 0) {
+      if (module.source.slice(arguments[0].span) is .Some { value: sliced }) {
+        // The argument's text without its `&` and `mut`.
+        let mut text = sliced.trimStart();
+
+        if (text.startsWith("&")) {
+          text = Option.unwrapOr(text.slice(1, String.len(text)), text).trimStart();
+        }
+
+        if (text.startsWith("mut ")) {
+          text = Option.unwrapOr(text.slice(4, String.len(text)), text);
+        }
+
+        tableText = Option.Some { value: String.from(text.trim()) };
+      }
+    }
+
+    Vec.push(mut this.deferred.tableCalls, TableCall {
+      nodes: nodes;
+      name: name.clone();
+      range: module.source.range(callee.span);
+      prelude: isPreludeModule(module);
+      value: false;
+      tableArgument: tableText;
+    });
+  }
+
+  // T0090 when `target`, a place a write changes, is reached through a key
+  // column of a sorted table: the column itself or an element of it, or the
+  // field of a `RowMut` (02 §07.02.06). Whether it reported.
+  let reportKeyColumnWrite(mut this, project: ResolvedProject, moduleIndex: usize, target: Expression): bool {
+    return this.keyColumnWriteAt(project, moduleIndex, target, target);
+  }
+
+  // `reportKeyColumnWrite` for `place`, a step of the place `target`.
+  let keyColumnWriteAt(mut this, project: ResolvedProject, moduleIndex: usize, target: Expression, place: Expression): bool {
+    let module = project.modules[moduleIndex];
+    let kind: View<ExpressionKind> = place.kind;
+
+    if (kind is .Field { value: value, name: name }) {
+      let base = UnorderedMap.get(this.output.expressionTypes, module.key(value.id));
+      let mut view: Option<(TableView, Type)> = Option.None;
+
+      if (base is .Some { value: baseType }) {
+        view = tableView(this.resolveType(project, baseType));
+      }
+
+      if (view is .Some { value: found }) {
+        let (tableKind, rowType) = found.clone();
+
+        if (tableKind is .Table || tableKind is .RowMut) {
+          let row = this.resolveType(project, rowType);
+          let key = this.sortKey(project, row);
+
+          if (key is .Some { value: columns }) {
+            if (hasColumn(columns, name)) {
+              let shown = displayType(row);
+              this.error("T0090", "`{name}` is a key column of the sorted table of `{shown}`, so it can't be changed in place; `Table.remove` the row and `Table.add` it with the new key", module.source.range(target.span));
+              return true;
+            }
+          }
+        }
+      }
+
+      return this.keyColumnWriteAt(project, moduleIndex, target, value);
+    }
+
+    if (kind is .Index { value: value }) {
+      return this.keyColumnWriteAt(project, moduleIndex, target, value);
+    }
+
+    if (kind is .Unary { operator: operator, operand: operand }) {
+      if (operator is .Dereference) {
+        return this.keyColumnWriteAt(project, moduleIndex, target, operand);
+      }
+    }
+
+    return false;
+  }
+
+  // Whether `value` is the name `Table`, the prelude's table type.
+  let namesTable(this, project: ResolvedProject, module: ResolvedModule, value: Expression): bool {
+    let kind: View<ExpressionKind> = value.kind;
+
+    if (!(kind is .Name)) {
+      return false;
+    }
+
+    if (NodeMap.get(project.referenceIndex, module.key(value.id)) is .Some { value: target }) {
+      if (target is .Global { key: key }) {
+        return isPreludeType(key, "Table");
+      }
+    }
+
+    return false;
+  }
+
+  // After the arguments of `Table.find(t, key)` or `Table.range(t,
+  // prefix)`: the key takes its type from the table's key columns, so a
+  // literal in it gets a column's type (02 §07.02.06). A table whose row
+  // isn't known yet, or a key of the wrong shape, is left to
+  // `checkTables`.
+  let unifyLookupKey(mut this, project: ResolvedProject, moduleIndex: usize, callee: Expression, arguments: Vec<Expression>): unit {
+    let module = project.modules[moduleIndex];
+    let calleeKind: View<ExpressionKind> = callee.kind;
+    let .Field { value: value, name: name } = calleeKind else { return; };
+
+    if (sortedRole(this.declarations.catalog, name) != SortedRole.Lookup || Vec.len(arguments) != 2 || !this.namesTable(project, module, value)) {
+      return;
+    }
+
+    let .Some { value: tableType } = this.argumentType(project, module, arguments[0]) else {
+      return;
+    };
+
+    let .Some { value: given } = this.argumentType(project, module, arguments[1]) else { return; };
+    let .Some { value: found } = tableView(tableType) else { return; };
+    let (view, rowType) = found;
+
+    if (!(view is .Table)) {
+      return;
+    }
+
+    let row = this.resolveType(project, rowType);
+    this.unifyKeyWithRow(project, module, row, given, name == "find", arguments[1]);
+  }
+
+  // Unifies the lookup key `argument`, of type `given`, with the prefix of the
+  // sorted key of `row` that `exact` or a range lookup takes.
+  let unifyKeyWithRow(mut this, project: ResolvedProject, module: ResolvedModule, row: Type, given: Type, exact: bool, argument: Expression): unit {
+    let .Some { value: key } = this.sortKey(project, row) else { return; };
+    let .Some { value: prefix } = this.lookupPrefix(project, key, given, exact) else { return; };
+    let range = module.source.range(argument.span);
+    this.unify(project, given.clone(), move prefix, move range, "a sorted table's key");
+  }
+
+  // The type recorded for `argument`, references followed.
+  let argumentType(mut this, project: ResolvedProject, module: ResolvedModule, argument: Expression): Option<Type> {
+    if (UnorderedMap.get(this.output.expressionTypes, module.key(argument.id)) is .Some { value: ty }) {
+      return Option.Some { value: unwrapReferenceType(this.resolveType(project, ty)) };
+    }
+
+    return Option.None;
+  }
+
+  // Whether `callee` with `arguments` is `Table.find(t, key)` or
+  // `Table.range(t, prefix)`.
+  let isTableLookup(this, project: ResolvedProject, moduleIndex: usize, callee: Expression, arguments: Vec<Expression>): bool {
+    let module = project.modules[moduleIndex];
+    let calleeKind: View<ExpressionKind> = callee.kind;
+
+    if (calleeKind is .Field { value: value, name: name }) {
+      return
+        sortedRole(this.declarations.catalog, name) == SortedRole.Lookup
+        && Vec.len(arguments) == 2
+        && this.namesTable(project, module, value);
+    }
+
+    return false;
+  }
+
+  // The type a lookup's key is checked against before it is inferred, from
+  // the table's key and the key's written shape: a tuple of `n` elements
+  // is the first `n` columns, a literal the first column. None for any
+  // other key, which is matched once inferred.
+  let lookupKeyExpected(mut this, project: ResolvedProject, moduleIndex: usize, tableExpression: Expression, written: Expression): Option<Type> {
+    let module = project.modules[moduleIndex];
+
+    let .Some { value: recorded } = UnorderedMap.get(this.output.expressionTypes, module.key(tableExpression.id)) else {
+      return Option.None;
+    };
+
+    let ty = unwrapReferenceType(this.resolveType(project, recorded));
+    let .Some { value: found } = tableView(ty) else { return Option.None; };
+    let (view, rowType) = found;
+
+    if (!(view is .Table)) {
+      return Option.None;
+    }
+
+    let row = this.resolveType(project, rowType);
+    let .Some { value: key } = this.sortKey(project, row) else { return Option.None; };
+    let writtenKind: View<ExpressionKind> = written.kind;
+    let mut columns: usize = 0;
+
+    if (writtenKind is .Tuple { elements: elements }) {
+      columns = Vec.len(elements);
+    }
+    else if (writtenKind is .Literal) {
+      columns = 1;
+    }
+    else if (writtenKind is .Unary { operator: operator }) {
+      if (operator is .Negative) {
+        columns = 1;
+      }
+    }
+
+    if (columns == 0 || columns > Vec.len(key)) {
+      return Option.None;
+    }
+
+    return Option.Some { value: keyPrefixType(key, columns) };
+  }
+
+  // The key, or the prefix of it, that `given` is written as: a tuple of
+  // the first columns, or the first column's value alone; `whole` asks for
+  // every column. None when `given` has more columns than the key, or, for
+  // `whole`, fewer.
+  let lookupPrefix(this, project: ResolvedProject, key: Vec<(String, Type)>, given: Type, whole: bool): Option<Type> {
+    if (Vec.len(key) == 0) {
+      return Option.None;
+    }
+
+    let (_, first) = key[0].clone();
+    let mut columns: usize = 1;
+
+    if (given is .Tuple { elements: elements }) {
+      let mut firstTuple = false;
+
+      if (first is .Tuple) {
+        firstTuple = true;
+      }
+
+      let mut givenFirstTuple = false;
+
+      if (Vec.len(elements) > 0) {
+        if (this.resolveType(project, elements[0]) is .Tuple) {
+          givenFirstTuple = true;
+        }
+      }
+
+      if (!firstTuple || givenFirstTuple) {
+        columns = Vec.len(elements);
+      }
+    }
+    else if (given is .Variable && whole) {
+      columns = Vec.len(key);
+    }
+
+    if (columns > Vec.len(key) || (whole && columns != Vec.len(key))) {
+      return Option.None;
+    }
+
+    if (columns == 1) {
+      return Option.Some { value: first.clone() };
+    }
+
+    return Option.Some { value: keyPrefixType(key, columns) };
+  }
+
+  // T0089 for an operation that would unsort a sorted table, T0091 for a
+  // key operation on one that isn't sorted or a key of the wrong shape
+  // (02 §07.02.06).
+  let checkSortedCall(mut this, project: ResolvedProject, call: TableCall, row: Type): unit {
+    let role = sortedRole(this.declarations.catalog, call.name);
+
+    if (role is .Any) {
+      return;
+    }
+
+    let key = this.sortKey(project, row);
+    let name = displayType(row);
+    let callName = call.name.clone();
+
+    if (role is .Unsorts && Option.isSome(key)) {
+      let mut instead = String.from("use `Table.add`, which puts a row at its place");
+
+      if (call.name == "swapRemove") {
+        instead = String.from("use `Table.remove`, which keeps the order");
+      }
+      else if (call.name == "sortBy") {
+        instead = String.from("a sorted table is always in its key order");
+      }
+
+      this.error("T0089", "`Table.{callName}` would put the rows of `{name}` out of their `@sorted` order; {instead}", call.range.clone());
+      return;
+    }
+
+    if ((role is .Keyed || role is .Lookup) && Option.isNone(key)) {
+      this.error("T0091", "`Table.{callName}` needs a sorted table, but `{name}` is not declared `@sorted(column, …)`", call.range.clone());
+      return;
+    }
+
+    if (role is .Lookup && !call.value) {
+      let .Some { value: columns } = key else { return; };
+      let .Some { value: node } = Vec.get(call.nodes, 2) else { return; };
+
+      let .Some { value: recorded } = UnorderedMap.get(this.output.expressionTypes, node) else {
+        return;
+      };
+
+      let given = unwrapReferenceType(this.resolveType(project, recorded));
+
+      if (given is .Error || Option.isSome(this.lookupPrefix(project, columns, given, call.name == "find"))) {
+        return;
+      }
+
+      let mut shown: Vec<String> = Vec.new();
+
+      for (let column in columns) {
+        let (_, columnType) = column.clone();
+        Vec.push(mut shown, displayType(columnType));
+      }
+
+      let joined = joinTexts(shown, ", ");
+      let mut written = "a prefix of its key, the first one or more of `({joined})`";
+
+      if (call.name == "find") {
+        written = "its whole key, `({joined})`";
+      }
+
+      let givenName = displayType(given);
+      this.error("T0091", "`Table.{callName}` on a table of `{name}` takes {written}, but this is `{givenName}`", call.range.clone());
+    }
+  }
+
+  // `Table.removeHandle` named as a value (03 §09.01): its row is checked
+  // as a call's is, from the value's function type.
+  let noteTableValue(mut this, project: ResolvedProject, moduleIndex: usize, expression: Expression): unit {
+    let module = project.modules[moduleIndex];
+    let kind: View<ExpressionKind> = expression.kind;
+    let .Field { name: name } = kind else { return; };
+    let mut nodes: Vec<NodeKey> = Vec.new();
+    Vec.push(mut nodes, module.key(expression.id));
+
+    Vec.push(mut this.deferred.tableCalls, TableCall {
+      nodes: nodes;
+      name: name.clone();
+      range: module.source.range(expression.span);
+      prelude: isPreludeModule(module);
+      value: true;
+      tableArgument: Option.None;
+    });
+  }
+
+  // The union and its variant names when `row` is a union a table keeps one
+  // sub-table per variant of (02 §07.01).
+  let unionTableVariants(this, row: Type): Option<(String, Vec<String>)> {
+    let .Named { key: key, arguments: arguments } = row else { return Option.None; };
+
+    if (!(key.kind is .Type) || Vec.len(arguments) != 0) {
+      return Option.None;
+    }
+
+    let .Some { value: entry } = OrderedMap.get(this.declarations.typeDefinitions, key.clone()) else {
+      return Option.None;
+    };
+
+    let (_, declaration) = entry.clone();
+    let definition: View<TypeDefinition> = declaration.definition;
+    let .Union { variants: variants } = definition else { return Option.None; };
+    let mut names: Vec<String> = Vec.new();
+
+    for (let variant in variants) {
+      Vec.push(mut names, variant.name.clone());
+    }
+
+    return Option.Some { value: (key.name.clone(), names) };
+  }
+
+  // T0078: `what` on `table`, a whole table of a union, which only a
+  // sub-table allows; `what` ends where the union's name follows.
+  let reportUnionTableOperation(mut this, row: Type, what: str, tableName: Option<String>, move range: SourceRange): unit {
+    let .Some { value: found } = this.unionTableVariants(row) else { return; };
+    let (union, variants) = found;
+    let mut shownTable = String.from("table");
+
+    if (tableName is .Some { value: written }) {
+      shownTable = written.clone();
+    }
+
+    let mut subTables: Vec<String> = Vec.new();
+
+    for (let variant in variants) {
+      Vec.push(mut subTables, "`{shownTable}.{variant}`");
+    }
+
+    let joined = joinTexts(subTables, ", ");
+    this.error("T0078", "{what} `{union}`, which keeps one sub-table per variant; use a sub-table: {joined}", move range);
+  }
+
+  // The checks that wait for every type: each row type is a record without
+  // `drop` (T0063, T0064), each `@flatten` field a record (T0065), and
+  // each handle operation is on a `@handles` table (T0068).
+  let checkTables(mut this, project: ResolvedProject): unit {
+    let mut checks: Vec<RowCheck> = Vec.new();
+
+    for (let check in Vec.drain(mut this.deferred.rowChecks)) {
+      Vec.push(mut checks, move check);
+    }
+
+    let mut calls: Vec<TableCall> = Vec.new();
+
+    for (let call in Vec.drain(mut this.deferred.tableCalls)) {
+      Vec.push(mut calls, move call);
+    }
+
+    for (let call in calls) {
+      let mut row: Option<Type> = Option.None;
+
+      for (let node in call.nodes) {
+        if (Option.isNone(row)) {
+          if (UnorderedMap.get(this.output.expressionTypes, node) is .Some { value: recorded }) {
+            row = tableRowIn(this.resolveType(project, recorded));
+          }
+        }
+      }
+
+      if (Option.isSome(row)) {
+        this.checkTableCall(project, call, Option.unwrap(move row), mut checks);
+      }
+    }
+
+    let mut reported: OrderedSet<(String, u32, u32)> = OrderedSet.new();
+    let mut rows: OrderedSet<(String, String)> = OrderedSet.new();
+
+    for (let check in checks) {
+      let row = this.resolveType(project, check.ty);
+
+      if (this.validRow(row, check.prelude) is .Some { value: problem }) {
+        let (code, message) = problem.clone();
+        let name = displayType(row);
+        let first = OrderedSet.insert(mut rows, (check.range.path.clone(), name.clone()));
+        let at = (check.range.path.clone(), check.range.startByte, check.range.endByte);
+
+        if ((first || !check.inferred) && OrderedSet.insert(mut reported, move at)) {
+          this.error(code, message.replace("\{row}", name), check.range.clone());
+        }
+      }
+    }
+
+    this.checkTableDeclarations(project);
+  }
+
+  // The checks of one call of a `Table` operation, whose table has the row
+  // type `found`; its row is checked with the rest.
+  let checkTableCall(mut this, project: ResolvedProject, call: TableCall, found: Type, mut checks: Vec<RowCheck>): unit {
+    let row = this.resolveType(project, found);
+    let callName = call.name.clone();
+
+    if (!call.prelude && (call.value || !actsOnWholeUnionTable(this.declarations.catalog, call.name)) && Option.isSome(this.unionTableVariants(row))) {
+      let mut what = "`Table.{callName}` acts on a table's rows, but this is a table of the union";
+
+      if (call.value) {
+        what = "`Table.{callName}` can't be a function value on a table of the union";
+      }
+
+      this.reportUnionTableOperation(row, what, call.tableArgument.clone(), call.range.clone());
+      return;
+    }
+
+    if (!call.prelude) {
+      this.checkSortedCall(project, call, row);
+    }
+
+    if (isHandleOperation(call.name) && !call.prelude) {
+      if (row is .Named { key: key }) {
+        let mut handles = false;
+
+        if (OrderedMap.get(this.declarations.typeDefinitions, key.clone()) is .Some { value: entry }) {
+          let (_, declaration) = entry.clone();
+
+          if (declaration.tableOptions is .Some { value: options }) {
+            handles = options.handles;
+          }
+        }
+
+        if (Option.isNone(this.validRow(row, false)) && !handles) {
+          let rowName = key.name.clone();
+          this.error("T0068", "`Table.{callName}` needs stable handles, but `{rowName}` is not declared `@handles table`", call.range.clone());
+        }
+      }
+    }
+
+    Vec.push(mut checks, RowCheck {
+      ty: row;
+      range: call.range.clone();
+      prelude: call.prelude;
+      inferred: true;
+    });
+  }
+
+  // Why `row` can't be a table's row type, or none if it can: the code and
+  // a message with `{row}` where its name goes.
+  let validRow(this, row: Type, prelude: bool): Option<(String, String)> {
+    let notRecord = (String.from("T0063"), String.from("a table's row type must be a record or a union, but `\{row}` is neither"));
+
+    if (row is .Variable { id: _ } || row is .Error) {
+      return Option.None;
+    }
+
+    if (row is .Parameter { node: _ }) {
+      if (prelude) {
+        return Option.None;
+      }
+
+      return Option.Some {
+        value: (String.from("T0063"), String.from("a table's row type must be a record, but the type parameter `\{row}` may be any type"));
+      };
+    }
+
+    if (row is .Named { key: key }) {
+      // A sub-table's row: a variant of a union that can be a row.
+      if (key.kind is .Variant) {
+        let .Some { value: split } = key.splitMember() else { return Option.None; };
+        let (unionName, _) = split;
+
+        let union = SymbolKey {
+          module: key.module.clone();
+          name: unionName;
+          kind: SymbolKind.Type;
+        };
+
+        return this.validRow(Type.Named { key: union; arguments: Vec.new() }, prelude);
+      }
+
+      if (key.kind is .Type) {
+        let .Some { value: entry } = OrderedMap.get(this.declarations.typeDefinitions, key.clone()) else {
+          return Option.None;
+        };
+
+        let (_, declaration) = entry.clone();
+        let definition: View<TypeDefinition> = declaration.definition;
+
+        if (definition is .Record) {}
+        else if (definition is .Union { variants: variants }) {
+          if (Vec.len(declaration.typeParameters) > 0) {
+            return Option.Some {
+              value: (String.from("T0063"), String.from("a table of a union keeps one sub-table per variant, but `\{row}` is a generic union; use a union without type parameters"));
+            };
+          }
+
+          if (unnamedVariant(variants) is .Some { value: at }) {
+            return Option.Some { value: unnamedVariantProblem(variants[at]) };
+          }
+        }
+        else {
+          return Option.Some { value: notRecord };
+        }
+
+        if (OrderedSet.contains(this.declarations.destructorTargets, key.clone())) {
+          return Option.Some {
+            value: (String.from("T0064"), String.from("`\{row}` has a destructor, so it can't be a table's row type: its fields live in separate columns, with no whole row for `drop` to borrow"));
+          };
+        }
+
+        return Option.None;
+      }
+    }
+
+    return Option.Some { value: notRecord };
+  }
+
+  // Each `table` declaration: a row with `drop` (T0064), a `@flatten` field
+  // that is not a record (T0065) or whose record has `drop` (T0064).
+  let checkTableDeclarations(mut this, project: ResolvedProject): unit {
+    // The Rust checker clones each declaration; a key is read again here.
+    let mut keys: Vec<SymbolKey> = Vec.new();
+
+    for (let entry in OrderedMap.entries(this.declarations.typeDefinitions)) {
+      let (_, declaration) = entry.value.clone();
+
+      if (Option.isSome(declaration.tableOptions)) {
+        Vec.push(mut keys, entry.key.clone());
+      }
+    }
+
+    for (let key in keys) {
+      this.checkTableDeclaration(project, key);
+    }
+  }
+
+  // `checkTableDeclarations` for the table declared at `key`.
+  let checkTableDeclaration(mut this, project: ResolvedProject, key: SymbolKey): unit {
+    let .Some { value: entry } = OrderedMap.get(this.declarations.typeDefinitions, key.clone()) else {
+      return;
+    };
+
+    let (moduleIndex, declaration) = entry.clone();
+    let module = project.modules[moduleIndex];
+    let keyName = key.name.clone();
+
+    if (OrderedSet.contains(this.declarations.destructorTargets, key.clone())) {
+      this.error("T0064", "`{keyName}` has a destructor, so it can't be a table's row type: its fields live in separate columns, with no whole row for `drop` to borrow", module.source.range(declaration.span));
+    }
+
+    let definition: View<TypeDefinition> = declaration.definition;
+
+    if (definition is .Record { fields: fields }) {
+      this.checkFlattenedFields(project, moduleIndex, Type.Named {
+        key: key.clone();
+        arguments: Vec.new();
+      }, fields);
+    }
+    else if (definition is .Union { variants: variants }) {
+      let range = module.source.range(declaration.span);
+
+      if (declaration.tableOptions is .Some { value: options }) {
+        if (options.handles) {
+          this.error("T0077", "a table of the union `{keyName}` has one sub-table per variant, so a handle would need its variant; declare it without `@handles`, or make a `@handles table` per variant", range.clone());
+        }
+      }
+
+      if (unnamedVariant(variants) is .Some { value: at }) {
+        let (code, message) = unnamedVariantProblem(variants[at]);
+        let variantRange = module.source.range(variants[at].span);
+        this.error(code, message.replace("\{row}", keyName), move variantRange);
+      }
+
+      for (let variant in variants) {
+        if (variant.fields is .Some { value: fields }) {
+          let variantKey = key.member(variant.name, SymbolKind.Variant);
+
+          this.checkFlattenedFields(project, moduleIndex, Type.Named {
+            key: variantKey;
+            arguments: Vec.new();
+          }, fields);
+        }
+      }
+    }
+
+    this.checkSortKey(project, moduleIndex, key, declaration);
+  }
+
+  // The key columns of each `@sorted` table of a record (02 §07.02.06).
+  let sortKeys(this): OrderedMap<SymbolKey, Vec<String>> {
+    let mut keys: OrderedMap<SymbolKey, Vec<String>> = OrderedMap.new();
+
+    for (let entry in OrderedMap.entries(this.declarations.typeDefinitions)) {
+      let (_, declaration) = entry.value.clone();
+      let definition: View<TypeDefinition> = declaration.definition;
+
+      if (definition is .Record && declaration.tableOptions is .Some { value: options }) {
+        let mut columns: Vec<String> = Vec.new();
+
+        for (let column in options.sorted) {
+          Vec.push(mut columns, column.name.clone());
+        }
+
+        if (Vec.len(columns) > 0) {
+          OrderedMap.insert(mut keys, entry.key.clone(), move columns);
+        }
+      }
+    }
+
+    return keys;
+  }
+
+  // The key columns of `row`, with their types, when it is a `@sorted`
+  // table's row type (02 §07.02.06).
+  let sortKey(mut this, project: ResolvedProject, row: Type): Option<Vec<(String, Type)>> {
+    let .Named { key: key } = row else { return Option.None; };
+
+    let .Some { value: entry } = OrderedMap.get(this.declarations.typeDefinitions, key.clone()) else {
+      return Option.None;
+    };
+
+    let (_, declaration) = entry.clone();
+    let definition: View<TypeDefinition> = declaration.definition;
+    let .Record { fields: fields } = definition else { return Option.None; };
+    let .Some { value: options } = declaration.tableOptions else { return Option.None; };
+    return this.sortKeyColumns(project, row, fields, options);
+  }
+
+  // The columns of `options.sorted` with their types, from the `fields` of the
+  // row record; None when a column names no field.
+  let sortKeyColumns(mut this, project: ResolvedProject, row: Type, fields: Vec<FieldDeclaration>, options: TableOptions): Option<Vec<(String, Type)>> {
+    let mut result: Vec<(String, Type)> = Vec.new();
+
+    for (let column in options.sorted) {
+      let mut found = false;
+
+      for (let field in fields) {
+        if (field.name == column.name) {
+          found = true;
+          let ty = this.typeFromExpressionForField(project, row, field);
+          Vec.push(mut result, (field.name.clone(), ty));
+        }
+      }
+
+      if (!found) {
+        return Option.None;
+      }
+    }
+
+    if (Vec.len(result) == 0) {
+      return Option.None;
+    }
+
+    return Option.Some { value: result };
+  }
+
+  // T0088 for a `@sorted` key: at least one column, each a field of the
+  // row record named once, not `@flatten`, with `Ord`; never on a table of
+  // a union (02 §07.02.06).
+  let checkSortKey(mut this, project: ResolvedProject, moduleIndex: usize, key: SymbolKey, declaration: TypeDeclaration): unit {
+    let tableOptions: View<Option<TableOptions>> = declaration.tableOptions;
+    let .Some { value: options } = tableOptions else { return; };
+    let .Some { value: attributeSpan } = options.sortedSpan else { return; };
+    let module = project.modules[moduleIndex];
+    let attribute = module.source.range(attributeSpan);
+    let keyName = key.name.clone();
+    let definition: View<TypeDefinition> = declaration.definition;
+
+    let .Record { fields: fields } = definition else {
+      this.error("T0088", "a table of the union `{keyName}` keeps one sub-table per variant, so it can't be sorted; sort a table of each variant's record", move attribute);
+      return;
+    };
+
+    if (Vec.len(options.sorted) == 0) {
+      this.error("T0088", "`@sorted` on `{keyName}` names no column; name the key columns, as in `@sorted(id)`", move attribute);
+      return;
+    }
+
+    let row = Type.Named { key: key.clone(); arguments: Vec.new() };
+    let mut seen: OrderedSet<String> = OrderedSet.new();
+
+    for (let column in options.sorted) {
+      let range = module.source.range(column.span);
+      let columnName = column.name.clone();
+
+      if (!OrderedSet.insert(mut seen, column.name.clone())) {
+        this.error("T0088", "`@sorted` names `{columnName}` twice", move range);
+      }
+      else {
+        this.checkSortColumn(project, key, row, fields, column.name, range);
+      }
+    }
+  }
+
+  // T0088 for one column named by `@sorted`.
+  let checkSortColumn(mut this, project: ResolvedProject, key: SymbolKey, row: Type, fields: Vec<FieldDeclaration>, columnName: String, range: SourceRange): unit {
+    let keyName = key.name.clone();
+    let mut declared = false;
+
+    for (let field in fields) {
+      if (field.name == columnName) {
+        declared = true;
+
+        if (field.flatten) {
+          this.error("T0088", "`{columnName}` is `@flatten`, so it has no column of its own to sort by; declare it without `@flatten` to sort by it", range.clone());
+        }
+        else {
+          let ty = this.typeFromExpressionForField(project, row, field);
+
+          if (!(ty is .Error) && !this.hasOperator(project, ty, "Ord")) {
+            let mut blocker = String.new();
+
+            if (this.derivedBlocker(project, ty, "Ord") is .Some { value: reason }) {
+              blocker = ": {reason}";
+            }
+
+            let shown = displayType(ty);
+            this.error("T0088", "`@sorted` orders by `{columnName}`, but its type `{shown}` has no `Ord`{blocker}", range.clone());
+          }
+        }
+      }
+    }
+
+    if (!declared) {
+      this.error("T0088", "`@sorted` names `{columnName}`, but `{keyName}` has no such field", range.clone());
+    }
+  }
+
+  // T0065 and T0064 for the `@flatten` fields of a table's row record or of
+  // a variant of its union (02 §07.01).
+  let checkFlattenedFields(mut this, project: ResolvedProject, moduleIndex: usize, row: Type, fields: Vec<FieldDeclaration>): unit {
+    let module = project.modules[moduleIndex];
+
+    for (let field in fields) {
+      if (field.flatten) {
+        let ty = this.typeFromExpressionForField(project, row, field);
+        let fieldName = field.name.clone();
+        let mut record = false;
+
+        if (ty is .Named { key: inner }) {
+          if (inner.kind is .Type) {
+            if (OrderedMap.get(this.declarations.typeDefinitions, inner.clone()) is .Some { value: entry }) {
+              let (_, innerDeclaration) = entry.clone();
+              let innerDefinition: View<TypeDefinition> = innerDeclaration.definition;
+              record = innerDefinition is .Record;
+            }
+          }
+
+          if (record && OrderedSet.contains(this.declarations.destructorTargets, inner.clone())) {
+            let innerName = inner.name.clone();
+            this.error("T0064", "`{innerName}` has a destructor, so `@flatten` can't split `{fieldName}` into columns: no whole `{innerName}` is stored for `drop` to borrow", module.source.range(field.span));
+          }
+        }
+
+        if (!record && !(ty is .Error)) {
+          let shown = displayType(ty);
+          this.error("T0065", "`@flatten` splits a record into one column per subfield, but `{fieldName}` has type `{shown}`", module.source.range(field.span));
+        }
+      }
+    }
+  }
+}
+
+// The key's first `columns` columns as one type: the column's own for one,
+// a tuple for more.
+let keyPrefixType(key: Vec<(String, Type)>, columns: usize): Type {
+  if (columns == 1) {
+    let (_, only) = key[0].clone();
+    return only.clone();
+  }
+
+  let mut elements: Vec<Type> = Vec.new();
+  let mut at: usize = 0;
+
+  while (at < columns) {
+    let (_, element) = key[at].clone();
+    Vec.push(mut elements, element.clone());
+    at = at + 1;
+  }
+
+  return Type.Tuple { elements: elements };
+}

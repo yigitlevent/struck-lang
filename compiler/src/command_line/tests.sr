@@ -1,0 +1,279 @@
+// `struck test`: checks the project, then runs every test in the reference
+// interpreter, or natively with `--native` (05
+// §14.01.03). The JSON form is SAI `test.run`'s report.
+
+import command_line(projectRoot, usageError, writeLine, writeStdout);
+import command_line:check(render, summary);
+import project:scan(loadProject);
+import sai(jsonWithout, saiError);
+import verify:globals(checkProgram);
+
+
+export let runTest(root: Option<String>, only: Option<String>, json: bool, options: TestOptions): i32 {
+  let checked = match (projectRoot(root, "test")) {
+    | Ok { value }  => { value }
+    | Err { error } => { return error; }
+  };
+
+  if (json && Vec.len(options.skip) > 0) {
+    Console.error("struck test: `--skip` is not with `--json`");
+    return usageError();
+  }
+
+  if (json) {
+    let report = match (throughSai(checked, only, options)) {
+      | Ok { value } => {
+          value
+        }
+      | Err { error } => {
+          Console.error("struck test: {error}");
+          return usageError();
+        }
+    };
+
+    let code = i32.from(report.exitCode());
+    let encoded: Result<String, JsonError> = reportJson(report).write();
+    let text = Result.expect(move encoded, "a report holds no float");
+    writeLine(text);
+    return code;
+  }
+
+  let report = match (collect(checked, only, options)) {
+    | Ok { value } => {
+        value
+      }
+    | Err { error } => {
+        Console.error("struck test: {error}");
+        return usageError();
+      }
+  };
+
+  for (let diagnostic in report.diagnostics) {
+    writeLine(render(checked, diagnostic));
+  }
+
+  writeStdout(human(report));
+  return i32.from(report.exitCode());
+}
+
+// `report` as `struck test --json` prints it.
+let reportJson(report: TestReport): Json {
+  let page = TestRunResult {
+    diagnostics: report.diagnostics.clone();
+    tests: report.tests.clone();
+    ran: report.ran;
+    failed: report.failed;
+    notRun: report.notRun;
+    meta: ResultMeta { truncated: false; continuation: Option.None; snapshot: Option.None };
+  };
+
+  return jsonWithout(page.toJson(), "meta");
+}
+
+// `file`, a path the command line gave, from the working directory.
+let absoluteFile(file: String): String {
+  if (Path.of(file).isAbsolute()) {
+    return file.clone();
+  }
+
+  return match (Directory.current()) {
+    | Ok { value }  => { value.join(file).text.clone() }
+    | Err { error } => { file.clone() }
+  };
+}
+
+let absoluteFiles(files: Vec<String>): Vec<String> {
+  let mut all: Vec<String> = Vec.new();
+
+  for (let file in files) {
+    Vec.push(mut all, absoluteFile(file.clone()));
+  }
+
+  return all;
+}
+
+// Every page of SAI `test.run` for the tests under `only`, joined.
+export let throughSai(root: str, only: Option<String>, options: TestOptions): Result<TestReport, String> {
+  if (loadProject(root) is .Err(error)) {
+    return Result.Err { error: error.message() };
+  }
+
+  let sai = Sai.newest(String.from(root));
+
+  let mut params = TestRunParams {
+    selection: TestSelection {
+      path: only.clone();
+      tests: Option.None;
+      symbols: Option.None;
+      base: Option.None;
+    };
+    sources: Option.None;
+    outputBudget: Option.None;
+    continuation: Option.None;
+    expectedSnapshot: Option.None;
+    native: options.native;
+    link: absoluteFiles(options.link.clone());
+    libraries: options.libraries.clone();
+  };
+
+  let mut joined: Option<TestReport> = Option.None;
+  let mut more = true;
+
+  while (more) {
+    let answer = match (sai.dispatch("test.run", params.toJson())) {
+      | Ok { value }  => { value }
+      | Err { error } => { return Result.Err { error: saiError(error) }; }
+    };
+
+    let page = match (TestRunResult.fromJson(answer)) {
+      | Ok { value }  => { value }
+      | Err { error } => { return Result.Err { error: error }; }
+    };
+
+    let next = page.meta.continuation.clone();
+    let mut report = page.report();
+
+    if (joined is .Some(first)) {
+      let mut all = Option.unwrap(move joined);
+
+      for (let diagnostic in Vec.drain(mut report.diagnostics)) {
+        Vec.push(mut all.diagnostics, move diagnostic);
+      }
+
+      for (let result in Vec.drain(mut report.tests)) {
+        Vec.push(mut all.tests, move result);
+      }
+
+      joined = Option.Some { value: all };
+    }
+    else {
+      joined = Option.Some { value: report };
+    }
+
+    if (next is .Some(token)) {
+      params.continuation = Option.Some { value: token.clone() };
+    }
+    else {
+      more = false;
+    }
+  }
+
+  return match (joined) {
+    | Some { value } => { Result.Ok { value: value } }
+    | None           => { Result.Err { error: String.from("SAI gave no page") } }
+  };
+}
+
+// `only` without its trailing `/`.
+let trimmed(only: String): String {
+  let mut text = only.clone();
+
+  while (text.endsWith("/") && String.len(text) > 0) {
+    text = String.from(Option.unwrapOr(text.slice(0, String.len(text) - 1), ""));
+  }
+
+  return text;
+}
+
+// Whether the test at `path` is the file or folder `only`, or under it.
+let isUnder(path: str, only: str): bool { return path == only || path.startsWith("{only}/"); }
+
+// Checks the project at `root` and runs its tests, or those under the file
+// or folder `only`.
+export let collect(root: str, only: Option<String>, options: TestOptions): Result<TestReport, String> {
+  let project = match (loadProject(root)) {
+    | Ok { value }  => { value }
+    | Err { error } => { return Result.Err { error: error.message() }; }
+  };
+
+  let mut prefix: Option<String> = Option.None;
+
+  if (only is .Some(path)) {
+    prefix = Option.Some { value: trimmed(path.clone()) };
+  }
+
+  let checked = checkProgram(move project);
+
+  let given = Link {
+    files: absoluteFiles(options.link.clone());
+    libraries: options.libraries.clone();
+    sources: Vec.new();
+  };
+
+  let run = RunOptions {
+    native: options.native;
+    link: given.withManifests(checked.project, checked.resolved.manifest.clone());
+  };
+
+  let skip = options.skip.clone();
+
+  let wanted = (candidate: Test) => {
+    for (let text in skip) {
+      if (candidate.range.path.contains(text)) {
+        return false;
+      }
+    }
+
+    if (prefix is .Some(under)) {
+      return isUnder(candidate.range.path, under);
+    }
+
+    return true;
+  };
+
+  return Result.Ok { value: TestReport.ofOwned(move checked, wanted, run) };
+}
+
+// The report: a block for each failure, a line for each test not run, then
+// `ran N · failed M · not run K`. Empty for a project with errors, whose
+// diagnostics are printed instead.
+export let human(report: TestReport): String {
+  let mut text = String.new();
+
+  if (Vec.len(report.diagnostics) > 0) {
+    String.push(mut text, summary(report.diagnostics));
+    String.push(mut text, "\n");
+    return text;
+  }
+
+  for (let result in report.tests) {
+    let place = "{result.path}:{result.line} \"{result.name}\"";
+    let outcome: View<TestOutcome> = result.outcome;
+
+    match (outcome) {
+      | Passed => {}
+      | NotRun { reason } => {
+          String.push(mut text, "not run {place}: {reason}\n");
+        }
+      | Failed { report: why, left, right, printed, assert } => {
+          String.push(mut text, "FAIL {place}\n");
+          failureText(mut text, why, assert, left, right, printed);
+        }
+    };
+  }
+
+  String.push(mut text, "ran {report.ran} · failed {report.failed} · not run {report.notRun}\n");
+  return text;
+}
+
+// The block of a failed test: the assert and its two sides, or the report.
+let failureText(mut text: String, report: str, assert: Option<String>, left: Option<String>, right: Option<String>, printed: Vec<String>): unit {
+  if (assert is .Some(written) && left is .Some(l) && right is .Some(r)) {
+    String.push(mut text, "  {written}\n");
+    String.push(mut text, "         left:  {l}\n");
+    String.push(mut text, "         right: {r}\n");
+  }
+  else {
+    String.push(mut text, "  {report}\n");
+  }
+
+  if (Vec.len(printed) > 0) {
+    String.push(mut text, "  printed:\n");
+
+    for (let line in printed) {
+      String.push(mut text, "    {line}\n");
+    }
+  }
+
+  String.push(mut text, "\n");
+}

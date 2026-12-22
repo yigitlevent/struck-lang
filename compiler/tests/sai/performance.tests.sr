@@ -1,0 +1,114 @@
+import sai:test_helpers(at, call, callError, lenAt, saiAt, saiProject, sameJson, textAt);
+
+
+// `performance.inspect` (04 §11.04).
+
+let performanceTypes(): str {
+  return "@dyn trait Shape = \{ let area(this): i32; }\ntype Square = \{ side: i32; }\nimpl Square = \{ when Shape; }\n";
+}
+
+let performanceSource(): str {
+  return "impl Square = \{ when Shape \{ let area(this) \{ return this.side * this.side; } } }\n@effects(alloc) let main(): i32 \{\nlet b = Box.new(5);\nlet square = Square \{ side: 3; };\nlet shape: View<dyn Shape> = square;\nreturn b + shape.area() + helper();\n}\nlet helper(): i32 \{ return 1; }\n";
+}
+
+// Whether some fact of the section at `path` has the kind `kind`.
+let hasKind(report: Json, path: str, kind: str): bool {
+  let count = lenAt(report, path);
+  let mut found = false;
+  let mut index: usize = 0;
+
+  while (index < count) {
+    if (textAt(report, "{path}.{index}.kind") == kind) {
+      found = true;
+    }
+
+    index = index + 1;
+  }
+
+  return found;
+}
+
+// Whether the value at `path` is an array.
+let isArray(value: Json, path: str): bool {
+  let found = at(value, path);
+  return found is .Array { items: _ };
+}
+
+// Checks the report at `level` of the default program.
+let checkLevel(sai: Sai, level: str): unit {
+  let report = call(sai, "performance.inspect", "\{\"level\": \"{level}\"}");
+  assert(textAt(report, "entry") == "main");
+  assert(textAt(report, "level") == level);
+  assert(sameJson(report, "diagnostics", "[]"));
+  // At -O2 the box of `b` is elided, so its allocation is gone.
+  assert(hasKind(report, "guaranteed", "allocation") == (level == "-O0"));
+  assert(hasKind(report, "guaranteed", "dynamic call"));
+  assert(isArray(report, "estimates"));
+  assert(isArray(report, "optimizer"));
+  assert(isArray(report, "unavailable"));
+}
+
+// Whether every fact of the section at `path` is of `owner`.
+let allOf(report: Json, path: str, owner: str): bool {
+  let count = lenAt(report, path);
+  let mut all = true;
+  let mut index: usize = 0;
+
+  while (index < count) {
+    if (textAt(report, "{path}.{index}.function") != owner) {
+      all = false;
+    }
+
+    index = index + 1;
+  }
+
+  return all;
+}
+
+test "acceptsTheSectionsOfASmallProgramAtEachLevel" {
+  let root = saiProject(performanceTypes(), performanceSource());
+  let sai = saiAt(root);
+  checkLevel(sai, "-O0");
+  checkLevel(sai, "-O2");
+}
+
+test "acceptsTheFactsOfOneFunction" {
+  let root = saiProject(performanceTypes(), performanceSource());
+  let report = call(saiAt(root), "performance.inspect", "\{\"function\": \"main\"}");
+
+  assert(isArray(report, "guaranteed")
+    && isArray(report, "estimates")
+    && isArray(report, "optimizer"));
+
+  assert(allOf(report, "guaranteed", "_S.main.main"));
+  assert(allOf(report, "estimates", "_S.main.main"));
+  assert(allOf(report, "optimizer", "_S.main.main"));
+  assert(lenAt(report, "guaranteed") > 0);
+}
+
+test "acceptsAProjectWithErrorsAsItsDiagnostics" {
+  let root = saiProject(performanceTypes(), "let main(): i32 \{ return true; }\n");
+  let report = call(saiAt(root), "performance.inspect", "\{}");
+  assert(lenAt(report, "diagnostics") > 0);
+  assert(sameJson(report, "guaranteed", "[]"));
+}
+
+test "rejectsAnEntryThatIsNotThere" {
+  let root = saiProject(performanceTypes(), performanceSource());
+  let error = callError(saiAt(root), "performance.inspect", "\{\"entry\": \"nowhere\"}");
+
+  if (error is .Operation { error: failed }) {
+    assert(failed.saiCode == "build.failed");
+    let message = at(failed.details, "message");
+    assert(Option.isSome(message.asText()));
+  }
+  else {
+    panic("an operation error");
+  }
+}
+
+test "rejectsAnUnknownLevel" {
+  let root = saiProject(performanceTypes(), performanceSource());
+  let error = callError(saiAt(root), "performance.inspect", "\{\"level\": \"-O3\"}");
+  assert(error is .InvalidParams { message: _ });
+}

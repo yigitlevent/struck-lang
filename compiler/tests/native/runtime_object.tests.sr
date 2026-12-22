@@ -1,0 +1,56 @@
+import native(clangAvailable);
+import native:runtime_object(processId, runtimeObject);
+import runtime(runtimeSource);
+
+
+// The runtime object kept between builds (04 §11.02.03 "Emission and
+// output").
+
+// A runtime text no other test compiles, so the cache starts without it.
+let freshRuntime(label: str): String {
+  let mut entropy = Random.fromEntropy();
+  let nanos = entropy.next();
+  let seconds = DateTime.now().unixSeconds();
+  let base = runtimeSource();
+  return "{base}\n// {label} {processId()} {seconds} {nanos}\n";
+}
+
+// The flags a test compiles the runtime with.
+let flagsOf(first: str, second: str, third: Option<String>): Vec<String> {
+  let mut flags: Vec<String> = Vec.new();
+  Vec.push(mut flags, String.from(first));
+  Vec.push(mut flags, String.from(second));
+
+  if (third is .Some(last)) {
+    Vec.push(mut flags, last.clone());
+  }
+
+  return flags;
+}
+
+// The object and whether this call compiled it.
+let objectOf(text: str, flags: Vec<String>): (String, bool) {
+  return Result.expect(runtimeObject(text, flags), "the runtime compiles");
+}
+
+test "acceptsOneRuntimeCompileForTwoBuildsAndAnotherForAChangedRuntime" {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  let text = freshRuntime("twice");
+  let (first, compiledFirst) = objectOf(text, flagsOf("-O0", "-w", Option.Some(String.from("-pthread"))));
+  let (second, compiledSecond) = objectOf(text, flagsOf("-O0", "-w", Option.Some(String.from("-pthread"))));
+  assert(compiledFirst && !compiledSecond && first == second && File.exists(first));
+
+  let changedText = freshRuntime("changed");
+  let (changed, compiledChanged) = objectOf(changedText, flagsOf("-O0", "-w", Option.Some(String.from("-pthread"))));
+  assert(compiledChanged && changed != first);
+
+  let (other, compiledOther) = objectOf(text, flagsOf("-O2", "-w", Option.None));
+  assert(compiledOther && other != first);
+
+  let removedFirst = File.remove(first);
+  let removedChanged = File.remove(changed);
+  let removedOther = File.remove(other);
+}

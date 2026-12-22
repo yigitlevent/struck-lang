@@ -1,0 +1,265 @@
+import typecheck(displayType);
+import typecheck:closures(isCopyType);
+import typecheck:generics(substitute);
+import typecheck:traits(compatible);
+
+
+impl TypeChecker = {
+  let convertFnBound(mut this, project: ResolvedProject, moduleIndex: usize, parameter: NodeKey, expression: TypeExpression, callable: CallableType): unit {
+    let module = project.modules[moduleIndex];
+
+    if (UnorderedMap.contains(this.declarations.fnBounds, parameter)) {
+      let mut name = String.new();
+
+      if (NodeMap.get(project.typeParameters, parameter) is .Some(info)) {
+        name = info.name.clone();
+      }
+
+      let message = "`{name}` has two `Fn` bounds; a type parameter takes one";
+      this.error("T0053", move message, module.source.range(expression.span));
+      return;
+    }
+
+    let parameters = this.callableParameterTypes(project, module, callable);
+    let result = this.resultTypeFromExpression(project, module, callable.result);
+    let declared = this.declared();
+    let _ = UnorderedMap.insert(mut declared.fnBounds, parameter, (parameters, result));
+  }
+
+  let callableParameterTypes(mut this, project: ResolvedProject, module: ResolvedModule, callable: CallableType): Vec<Type> {
+    let mut types: Vec<Type> = Vec.new();
+    let mut at: usize = 0;
+
+    while (at < Vec.len(callable.parameters) && at < Vec.len(callable.modes)) {
+      Vec.push(mut types, this.modeParameterType(project, module, callable.modes[at], callable.parameters[at]));
+      at = at + 1;
+    }
+
+    return types;
+  }
+
+  let fnBoundSignature(this, ty: Type): Option<FnBound> {
+    if (ty is Parameter { node: node, name: _, bounds: _ }) {
+      if (UnorderedMap.get(this.declarations.fnBounds, node) is .Some(found)) {
+        return Option.Some(found.clone());
+      }
+
+      return Option.None;
+    }
+
+    if (ty is Reference { mutable: _, target: target }) {
+      return this.fnBoundSignature(target);
+    }
+
+    return Option.None;
+  }
+
+  let variableFnBound(this, project: ResolvedProject, variable: u32): Option<FnBound> {
+    let mut at = Vec.len(this.deferred.pendingInstantiations);
+    let mut found: Option<FnBound> = Option.None;
+
+    // The latest instantiation first.
+    while (at > 0 && Option.isNone(found)) {
+      at = at - 1;
+      found = this.pendingFnBound(project, this.deferred.pendingInstantiations[at], variable);
+    }
+
+    return found;
+  }
+
+  // The `Fn` bound of the parameter `pending` gives the variable, if it does.
+  let pendingFnBound(this, project: ResolvedProject, pending: PendingInstantiation, variable: u32): Option<FnBound> {
+    let mut index: Option<usize> = Option.None;
+    let mut at: usize = 0;
+
+    while (at < Vec.len(pending.arguments) && Option.isNone(index)) {
+      if (this.resolveType(project, pending.arguments[at].clone()) == Type.Variable {
+        id: variable;
+      }) {
+        index = Option.Some(at);
+      }
+
+      at = at + 1;
+    }
+
+    if (Option.isNone(index)) {
+      return Option.None;
+    }
+
+    let position = Option.unwrap(move index);
+
+    if (position >= Vec.len(pending.parameters)) {
+      return Option.None;
+    }
+
+    let bound = UnorderedMap.get(this.declarations.fnBounds, pending.parameters[position]);
+
+    if (Option.isNone(bound)) {
+      return Option.None;
+    }
+
+    let (parameters, result) = Option.unwrap(move bound).clone();
+    let mut map: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+    let mut paired: usize = 0;
+
+    while (paired < Vec.len(pending.parameters) && paired < Vec.len(pending.arguments)) {
+      let _ = UnorderedMap.insert(mut map, pending.parameters[paired], pending.arguments[paired].clone());
+      paired = paired + 1;
+    }
+
+    let mut substituted: Vec<Type> = Vec.new();
+
+    for (let ty in parameters) {
+      Vec.push(mut substituted, substitute(ty.clone(), map));
+    }
+
+    return Option.Some((substituted, substitute(result.clone(), map)));
+  }
+
+  let fnBoundEquations(this, project: ResolvedProject, ty: Type, bound: FnBound): Option<Vec<(Type, Type)>> {
+    let resolved = this.resolveType(project, ty.clone());
+    let function = resolved is Function { parameters: _, result: _ };
+    let mut parameters: Vec<Type> = Vec.new();
+    let mut result: Type = Type.Error;
+    let mut callable = false;
+
+    if (resolved is Function { parameters: given, result: returned }) {
+      parameters = given.clone();
+      result = returned.clone();
+      callable = true;
+    }
+    else if (resolved is Closure { lambda: _, parameters: given, result: returned, generics: _ }) {
+      parameters = given.clone();
+      result = returned.clone();
+      callable = true;
+    }
+    else if (resolved is Parameter { node: node, name: _, bounds: _ }) {
+      if (UnorderedMap.get(this.declarations.fnBounds, node) is .Some(found)) {
+        let (given, returned) = found.clone();
+        parameters = given;
+        result = returned;
+        callable = true;
+      }
+    }
+
+    if (!callable) {
+      return Option.None;
+    }
+
+    let (wanted, wantedResult) = bound.clone();
+
+    // A closure returning `Option.Some { … }` returns an `Option` where the
+    // bound asks for one.
+    let asked = this.resolveType(project, wantedResult.clone());
+    let widened = this.variantUnion(project, result.clone());
+
+    if (asked is Named { key: want, arguments: _ }) {
+      if (widened is Named { key: key, arguments: _ }) {
+        if (want == key) {
+          result = widened.clone();
+        }
+      }
+    }
+
+    if (Vec.len(parameters) != Vec.len(wanted)) {
+      return Option.None;
+    }
+
+    let mut equations: Vec<(Type, Type)> = Vec.new();
+    let mut at: usize = 0;
+
+    while (at < Vec.len(wanted)) {
+      Vec.push(mut equations, this.fnBoundPair(project, function, wanted[at].clone(), parameters[at].clone()));
+      at = at + 1;
+    }
+
+    Vec.push(mut equations, (wantedResult.clone(), result));
+    return Option.Some(equations);
+  }
+
+  // The pair of types one parameter of a bound and the callable's must agree
+  // on.
+  let fnBoundPair(this, project: ResolvedProject, function: bool, want: Type, have: Type): (Type, Type) {
+    let wantResolved = this.resolveType(project, want.clone());
+    let haveResolved = this.resolveType(project, have.clone());
+
+    // A function that reads a `Copy` value by value meets a bound that reads
+    // it through `&`: the call loads it (02 §06.01.06 "Modes").
+    if (wantResolved is Reference { mutable: false, target: target }) {
+      if (function && this.copyValue(project, have.clone())) {
+        return (target.clone(), have.clone());
+      }
+    }
+
+    // A function that reads its argument through a view meets a bound that
+    // passes the value: the call lends it (03 §09.01 rule 2).
+    if (haveResolved is Reference { mutable: false, target: target }) {
+      let open =
+        wantResolved is Reference { mutable: _, target: _ }
+        || wantResolved is Variable { id: _ }
+        || wantResolved is Error;
+
+      if (function && !open) {
+        return (want.clone(), target.clone());
+      }
+    }
+
+    return (want.clone(), have.clone());
+  }
+
+  let copyValue(this, project: ResolvedProject, ty: Type): bool {
+    let resolved = this.resolveType(project, ty.clone());
+
+    if (resolved is Reference { mutable: _, target: _ } || resolved is Parameter { node: _, name: _, bounds: _ } || resolved is Variable { id: _ } || resolved is Error) {
+      return false;
+    }
+
+    return isCopyType(resolved, this.declarations.copyTypes);
+  }
+
+  let satisfiesFnBound(this, project: ResolvedProject, ty: Type, bound: FnBound): bool {
+    let resolved = this.resolveType(project, ty.clone());
+
+    if (resolved is Variable { id: _ } || resolved is Error) {
+      return true;
+    }
+
+    let equations = this.fnBoundEquations(project, ty, bound);
+
+    if (Option.isNone(equations)) {
+      return false;
+    }
+
+    let found = Option.unwrap(move equations);
+
+    for (let pair in found) {
+      let (want, have) = pair.clone();
+
+      if (!compatible(this.resolveType(project, want.clone()), this.resolveType(project, have.clone()))) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+}
+
+// `Fn(i32) -> bool`.
+export let fnBoundText(bound: FnBound): String {
+  let (parameters, result) = bound.clone();
+  let mut text = String.from("Fn(");
+  let mut first = true;
+
+  for (let parameter in parameters) {
+    if (!first) {
+      String.push(mut text, ", ");
+    }
+
+    String.push(mut text, displayType(parameter.clone()));
+    first = false;
+  }
+
+  String.push(mut text, ") -> ");
+  String.push(mut text, displayType(result.clone()));
+  return text;
+}

@@ -1,0 +1,241 @@
+import conformance:test_helpers(blessMode, fixturePath, joinedWith, loadManifest, manifestPath, projectAt, projectCount, readManifestText, workspaceFor);
+import driver:test_helpers(eachInParallel);
+import interp:run_pins(checkPinnedRun, endedText, endingsPinned, fixtureInputs, runDigest, runPinProblem, runPinnedByBless);
+import interp:test_helpers(runProjectUnpinned);
+import manifest(bless, changedFixtures, selected);
+import sai:test_helpers(at, hasField, textAt);
+
+
+// The conformance fixtures that pin a run (04 §11.01.06 "What it runs"): the
+// interpreter runs each, and what `main` returns or its abort report, the
+// destruction order and what it printed and wrote are the pin's.
+
+let sorted(items: Vec<String>): String {
+  let mut ordered = items.clone();
+  Vec.sort(mut ordered);
+  return joinedWith(ordered, "\n");
+}
+
+// The text of a fixture's source below the repository's root.
+let sourceText(path: str): String {
+  return match (File.readText("../{path}")) {
+    | Ok { value }     => { value }
+    | Err { error: _ } => { String.new() }
+  };
+}
+
+let usesParallelFor(project: Json): bool {
+  return sourceText(textAt(project, "source")).contains("parallel for");
+}
+
+// Runs one fixture and checks it against its `run` pin, or, when blessing,
+// derives the pin. Pushes what is wrong onto `failures`.
+let runFixture(project: Json, mut failures: Vec<String>, mut actual: OrderedMap<String, FixtureActual>): unit {
+  let id = textAt(project, "id");
+  let pin = at(project, "run");
+
+  let problem = runPinProblem(id, pin);
+
+  if (problem is .Some(why)) {
+    Vec.push(mut failures, why.clone());
+    return;
+  }
+
+  if (!blessMode() && endingsPinned(pin) != 1) {
+    Vec.push(mut failures, "{id}: `run` pins exactly one of `returns`, `aborts` and `exits`");
+    return;
+  }
+
+  let source = textAt(project, "source");
+  let prefix = "tests/fixtures/conformance/";
+  let suffix = "/src/main.sr";
+
+  if (!source.startsWith(prefix) || !source.endsWith(suffix)) {
+    Vec.push(mut failures, "{id}: a run fixture needs src/main.sr");
+    return;
+  }
+
+  let dir = fixturePath(project);
+
+  let given = match (fixtureInputs(dir)) {
+    | Ok { value } => {
+        value
+      }
+    | Err { error } => {
+        Vec.push(mut failures, "{id}: {error}");
+        return;
+      }
+  };
+
+  let hasInputs = Option.isSome(given);
+  let pinnedInputs = at(pin, "inputs").asBool() == Option.Some { value: true };
+
+  if (!blessMode() && hasInputs != pinnedInputs) {
+    Vec.push(mut failures, "{id}: the pin's `inputs: true` and the fixture's `inputs.json` go together; re-bless after adding or removing the file");
+    return;
+  }
+
+  let inputs = Option.unwrapOr(move given, RunInputs.empty());
+  let mut budget: Option<usize> = Option.None;
+  let budgetPin = at(pin, "budget");
+
+  let budgetCount = budgetPin.asU64();
+
+  if (budgetCount is .Some(count)) {
+    budget = Option.Some { value: usize.fromLossy(count) };
+  }
+
+  let mut limits = Limits.none();
+  limits.budget = budget;
+  let root = workspaceFor(project, 0);
+  let run = runProjectUnpinned(root, limits, inputs);
+
+  // A second run of a fresh copy must match the first byte for byte: its
+  // outcome, report and destruction log.
+  let againRoot = workspaceFor(project, 1);
+  let again = runProjectUnpinned(againRoot, limits, inputs);
+
+  if (runDigest(run) != runDigest(again)) {
+    Vec.push(mut failures, "{id}: repeated runs must be byte-identical");
+  }
+
+  // Iterations of a `parallel for` run in no order (03 §10.02): last to
+  // first, the result and what was destroyed and printed are the same,
+  // though the log's order may differ.
+  if (usesParallelFor(project)) {
+    let mut reverse = limits;
+    reverse.reverseParallel = true;
+    let reversed = runProjectUnpinned(againRoot, reverse, inputs);
+
+    if (endedText(run) != endedText(reversed)) {
+      Vec.push(mut failures, "{id}: a `parallel for` run last to first gives another result");
+    }
+
+    if (sorted(run.destroyed) != sorted(reversed.destroyed)) {
+      Vec.push(mut failures, "{id}: a `parallel for` run last to first destroys another set");
+    }
+
+    if (sorted(run.printed) != sorted(reversed.printed)) {
+      Vec.push(mut failures, "{id}: a `parallel for` run last to first prints another set");
+    }
+  }
+
+  if (!blessMode()) {
+    let wrong = checkPinnedRun(id, pin, run);
+
+    if (wrong is .Some(why)) {
+      Vec.push(mut failures, why.clone());
+    }
+
+    return;
+  }
+
+  let entry = FixtureActual {
+    diagnostics: Option.None;
+    safetyFactPairs: Option.None;
+    externItems: Option.None;
+    run: Option.Some { value: runPinnedByBless(id, run, budget, hasInputs) };
+    effects: Option.None;
+  };
+
+  OrderedMap.insert(mut actual, move id, move entry);
+}
+
+test "acceptsConformanceFixturesThatPinARun" {
+  let manifest = loadManifest();
+  let oldText = readManifestText();
+  let mut failures: Vec<String> = Vec.new();
+  let mut actual: OrderedMap<String, FixtureActual> = OrderedMap.new();
+  let mut ran: usize = 0;
+  let count = projectCount(manifest);
+
+  let mut parts = eachInParallel(count, (index: usize) => {
+    let project = projectAt(manifest, index);
+    let mut found: Vec<String> = Vec.new();
+    let mut entries: OrderedMap<String, FixtureActual> = OrderedMap.new();
+    let mut one: usize = 0;
+
+    if (hasField(project, "", "run") && selected(textAt(project, "id"))) {
+      runFixture(project, mut found, mut entries);
+      one = 1;
+    }
+
+    let pin = OrderedMap.remove(mut entries, String.from(textAt(project, "id")));
+    return (found, pin, one);
+  });
+
+  let mut position: usize = 0;
+
+  for (let part in Vec.drain(mut parts)) {
+    let (found, pin, one) = part;
+    ran = ran + one;
+
+    for (let failure in found) {
+      Vec.push(mut failures, failure.clone());
+    }
+
+    if (Option.isSome(pin)) {
+      let id = String.from(textAt(projectAt(manifest, position), "id"));
+      OrderedMap.insert(mut actual, move id, Option.expect(move pin, "the fixture ran"));
+    }
+
+    position = position + 1;
+  }
+
+  if (blessMode()) {
+    let blessed = bless(oldText, move actual);
+    let changed = changedFixtures(oldText, blessed);
+    let written = File.writeText(manifestPath(), blessed);
+
+    if (written is .Err { error: _ }) {
+      panic("failed to write {manifestPath()}");
+    }
+
+    if (Vec.len(changed) == 0) {
+      print("bless: every run pin was already correct");
+    }
+    else {
+      let names = joinedWith(changed, ", ");
+      print("bless: re-pinned the runs of {names}");
+    }
+  }
+
+  let filtered = match (Env.get("STRUCK_CONFORMANCE_ONLY")) {
+    | Some { value } => { String.len(value) > 0 }
+    | None           => { false }
+  };
+
+  assert(joinedWith(failures, "\n") == "");
+  assert(filtered || ran >= 3);
+}
+
+// Every valid fixture whose `main` runs pins its run (04 §11.01.06 "What it
+// runs"): what a program does is pinned, not only that a native build agrees
+// with the interpreter. A fixture that calls C through `extern` doesn't run
+// in the interpreter.
+test "acceptsARunPinOnEveryFixtureThatRuns" {
+  let manifest = loadManifest();
+  let mut unpinned: Vec<String> = Vec.new();
+  let count = projectCount(manifest);
+  let mut index: usize = 0;
+
+  while (index < count) {
+    let project = projectAt(manifest, index);
+
+    if (textAt(project, "mode") == "valid" && !hasField(project, "", "run")) {
+      let source = textAt(project, "source");
+      let text = sourceText(source);
+      let types = sourceText(source.replace("/src/main.sr", "/types/main.srd"));
+      let runs = text.contains("let main()");
+      let callsC = text.contains("extern") || types.contains("extern");
+
+      if (runs && !callsC) {
+        Vec.push(mut unpinned, textAt(project, "id"));
+      }
+    }
+
+    index = index + 1;
+  }
+
+  assert(joinedWith(unpinned, ",") == "");
+}

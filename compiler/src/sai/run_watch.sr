@@ -1,0 +1,525 @@
+// SAI `run.watch` (04 §11.03): one cycle of the watch loop of 05 §14.01.04
+// "Watching". It checks the project, runs `main` on the host with its
+// output kept and a time limit, and runs the tests that reach a symbol
+// changed since the last cycle.
+
+import interp(runOnHostWith, runStatus);
+import sai(jsonCheck, jsonDiagnostics, jsonFlag, jsonObject, jsonOptional, jsonOverlays, jsonPut, jsonPutOptText, jsonReadDiagnostics, jsonReadFlagOr, jsonReadItems, jsonReadMeta, jsonReadOptText, jsonReadOverlays, jsonReadText, jsonReadTexts, jsonText, jsonTexts, jsonU64);
+import sai:handlers(applyOverlays, decodeResult);
+import sai:outline(outlineOf);
+import sai:test_run(testRun);
+
+
+// How long `main` may run in a cycle by default, in milliseconds.
+let defaultTimeout(): u64 { return 10_000; }
+
+impl WatchedFile = {
+  let toJson(this) {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "path", jsonText(this.path));
+    jsonPutOptText(mut fields, "previous", this.previous);
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value) {
+    jsonCheck(value, "struct WatchedFile", "path previous") |> try;
+
+    return Result.Ok {
+      value: WatchedFile {
+        path: jsonReadText(value, "path") |> try;
+        previous: jsonReadOptText(value, "previous") |> try;
+      };
+    };
+  }
+}
+
+impl RunWatchParams = {
+  let toJson(this) {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "arguments", jsonTexts(this.arguments));
+    let mut changed: Vec<Json> = Vec.new();
+
+    for (let file in this.changed) {
+      Vec.push(mut changed, file.toJson());
+    }
+
+    jsonPut(mut fields, "changed", Json.Array { items: changed });
+
+    if (Option.isSome(this.sources)) {
+      jsonPut(mut fields, "sources", jsonOverlays(this.sources.clone()));
+    }
+
+    if (this.timeoutMs is .Some(most)) {
+      jsonPut(mut fields, "timeout_ms", jsonU64(most));
+    }
+
+    jsonPutOptText(mut fields, "expected_snapshot", this.expectedSnapshot);
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value) {
+    jsonCheck(value, "struct RunWatchParams", "arguments changed sources timeout_ms expected_snapshot") |> try;
+    let mut changed: Vec<WatchedFile> = Vec.new();
+    let mut items = jsonReadItems(value, "changed", false) |> try;
+
+    for (let item in Vec.drain(mut items)) {
+      Vec.push(mut changed, WatchedFile.fromJson(item) |> try);
+    }
+
+    let mut timeout: Option<u64> = Option.None;
+
+    if (jsonOptional(value, "timeout_ms") is .Some(given)) {
+      timeout = given.asU64();
+
+      if (Option.isNone(timeout)) {
+        return Result.Err {
+          error: String.from("invalid type for field `timeout_ms`: expected u64");
+        };
+      }
+    }
+
+    return Result.Ok {
+      value: RunWatchParams {
+        arguments: jsonReadTexts(value, "arguments", false) |> try;
+        changed: changed;
+        sources: jsonReadOverlays(value) |> try;
+        timeoutMs: timeout;
+        expectedSnapshot: jsonReadOptText(value, "expected_snapshot") |> try;
+      };
+    };
+  }
+}
+
+impl WatchedRun = {
+  let toJson(this) {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "output", jsonText(this.output));
+    jsonPut(mut fields, "errors", jsonTexts(this.errors));
+    jsonPut(mut fields, "status", Json.Int { value: i64.from(this.status) });
+    jsonPutOptText(mut fields, "report", this.report);
+    jsonPut(mut fields, "stopped", jsonFlag(this.stopped));
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value) {
+    jsonCheck(value, "struct WatchedRun", "output errors status report stopped") |> try;
+
+    let status = match (jsonOptional(value, "status")) {
+      | Some { value: found } => { found.asI64() }
+      | None                  => { Option.None }
+    };
+
+    let .Some(code) = status else {
+      return Result.Err { error: String.from("invalid type for field `status`: expected i32") };
+    };
+
+    return Result.Ok {
+      value: WatchedRun {
+        output: jsonReadText(value, "output") |> try;
+        errors: jsonReadTexts(value, "errors", true) |> try;
+        status: i32.fromLossy(code);
+        report: jsonReadOptText(value, "report") |> try;
+        stopped: jsonReadFlagOr(value, "stopped") |> try;
+      };
+    };
+  }
+}
+
+impl RunWatchResult = {
+  let toJson(this) {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "diagnostics", jsonDiagnostics(this.diagnostics));
+    jsonPut(mut fields, "cycle", jsonText(this.cycle));
+    jsonPut(mut fields, "cause", jsonText(this.cause));
+
+    if (this.run is .Some(run)) {
+      jsonPut(mut fields, "run", run.toJson());
+    }
+    else {
+      jsonPut(mut fields, "run", Json.Null);
+    }
+
+    if (this.tests is .Some(tests)) {
+      jsonPut(mut fields, "tests", tests.toJson());
+    }
+    else {
+      jsonPut(mut fields, "tests", Json.Null);
+    }
+
+    jsonPut(mut fields, "meta", this.meta.toJson());
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value) {
+    jsonCheck(value, "struct RunWatchResult", "diagnostics cycle cause run tests meta") |> try;
+    let mut run: Option<WatchedRun> = Option.None;
+
+    if (jsonOptional(value, "run") is .Some(found)) {
+      run = Option.Some { value: WatchedRun.fromJson(found) |> try };
+    }
+
+    let mut tests: Option<TestRunResult> = Option.None;
+
+    if (jsonOptional(value, "tests") is .Some(found)) {
+      tests = Option.Some { value: TestRunResult.fromJson(found) |> try };
+    }
+
+    return Result.Ok {
+      value: RunWatchResult {
+        diagnostics: jsonReadDiagnostics(value, "diagnostics", true) |> try;
+        cycle: jsonReadText(value, "cycle") |> try;
+        cause: jsonReadText(value, "cause") |> try;
+        run: run;
+        tests: tests;
+        meta: jsonReadMeta(value) |> try;
+      };
+    };
+  }
+}
+
+// What started a cycle: the first one, or the files that changed.
+export let watchCause(changed: Vec<String>): String {
+  if (Vec.len(changed) == 0) {
+    return String.from("the first run");
+  }
+
+  if (Vec.len(changed) == 1) {
+    return "`{changed[0]}` changed";
+  }
+
+  return "`{changed[0]}` and {Vec.len(changed) - 1} more changed";
+}
+
+// The declarations of `text`, the file at `path`, by name: each name's
+// declaration texts, joined. Names written more than once (methods of two
+// impls) share an entry.
+let declarationsOf(path: str, text: str): OrderedMap<String, String> {
+  let mut found: OrderedMap<String, String> = OrderedMap.new();
+  let .Some(symbols) = outlineOf(path, text) else { return found; };
+
+  for (let symbol in symbols) {
+    let start = usize.fromLossy(symbol.range.startByte);
+    let end = usize.fromLossy(symbol.range.endByte);
+    let written = String.from(Option.unwrapOr(text.slice(start, end), ""));
+
+    let key = if (symbol.kind == SymbolAtKind.Test) {
+      "test {symbol.name}"
+    }
+    else {
+      symbol.name.clone()
+    };
+
+    let joined = match (OrderedMap.get(found, key.clone())) {
+      | Some { value: before } => { "{before}\n{written}" }
+      | None                   => { written }
+    };
+
+    let _ = OrderedMap.insert(mut found, move key, move joined);
+  }
+
+  return found;
+}
+
+// What the cycle's changes touched: the symbols of the project whose
+// declaration text differs from the text before, a body edit included,
+// and the tests whose text differs, by written name (05 §14.01.04
+// "Watching").
+export let watchSelection(checked: CheckedProject, files: Vec<WatchedFile>): WatchSelection {
+  let mut symbols: Vec<SymbolRef> = Vec.new();
+  let mut tests: Vec<String> = Vec.new();
+
+  for (let file in files) {
+    if (file.path.endsWith(".sr") || file.path.endsWith(".srd")) {
+      for (let module in checked.resolved.modules) {
+        if (module.sourcePath == file.path || module.sourcePath.endsWith("/{file.path}")) {
+          let previous: String = Option.unwrapOr(file.previous.clone(), String.new());
+          let mut names: Vec<String> = Vec.new();
+          changedNames(file.path, module.source.text(), previous, mut names, mut tests);
+          addSymbols(checked, module.modulePath, names, mut symbols);
+        }
+      }
+    }
+  }
+
+  return WatchSelection { symbols: symbols; tests: tests };
+}
+
+// The names whose declarations differ between `before` and `now`, the
+// texts of the file at `path`, into `names`, and the tests into `tests`.
+let changedNames(path: str, now: str, before: str, mut names: Vec<String>, mut tests: Vec<String>): unit {
+  let current = declarationsOf(path, now);
+  let earlier = declarationsOf(path, before);
+
+  for (let entry in OrderedMap.entries(current)) {
+    let same = match (OrderedMap.get(earlier, entry.key.clone())) {
+      | Some { value } => { value == entry.value }
+      | None           => { false }
+    };
+
+    if (!same) {
+      if (entry.key.startsWith("test ")) {
+        Vec.push(mut tests, String.from(Option.unwrapOr(entry.key.slice(5, String.len(entry.key)), "")));
+      }
+      else {
+        Vec.push(mut names, entry.key.clone());
+      }
+    }
+  }
+}
+
+// The project's symbols of the module `path` named one of `names`, a
+// method by its own name.
+let addSymbols(checked: CheckedProject, path: Vec<String>, names: Vec<String>, mut symbols: Vec<SymbolRef>): unit {
+  let mut module = String.new();
+
+  for (let part in path) {
+    module = if (String.len(module) == 0) {
+      part.clone()
+    }
+    else {
+      "{module}:{part}"
+    };
+  }
+
+  for (let symbol in checked.resolved.symbols) {
+    if (symbol.key.module == path) {
+      let mut own = symbol.key.name.clone();
+
+      if (symbol.key.splitMember() is .Some((_, member))) {
+        own = member.clone();
+      }
+
+      let kind: Option<SemanticSymbolKind> = match (symbol.key.kind) {
+        | Type     => { Option.Some { value: SemanticSymbolKind.Type } }
+        | Function => { Option.Some { value: SemanticSymbolKind.Function } }
+        | Value    => { Option.Some { value: SemanticSymbolKind.Value } }
+        | Method   => { Option.Some { value: SemanticSymbolKind.Method } }
+        | Variant  => { Option.None }
+        | Trait    => { Option.Some { value: SemanticSymbolKind.Trait } }
+      };
+
+      let mut wanted = false;
+
+      for (let name in names) {
+        if (name == own) {
+          wanted = true;
+        }
+      }
+
+      if (wanted && kind is .Some(found)) {
+        Vec.push(mut symbols, SymbolRef {
+          module: module.clone();
+          name: symbol.key.name.clone();
+          kind: found;
+        });
+      }
+    }
+  }
+}
+
+// The `test.run` requests that run what `selection` holds: one for the
+// tests that reach its symbols, one for the tests it names.
+export let watchRequests(selection: WatchSelection, sources: Option<Vec<SourceOverlay>>): Vec<TestRunParams> {
+  let mut requests: Vec<TestRunParams> = Vec.new();
+
+  if (Vec.len(selection.symbols) > 0) {
+    let chosen = TestSelection {
+      path: Option.None;
+      tests: Option.None;
+      symbols: Option.Some { value: selection.symbols.clone() };
+      base: Option.None;
+    };
+
+    Vec.push(mut requests, watchRequest(chosen, sources.clone()));
+  }
+
+  if (Vec.len(selection.tests) > 0) {
+    let chosen = TestSelection {
+      path: Option.None;
+      tests: Option.Some { value: selection.tests.clone() };
+      symbols: Option.None;
+      base: Option.None;
+    };
+
+    Vec.push(mut requests, watchRequest(chosen, sources.clone()));
+  }
+
+  return requests;
+}
+
+let watchRequest(selection: TestSelection, sources: Option<Vec<SourceOverlay>>): TestRunParams {
+  return TestRunParams {
+    selection: selection.clone();
+    sources: sources.clone();
+    outputBudget: Option.None;
+    continuation: Option.None;
+    expectedSnapshot: Option.None;
+    native: false;
+    link: Vec.new();
+    libraries: Vec.new();
+  };
+}
+
+// The results of `watchRequests`' runs as one, each test once.
+export let mergeRuns(move runs: Vec<TestRunResult>): Option<TestRunResult> {
+  let mut merged: Option<TestRunResult> = Option.None;
+  let mut seen: OrderedSet<(String, String)> = OrderedSet.new();
+  let mut pending = runs;
+
+  for (let run in Vec.drain(mut pending)) {
+    let mut all = match (Mem.replace(mut merged, Option.None)) {
+      | Some { value } => {
+          value
+        }
+      | None => {
+          TestRunResult {
+            diagnostics: run.diagnostics.clone();
+            tests: Vec.new();
+            ran: 0;
+            failed: 0;
+            notRun: 0;
+            meta: run.meta.clone();
+          }
+        }
+    };
+
+    for (let result in run.tests) {
+      if (OrderedSet.insert(mut seen, (result.path.clone(), result.name.clone()))) {
+        Vec.push(mut all.tests, result.clone());
+
+        match (result.outcome) {
+          | Passed => {
+              all.ran = all.ran + 1;
+            }
+          | NotRun { reason: _ } => {
+              all.notRun = all.notRun + 1;
+            }
+          | Failed { report: _, left: _, right: _, printed: _, assert: _ } => {
+              all.ran = all.ran + 1;
+              all.failed = all.failed + 1;
+            }
+        };
+      }
+    }
+
+    merged = Option.Some { value: all };
+  }
+
+  return merged;
+}
+
+// The line a cycle ends with: `tests: ran N · failed M`.
+export let testsLine(ran: usize, failed: usize): String {
+  return "tests: ran {ran} · failed {failed}";
+}
+
+// The check's errors; a failed pure test (a `V` code) is the tests'
+// business, not the check's, so it doesn't stop the run.
+let errorsOf(diagnostics: Vec<Diagnostic>): Vec<Diagnostic> {
+  let mut errors: Vec<Diagnostic> = Vec.new();
+
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.severity == Severity.Error && !diagnostic.code.startsWith("V")) {
+      Vec.push(mut errors, diagnostic.clone());
+    }
+  }
+
+  return errors;
+}
+
+export let runWatch(session: SaiSession, move params: RunWatchParams): Result<RunWatchResult, SaiCallError> {
+  let mut project = session.loadProject() |> try;
+
+  if (params.sources is .Some(overlays)) {
+    applyOverlays(mut project, overlays.clone()) |> try;
+  }
+
+  let (checked, snapshot) = session.checkUnrecorded(move project, params.expectedSnapshot.clone()) |> try;
+  let errors = errorsOf(checked.analysis.diagnostics);
+  let mut paths: Vec<String> = Vec.new();
+
+  for (let file in params.changed) {
+    Vec.push(mut paths, file.path.clone());
+  }
+
+  let meta = ResultMeta {
+    truncated: false;
+    continuation: Option.None;
+    snapshot: Option.Some { value: snapshot };
+  };
+
+  if (Vec.len(errors) > 0) {
+    return Result.Ok {
+      value: RunWatchResult {
+        diagnostics: errors;
+        cycle: String.from("not_run");
+        cause: watchCause(paths);
+        run: Option.None;
+        tests: Option.None;
+        meta: meta;
+      };
+    };
+  }
+
+  let mut library = false;
+
+  if (checked.resolved.manifest is .Some(manifest)) {
+    library = manifest.kind == ProjectKind.Library;
+  }
+
+  let mut watched: Option<WatchedRun> = Option.None;
+
+  if (!library) {
+    let millis = Option.unwrapOr(params.timeoutMs, defaultTimeout());
+
+    let options = HostOptions {
+      capture: true;
+      cancel: Option.None;
+      millis: Option.Some { value: i64.fromLossy(millis) };
+      bridgeProgram: Option.None;
+      bridgeImports: Vec.new();
+      bridgeExports: Vec.new();
+      bridgeError: Option.None;
+      swaps: Option.None;
+    };
+
+    let run = runOnHostWith(checked, params.arguments.clone(), options);
+    let (status, report) = runStatus(run);
+    let stopped = run.outcome == InterpOutcome.Limit { limit: Limit.Stopped };
+
+    watched = Option.Some {
+      value: WatchedRun {
+        output: run.output.clone();
+        errors: run.errors.clone();
+        status: status;
+        report: report;
+        stopped: stopped;
+      };
+    };
+  }
+
+  let mut tests: Option<TestRunResult> = Option.None;
+
+  if (Vec.len(params.changed) > 0) {
+    let mut runs: Vec<TestRunResult> = Vec.new();
+
+    let requests = watchRequests(watchSelection(checked, params.changed), params.sources.clone());
+
+    for (let request in requests) {
+      Vec.push(mut runs, testRun(session, request.clone()) |> try);
+    }
+
+    tests = mergeRuns(move runs);
+  }
+
+  return Result.Ok {
+    value: RunWatchResult {
+      diagnostics: Vec.new();
+      cycle: String.from("restarted");
+      cause: watchCause(paths);
+      run: watched;
+      tests: tests;
+      meta: meta;
+    };
+  };
+}

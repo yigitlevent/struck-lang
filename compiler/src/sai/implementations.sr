@@ -1,0 +1,349 @@
+import ast(joinTexts);
+import sai(jsonCheck, jsonFlag, jsonObject, jsonOverlays, jsonPut, jsonPutOptText, jsonReadFlag, jsonReadItems, jsonReadMeta, jsonReadOptText, jsonReadOverlays, jsonReadText, jsonRequired, jsonText);
+import sai:handlers(applyOverlays);
+
+
+// `symbol.implementations`: the impls of a trait, or of one of its methods,
+// for an editor's go to implementation (04 §11.03.15). It reads the checked
+// project; nothing is kept between requests.
+
+impl SymbolImplementationsParams = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "symbol", this.symbol.toJson());
+    jsonPut(mut fields, "sources", jsonOverlays(this.sources));
+    jsonPutOptText(mut fields, "expected_snapshot", this.expectedSnapshot);
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<SymbolImplementationsParams, String> {
+    jsonCheck(value, "struct SymbolImplementationsParams", "symbol sources expected_snapshot") |> try;
+
+    return Result.Ok {
+      value: SymbolImplementationsParams {
+        symbol: requiredSymbol(value) |> try;
+        sources: jsonReadOverlays(value) |> try;
+        expectedSnapshot: jsonReadOptText(value, "expected_snapshot") |> try;
+      };
+    };
+  }
+}
+
+impl SymbolImplementationsResult = {
+  let toJson(this): Json {
+    let mut items: Vec<Json> = Vec.new();
+
+    for (let implementation in this.implementations) {
+      Vec.push(mut items, implementation.toJson());
+    }
+
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "implementations", Json.Array { items: items });
+    jsonPut(mut fields, "meta", this.meta.toJson());
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<SymbolImplementationsResult, String> {
+    jsonCheck(value, "struct SymbolImplementationsResult", "implementations meta") |> try;
+    let mut items = jsonReadItems(value, "implementations", true) |> try;
+    let mut implementations: Vec<SaiImplementation> = Vec.new();
+
+    for (let item in Vec.drain(mut items)) {
+      Vec.push(mut implementations, SaiImplementation.fromJson(item) |> try);
+    }
+
+    return Result.Ok {
+      value: SymbolImplementationsResult {
+        implementations: implementations;
+        meta: jsonReadMeta(value) |> try;
+      };
+    };
+  }
+}
+
+impl SaiImplementation = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "type", jsonText(this.typeName));
+    jsonPut(mut fields, "range", this.range.toJson());
+    jsonPut(mut fields, "inherited", jsonFlag(this.inherited));
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<SaiImplementation, String> {
+    jsonCheck(value, "struct Implementation", "type range inherited") |> try;
+
+    return Result.Ok {
+      value: SaiImplementation {
+        typeName: jsonReadText(value, "type") |> try;
+        range: requiredRange(value, "range") |> try;
+        inherited: jsonReadFlag(value, "inherited") |> try;
+      };
+    };
+  }
+}
+
+export let symbolImplementations(session: SaiSession, move params: SymbolImplementationsParams): Result<SymbolImplementationsResult, SaiCallError> {
+  let mut project = session.loadProject() |> try;
+
+  if (params.sources is .Some(overlays)) {
+    applyOverlays(mut project, overlays.clone()) |> try;
+  }
+
+  let (checked, snapshot) = session.checkUnrecorded(move project, params.expectedSnapshot) |> try;
+  let implementations = implementationsOf(checked, params.symbol);
+
+  return Result.Ok {
+    value: SymbolImplementationsResult {
+      implementations: implementations;
+      meta: ResultMeta {
+        truncated: false;
+        continuation: Option.None;
+        snapshot: session.metaSnapshot(snapshot);
+      };
+    };
+  };
+}
+
+// The byte offset of the last `.` in `text`.
+let lastDot(text: str): Option<usize> {
+  let mut found: Option<usize> = Option.None;
+
+  for (let at in 0..String.len(text)) {
+    if (String.byteAt(text, at) == b'.') {
+      found = Option.Some { value: at };
+    }
+  }
+
+  return found;
+}
+
+// A `when` section of a trait, as the index of its module and of its
+// declaration in that module.
+let implementationsOf(checked: CheckedProject, symbol: SymbolRef): Vec<SaiImplementation> {
+  let mut module: Vec<String> = Vec.new();
+
+  for (let segment in symbol.module.split(":")) {
+    Vec.push(mut module, String.from(segment));
+  }
+
+  let mut traitName = String.new();
+  let mut method: Option<String> = Option.None;
+
+  match (symbol.kind) {
+    | Trait => {
+        traitName = symbol.name.clone();
+      }
+    | Method => {
+        let .Some(dot) = lastDot(symbol.name) else { return Vec.new(); };
+        traitName = String.from(Option.unwrapOr(symbol.name.slice(0, dot), ""));
+
+        method = Option.Some {
+          value: String.from(Option.unwrapOr(symbol.name.slice(dot
+            + 1, String.len(symbol.name)), ""));
+        };
+      }
+    | Type => {
+        return Vec.new();
+      }
+    | Function => {
+        return Vec.new();
+      }
+    | Value => {
+        return Vec.new();
+      }
+    | Variant => {
+        return Vec.new();
+      }
+  };
+
+  let key = SymbolKey { module: module.clone(); name: traitName.clone(); kind: SymbolKind.Trait };
+  let resolved: View<ResolvedProject> = checked.resolved;
+
+  if (method is .Some(name)) {
+    if (!declaresMethod(resolved, module, traitName, name)) {
+      return Vec.new();
+    }
+  }
+
+  // Every section naming the trait, in the project's own files.
+  let mut sections: Vec<(usize, usize)> = Vec.new();
+
+  for (let moduleIndex in 0..Vec.len(resolved.modules)) {
+    let candidate: View<ResolvedModule> = resolved.modules[moduleIndex];
+
+    if (!candidate.sourcePath.startsWith("<")) {
+      for (let declarationIndex in 0..Vec.len(candidate.ast.declarations)) {
+        if (namesTrait(resolved, candidate, candidate.ast.declarations[declarationIndex], key)) {
+          Vec.push(mut sections, (moduleIndex, declarationIndex));
+        }
+      }
+    }
+  }
+
+  let mut found: Vec<SaiImplementation> = Vec.new();
+
+  for (let section in sections) {
+    if (section is (moduleIndex, declarationIndex)) {
+      let declared: View<ResolvedModule> = resolved.modules[moduleIndex];
+
+      if (declared.kind == ModuleKind.Schema) {
+        Vec.push(mut found, implementationAt(resolved, sections, declared, declared.ast.declarations[declarationIndex], method));
+      }
+    }
+  }
+
+  Vec.sortBy(mut found, (implementation) => (implementation.range.path.clone(), implementation.range.startByte));
+  return found;
+}
+
+// The implementation a `.srd` section gives: where an impl writes the
+// method, else the section, inheriting the trait's default body.
+let implementationAt(resolved: ResolvedProject, sections: Vec<(usize, usize)>, declared: ResolvedModule, declaration: Declaration, method: Option<String>): SaiImplementation {
+  let (ty, pathSpan) = sectionOf(declaration);
+  let range = declared.source.range(pathSpan);
+
+  if (method is .Some(name)) {
+    // The `.sr` section of the same impl that writes the method.
+    if (methodBody(resolved, sections, declared.modulePath, ty, name) is .Some(body)) {
+      return SaiImplementation { typeName: ty; range: body.clone(); inherited: false };
+    }
+
+    return SaiImplementation { typeName: ty; range: range; inherited: true };
+  }
+
+  return SaiImplementation { typeName: ty; range: range; inherited: false };
+}
+
+// Whether a module of `module`'s path declares the trait with the method.
+let declaresMethod(resolved: ResolvedProject, module: Vec<String>, traitName: str, method: str): bool {
+  for (let candidate in resolved.modules) {
+    if (candidate.modulePath == module) {
+      for (let declaration in candidate.ast.declarations) {
+        if (traitDeclares(declaration, traitName, method)) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+let traitDeclares(declaration: Declaration, traitName: str, method: str): bool {
+  let kind: View<DeclarationKind> = declaration.kind;
+
+  if (kind is .Trait { declaration: declared }) {
+    if (declared.name == traitName) {
+      for (let found in declared.methods) {
+        if (found.name == method) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+// Whether `declaration` is a `when` section whose trait resolves to `key`.
+let namesTrait(resolved: ResolvedProject, candidate: ResolvedModule, declaration: Declaration, key: SymbolKey): bool {
+  let kind: View<DeclarationKind> = declaration.kind;
+
+  if (kind is .Impl { declaration: block }) {
+    if (block.section && block.traitRef is .Some(traitRef)) {
+      if (NodeMap.get(resolved.referenceIndex, candidate.key(traitRef.id)) is .Some(target)) {
+        if (target is .Global { key: named }) {
+          return named == key;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+// A section's type as written and the span of its trait's path.
+let sectionOf(declaration: Declaration): (String, Span) {
+  let kind: View<DeclarationKind> = declaration.kind;
+
+  if (kind is .Impl { declaration: block }) {
+    if (block.traitRef is .Some(traitRef)) {
+      return (written(block.target), traitRef.pathSpan);
+    }
+  }
+
+  return (String.new(), declaration.span);
+}
+
+// Where a `.sr` section of the type `ty` in `modulePath` writes `method`.
+let methodBody(resolved: ResolvedProject, sections: Vec<(usize, usize)>, modulePath: Vec<String>, ty: str, method: str): Option<SourceRange> {
+  for (let section in sections) {
+    if (section is (moduleIndex, declarationIndex)) {
+      let code: View<ResolvedModule> = resolved.modules[moduleIndex];
+
+      if (code.kind == ModuleKind.Code && code.modulePath == modulePath) {
+        if (sectionMethod(code, code.ast.declarations[declarationIndex], ty, method) is .Some(range)) {
+          return Option.Some { value: range.clone() };
+        }
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// Where `declaration`, a section of the type `ty`, writes `method`.
+let sectionMethod(code: ResolvedModule, declaration: Declaration, ty: str, method: str): Option<SourceRange> {
+  let kind: View<DeclarationKind> = declaration.kind;
+
+  if (kind is .Impl { declaration: other }) {
+    if (written(other.target) == ty) {
+      for (let function in other.methods) {
+        if (function.name == method) {
+          return Option.Some { value: nameRange(code, function.name, function.span) };
+        }
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// A type as written: its path and its arguments (`Pair<T>`).
+let written(ty: TypeExpression): String {
+  let path = joinTexts(ty.path, ".");
+
+  if (Vec.len(ty.arguments) == 0) {
+    return path;
+  }
+
+  let mut arguments: Vec<String> = Vec.new();
+
+  for (let argument in ty.arguments) {
+    Vec.push(mut arguments, written(argument));
+  }
+
+  let joined = joinTexts(arguments, ", ");
+  return "{path}<{joined}>";
+}
+
+// Where `name` is written in the declaration at `span`.
+let nameRange(module: ResolvedModule, name: str, span: Span): SourceRange {
+  let outline = Outline { path: module.sourcePath.clone() };
+  let mut symbols: Vec<OutlineSymbol> = Vec.new();
+  outline.named(module.source.text(), name, SymbolAtKind.Method, span, mut symbols);
+  let first = Vec.remove(mut symbols, 0);
+  return first.nameRange;
+}
+
+// The required field `key` as a `SourceRange`.
+let requiredRange(value: Json, key: str): Result<SourceRange, String> {
+  let found = jsonRequired(value, key) |> try;
+  return SourceRange.fromJson(found);
+}
+
+let requiredSymbol(value: Json): Result<SymbolRef, String> {
+  let found = jsonRequired(value, "symbol") |> try;
+  return SymbolRef.fromJson(found);
+}

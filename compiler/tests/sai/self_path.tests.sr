@@ -1,0 +1,76 @@
+import sai:test_helpers(at, call, offsetOf, readAt, saiAt, saiProject, sameJson, textAt);
+
+
+let selfTypes(): str {
+  return "trait Shape = \{\nlet unit(): Self;\nlet area(this): f64;\nlet unitArea(): f64 \{ return Self.unit().area(); }\n}\ntype Square = \{ side: f64; }\nimpl Square = \{ let double(): Square; when Shape; }\n";
+}
+
+let selfSource(): str {
+  return "impl Square = \{\nlet double() \{ return Self \{ side: 2.0 }; }\nwhen Shape \{\nlet unit() \{ return Self.double(); }\nlet area(this) \{ return this.side * this.side; }\n}\n}\n";
+}
+
+// The target of `symbol.at` at `offset` of the file at `path`.
+let targetAt(sai: Sai, path: str, offset: usize): Json {
+  let found = call(sai, "symbol.at", "\{\"path\": \"{path}\", \"offset\": {offset}}");
+  return at(found, "target");
+}
+
+// Whether `Self` at the first `written` of the source names the impl's type.
+let namesTheImplsType(sai: Sai, written: str): bool {
+  let target = targetAt(sai, "src/main.sr", offsetOf(selfSource(), written, 0));
+
+  return
+    textAt(target, "kind") == "type"
+    && textAt(target, "name") == "Self"
+    && textAt(target, "symbol.name") == "Square";
+}
+
+// How many times `needle` stands in `text`.
+let countOf(text: str, needle: str): usize {
+  let mut count: usize = 0;
+  let mut start: usize = 0;
+  let mut more = true;
+
+  while (more) {
+    let rest = Option.unwrap(text.slice(start, String.len(text)));
+
+    match (rest.find(needle)) {
+      | Some(next) => {
+          count = count + 1;
+          start = start + next + String.len(needle);
+        }
+      | None => {
+          more = false;
+        }
+    };
+  }
+
+  return count;
+}
+
+// `Self` in an impl is a use of the impl's type (01 §05.04.01).
+test "acceptsSymbolAtSelfInAnImpl" {
+  let root = saiProject(selfTypes(), selfSource());
+  let sai = saiAt(root);
+  assert(namesTheImplsType(sai, "Self \{"));
+  assert(namesTheImplsType(sai, "Self.double"));
+}
+
+// `Self` in a default body is the trait's `Self` (01 §05.04.01).
+test "acceptsSymbolAtSelfInADefaultBody" {
+  let root = saiProject(selfTypes(), selfSource());
+  let sai = saiAt(root);
+  let target = targetAt(sai, "types/main.srd", offsetOf(selfTypes(), "Self.unit", 0));
+  assert(textAt(target, "name") == "Self");
+}
+
+// A rename of the type leaves `Self` as written: it still names the type.
+test "acceptsRenamingATypeThatLeavesSelfAsWritten" {
+  let root = saiProject(selfTypes(), selfSource());
+  let sai = saiAt(root);
+  let _ = call(sai, "refactor.rename", "\{\"symbol\": \{\"module\": \"main\", \"name\": \"Square\", \"kind\": \"type\"}, \"new_name\": \"Block\"}");
+  let code = readAt(root, "src/main.sr");
+  assert(!code.contains("Square") && countOf(code, "Self") == 2);
+  let checked = call(sai, "code.check", "\{}");
+  assert(sameJson(checked, "diagnostics", "[]"));
+}

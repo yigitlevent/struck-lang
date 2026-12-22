@@ -1,0 +1,371 @@
+import opt(bareLocal, bumpCount, makeRemark);
+
+
+// `ranges`: overflow checks that can't fail because each operand was
+// widened from a narrower integer (04 §11.04). The `checked` operation
+// stays, so its result is unchanged; only the branch to its abort goes.
+
+// Drops the abort branches of the overflow checks in `function` that can't
+// fail; whether it dropped any.
+export let ranges(mut function: IrFunction, mut remarks: Vec<Remark>): bool {
+  let widened = widenedLocals(function);
+  let safe = safeResults(function, widened);
+  let mut dropped = false;
+
+  for (let index in 0..Vec.len(function.blocks)) {
+    let site = droppableCheck(function, index, safe);
+
+    if (site is .Some(found)) {
+      let (aborting, next) = found;
+      let loc = function.blocks[usize.fromLossy(aborting)].terminator.loc;
+      function.blocks[index].terminator.kind = TerminatorKind.Goto { target: next };
+      Vec.push(mut remarks, makeRemark("ranges", true, function.symbol, "overflow check dropped: the operands' ranges prove the result fits", loc));
+      dropped = true;
+    }
+  }
+
+  return dropped;
+}
+
+// The `checked` results whose operands' ranges prove they don't overflow.
+let safeResults(function: IrFunction, widened: UnorderedMap<u32, OptRange>): UnorderedSet<u32> {
+  let mut safe: UnorderedSet<u32> = UnorderedSet.new();
+
+  for (let block in function.blocks) {
+    for (let statement in block.statements) {
+      let result = safeCheck(function, statement, widened);
+
+      if (result is .Some(local)) {
+        let _ = UnorderedSet.insert(mut safe, local);
+      }
+    }
+  }
+
+  return safe;
+}
+
+// The local a `checked` statement assigns, when its operands' ranges prove
+// the result fits its type.
+let safeCheck(function: IrFunction, statement: IrStatement, widened: UnorderedMap<u32, OptRange>): Option<u32> {
+  let kind: View<StatementKind> = statement.kind;
+
+  if (kind is .Assign { place, value }) {
+    if (value is .Checked { op, left, right }) {
+      if (bareLocal(place) is .Some(result)) {
+        if (localType(function, place) is .Some(ty)) {
+          if (ty is .Tuple { elements: parts }) {
+            return provenCheck(op, left, right, result, parts, widened);
+          }
+        }
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// `result` when the checked `op` over `left` and `right` fits the integer
+// type that comes first in `parts`.
+let provenCheck(op: BinOp, left: Operand, right: Operand, result: u32, parts: Vec<IrType>, widened: UnorderedMap<u32, OptRange>): Option<u32> {
+  if (Vec.len(parts) == 0) {
+    return Option.None;
+  }
+
+  let a = operandRange(left, widened) |> try;
+  let b = operandRange(right, widened) |> try;
+  let (low, high) = combined(op, a, b) |> try;
+  let first: View<IrType> = parts[0];
+
+  if (first is .Int { kind }) {
+    if (fits(low, high, kind)) {
+      return Option.Some { value: result };
+    }
+  }
+
+  return Option.None;
+}
+
+// The range of an operand: a widened local's, or a constant's own value.
+let operandRange(operand: Operand, widened: UnorderedMap<u32, OptRange>): Option<OptRange> {
+  if (operand is .Const { value }) {
+    if (value is .Int { value: number, kind: _ }) {
+      return Option.Some { value: (number, number) };
+    }
+
+    return Option.None;
+  }
+
+  if (operand is .Copy { place }) {
+    return widenedRange(place, widened);
+  }
+
+  if (operand is .Move { place }) {
+    return widenedRange(place, widened);
+  }
+
+  return Option.None;
+}
+
+let widenedRange(place: IrPlace, widened: UnorderedMap<u32, OptRange>): Option<OptRange> {
+  if (bareLocal(place) is .Some(local)) {
+    if (UnorderedMap.get(widened, local) is .Some(range)) {
+      let (low, high) = range;
+      return Option.Some { value: (low, high) };
+    }
+  }
+
+  return Option.None;
+}
+
+// The block `index` ends in a branch on a safe overflow check: the block
+// that aborts and the block the check goes on to.
+let droppableCheck(function: IrFunction, index: usize, safe: UnorderedSet<u32>): Option<(u32, u32)> {
+  let kind: View<TerminatorKind> = function.blocks[index].terminator.kind;
+
+  if (kind is .Branch { condition, then, otherwise }) {
+    if (condition is .Copy { place }) {
+      if (checkedFlag(place) is .Some(checked)) {
+        if (abortsOnOverflow(function.blocks[usize.fromLossy(then)]) && UnorderedSet.contains(safe, checked)) {
+          return Option.Some { value: (then, otherwise) };
+        }
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// The local whose field 1 (the overflow flag) a place is.
+let checkedFlag(place: IrPlace): Option<u32> {
+  let root: View<Root> = place.root;
+
+  if (root is .Local { index }) {
+    if (Vec.len(place.projections) == 1) {
+      let projection: View<IrProjection> = place.projections[0];
+
+      if (projection is .Field { index: field }) {
+        if (field == 1) {
+          return Option.Some { value: index };
+        }
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// Whether the block ends in an overflow abort.
+let abortsOnOverflow(block: IrBlock): bool {
+  let kind: View<TerminatorKind> = block.terminator.kind;
+
+  if (kind is .Abort { kind: abort }) {
+    return abort is .Overflow;
+  }
+
+  return false;
+}
+
+// How often each local is assigned, a call's result counting as two.
+let assignmentCounts(function: IrFunction): UnorderedMap<u32, usize> {
+  let mut assigned: UnorderedMap<u32, usize> = UnorderedMap.new();
+
+  for (let block in function.blocks) {
+    for (let statement in block.statements) {
+      let kind: View<StatementKind> = statement.kind;
+
+      if (kind is .Assign { place, value: _ }) {
+        let root: View<Root> = place.root;
+
+        if (root is .Local { index }) {
+          bumpCount(mut assigned, index, 1);
+        }
+      }
+    }
+
+    let end: View<TerminatorKind> = block.terminator.kind;
+
+    if (end is .Call { callee: _, args: _, destination, next: _ }) {
+      if (destination is .Some(place)) {
+        let root: View<Root> = place.root;
+
+        if (root is .Local { index }) {
+          bumpCount(mut assigned, index, 2);
+        }
+      }
+    }
+  }
+
+  return assigned;
+}
+
+// Each local set once, by a cast that widens an integer, `bool` or `char`,
+// with the range of the value it was widened from.
+let widenedLocals(function: IrFunction): UnorderedMap<u32, OptRange> {
+  let assigned = assignmentCounts(function);
+  let mut widened: UnorderedMap<u32, OptRange> = UnorderedMap.new();
+
+  for (let block in function.blocks) {
+    for (let statement in block.statements) {
+      let found = widenedCast(function, statement, assigned);
+
+      if (found is .Some(entry)) {
+        let (local, range) = entry;
+        let _ = UnorderedMap.insert(mut widened, local, range);
+      }
+    }
+  }
+
+  return widened;
+}
+
+// The local a statement sets once by a widening cast, and the range of the
+// value it was widened from.
+let widenedCast(function: IrFunction, statement: IrStatement, assigned: UnorderedMap<u32, usize>): Option<(u32, OptRange)> {
+  let kind: View<StatementKind> = statement.kind;
+
+  if (kind is .Assign { place, value }) {
+    if (value is .Cast { kind: cast, operand, target }) {
+      if (cast == CastKind.IntToInt) {
+        if (target is .Int { kind: to }) {
+          return widenedTo(function, place, operand, to, assigned);
+        }
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+let widenedTo(function: IrFunction, place: IrPlace, operand: Operand, to: IntKind, assigned: UnorderedMap<u32, usize>): Option<(u32, OptRange)> {
+  let local = bareLocal(place) |> try;
+
+  if (local < function.params) {
+    return Option.None;
+  }
+
+  if (UnorderedMap.get(assigned, local) is .Some(count)) {
+    if (count == 1) {
+      if (sourceRange(function, operand, to) is .Some(range)) {
+        let (low, high) = range;
+
+        if (fits(low, high, to)) {
+          return Option.Some { value: (local, (low, high)) };
+        }
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// The range of the values of the source type of a cast to `to`, when the
+// cast widens it.
+let sourceRange(function: IrFunction, operand: Operand, to: IntKind): Option<OptRange> {
+  let mut source: Option<IrType> = Option.None;
+
+  if (operand is .Copy { place }) {
+    source = localType(function, place);
+  }
+  else if (operand is .Move { place }) {
+    source = localType(function, place);
+  }
+
+  if (source is .Some(ty)) {
+    if (ty is .Int { kind: narrow }) {
+      if (narrow.bits() < to.bits()) {
+        return Option.Some { value: kindRange(narrow) };
+      }
+
+      return Option.None;
+    }
+
+    if (ty is .Bool) {
+      return Option.Some { value: (0i128, 1i128) };
+    }
+
+    if (ty is .Char) {
+      return Option.Some { value: (0i128, 1114111i128) };
+    }
+  }
+
+  return Option.None;
+}
+
+// The type of a place that is a local.
+let localType(function: IrFunction, place: IrPlace): Option<IrType> {
+  if (bareLocal(place) is .Some(local)) {
+    if (Vec.get(function.locals, usize.fromLossy(local)) is .Some(found)) {
+      return Option.Some { value: found.ty.clone() };
+    }
+  }
+
+  return Option.None;
+}
+
+// The values of `kind`. 128-bit kinds are left out.
+let kindRange(kind: IntKind): OptRange {
+  let bits = kind.bits();
+
+  if (kind.signed()) {
+    return (0 - (1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1);
+  }
+
+  return (0i128, (1i128 << bits) - 1);
+}
+
+let fits(low: i128, high: i128, kind: IntKind): bool {
+  if (kind.bits() >= 128) {
+    return false;
+  }
+
+  let (least, most) = kindRange(kind);
+  return least <= low && high <= most;
+}
+
+// The range of `op` over two ranges, when it fits an `i128`.
+let combined(op: BinOp, a: OptRange, b: OptRange): Option<OptRange> {
+  let (aLow, aHigh) = a;
+  let (bLow, bHigh) = b;
+  let mut corners: Vec<i128> = Vec.new();
+
+  if (op == BinOp.Add) {
+    let low = aLow.checkedAdd(bLow) |> try;
+    let high = aHigh.checkedAdd(bHigh) |> try;
+    Vec.push(mut corners, low);
+    Vec.push(mut corners, high);
+  }
+  else if (op == BinOp.Sub) {
+    let low = aLow.checkedSub(bHigh) |> try;
+    let high = aHigh.checkedSub(bLow) |> try;
+    Vec.push(mut corners, low);
+    Vec.push(mut corners, high);
+  }
+  else if (op == BinOp.Mul) {
+    let first = aLow.checkedMul(bLow) |> try;
+    let second = aLow.checkedMul(bHigh) |> try;
+    let third = aHigh.checkedMul(bLow) |> try;
+    let fourth = aHigh.checkedMul(bHigh) |> try;
+    Vec.push(mut corners, first);
+    Vec.push(mut corners, second);
+    Vec.push(mut corners, third);
+    Vec.push(mut corners, fourth);
+  }
+  else {
+    return Option.None;
+  }
+
+  let mut lowest = corners[0];
+  let mut highest = corners[0];
+
+  for (let corner in corners) {
+    if (corner < lowest) {
+      lowest = corner;
+    }
+
+    if (corner > highest) {
+      highest = corner;
+    }
+  }
+
+  return Option.Some { value: (lowest, highest) };
+}

@@ -1,0 +1,114 @@
+import driver:test_helpers(freshRoot, writeFile);
+import sai:test_helpers(assertAbout, call, callError, callErrorText, jsonText, lenAt, saiAt, sameJson, textAt);
+
+
+// `test.run` and `test.list` (05 §13.08).
+
+let runSource(): str {
+  return "let square(x: i32): i32 \{\n    return x * x;\n}\n\nlet cube(x: i32): i32 \{\n    return x * x * x;\n}\n";
+}
+
+let runTests(): str {
+  return "test \"squares\" \{\n    assert(square(2) == 4);\n}\n\n@effects(io)\ntest \"cubes\" \{\n    print(\"cubing\");\n    assert(cube(2) == 9);\n}\n";
+}
+
+let runProject(): String {
+  let root = freshRoot("sai-test-run");
+  writeFile(root, "src/main.sr", runSource());
+  writeFile(root, "tests/main.tests.sr", runTests());
+  return root;
+}
+
+let functionParam(name: str): String {
+  return "\{\"module\": \"main\", \"name\": \"{name}\", \"kind\": \"function\"}";
+}
+
+// Each test's name and outcome, `name|outcome` one per line.
+let outcomes(report: Json): String {
+  let mut text = String.new();
+  let count = lenAt(report, "tests");
+  let mut index: usize = 0;
+
+  while (index < count) {
+    let name = textAt(report, "tests.{index}.name");
+    let outcome = textAt(report, "tests.{index}.outcome");
+    String.push(mut text, "{name}|{outcome}\n");
+    index = index + 1;
+  }
+
+  return text;
+}
+
+test "acceptsAFailingAssertWithBothValues" {
+  let root = runProject();
+  let report = call(saiAt(root), "test.run", "\{}");
+  assertAbout(outcomes(report) == "squares|passed\ncubes|failed\n", report);
+  assertAbout(textAt(report, "tests.1.left") == "8", report);
+  assertAbout(textAt(report, "tests.1.right") == "9", report);
+  assertAbout(sameJson(report, "tests.1.printed", "[\"cubing\"]"), report);
+  assertAbout(sameJson(report, "tests.1.line", "6"), report);
+  assertAbout(sameJson(report, "ran", "2"), report);
+  assertAbout(sameJson(report, "failed", "1"), report);
+  assertAbout(sameJson(report, "not_run", "0"), report);
+}
+
+test "acceptsOnlyTheNamedTests" {
+  let root = runProject();
+  let report = call(saiAt(root), "test.run", "\{\"tests\": [\"squares\"]}");
+  assertAbout(outcomes(report) == "squares|passed\n", report);
+}
+
+test "acceptsOnlyTheTestsAChangeReaches" {
+  let root = runProject();
+  let body = jsonText(String.from(runSource()).replace("return x * x;", "return x + x;"));
+  let report = call(saiAt(root), "test.run", "\{\"base\": \{\"sources\": [\{\"path\": \"src/main.sr\", \"source\": {body}}]}}");
+  // `square`'s body changed, which `change.analyze` doesn't report: no
+  // test is reached.
+  assertAbout(sameJson(report, "tests", "[]"), report);
+  let signature = jsonText(String.from(runSource()).replace("let cube(x: i32): i32", "let cube(x: i64): i64"));
+  let changed = call(saiAt(root), "test.run", "\{\"base\": \{\"sources\": [\{\"path\": \"src/main.sr\", \"source\": {signature}}]}}");
+  assertAbout(outcomes(changed) == "cubes|failed\n", changed);
+}
+
+test "acceptsOnlyTheTestsThatReachASymbol" {
+  let root = runProject();
+  let square = functionParam("square");
+  let report = call(saiAt(root), "test.run", "\{\"symbols\": [{square}]}");
+  assertAbout(outcomes(report) == "squares|passed\n", report);
+}
+
+test "acceptsTheTestsThatCallAFunction" {
+  let root = runProject();
+  let cube = functionParam("cube");
+  let listed = call(saiAt(root), "test.list", "\{\"symbols\": [{cube}]}");
+  assertAbout(sameJson(listed, "tests", "[\{\"module\": \"test:main\", \"name\": \"cubes\", \"path\": \"tests/main.tests.sr\", \"line\": 6}]"), listed);
+  let all = call(saiAt(root), "test.list", "\{}");
+  assertAbout(lenAt(all, "tests") == 2, all);
+}
+
+// acceptsATestNeedingNativeCodeAsANativeRun: not ported, the run builds C
+// with `clang`, a process `struck test` can't start; the Rust test covers it.
+
+test "acceptsAProjectWithErrorsAsItsDiagnostics" {
+  let root = freshRoot("sai-test-errors");
+  writeFile(root, "src/main.sr", "let square(x: i32): i32 \{ return true; }\n");
+  writeFile(root, "tests/main.tests.sr", "test \"t\" \{\n    assert(square(1) == 1);\n}\n");
+  let report = call(saiAt(root), "test.run", "\{}");
+  assertAbout(lenAt(report, "diagnostics") > 0, report);
+  assertAbout(sameJson(report, "tests", "[]"), report);
+}
+
+test "rejectsAnUnknownSymbol" {
+  let root = runProject();
+  let nowhere = functionParam("nowhere");
+  let error = callError(saiAt(root), "test.run", "\{\"symbols\": [{nowhere}]}");
+  let text = callErrorText(error);
+  assert(text == "symbol.not_found");
+}
+
+test "rejectsAnUnknownParameter" {
+  let root = runProject();
+  let error = callError(saiAt(root), "test.run", "\{\"only\": \"squares\"}");
+  let text = callErrorText(error);
+  assert(text.startsWith("invalid params"));
+}

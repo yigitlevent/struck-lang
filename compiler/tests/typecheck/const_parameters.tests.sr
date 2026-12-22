@@ -1,0 +1,77 @@
+import driver:test_helpers(checkCodes);
+
+
+// Constant parameters (01 §05.06.06): a `usize` a declaration is
+// instantiated with, inferred from an argument's type or stated.
+
+let sumSource(): String {
+  return String.from("let sum<const N: usize>(values: Array<f32, N>): f32 \{ let mut total: f32 = 0.0; for (let i in 0..N) \{ total = total + values[i]; } return total; }");
+}
+
+let gridTypes(): String {
+  return String.from("type Grid<const R: usize, const C: usize> = \{ cells: Array<Array<f32, C>, R>; }");
+}
+
+test "acceptsAConstantInferredFromAnArrayArgument" {
+  let source = "{sumSource()} let main(): f32 \{ let a: Array<f32, 3> = [1.0, 2.0, 3.0]; return sum(a); }";
+  assert(checkCodes("", source) == "");
+}
+
+test "acceptsAStatedConstantArgument" {
+  let source = "let zeros<const N: usize>(): Array<f32, N> \{ return Array.filled(0.0); } let main(): f32 \{ let a = zeros::<4>(); let b: Array<f32, 4> = a; return b[0]; }";
+  assert(checkCodes("", source) == "");
+}
+
+test "acceptsAModuleLevelConstantAsAnArgument" {
+  let source = "let SIZE: usize = 4; let first(a: Array<i32, SIZE>): i32 \{ return a[0]; } let main(): i32 \{ return first([1, 2, 3, 4]); }";
+  assert(checkCodes("", source) == "");
+}
+
+test "acceptsAUserTypeSizedByItsUser" {
+  let source = "let corner(g: Grid<2, 3>): f32 \{ return g.cells[1][2]; } let main(): f32 \{ let g: Grid<2, 3> = Grid \{ cells: [[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]] }; return corner(g); }";
+  assert(checkCodes(gridTypes(), source) == "");
+}
+
+test "acceptsAConstantAsAValueInItsBody" {
+  let source = "let count<const N: usize>(a: Array<i32, N>): usize \{ if (N > 2) \{ return N; } return 0; } let main(): usize \{ return count([1, 2, 3]); }";
+  assert(checkCodes("", source) == "");
+}
+
+test "acceptsAConstantParameterOfAnImpl" {
+  let types = "type Ring<const N: usize> = \{ slots: Array<i32, N>; } impl<const N: usize> Ring<N> = \{ let capacity(this): usize; }";
+  let source = "impl<const N: usize> Ring<N> = \{ let capacity(this) \{ return N; } } let main(): usize \{ let r: Ring<2> = Ring \{ slots: [1, 2] }; return r.capacity(); }";
+  assert(checkCodes(types, source) == "");
+}
+
+test "rejectsLengthsThatDoNotMatch" {
+  let source = "let take(g: Grid<3, 2>): unit \{ } let main() \{ let g: Grid<2, 3> = Grid \{ cells: [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]] }; take(g); }";
+  assert(checkCodes(gridTypes(), source) == "T0002");
+}
+
+test "rejectsATypeGivenForAConstant" {
+  assert(checkCodes(gridTypes(), "let f(g: Grid<f32, 3>): unit \{ }") == "T0102");
+  assert(checkCodes("", "let f(a: Array<i32, bool>) \{ }") == "T0102");
+  assert(checkCodes("", "let f(a: Array<i32>) \{ }") == "T0102");
+
+  assert(checkCodes("", "let zeros<const N: usize>(): usize \{ return N; } let main(): usize \{ return zeros::<i32>(); }")
+    == "T0102");
+}
+
+test "rejectsAModuleLevelValueThatIsNotAConstantUsize" {
+  assert(checkCodes("", "let SIZE: i32 = 4; let f(a: Array<i32, SIZE>): unit \{ }") == "T0102");
+}
+
+test "rejectsAConstantGivenForAType" {
+  assert(checkCodes("", "let f(a: Option<4>) \{ }") == "T0062");
+  assert(checkCodes("", "let f<const N: usize>(x: N): unit \{ }") == "T0062");
+  assert(checkCodes("", "let id<T>(x: T): unit \{ } let main() \{ id::<3>(1); }") == "T0062");
+}
+
+test "rejectsAConstantThatCannotBeInferred" {
+  let source = "let zeros<const N: usize>(): Array<f32, N> \{ return Array.filled(0.0); } let main() \{ let a = zeros(); }";
+  assert(checkCodes("", source) == "T0003");
+}
+
+test "rejectsAssigningToAConstantParameter" {
+  assert(checkCodes("", "let f<const N: usize>(): unit \{ N = 3; }") == "T0013");
+}

@@ -7,6 +7,7 @@ import * as path from "path";
 import * as vscode from "vscode";
 import { extendMarkdownIt } from "./markdown";
 import { registerMirror } from "./mirror";
+import { listenForCycles, registerRunOnSave } from "./runOnSave";
 import { registerTasks } from "./tasks";
 import { registerTests } from "./testing";
 import {
@@ -44,6 +45,7 @@ export async function activate(
   registerTests(context, server);
   registerTasks(context, server);
   registerMirror(context);
+  registerRunOnSave(context, () => client);
   await startServer();
   return { extendMarkdownIt };
 }
@@ -86,6 +88,7 @@ async function startServer(): Promise<boolean> {
     return false;
   }
   client = started;
+  listenForCycles(started);
   return true;
 }
 
@@ -131,18 +134,17 @@ async function restartServer(): Promise<boolean> {
   return startServer();
 }
 
-// A bare name is looked up on PATH, then in Cargo's bin folder, where
+// A bare name is looked up on PATH, then in `~/.local/bin`, where
 // `scripts/install.sh` puts `struck`: an editor started from a desktop menu
-// often has a PATH without `~/.cargo/bin`. A path is used as written.
+// often has a PATH without it. A path is used as written.
 function findServer(setting: string): string {
   if (setting.includes("/") || setting.includes("\\")) {
     return setting;
   }
   const names = process.platform === "win32" ? [`${setting}.exe`, setting] : [setting];
-  const cargoHome = process.env.CARGO_HOME ?? path.join(os.homedir(), ".cargo");
   const folders = [
     ...(process.env.PATH ?? "").split(path.delimiter).filter((folder) => folder !== ""),
-    path.join(cargoHome, "bin"),
+    path.join(os.homedir(), ".local", "bin"),
   ];
   for (const folder of folders) {
     for (const name of names) {

@@ -1,0 +1,311 @@
+// A global whose initializer reaches the global itself (01 §04.01
+// "Globals"). A global that isn't a constant is initialized on first use,
+// so such a global would recurse without end. The checker follows what each
+// initializer names: other globals, the functions it names (called or
+// passed as values) and the methods it calls, then the same in their
+// bodies. A method call is followed to every method of that name in the
+// package's impls, since the checker doesn't keep which impl a call picks;
+// the prelude's bodies name no global of the package.
+import project:prelude(preludeModule);
+
+
+impl GlobalsNames = {
+  let visitFunction(mut this, references: NodeMap<ReferenceTarget>, function: Function): unit {
+    if (function.body is .Some { value: body }) {
+      this.visitBlock(references, body);
+    }
+  }
+
+  let visitBlock(mut this, references: NodeMap<ReferenceTarget>, block: Block): unit {
+    for (let statement in block.statements) {
+      this.visitStatement(references, statement);
+    }
+
+    if (block.tail is .Some { value: tail }) {
+      this.visitExpression(references, tail);
+    }
+  }
+
+  let visitStatement(mut this, references: NodeMap<ReferenceTarget>, statement: Statement): unit {
+    match (statement) {
+      | Binding { binding } => {
+          this.visitExpression(references, binding.value);
+        }
+      | Destructure { pattern: _, value, span: _ } => {
+          this.visitExpression(references, value);
+        }
+      | Function { function } => {
+          this.visitFunction(references, function);
+        }
+      | Return { value, span: _ } => {
+          if (value is .Some { value: inner }) {
+            this.visitExpression(references, inner);
+          }
+        }
+      | Assignment { target, value, span: _ } => {
+          this.visitExpression(references, target);
+          this.visitExpression(references, value);
+        }
+      | CompoundAssignment { operator: _, target, value, span: _ } => {
+          this.visitExpression(references, target);
+          this.visitExpression(references, value);
+        }
+      | Expression { expression, discarded: _, span: _ } => {
+          this.visitExpression(references, expression);
+        }
+      | Unsafe { block, span: _ } => {
+          this.visitBlock(references, block);
+        }
+      | If { condition, thenBlock, elseBlock, span: _ } => {
+          this.visitExpression(references, condition);
+          this.visitBlock(references, thenBlock);
+
+          if (elseBlock is .Some { value: otherwise }) {
+            this.visitBlock(references, otherwise);
+          }
+        }
+      | ForEach { bindingId: _, binding: _, bindingSpan: _, mutable: _, iterable, body, isParallel: _, span: _ } => {
+          this.visitExpression(references, iterable);
+          this.visitBlock(references, body);
+        }
+      | ForC { statement: loop } => {
+          this.visitExpression(references, loop.binding.value);
+          this.visitExpression(references, loop.condition);
+          this.visitExpression(references, loop.updateTarget);
+          this.visitExpression(references, loop.updateValue);
+          this.visitBlock(references, loop.body);
+        }
+      | While { condition, body, span: _ } => {
+          this.visitExpression(references, condition);
+          this.visitBlock(references, body);
+        }
+      | FieldLoop { bindingId: _, binding: _, bindingSpan: _, ty: _, body, span: _ } => {
+          this.visitBlock(references, body);
+        }
+    };
+  }
+
+  let visitInitializers(mut this, references: NodeMap<ReferenceTarget>, fields: Vec<RecordInitializer>): unit {
+    for (let field in fields) {
+      match (field) {
+        | Field { name: _, nameSpan: _, value } => { this.visitExpression(references, value); }
+        | Update { value }                      => { this.visitExpression(references, value); }
+      };
+    }
+  }
+
+  let visitExpression(mut this, references: NodeMap<ReferenceTarget>, expression: Expression): unit {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is Name { name: _ }) {
+      let key = NodeKey { module: this.module; node: expression.id };
+
+      if (NodeMap.get(references, key) is .Some(target)) {
+        if (target is Global { key: symbol }) {
+          if (symbol.kind == SymbolKind.Value) {
+            let _ = OrderedSet.insert(mut this.found, Item.Global {
+              module: symbol.module.clone();
+              name: symbol.name.clone();
+            });
+          }
+          else if (symbol.kind == SymbolKind.Function) {
+            let _ = OrderedSet.insert(mut this.found, Item.Function {
+              module: symbol.module.clone();
+              name: symbol.name.clone();
+            });
+          }
+        }
+      }
+    }
+
+    if (kind is Call { callee, arguments: _ }) {
+      let calleeKind: View<ExpressionKind> = callee.kind;
+
+      if (calleeKind is Field { value: _, name }) {
+        let _ = OrderedSet.insert(mut this.found, Item.Method { name: name.clone() });
+      }
+    }
+
+    match (kind) {
+      | Name { name: _ } => {}
+      | Literal { literal: _ } => {}
+      | Placeholder => {}
+      | Call { callee, arguments } => {
+          this.visitExpression(references, callee);
+
+          for (let argument in arguments) {
+            this.visitExpression(references, argument);
+          }
+        }
+      | Unary { operator: _, operand } => {
+          this.visitExpression(references, operand);
+        }
+      | Field { value, name: _ } => {
+          this.visitExpression(references, value);
+        }
+      | Turbofish { value, arguments: _ } => {
+          this.visitExpression(references, value);
+        }
+      | Index { value, index } => {
+          this.visitExpression(references, value);
+          this.visitExpression(references, index);
+        }
+      | Range { start, end } => {
+          this.visitExpression(references, start);
+          this.visitExpression(references, end);
+        }
+      | Binary { operator: _, left, right } => {
+          this.visitExpression(references, left);
+          this.visitExpression(references, right);
+        }
+      | Tuple { elements } => {
+          for (let element in elements) {
+            this.visitExpression(references, element);
+          }
+        }
+      | ArrayLiteral { elements } => {
+          for (let element in elements) {
+            this.visitExpression(references, element);
+          }
+        }
+      | Record { typePath: _, fields } => {
+          this.visitInitializers(references, fields);
+        }
+      | If { condition, thenBlock, elseBlock } => {
+          this.visitExpression(references, condition);
+          this.visitBlock(references, thenBlock);
+          this.visitBlock(references, elseBlock);
+        }
+      | Match { scrutinee, arms } => {
+          this.visitExpression(references, scrutinee);
+
+          for (let arm in arms) {
+            if (arm.guard is .Some { value: guard }) {
+              this.visitExpression(references, guard);
+            }
+
+            this.visitBlock(references, arm.block);
+          }
+        }
+      | Variant { name: _, payload } => {
+          match (payload) {
+            | None => {}
+            | Positional { arguments } => {
+                for (let argument in arguments) {
+                  this.visitExpression(references, argument);
+                }
+              }
+            | Record { fields } => {
+                this.visitInitializers(references, fields);
+              }
+          };
+        }
+      | Is { value, pattern: _ } => {
+          this.visitExpression(references, value);
+        }
+      | Lambda { isMove: _, parameters: _, body, parameterSpans: _ } => {
+          this.visitBlock(references, body);
+        }
+    };
+  }
+}
+
+// Adds `found` to the items `item` reaches.
+let addEdges(mut edges: OrderedMap<Item, OrderedSet<Item>>, item: Item, found: OrderedSet<Item>): unit {
+  if (!OrderedMap.contains(edges, item.clone())) {
+    OrderedMap.insert(mut edges, item.clone(), OrderedSet.new());
+  }
+
+  if (OrderedMap.getMut(mut edges, item.clone()) is .Some(existing)) {
+    for (let reached in OrderedSet.items(found)) {
+      let _ = OrderedSet.insert(mut existing, reached.clone());
+    }
+  }
+}
+
+// Whether `start`'s initializer reaches `start` again.
+let reaches(edges: OrderedMap<Item, OrderedSet<Item>>, start: Item): bool {
+  let mut seen: OrderedSet<Item> = OrderedSet.new();
+  let mut stack: Vec<Item> = Vec.new();
+
+  if (OrderedMap.get(edges, start.clone()) is .Some(first)) {
+    for (let item in OrderedSet.items(first)) {
+      Vec.push(mut stack, item.clone());
+    }
+  }
+
+  while (Vec.len(stack) > 0) {
+    let item = Vec.remove(mut stack, Vec.len(stack) - 1);
+
+    if (item == start) {
+      return true;
+    }
+
+    if (OrderedSet.insert(mut seen, item.clone())) {
+      if (OrderedMap.get(edges, item.clone()) is .Some(next)) {
+        for (let reached in OrderedSet.items(next)) {
+          Vec.push(mut stack, reached.clone());
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+impl TypeChecker = {
+  let checkGlobalCycles(mut this, project: ResolvedProject): unit {
+    let mut edges: OrderedMap<Item, OrderedSet<Item>> = OrderedMap.new();
+    let mut globals: Vec<(Item, SourceRange)> = Vec.new();
+
+    for (let module in project.modules) {
+      let isPrelude = Vec.len(module.modulePath) > 0 && module.modulePath[0] == preludeModule();
+
+      if (!isPrelude) {
+        for (let declaration in module.ast.declarations) {
+          let kind: View<DeclarationKind> = declaration.kind;
+
+          if (kind is Binding { binding }) {
+            let item = Item.Global {
+              module: module.modulePath.clone();
+              name: binding.name.clone();
+            };
+
+            let mut names = GlobalsNames { module: module.id; found: OrderedSet.new() };
+            names.visitExpression(project.referenceIndex, binding.value);
+            addEdges(mut edges, item.clone(), names.found);
+            Vec.push(mut globals, (item, module.source.range(binding.span)));
+          }
+          else if (kind is Function { function }) {
+            let item = Item.Function {
+              module: module.modulePath.clone();
+              name: function.name.clone();
+            };
+
+            let mut names = GlobalsNames { module: module.id; found: OrderedSet.new() };
+            names.visitFunction(project.referenceIndex, function);
+            addEdges(mut edges, item, names.found);
+          }
+          else if (kind is Impl { declaration: implementation }) {
+            for (let method in implementation.methods) {
+              let mut names = GlobalsNames { module: module.id; found: OrderedSet.new() };
+              names.visitFunction(project.referenceIndex, method);
+              addEdges(mut edges, Item.Method { name: method.name.clone() }, names.found);
+            }
+          }
+        }
+      }
+    }
+
+    for (let entry in globals) {
+      let (global, range) = entry.clone();
+
+      if (reaches(edges, global.clone())) {
+        if (global is Global { module: _, name }) {
+          let message = "the initializer of `{name}` reaches `{name}` itself, through the globals, functions or methods it uses, so initializing it would never end; compute the value without reading `{name}`";
+          this.error("T0072", move message, move range);
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,582 @@
+import driver:test_helpers(analyzeResolved);
+import native(Link);
+import project:packages(packageRelative);
+import project:packages:commands(install);
+import project:packages:strings(joinPath, parentPath);
+import project:scan(loadProjectWithCache);
+import resolver(resolveProject);
+
+
+// A folder of its own, empty, holding the project `app/` and, beside it, its
+// packages.
+let workspace(name: str): String {
+  let temporary = Directory.temporary();
+  let folder = joinPath(temporary.text, "struck-test-packages-{name}");
+  let removed = Directory.remove(folder);
+  Result.expect(Directory.create(folder), "the folder is made");
+  write(folder, "app/struck.json", "\{ \"name\": \"app\", \"version\": \"0.1.0\", \"kind\": \"library\" }");
+  write(folder, "app/src/lib.sr", "export let one(): i32 \{ return 1; }\n");
+  return folder;
+}
+
+let write(folder: str, path: str, text: str): unit {
+  let file = joinPath(folder, path);
+  Result.expect(Directory.create(parentPath(file)), "the folder is made");
+  Result.expect(File.writeText(file, text), "the file is written");
+}
+
+let app(folder: str): String { return joinPath(folder, "app"); }
+
+let cache(folder: str): String { return joinPath(folder, "cache"); }
+
+// A library `name` in the folder `name/`, with more manifest fields
+// (`, "dependencies": …`).
+let library(folder: str, name: str, extra: str): unit {
+  write(folder, "{name}/struck.json", "\{ \"name\": \"{name}\", \"version\": \"0.1.0\", \"kind\": \"library\"{extra} }");
+}
+
+// A path requirement as an entry of `dependencies`.
+let pathEntry(name: str, path: str): String { return "\"{name}\": \{ \"path\": \"{path}\" }"; }
+
+// A `dependencies` field to add to a manifest.
+let dependenciesField(entries: str): String { return ", \"dependencies\": \{ {entries} }"; }
+
+// The project's manifest with these `dependencies` entries.
+let depends(folder: str, entries: str): unit {
+  write(folder, "app/struck.json", "\{ \"name\": \"app\", \"version\": \"0.1.0\", \"kind\": \"library\"{dependenciesField(entries)} }");
+}
+
+let both(first: str, second: str): String { return "{first}, {second}"; }
+
+let devDepends(entry: str): String {
+  return "\{ \"name\": \"app\", \"version\": \"0.1.0\", \"kind\": \"library\", \"dev_dependencies\": \{ {entry} } }";
+}
+
+// Writes the lock, as `struck package install` does.
+let installed(folder: str): unit {
+  let result = install(app(folder), cache(folder));
+  assert(Result.isOk(result));
+}
+
+let loadApp(folder: str): Project {
+  return Result.expect(loadProjectWithCache(app(folder), cache(folder)), "the project loads");
+}
+
+// The errors of the project's packages.
+let errors(folder: str): Vec<Diagnostic> {
+  let project = loadApp(folder);
+  let mut found: Vec<Diagnostic> = Vec.new();
+
+  for (let diagnostic in project.packages.diagnostics) {
+    if (diagnostic.severity is .Error) {
+      Vec.push(mut found, diagnostic.clone());
+    }
+  }
+
+  return found;
+}
+
+// The error codes of every stage on the project, joined with commas.
+let pipelineCodes(folder: str): String {
+  let analysis = analyzeResolved(resolveProject(loadApp(folder)));
+  let mut joined = String.new();
+
+  for (let diagnostic in analysis.diagnostics) {
+    if (diagnostic.severity is .Error) {
+      if (String.len(joined) > 0) {
+        String.push(mut joined, ",");
+      }
+
+      String.push(mut joined, diagnostic.code);
+    }
+  }
+
+  return joined;
+}
+
+// The error codes, joined with commas.
+let codes(folder: str): String {
+  let mut joined = String.new();
+
+  let found = errors(folder);
+
+  for (let diagnostic in found) {
+    if (String.len(joined) > 0) {
+      String.push(mut joined, ",");
+    }
+
+    String.push(mut joined, diagnostic.code);
+  }
+
+  return joined;
+}
+
+let onePath(first: str): Vec<String> {
+  let mut parts: Vec<String> = Vec.new();
+  Vec.push(mut parts, String.from(first));
+  return parts;
+}
+
+let twoPaths(first: str, second: str): Vec<String> {
+  let mut parts = onePath(first);
+  Vec.push(mut parts, String.from(second));
+  return parts;
+}
+
+let moduleNames(modules: Vec<ModuleSource>): String {
+  let mut joined = String.new();
+
+  for (let module in modules) {
+    if (String.len(joined) > 0) {
+      String.push(mut joined, " ");
+    }
+
+    String.push(mut joined, module.sourcePath);
+  }
+
+  return joined;
+}
+
+test "acceptsAPathDependencyWithItsLock" {
+  let folder = workspace("acceptsAPathDependencyWithItsLock");
+  library(folder, "shapes", "");
+  depends(folder, pathEntry("shapes", "../shapes"));
+  installed(folder);
+  let lock = Result.expect(File.readText(joinPath(app(folder), lockFile())), "the lock is read");
+  assert(lock.contains("\"path\": \"../shapes\"") && !lock.contains("hash"));
+  assert(codes(folder) == "");
+}
+
+test "acceptsAPathToAPackagesManifestLikeItsFolder" {
+  let folder = workspace("acceptsAPathToAPackagesManifestLikeItsFolder");
+  library(folder, "shapes", "");
+  depends(folder, pathEntry("shapes", "../shapes/struck.json"));
+  installed(folder);
+  assert(codes(folder) == "");
+}
+
+test "acceptsAProjectWithNoDependenciesAndNoLock" {
+  let folder = workspace("acceptsAProjectWithNoDependenciesAndNoLock");
+  assert(codes(folder) == "");
+  assert(!File.exists(joinPath(app(folder), lockFile())));
+}
+
+test "rejectsAProjectWithDependenciesAndNoLock" {
+  let folder = workspace("rejectsAProjectWithDependenciesAndNoLock");
+  library(folder, "shapes", "");
+  depends(folder, pathEntry("shapes", "../shapes"));
+  assert(codes(folder) == "M0016");
+}
+
+test "rejectsALockThatDoesNotMatchTheManifest" {
+  let folder = workspace("rejectsALockThatDoesNotMatchTheManifest");
+  library(folder, "shapes", "");
+  library(folder, "colors", "");
+  depends(folder, pathEntry("shapes", "../shapes"));
+  installed(folder);
+  depends(folder, both(pathEntry("shapes", "../shapes"), pathEntry("colors", "../colors")));
+  let found = errors(folder);
+  assert(Vec.len(found) == 1);
+  assert(found[0].code == "M0016");
+  assert(found[0].message.contains("struck package install"));
+  installed(folder);
+  assert(codes(folder) == "");
+}
+
+test "rejectsAMissingFolder" {
+  let folder = workspace("rejectsAMissingFolder");
+  depends(folder, pathEntry("shapes", "../nowhere"));
+  assert(codes(folder) == "M0011");
+}
+
+test "rejectsAFolderWithNoManifest" {
+  let folder = workspace("rejectsAFolderWithNoManifest");
+  write(folder, "shapes/src/lib.sr", "export let x(): i32 \{ return 0; }\n");
+  depends(folder, pathEntry("shapes", "../shapes"));
+  assert(codes(folder) == "M0011");
+}
+
+test "rejectsAPackageThatIsABinary" {
+  let folder = workspace("rejectsAPackageThatIsABinary");
+  write(folder, "shapes/struck.json", "\{ \"name\": \"shapes\", \"version\": \"0.1.0\" }");
+  depends(folder, pathEntry("shapes", "../shapes"));
+  assert(codes(folder) == "M0012");
+}
+
+test "rejectsAKeyThatIsNotThePackagesName" {
+  let folder = workspace("rejectsAKeyThatIsNotThePackagesName");
+  library(folder, "shapes", "");
+  depends(folder, pathEntry("forms", "../shapes"));
+  assert(codes(folder) == "M0013");
+}
+
+test "rejectsTwoPackagesWithOneNameFromTwoSources" {
+  let folder = workspace("rejectsTwoPackagesWithOneNameFromTwoSources");
+  library(folder, "shapes", "");
+  write(folder, "other/shapes/struck.json", "\{ \"name\": \"shapes\", \"version\": \"0.1.0\", \"kind\": \"library\" }");
+  library(folder, "colors", dependenciesField(pathEntry("shapes", "../other/shapes")));
+  depends(folder, both(pathEntry("shapes", "../shapes"), pathEntry("colors", "../colors")));
+  assert(codes(folder) == "M0013");
+}
+
+test "rejectsADependencyCycle" {
+  let folder = workspace("rejectsADependencyCycle");
+  library(folder, "first", dependenciesField(pathEntry("second", "../second")));
+  library(folder, "second", dependenciesField(pathEntry("first", "../first")));
+  depends(folder, pathEntry("first", "../first"));
+  assert(codes(folder) == "M0021");
+}
+
+test "rejectsALayerTheProjectLeavesOut" {
+  let folder = workspace("rejectsALayerTheProjectLeavesOut");
+  library(folder, "shapes", ", \"stl\": [\"alloc\", \"io\"]");
+  let field = dependenciesField(pathEntry("shapes", "../shapes"));
+  write(folder, "app/struck.json", "\{ \"name\": \"app\", \"version\": \"0.1.0\", \"kind\": \"library\", \"stl\": [\"alloc\"]{field} }");
+  let mut named = false;
+  let all = errors(folder);
+
+  for (let found in all) {
+    if (found.code == "M0018" && found.message.contains("`io`")) {
+      named = true;
+    }
+  }
+
+  assert(named);
+}
+
+test "rejectsAKeyThatIsAModuleOfTheProject" {
+  let folder = workspace("rejectsAKeyThatIsAModuleOfTheProject");
+  library(folder, "lib", "");
+  depends(folder, pathEntry("lib", "../lib"));
+  assert(codes(folder) == "M0015");
+}
+
+test "rejectsAPackageWrittenForAnotherCompiler" {
+  let folder = workspace("rejectsAPackageWrittenForAnotherCompiler");
+  library(folder, "shapes", ", \"struck\": \"0.1\"");
+  depends(folder, pathEntry("shapes", "../shapes"));
+  let found = errors(folder);
+  assert(Vec.len(found) == 1);
+  assert(found[0].code == "M0009");
+  assert(found[0].message.contains("0.1"));
+  assert(found[0].message.contains(compilerLine()));
+}
+
+test "rejectsAProjectWrittenForAnotherCompiler" {
+  let folder = workspace("rejectsAProjectWrittenForAnotherCompiler");
+  write(folder, "app/struck.json", "\{ \"name\": \"app\", \"version\": \"0.1.0\", \"struck\": \"9\", \"kind\": \"library\" }");
+  assert(pipelineCodes(folder) == "M0009");
+  write(folder, "app/struck.json", "\{ \"name\": \"app\", \"version\": \"0.1.0\", \"struck\": \"{compilerLine()}\", \"kind\": \"library\" }");
+  assert(pipelineCodes(folder) == "");
+}
+
+test "rejectsAnErrorInADependencysManifestUnderItsName" {
+  let folder = workspace("rejectsAnErrorInADependencysManifestUnderItsName");
+  library(folder, "shapes", ", \"colour\": 1");
+  depends(folder, pathEntry("shapes", "../shapes"));
+  let found = errors(folder);
+  assert(Vec.len(found) == 1);
+  assert(found[0].code == "M0002");
+  assert(found[0].primary.path == "shapes:struck.json");
+}
+
+// `shapes`, with a type with a private field, a module that exports a
+// function and keeps another, and a helper module.
+let shapes(folder: str): unit {
+  library(folder, "shapes", "");
+  write(folder, "shapes/types/square.srd", "type Square = \{ pub side: i32; secret: i32; }\n");
+  write(folder, "shapes/src/area.sr", "import util(double);\nexport let area(s: Square): i32 \{ return double(s.side * s.side); }\nlet hidden(): i32 \{ return 0; }\n");
+  write(folder, "shapes/src/util.sr", "export let double(x: i32): i32 \{ return x * 2; }\n");
+  depends(folder, pathEntry("shapes", "../shapes"));
+  installed(folder);
+}
+
+// acceptsAQualifiedTypeAnImportedTypeAndAnImportedFunction: the resolver
+// resolves the names (R0004, R0007); here the loader gives the modules the
+// names are looked up in, under the package's name, and no error.
+test "acceptsAQualifiedTypeAnImportedTypeAndAnImportedFunction" {
+  let folder = workspace("acceptsAQualifiedTypeAnImportedTypeAndAnImportedFunction");
+  shapes(folder);
+  write(folder, "app/src/lib.sr", "import shapes(Square);\nimport shapes:area(area);\nexport let twice(s: shapes:Square): i32 \{ return area(s) * 2; }\n");
+  assert(codes(folder) == "");
+  let project = loadApp(folder);
+  assert(Vec.len(project.packages.packages) == 1);
+
+  assert(moduleNames(project.packages.packages[0].modules)
+    == "shapes:src/area.sr shapes:src/util.sr shapes:types/square.srd");
+
+  assert(isPackagePath("shapes:Square") && isPackagePath("shapes:area:area"));
+}
+
+// The resolver's R0007, and the loader's side of the rule: the project has no
+// module of the package's type, which only `shapes:` reaches.
+test "rejectsAnUnqualifiedTypeOfADependency" {
+  let folder = workspace("rejectsAnUnqualifiedTypeOfADependency");
+  shapes(folder);
+  write(folder, "app/src/lib.sr", "export let side(s: Square): i32 \{ return 0; }\n");
+  let project = loadApp(folder);
+  let mut inProject = false;
+
+  for (let module in project.modules) {
+    if (module.sourcePath.contains("square")) {
+      inProject = true;
+    }
+  }
+
+  assert(!inProject);
+  assert(project.packages.packages[0].modules[2].modulePath[0] == "shapes");
+  assert(pipelineCodes(folder) == "R0007");
+}
+
+// A package whose name holds a `-` (05 §14.01.09 "Requirements"): source
+// writes it with `_`.
+let dashed(folder: str): unit {
+  library(folder, "my-lib", "");
+  write(folder, "my-lib/types/thing.srd", "type Thing = \{ pub n: i32; }\n");
+  depends(folder, pathEntry("my-lib", "../my-lib"));
+  installed(folder);
+}
+
+test "acceptsADependencyWithADashWrittenWithAnUnderscore" {
+  let folder = workspace("acceptsADependencyWithADashWrittenWithAnUnderscore");
+  dashed(folder);
+  write(folder, "app/src/lib.sr", "import my_lib(Thing);\nexport let make(): my_lib:Thing \{ return Thing \{ n: 1 }; }\n");
+  assert(codes(folder) == "");
+  assert(pipelineCodes(folder) == "");
+  let project = loadApp(folder);
+  assert(project.packages.packages[0].modules[0].modulePath[0] == "my_lib");
+}
+
+test "rejectsAnUnqualifiedTypeOfADashedDependencyWithAHintThatParses" {
+  let folder = workspace("rejectsAnUnqualifiedTypeOfADashedDependencyWithAHintThatParses");
+  dashed(folder);
+  write(folder, "app/src/lib.sr", "export let make(): Thing \{ return Thing \{ n: 1 }; }\n");
+  let analysis = analyzeResolved(resolveProject(loadApp(folder)));
+  let mut hinted = false;
+
+  for (let diagnostic in analysis.diagnostics) {
+    if (diagnostic.code == "R0007" && diagnostic.message.contains("`my_lib:Thing`") && diagnostic.message.contains("`import my_lib(Thing);`")) {
+      hinted = true;
+    }
+  }
+
+  assert(hinted);
+}
+
+test "rejectsTwoPackagesWhoseNamesAreOneInSource" {
+  let folder = workspace("rejectsTwoPackagesWhoseNamesAreOneInSource");
+  library(folder, "my-lib", "");
+  library(folder, "my_lib", "");
+  depends(folder, both(pathEntry("my-lib", "../my-lib"), pathEntry("my_lib", "../my_lib")));
+  assert(codes(folder) == "M0013");
+}
+
+test "rejectsADashedKeyThatIsAModuleOfTheProject" {
+  let folder = workspace("rejectsADashedKeyThatIsAModuleOfTheProject");
+  library(folder, "my-lib", "");
+  write(folder, "app/src/my_lib.sr", "export let two(): i32 \{ return 2; }\n");
+  depends(folder, pathEntry("my-lib", "../my-lib"));
+  assert(codes(folder) == "M0015");
+}
+
+test "rejectsAnImportOfANameThatIsNotExported" {
+  let folder = workspace("rejectsAnImportOfANameThatIsNotExported");
+  shapes(folder);
+  write(folder, "app/src/lib.sr", "import shapes:area(hidden);\nexport let one(): i32 \{ return 1; }\n");
+  assert(pipelineCodes(folder) == "R0004");
+}
+
+test "rejectsAPrivateFieldReadAcrossPackages" {
+  let folder = workspace("rejectsAPrivateFieldReadAcrossPackages");
+  shapes(folder);
+  write(folder, "app/src/lib.sr", "export let peek(s: shapes:Square): i32 \{ return s.secret; }\n");
+  assert(pipelineCodes(folder) == "R0024");
+}
+
+test "acceptsOneModuleAndTypeNameInTwoPackages" {
+  let folder = workspace("acceptsOneModuleAndTypeNameInTwoPackages");
+  shapes(folder);
+  write(folder, "app/src/util.sr", "export let double(x: i32): i32 \{ return x + x; }\n");
+  write(folder, "app/types/square.srd", "type Square = \{ pub side: i32; }\n");
+  assert(codes(folder) == "");
+  let project = loadApp(folder);
+  assert(moduleNames(project.modules).contains("src/util.sr"));
+  assert(moduleNames(project.packages.packages[0].modules).contains("shapes:src/util.sr"));
+  let own = topLevelModules(project.modules);
+
+  assert(OrderedSet.contains(own, String.from("util"))
+    && OrderedSet.contains(own, String.from("square")));
+
+  assert(!OrderedSet.contains(own, String.from("shapes")));
+}
+
+test "rejectsANameOfADependencysDependency" {
+  let folder = workspace("rejectsANameOfADependencysDependency");
+  library(folder, "colors", "");
+  write(folder, "colors/types/rgb.srd", "type Rgb = \{ pub red: u8; }\n");
+  library(folder, "shapes", dependenciesField(pathEntry("colors", "../colors")));
+  write(folder, "shapes/types/square.srd", "type Square = \{ pub side: i32; pub color: colors:Rgb; }\n");
+  depends(folder, pathEntry("shapes", "../shapes"));
+  installed(folder);
+  assert(codes(folder) == "");
+  let project = loadApp(folder);
+  let packages = project.packages;
+  let own: Vec<String> = onePath("lib");
+  let inShapes: Vec<String> = twoPaths("shapes", "square");
+  let inColors: Vec<String> = twoPaths("colors", "rgb");
+  assert(Vec.len(packages.packages) == 2);
+  assert(packages.packages[0].name == "colors" && packages.packages[1].name == "shapes");
+  assert(packages.has("colors"));
+  let fromApp = packages.visibleFrom(own);
+  assert(Vec.len(fromApp) == 1 && fromApp[0] == "shapes");
+  let fromShapes = packages.visibleFrom(inShapes);
+  assert(Vec.len(fromShapes) == 1 && fromShapes[0] == "colors");
+  assert(Vec.len(packages.visibleFrom(inColors)) == 0);
+}
+
+test "rejectsAnErrorInsideADependencyUnderItsName" {
+  let folder = workspace("rejectsAnErrorInsideADependencyUnderItsName");
+  library(folder, "shapes", "");
+  write(folder, "shapes/src/area.sr", "export let area(): i32 \{ return true; }\n");
+  depends(folder, pathEntry("shapes", "../shapes"));
+  installed(folder);
+  let project = loadApp(folder);
+  let packages = project.packages;
+  assert(packages.packages[0].modules[0].sourcePath == "shapes:src/area.sr");
+  assert(packages.packages[0].modules[0].source.path() == "shapes:src/area.sr");
+}
+
+test "rejectsAnImplOfADependencysTraitForADependencysType" {
+  let folder = workspace("rejectsAnImplOfADependencysTraitForADependencysType");
+  library(folder, "shapes", "");
+  write(folder, "shapes/types/all.srd", "trait Describe = \{ let describe(this): i32; }\ntype Dot = \{ pub x: i32; }\n");
+  depends(folder, pathEntry("shapes", "../shapes"));
+  installed(folder);
+  write(folder, "app/types/glue.srd", "impl shapes:Dot = \{ when shapes:Describe \{ let describe(this): i32; } }\n");
+  write(folder, "app/src/glue.sr", "impl shapes:Dot = \{ when shapes:Describe \{ let describe(this): i32 \{ return 1; } } }\n");
+  assert(pipelineCodes(folder).contains("R0021"));
+}
+
+test "acceptsAnImplOfADependencysTraitForTheProjectsType" {
+  let folder = workspace("acceptsAnImplOfADependencysTraitForTheProjectsType");
+  library(folder, "shapes", "");
+  write(folder, "shapes/types/show.srd", "trait Describe = \{ let describe(this): i32; }\n");
+  depends(folder, pathEntry("shapes", "../shapes"));
+  installed(folder);
+  write(folder, "app/types/dot.srd", "type Dot = \{ pub x: i32; }\nimpl Dot = \{ when shapes:Describe \{ let describe(this): i32; } }\n");
+  write(folder, "app/src/dot.sr", "impl Dot = \{ when shapes:Describe \{ let describe(this): i32 \{ return this.x; } } }\n");
+  assert(pipelineCodes(folder) == "");
+}
+
+test "acceptsADevDependencyOnlyInTests" {
+  let folder = workspace("acceptsADevDependencyOnlyInTests");
+  library(folder, "checks", "");
+  write(folder, "checks/types/probe.srd", "type Probe = \{ pub x: i32; }\n");
+  write(folder, "app/struck.json", devDepends(pathEntry("checks", "../checks")));
+  installed(folder);
+  assert(codes(folder) == "");
+  let packages = loadApp(folder).packages;
+  let source: Vec<String> = onePath("lib");
+  let inTests: Vec<String> = twoPaths("test", "lib");
+  assert(Vec.len(packages.visibleFrom(source)) == 0);
+  let seen = packages.visibleFrom(inTests);
+  assert(Vec.len(seen) == 1 && seen[0] == "checks");
+  assert(Vec.len(packages.direct) == 0 && packages.directDev[0] == "checks");
+}
+
+test "acceptsADependencyWithWarningsAndHidesThem" {
+  let folder = workspace("acceptsADependencyWithWarningsAndHidesThem");
+  library(folder, "shapes", "");
+  write(folder, "shapes/src/area.sr", "@effects(io) export let area(): i32 \{\n    print(\"x\");\n    return 1;\n}\n");
+  depends(folder, pathEntry("shapes", "../shapes"));
+  installed(folder);
+  let hidden = analyzeResolved(resolveProject(loadApp(folder)));
+  assert(Vec.len(hidden.diagnostics) == 0);
+
+  // The project's own warning stays.
+  write(folder, "app/src/lib.sr", "@effects(io) export let one(): i32 \{\n    print(\"x\");\n    return 1;\n}\n");
+  let shown = analyzeResolved(resolveProject(loadApp(folder)));
+  assert(Vec.len(shown.diagnostics) == 1);
+  assert(shown.diagnostics[0].code == "W0006" && shown.diagnostics[0].primary.path == "src/lib.sr");
+}
+
+// 06 §15.12: an impl may name a dependency's type imported in one file and
+// qualified in the other; the two still pair.
+test "acceptsAnImplNamingADependencysTypeTwoWays" {
+  let folder = workspace("acceptsAnImplNamingADependencysTypeTwoWays");
+  library(folder, "shapes", "");
+  write(folder, "shapes/types/square.srd", "type Square = \{ pub side: i32; }\n");
+  depends(folder, pathEntry("shapes", "../shapes"));
+  installed(folder);
+  write(folder, "app/types/lib.srd", "trait Sized = \{ let size(this): i32; }\nimpl shapes:Square = \{ when Sized; }\n");
+  write(folder, "app/src/lib.sr", "import shapes(Square);\nimpl Square = \{ when Sized \{ let size(this) \{ return this.side; } } }\nexport let one(s: Square): i32 \{ return s.size(); }\n");
+  assert(pipelineCodes(folder) == "");
+}
+
+// The field `key` of the manifest at `path`, from the repository root.
+let manifestField(path: str, key: str): String {
+  let text = Result.expect(File.readText("../{path}"), "the manifest reads");
+  let manifest = Result.expect(Json.parse(text), "the manifest is JSON");
+  let .Some(value) = manifest.get(key) else { panic("{path} has no `{key}`"); };
+  let .Some(written) = value.asText() else { panic("{path}'s `{key}` is no text"); };
+  return String.from(written);
+}
+
+// A release bumps the compiler's version in every place it is written
+// (04 §11.01.01): a marker that moved would leave one behind.
+test "acceptsOneCompilerVersionInEveryPlaceItIsWritten" {
+  let version = String.from(compilerVersion());
+  assert(manifestField("compiler/struck.json", "version") == version);
+  assert(manifestField("packages/cli/struck.json", "struck") == version);
+  assert(manifestField("packages/color/struck.json", "struck") == version);
+  assert(manifestField("packages/ui/struck.json", "struck") == version);
+  assert(manifestField("packages/ui/snapshots/struck.json", "struck") == version);
+  assert(manifestField("examples/swatch/struck.json", "struck") == version);
+}
+
+// A package file's module path below its folder takes `/`, also from a
+// Windows path written with `\` (02 §07.06.23).
+test "acceptsAPackageFileBelowAWindowsFolderWithSlashes" {
+  assert(packageRelative("C:\\work\\cli\\src\\args.sr", "C:\\work\\cli", true) == "src/args.sr");
+
+  assert(packageRelative("C:\\work\\cli\\src\\nested\\more.sr", "C:\\work\\cli\\", true)
+    == "src/nested/more.sr");
+
+  assert(packageRelative("/work/cli/src/args.sr", "/work/cli", false) == "src/args.sr");
+}
+
+// A path package's lock entry takes `/`, also between two Windows folders
+// written with `\` (05 §14.01.10).
+test "acceptsAPathBetweenWindowsFoldersWithSlashes" {
+  assert(relativeBetween("D:\\a\\repo\\packages\\cli", "D:\\a\\repo\\compiler", true)
+    == "../packages/cli");
+
+  assert(relativeBetween("D:\\a\\repo\\compiler", "D:\\a\\repo\\compiler", true) == ".");
+  assert(relativeBetween("/a/repo/packages/cli", "/a/repo/compiler", false) == "../packages/cli");
+}
+
+// Off Windows, `\` is a character of a file name, not a separator.
+test "acceptsABackslashInANameOffWindows" {
+  assert(relativeBetween("/a/repo/odd\\name", "/a/repo", false) == "odd\\name");
+}
+
+// 05 §14.01.08 "Linking C code": a dependency's C files and libraries join
+// the project's link, each once, the dependency's first.
+test "acceptsADependencysCFilesAndLibrariesInTheLink" {
+  let folder = workspace("acceptsADependencysCFilesAndLibrariesInTheLink");
+  library(folder, "wrapped", ", \"links\": [\"m\", \"z\"], \"c_sources\": [\"c/shim.c\"]");
+  write(folder, "wrapped/c/shim.c", "int shim(void) \{ return 1; }\n");
+  let deps = dependenciesField(pathEntry("wrapped", "../wrapped"));
+  write(folder, "app/struck.json", "\{ \"name\": \"app\", \"version\": \"0.1.0\", \"kind\": \"library\", \"links\": [\"m\"], \"c_sources\": [\"own.c\"]{deps} }");
+  write(folder, "app/own.c", "int own(void) \{ return 2; }\n");
+  installed(folder);
+  let project = loadApp(folder);
+  let resolved = resolveProject(project.clone());
+  let link = Link.empty().withManifests(project, resolved.manifest.clone());
+  assert(Vec.len(link.files) == 0 && Vec.len(link.sources) == 2);
+  assert(link.sources[0].path.endsWith("wrapped/c/shim.c") && link.sources[0].package == "wrapped");
+  assert(link.sources[0].folder.endsWith("wrapped"));
+  assert(link.sources[1].path.endsWith("app/own.c") && link.sources[1].package == "app");
+  assert(Vec.len(link.libraries) == 2 && link.libraries[0] == "m" && link.libraries[1] == "z");
+  let _ = Directory.remove(folder);
+}

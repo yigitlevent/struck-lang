@@ -1,0 +1,1089 @@
+// Function bodies and their statements: parameters, returns, bindings,
+// assignments and loops (01 §05.02, 02 §06.01).
+import project:prelude(preludeModule);
+import typecheck(blockAlwaysReturnsIn, displayType, isPreludeType, readThrough, writesThrough);
+import typecheck:bits(isBitOperator, isShift, shiftAmount);
+import typecheck:chains(stage);
+import typecheck:generics(viewOf);
+import typecheck:infer(hasFloatLiteral, isNumberLiteral, sequenceElement);
+import typecheck:operators(assignmentTrait, takesOperatorTraits);
+import typecheck:tables(tableView);
+
+
+// Whether the type is a reference.
+let isReferenceType(ty: Type): bool { return ty is .Reference { mutable: _, target: _ }; }
+
+// Whether `operator` in a loop or a `for` form borrows or dereferences.
+let isBorrowOrDeref(operator: UnaryOperator): bool {
+  return
+    operator == UnaryOperator.BorrowShared
+    || operator == UnaryOperator.BorrowMutable
+    || operator == UnaryOperator.Dereference;
+}
+
+impl TypeChecker = {
+  // The module-level `let` bindings: each one's type is the unification of
+  // its annotation and its initializer.
+  let checkGlobalBindings(mut this, project: ResolvedProject): unit {
+    for (let moduleIndex in 0..Vec.len(project.modules)) {
+      let module = project.modules[moduleIndex];
+
+      for (let declaration in module.ast.declarations) {
+        let kind: View<DeclarationKind> = declaration.kind;
+
+        if (kind is .Binding { binding: binding }) {
+          this.checkGlobalBinding(project, moduleIndex, declaration.exported, binding);
+        }
+      }
+    }
+  }
+
+  let checkGlobalBinding(mut this, project: ResolvedProject, moduleIndex: usize, exported: bool, binding: Binding): unit {
+    let module = project.modules[moduleIndex];
+
+    // `View<T>` and `ViewMut<T>` are written `&T`, `&mut T` in the tree;
+    // `str` and `Slice<T>` name static text and constants (01 §04.01 rule
+    // 6).
+    let mut viewed = false;
+
+    if (binding.annotation is .Some { value: annotation }) {
+      viewed = Vec.len(annotation.references) > 0;
+    }
+
+    let valueKind: View<ExpressionKind> = binding.value.kind;
+    let mut borrows = false;
+
+    if (valueKind is .Unary { operator: operator, operand: _ }) {
+      borrows = operator == UnaryOperator.BorrowShared || operator == UnaryOperator.BorrowMutable;
+    }
+
+    if (binding.mode != BindingMode.Value || viewed || borrows) {
+      this.error("T0024", String.from("a module-level binding cannot hold a view; a view lives inside a function"), module.source.range(binding.span));
+      return;
+    }
+
+    let key = SymbolKey {
+      module: module.modulePath.clone();
+      name: binding.name.clone();
+      kind: SymbolKind.Value;
+    };
+
+    if (exported && Option.isNone(binding.annotation)) {
+      this.error("T0001", "exported value `{binding.name}` must declare its type", module.source.range(binding.span));
+    }
+
+    let mut expected: Option<Type> = Option.None;
+
+    if (binding.annotation is .Some { value: annotation }) {
+      expected = Option.Some { value: this.typeFromExpression(project, module, annotation) };
+    }
+
+    let actual = this.inferExpression(project, moduleIndex, binding.value, expected.clone());
+
+    if (Option.isNone(binding.annotation) && !exported) {
+      Vec.push(mut this.deferred.inferenceSites, InferenceSite {
+        ty: actual.clone();
+        range: module.source.range(binding.span);
+        name: binding.name.clone();
+      });
+    }
+
+    let mut previous = Type.Error;
+
+    if (OrderedMap.get(this.declarations.globalTypes, key.clone()) is .Some { value: known }) {
+      previous = known.clone();
+    }
+    else {
+      previous = this.freshVariable();
+    }
+
+    let inferred = this.unify(project, move previous, move actual, module.source.range(binding.value.span), "binding initializer");
+    let declared = this.declared();
+    OrderedMap.insert(mut declared.globalTypes, move key, move inferred);
+  }
+
+  // Every function and method body, in declaration order.
+  let checkFunctions(mut this, project: ResolvedProject): unit {
+    let count = Vec.len(this.declarations.functions);
+    let threads = this.threads;
+
+    // 04 §11.01.03 "Parallel checking".
+    if (threads > 1 && count > 1) {
+      this.checkFunctionsInParallel(project, threads);
+      return;
+    }
+
+    for (let index in 0..count) {
+      let entry = this.declarations.functions[index].clone();
+      this.checkFunctionEntry(project, entry);
+      this.progress.step();
+    }
+  }
+
+  let checkFunctionEntry(mut this, project: ResolvedProject, entry: FunctionEntry): unit {
+    let module = project.modules[entry.moduleIndex];
+    let functionKey = module.key(entry.function.id);
+    let mut signature = Type.Error;
+
+    if (UnorderedMap.get(this.declarations.methodNodeTypes, functionKey.clone()) is .Some { value: found }) {
+      signature = found.clone();
+    }
+    else if (OrderedMap.get(this.declarations.globalTypes, entry.key.clone()) is .Some { value: found }) {
+      signature = found.clone();
+    }
+
+    let .Function { parameters: parameterTypes, result: resultType } = signature.clone() else {
+      return;
+    };
+
+    let previousReturnState = this.state.returnState.clone();
+
+    this.state.returnState = Option.Some {
+      value: ReturnState { ty: resultType.clone(); valueCount: 0 };
+    };
+
+    let mut skipReceiver = 0;
+
+    if (Option.isSome(entry.receiver) && Option.isSome(entry.function.declaredReceiver())) {
+      skipReceiver = 1;
+    }
+
+    if (entry.receiver is .Some { value: receiver }) {
+      if (Vec.get(entry.function.parameters, 0) is .Some { value: first }) {
+        let key = module.key(first.id);
+        NodeMap.insert(mut this.output.parameterModes, key.clone(), first.mode.clone());
+        let _ = OrderedSet.insert(mut this.state.modeViews, key.clone());
+        OrderedMap.insert(mut this.state.localTypes, key.clone(), receiver.clone());
+        OrderedMap.insert(mut this.state.localMutability, key, entry.receiverMutable);
+      }
+    }
+
+    let count = Vec.len(entry.function.parameters);
+
+    for (let index in skipReceiver..count) {
+      let parameter = entry.function.parameters[index];
+      let position = index - skipReceiver;
+
+      if (position < Vec.len(parameterTypes)) {
+        let key = module.key(parameter.id);
+        let ty = parameterTypes[position].clone();
+        NodeMap.insert(mut this.output.parameterModes, key.clone(), parameter.mode.clone());
+        let _ = OrderedSet.insert(mut this.state.modeViews, key.clone());
+        OrderedMap.insert(mut this.state.localTypes, key.clone(), ty.clone());
+        // `move mut v` is an owned binding the body may change.
+        OrderedMap.insert(mut this.state.localMutability, key, parameter.mutable);
+
+        if (Option.isNone(parameter.ty) && !entry.exported) {
+          Vec.push(mut this.deferred.inferenceSites, InferenceSite {
+            ty: ty;
+            range: module.source.range(parameter.span);
+            name: parameter.name.clone();
+          });
+        }
+      }
+    }
+
+    if (entry.function.recursive) {
+      OrderedMap.insert(mut this.state.localTypes, functionKey.clone(), signature.clone());
+    }
+
+    // A method's body sees its impl's type parameters too.
+    let mut generic: Generic = Generic.Symbol { key: entry.key.clone() };
+    let mut typeParameters: Vec<TypeParameter> = Vec.new();
+
+    if (Option.isSome(entry.receiver)) {
+      for (let parameter in entry.implParameters) {
+        Vec.push(mut typeParameters, parameter.clone());
+      }
+
+      for (let parameter in entry.function.typeParameters) {
+        Vec.push(mut typeParameters, parameter.clone());
+      }
+
+      generic = Generic.Method { node: functionKey.clone() };
+    }
+    else {
+      for (let parameter in entry.function.typeParameters) {
+        Vec.push(mut typeParameters, parameter.clone());
+      }
+    }
+
+    let entered = this.enterGeneric(project, generic, entry.moduleIndex, typeParameters, false);
+
+    if (entry.function.body is .Some { value: body }) {
+      let _ = this.checkBlock(project, entry.moduleIndex, body);
+      let returnState = Option.unwrap(this.state.returnState.clone());
+      this.state.returnState = previousReturnState;
+      let allPathsReturn = blockAlwaysReturnsIn(body, this.output.diverging, module);
+
+      if (Option.isNone(entry.function.result) && returnState.valueCount == 0) {
+        this.unify(project, returnState.ty.clone(), Type.Unit, module.source.range(entry.function.span), "function with no return value");
+      }
+
+      let resolved = this.resolveType(project, returnState.ty.clone());
+
+      if (!(resolved is .Unit || resolved is .Error) && !allPathsReturn) {
+        this.error("T0011", "function `{entry.function.name}` may finish without returning a value", module.source.range(entry.function.span));
+      }
+    }
+    else {
+      this.state.returnState = previousReturnState;
+    }
+
+    this.leaveGeneric(entered);
+  }
+
+  let checkBlock(mut this, project: ResolvedProject, moduleIndex: usize, block: Block): Type {
+    return this.checkBlockExpecting(project, moduleIndex, block, Option.None);
+  }
+
+  // Checks `block`; its final expression, the block's value, takes
+  // `expected`: an arm or branch used as a value.
+  let checkBlockExpecting(mut this, project: ResolvedProject, moduleIndex: usize, block: Block, expected: Option<Type>): Type {
+    for (let statement in block.statements) {
+      this.checkStatement(project, moduleIndex, statement);
+    }
+
+    if (block.tail is .Some { value: tail }) {
+      return this.inferExpression(project, moduleIndex, tail, expected);
+    }
+
+    // A block that leaves on every path gives no value: it meets every
+    // type, as a `panic` does (01 §05.02 "`never`").
+    if (this.blockLeaves(project, moduleIndex, block)) {
+      return Type.Never;
+    }
+
+    return Type.Unit;
+  }
+
+  // Whether every path through `block` returns or reaches a call of type
+  // `never`.
+  let blockLeaves(this, project: ResolvedProject, moduleIndex: usize, block: Block): bool {
+    let module = project.modules[moduleIndex];
+    return blockAlwaysReturnsIn(block, this.output.diverging, module);
+  }
+
+  // Checks one statement of a block.
+  let checkStatement(mut this, project: ResolvedProject, moduleIndex: usize, statement: Statement): unit {
+    match (statement) {
+      | Binding { binding } => {
+          this.checkBinding(project, moduleIndex, binding);
+        }
+      | Destructure { pattern, value, span } => {
+          this.checkDestructure(project, moduleIndex, pattern, value, span);
+        }
+      | Function { function } => {
+          this.checkLocalFunction(project, moduleIndex, function);
+        }
+      | Return { value, span } => {
+          this.checkReturn(project, moduleIndex, value, span);
+        }
+      | Assignment { target, value, span } => {
+          this.checkAssignment(project, moduleIndex, target, value, span);
+        }
+      | Expression { expression, discarded, span } => {
+          this.checkExpressionStatement(project, moduleIndex, expression, discarded, span);
+        }
+      | If { condition, thenBlock, elseBlock, span } => {
+          this.checkIf(project, moduleIndex, statement, condition, thenBlock, elseBlock);
+        }
+      | ForEach { bindingId, binding, bindingSpan, mutable, iterable, body, isParallel, span } => {
+          this.checkForEach(project, moduleIndex, bindingId, mutable, iterable, body);
+
+          if (isParallel) {
+            this.checkParallelFor(project, moduleIndex, statement, iterable, body);
+          }
+        }
+      | ForC { statement: loop } => {
+          this.checkFor(project, moduleIndex, loop);
+        }
+      | While { condition, body, span } => {
+          let _ = this.inferExpression(project, moduleIndex, condition, Option.Some {
+            value: Type.Bool;
+          });
+
+          let _ = this.checkBlock(project, moduleIndex, body);
+        }
+      | FieldLoop { bindingId, binding, bindingSpan: _, ty, body, span } => {
+          this.checkFieldLoop(project, moduleIndex, bindingId, binding, ty, body, span);
+        }
+      | Unsafe { block, span } => {
+          let _ = this.checkBlock(project, moduleIndex, block);
+        }
+      | CompoundAssignment { operator, target, value, span } => {
+          this.checkCompoundAssignment(project, moduleIndex, operator, target, value, span);
+        }
+    };
+  }
+
+  let checkIf(mut this, project: ResolvedProject, moduleIndex: usize, statement: Statement, condition: Expression, thenBlock: Block, elseBlock: Option<Box<Block>>): unit {
+    this.lintIsChain(project, moduleIndex, statement);
+    let _ = this.inferExpression(project, moduleIndex, condition, Option.Some { value: Type.Bool });
+    let _ = this.checkBlock(project, moduleIndex, thenBlock);
+
+    if (elseBlock is .Some { value: other }) {
+      let _ = this.checkBlock(project, moduleIndex, other);
+    }
+  }
+
+  // `let name = value;` and its borrowed forms.
+  let checkBinding(mut this, project: ResolvedProject, moduleIndex: usize, binding: Binding): unit {
+    let module = project.modules[moduleIndex];
+    let mut annotationType: Option<Type> = Option.None;
+
+    if (binding.annotation is .Some { value: annotation }) {
+      annotationType = Option.Some { value: this.typeFromExpression(project, module, annotation) };
+    }
+
+    let literal = this.literalBindingType(binding.clone());
+    let mut valueExpected: Option<Type> = Option.None;
+
+    if (binding.mode == BindingMode.Value) {
+      if (Option.isSome(annotationType)) {
+        valueExpected = annotationType.clone();
+      }
+      else {
+        valueExpected = literal;
+      }
+    }
+    else if (annotationType is .Some { value: written }) {
+      if (written is .Reference { mutable: _, target: inner }) {
+        valueExpected = Option.Some { value: inner.clone() };
+      }
+      else {
+        valueExpected = Option.Some { value: written.clone() };
+      }
+    }
+
+    // `let hs: SliceMut<i32> = t.health;` views its value, so a column or a
+    // sub-slice may be named whole (02 §06.01.07).
+    let mut viewed = false;
+
+    if (binding.mode == BindingMode.Value) {
+      if (annotationType is .Some { value: written }) {
+        viewed = isReferenceType(this.resolveType(project, written.clone()));
+      }
+    }
+
+    let previous = this.state.borrowedOperand.clone();
+
+    if (viewed) {
+      this.state.borrowedOperand = Option.Some { value: module.key(binding.value.id) };
+    }
+
+    let mut inferred = this.inferExpression(project, moduleIndex, binding.value, valueExpected);
+    this.state.borrowedOperand = previous;
+
+    if (binding.mode == BindingMode.Value && Option.isNone(binding.annotation)) {
+      inferred = this.copyThroughModeView(project, moduleIndex, binding.value, move inferred);
+    }
+
+    if (binding.mode != BindingMode.Value) {
+      if (!this.isLocalPlace(project, module, binding.value)) {
+        this.error("T0024", String.from("a borrowed binding must refer to a place"), module.source.range(binding.value.span));
+      }
+
+      let mutable = binding.mode == BindingMode.MutableBorrow;
+
+      if (mutable) {
+        let _ = this.reportKeyColumnWrite(project, moduleIndex, binding.value);
+      }
+
+      if (mutable && !this.isMutablePlace(project, module, binding.value)) {
+        this.error("T0024", String.from("a mutable borrow requires a mutable place"), module.source.range(binding.value.span));
+      }
+
+      inferred = Type.Reference { mutable: mutable; target: Box.new(move inferred) };
+    }
+
+    if (binding.mode == BindingMode.Value && Option.isNone(binding.annotation) && !binding.mutable) {
+      inferred = this.chooseLet(project, moduleIndex, binding, inferred);
+    }
+
+    let valueKind: View<ExpressionKind> = binding.value.kind;
+
+    if (valueKind is .Unary { operator: operator, operand: operand }) {
+      if (operator == UnaryOperator.Move) {
+        this.statedMove(project, moduleIndex, binding.clone(), operand, inferred.clone());
+      }
+    }
+
+    if (annotationType is .Some { value: written }) {
+      inferred = this.unify(project, written.clone(), move inferred, module.source.range(binding.span), "binding annotation");
+    }
+
+    let key = module.key(binding.id);
+    OrderedMap.insert(mut this.state.localTypes, key.clone(), inferred.clone());
+    OrderedMap.insert(mut this.state.localMutability, key, binding.mutable);
+
+    if (Option.isNone(binding.annotation)) {
+      Vec.push(mut this.deferred.inferenceSites, InferenceSite {
+        ty: inferred;
+        range: module.source.range(binding.span);
+        name: binding.name.clone();
+      });
+    }
+  }
+
+  // A `let` with no type and no `mut` from a value: whether it views its
+  // place or owns it (02 §06.01.04 "A `let` from a place"). Gives the
+  // binding's type, a view when it views.
+  let chooseLet(mut this, project: ResolvedProject, moduleIndex: usize, binding: Binding, inferred: Type): Type {
+    let module = project.modules[moduleIndex];
+    let mut place = String.from("the place");
+
+    if (module.source.slice(binding.value.span) is .Some { value: text }) {
+      place = String.from(text);
+    }
+
+    if (this.letViews(project, moduleIndex, binding.value, inferred.clone())) {
+      let key = module.key(binding.id);
+      NodeMap.insert(mut this.output.elaborations, key.clone(), Elaboration.ViewBinding);
+
+      NodeMap.insert(mut this.output.letChoices, key.clone(), LetChoice {
+        name: binding.name.clone();
+        place: place.clone();
+        binding: module.source.range(binding.span);
+        value: module.source.range(binding.value.span);
+        movesBecause: Option.None;
+      });
+
+      OrderedMap.insert(mut this.state.viewLets, key, (module.source.range(binding.span), place));
+      return Type.Reference { mutable: false; target: Box.new(inferred.clone()) };
+    }
+
+    if (this.ownedLetRoot(project, moduleIndex, binding.value, inferred.clone()) is .Some { value: root }) {
+      // `letViews` decides it once every use is known.
+      let key = module.key(binding.id);
+      NodeMap.insert(mut this.output.ownedLets, key.clone(), root);
+
+      NodeMap.insert(mut this.output.letChoices, key, LetChoice {
+        name: binding.name.clone();
+        place: place;
+        binding: module.source.range(binding.span);
+        value: module.source.range(binding.value.span);
+        movesBecause: Option.None;
+      });
+    }
+    else if (this.packageTypeMove(project, moduleIndex, binding.value, inferred.clone()) is .Some { value: declared }) {
+      NodeMap.insert(mut this.output.letChoices, module.key(binding.id), LetChoice {
+        name: binding.name.clone();
+        place: place;
+        binding: module.source.range(binding.span);
+        value: module.source.range(binding.value.span);
+        movesBecause: Option.Some {
+          value: "its type holds `{declared}`, which the package declares";
+        };
+      });
+    }
+
+    return inferred.clone();
+  }
+
+  // `let (a, b) = value;`.
+  let checkDestructure(mut this, project: ResolvedProject, moduleIndex: usize, pattern: Pattern, value: Expression, span: Span): unit {
+    let module = project.modules[moduleIndex];
+    let shape = this.patternShape(pattern);
+
+    let inferred = this.inferExpression(project, moduleIndex, value, Option.Some {
+      value: shape.clone();
+    });
+
+    let ty = this.unify(project, move shape, move inferred, module.source.range(span), "destructuring `let`");
+    this.bindLetPattern(project, moduleIndex, pattern, ty);
+  }
+
+  // `return;` and `return value;`.
+  let checkReturn(mut this, project: ResolvedProject, moduleIndex: usize, value: Option<Box<Expression>>, span: Span): unit {
+    let module = project.modules[moduleIndex];
+
+    let .Some { value: current } = this.state.returnState.clone() else {
+      this.error("T0014", String.from("return is only valid inside a function"), module.source.range(span));
+      return;
+    };
+
+    let returnType = current.ty.clone();
+
+    if (Option.isSome(value)) {
+      this.state.returnState = Option.Some {
+        value: ReturnState { ty: current.ty.clone(); valueCount: current.valueCount + 1 };
+      };
+    }
+
+    // `never` meets every type, so a `never` result is checked here: only a
+    // call that never returns fits it.
+    let resolvedReturn = this.resolveType(project, returnType.clone());
+    let never = resolvedReturn is .Never;
+
+    if (value is .Some { value: written }) {
+      if (resolvedReturn is .Variable { id: _ }) {
+        this.checkUnknownReturn(project, moduleIndex, written, returnType);
+      }
+      else {
+        let found = this.inferExpression(project, moduleIndex, written, Option.Some {
+          value: returnType;
+        });
+
+        let resolved = this.resolveType(project, found);
+
+        if (never && !(resolved is .Never || resolved is .Error)) {
+          let shown = displayType(resolved);
+          this.error("T0002", "a function returning `never` must not return; found `{shown}`", module.source.range(written.span));
+        }
+      }
+    }
+    else if (never) {
+      this.error("T0002", String.from("a function returning `never` must not return"), module.source.range(span));
+    }
+    else {
+      this.unify(project, move returnType, Type.Unit, module.source.range(span), "return without a value");
+    }
+  }
+
+  // A result not yet known: a returned view of a `Copy` value gives the
+  // value, as a written result type would (02 §06.01.07); a result that
+  // views is written. A number literal meets the unknown result, so a later
+  // use fixes its type (04 §11.01 "Type checker phases").
+  let checkUnknownReturn(mut this, project: ResolvedProject, moduleIndex: usize, value: Expression, returnType: Type): unit {
+    let module = project.modules[moduleIndex];
+    let mut hint: Option<Type> = Option.None;
+
+    if (isNumberLiteral(value)) {
+      hint = Option.Some { value: returnType.clone() };
+    }
+
+    let mut found = this.inferExpression(project, moduleIndex, value, hint);
+
+    if (this.readChain(project, found.clone()) is .Some { value: chain }) {
+      if (isReferenceType(this.resolveType(project, found.clone()))) {
+        let (chainType, chainElaboration) = chain.clone();
+        NodeMap.insert(mut this.output.elaborations, module.key(value.id), chainElaboration);
+        found = chainType;
+      }
+    }
+
+    this.unify(project, returnType.clone(), move found, module.source.range(value.span), "return value");
+  }
+
+  // `target = value;`.
+  let checkAssignment(mut this, project: ResolvedProject, moduleIndex: usize, target: Expression, value: Expression, span: Span): unit {
+    let module = project.modules[moduleIndex];
+    let mut targetType = this.inferInUse(project, moduleIndex, target, PlaceUse.Assign);
+    let mut viewedBox = false;
+
+    // Assigning to a `ViewMut<T>`, a `mut` parameter included, writes the
+    // value it views (02 §06.01.07 rule 7). A read view that can't be
+    // re-pointed, a read parameter included, can't be written either: the
+    // value is checked as what it views.
+    let resolvedTarget = this.resolveType(project, targetType.clone());
+
+    if (resolvedTarget is .Reference { mutable: false, target: viewed }) {
+      if (this.placeWriteProblem(project, module, target) is .Some { value: problem }) {
+        let mut inner = this.resolveType(project, viewed);
+
+        if (inner is .Named { key: key, arguments: arguments }) {
+          if (Option.isSome(readThrough(key.clone())) && Vec.len(arguments) > 0) {
+            inner = arguments[0].clone();
+          }
+        }
+
+        let _ = this.inferExpression(project, moduleIndex, value, Option.Some { value: inner });
+        this.error("T0013", "cannot assign: {problem}", module.source.range(span));
+        return;
+      }
+    }
+
+    if (resolvedTarget is .Reference { mutable: true, target: viewed }) {
+      NodeMap.insert(mut this.output.elaborations, module.key(target.id), Elaboration.Read);
+      // A viewed `Box<T>` takes a `T` too: on to the box's rule.
+      let mut boxed = false;
+
+      if (this.resolveType(project, viewed) is .Named { key: key, arguments: arguments }) {
+        boxed = writesThrough(key.clone()) && Vec.len(arguments) > 0;
+      }
+
+      if (!boxed) {
+        let _ = this.inferExpression(project, moduleIndex, value, Option.Some {
+          value: viewed.clone();
+        });
+
+        return;
+      }
+
+      targetType = viewed.clone();
+      viewedBox = true;
+    }
+
+    // A `T` assigned to a `Box<T>` place writes the boxed value (02 §06.02);
+    // a place that isn't writable is T0013 below, and the value is still
+    // checked as a `T`.
+    let _ = this.reportKeyColumnWrite(project, moduleIndex, target);
+    let mut problem: Option<String> = Option.None;
+
+    if (!viewedBox) {
+      problem = this.placeWriteProblem(project, module, target);
+    }
+
+    let mut through = viewedBox;
+
+    if (!through) {
+      let resolved = this.resolveType(project, targetType.clone());
+
+      if (resolved is .Reference { mutable: true, target: _ }) {
+        through = true;
+      }
+      else if (resolved is .Named { key: key, arguments: arguments }) {
+        through = writesThrough(key.clone()) && Vec.len(arguments) > 0;
+      }
+    }
+
+    let previous = this.state.writeThrough.clone();
+
+    if (through) {
+      this.state.writeThrough = Option.Some {
+        value: (module.key(value.id), module.key(target.id));
+      };
+    }
+
+    let valueType = this.inferExpression(project, moduleIndex, value, Option.Some {
+      value: targetType.clone();
+    });
+
+    this.state.writeThrough = previous;
+
+    // `value = v` through a `&mut T` binding writes the referent.
+    let mut writtenThrough = false;
+
+    if (through) {
+      if (NodeMap.get(this.output.elaborations, module.key(target.id)) is .Some { value: found }) {
+        writtenThrough = found == Elaboration.Read;
+      }
+    }
+
+    if (writtenThrough && Option.isNone(problem)) {
+      // A `T` written into a viewed box goes through the view, then the box.
+      let mut writtenValue = true;
+      let resolvedValue = this.resolveType(project, valueType);
+      let resolvedBox = this.resolveType(project, targetType);
+
+      if (resolvedValue is .Named { key: valueKey, arguments: _ }) {
+        if (resolvedBox is .Named { key: boxKey, arguments: _ }) {
+          writtenValue = valueKey != boxKey;
+        }
+      }
+
+      if (viewedBox && writtenValue) {
+        NodeMap.insert(mut this.output.elaborations, module.key(target.id), Elaboration.ReadThrough {
+          count: 2;
+        });
+      }
+
+      return;
+    }
+
+    if (problem is .Some { value: reason }) {
+      this.error("T0013", "cannot assign: {reason}", module.source.range(span));
+    }
+  }
+
+  // An expression used as a statement.
+  let checkExpressionStatement(mut this, project: ResolvedProject, moduleIndex: usize, expression: Expression, discarded: bool, span: Span): unit {
+    let module = project.modules[moduleIndex];
+    let ty = this.inferExpression(project, moduleIndex, expression, Option.None);
+
+    if (this.resolveType(project, ty.clone()) is .Never) {
+      let _ = NodeSet.insert(mut this.output.diverging, module.key(expression.id));
+    }
+
+    if (!discarded) {
+      this.checkUnusedResult(project, moduleIndex, ty, span);
+    }
+  }
+
+  // `for (x in iterable) { … }`.
+  let checkForEach(mut this, project: ResolvedProject, moduleIndex: usize, bindingId: NodeId, mutable: bool, iterable: Expression, body: Block): unit {
+    let module = project.modules[moduleIndex];
+    let element = this.iterationElement(project, moduleIndex, iterable, mutable);
+    let key = module.key(bindingId);
+    OrderedMap.insert(mut this.state.localTypes, key.clone(), Option.unwrapOr(move element, Type.Error));
+    OrderedMap.insert(mut this.state.localMutability, key.clone(), mutable);
+    let _ = OrderedSet.insert(mut this.state.modeViews, key);
+    let _ = this.checkBlock(project, moduleIndex, body);
+  }
+
+  // `for (let i = a; condition; i += b) { … }`.
+  let checkFor(mut this, project: ResolvedProject, moduleIndex: usize, loop: ForCStatement): unit {
+    let module = project.modules[moduleIndex];
+    let mut expected: Option<Type> = Option.None;
+
+    if (loop.binding.annotation is .Some { value: annotation }) {
+      expected = Option.Some { value: this.typeFromExpression(project, module, annotation) };
+    }
+    else {
+      expected = this.literalBindingType(loop.binding.clone());
+    }
+
+    let initial = this.inferExpression(project, moduleIndex, loop.binding.value, expected);
+    let key = module.key(loop.binding.id);
+    OrderedMap.insert(mut this.state.localTypes, key.clone(), move initial);
+    OrderedMap.insert(mut this.state.localMutability, key, true);
+
+    let _ = this.inferExpression(project, moduleIndex, loop.condition, Option.Some {
+      value: Type.Bool;
+    });
+
+    let targetType = this.inferExpression(project, moduleIndex, loop.updateTarget, Option.None);
+
+    let valueType = this.inferExpression(project, moduleIndex, loop.updateValue, Option.Some {
+      value: targetType.clone();
+    });
+
+    if (Option.isSome(loop.updateOperator)) {
+      // `i += 1` is checked like `i = i + 1`.
+      let step = loop.updateTarget.span;
+      let common = this.unify(project, move targetType, move valueType, module.source.range(step), "compound assignment operands");
+      this.requireNumeric(project, common, module, step, "compound assignment");
+    }
+
+    if (this.placeWriteProblem(project, module, loop.updateTarget) is .Some { value: problem }) {
+      this.error("T0013", "cannot update the loop variable: {problem}", module.source.range(loop.updateTarget.span));
+    }
+
+    let _ = this.checkBlock(project, moduleIndex, loop.body);
+  }
+
+  // `target op= value;`.
+  let checkCompoundAssignment(mut this, project: ResolvedProject, moduleIndex: usize, operator: BinaryOperator, target: Expression, value: Expression, span: Span): unit {
+    let module = project.modules[moduleIndex];
+    // `target op= value` is checked like `target = target op value`. Every
+    // compound operator is arithmetic. On a user type it calls the impl of
+    // `AddAssign` and the like.
+    let targetType = this.inferInUse(project, moduleIndex, target, PlaceUse.CompoundAssign);
+
+    if (takesOperatorTraits(this.resolveType(project, targetType.clone()))) {
+      this.checkOperatorAssignment(project, moduleIndex, operator, target, value, span, targetType);
+    }
+    else if (isShift(operator)) {
+      // `x <<= n` takes `n: u32` (01 §05.04.08).
+      let amount = shiftAmount();
+
+      let valueType = this.inferExpression(project, moduleIndex, value, Option.Some {
+        value: amount.clone();
+      });
+
+      this.unify(project, move amount, move valueType, module.source.range(value.span), "shift amount");
+      let mut symbol = String.from("<<=");
+
+      if (assignmentTrait(operator) is .Some { value: named }) {
+        let (namedTrait, namedSymbol) = named.clone();
+        symbol = String.from(namedSymbol);
+      }
+
+      this.requireInteger(project, moduleIndex, targetType, span, symbol);
+    }
+    else {
+      // The value reads a view as its value, as an operand of the matching
+      // operator does (02 §06.01.07).
+      let mut hint: Option<Type> = Option.None;
+
+      if (isNumberLiteral(value)) {
+        hint = this.numberHint(project, Option.Some { value: targetType.clone() });
+      }
+
+      let valueType = this.inferExpression(project, moduleIndex, value, hint);
+      let readValue = this.readOperand(project, moduleIndex, value, move valueType);
+      let common = this.unify(project, move targetType, move readValue, module.source.range(span), "compound assignment operands");
+
+      if (isBitOperator(operator) && Option.isSome(assignmentTrait(operator))) {
+        let named = Option.unwrap(assignmentTrait(operator));
+        let (namedTrait, namedSymbol) = named.clone();
+        this.requireInteger(project, moduleIndex, common, span, namedSymbol);
+      }
+      else {
+        this.requireNumeric(project, common, module, span, "compound assignment");
+      }
+    }
+
+    let _ = this.reportKeyColumnWrite(project, moduleIndex, target);
+
+    if (this.placeWriteProblem(project, module, target) is .Some { value: problem }) {
+      this.error("T0013", "cannot assign: {problem}", module.source.range(span));
+    }
+  }
+
+  // `target op= value` on a type with operator traits.
+  let checkOperatorAssignment(mut this, project: ResolvedProject, moduleIndex: usize, operator: BinaryOperator, target: Expression, value: Expression, span: Span, targetType: Type): unit {
+    let module = project.modules[moduleIndex];
+    let mut hint: Option<Type> = Option.None;
+
+    if (assignmentTrait(operator) is .Some { value: named }) {
+      if (isNumberLiteral(value)) {
+        let (namedTrait, namedSymbol) = named.clone();
+        hint = this.literalOperandHint(project, targetType.clone(), namedTrait, hasFloatLiteral(value));
+      }
+    }
+
+    let mut valueType = this.inferExpression(project, moduleIndex, value, hint);
+    // A view of a value reads as the value when the target is one, as an
+    // operand of the matching operator does (02 §06.01.07).
+    let valueIsReference = isReferenceType(this.resolveType(project, valueType.clone()));
+    let targetIsReference = isReferenceType(this.resolveType(project, targetType.clone()));
+
+    if (valueIsReference && !targetIsReference) {
+      valueType = this.readOperand(project, moduleIndex, value, move valueType);
+    }
+
+    this.checkAssignmentOperator(project, module.key(target.id), operator, targetType, valueType, module.source.range(span));
+  }
+
+  let checkLocalFunction(mut this, project: ResolvedProject, moduleIndex: usize, function: Function): unit {
+    let module = project.modules[moduleIndex];
+    this.registerGenericFunction(project, moduleIndex, function.clone(), Option.None);
+    let signature = this.functionType(project, moduleIndex, function.clone(), false, false, false);
+    OrderedMap.insert(mut this.state.localTypes, module.key(function.id), signature.clone());
+
+    let .Function { parameters: parameterTypes, result: resultType } = signature else { return; };
+
+    let count = Vec.len(function.parameters);
+
+    for (let index in 0..count) {
+      if (index < Vec.len(parameterTypes)) {
+        let parameter = function.parameters[index];
+        let ty = parameterTypes[index].clone();
+        let key = module.key(parameter.id);
+        OrderedMap.insert(mut this.state.localTypes, key.clone(), ty.clone());
+        OrderedMap.insert(mut this.state.localMutability, key, parameter.mutable);
+
+        if (Option.isNone(parameter.ty)) {
+          Vec.push(mut this.deferred.inferenceSites, InferenceSite {
+            ty: ty;
+            range: module.source.range(parameter.span);
+            name: parameter.name.clone();
+          });
+        }
+      }
+    }
+
+    let previousReturnState = this.state.returnState.clone();
+
+    this.state.returnState = Option.Some {
+      value: ReturnState { ty: resultType.clone(); valueCount: 0 };
+    };
+
+    let mut typeParameters: Vec<TypeParameter> = Vec.new();
+
+    for (let parameter in function.typeParameters) {
+      Vec.push(mut typeParameters, parameter.clone());
+    }
+
+    let entered = this.enterGeneric(project, Generic.Local {
+      node: module.key(function.id);
+    }, moduleIndex, typeParameters, true);
+
+    if (function.body is .Some { value: body }) {
+      let _ = this.checkBlock(project, moduleIndex, body);
+      let returnState = Option.unwrap(this.state.returnState.clone());
+      this.state.returnState = previousReturnState;
+
+      if (Option.isNone(function.result) && returnState.valueCount == 0) {
+        this.unify(project, returnState.ty.clone(), Type.Unit, module.source.range(function.span), "local function with no return value");
+      }
+
+      let resolved = this.resolveType(project, returnState.ty.clone());
+
+      if (!(resolved is .Unit || resolved is .Error) && !blockAlwaysReturnsIn(body, this.output.diverging, module)) {
+        this.error("T0011", "function `{function.name}` may finish without returning a value", module.source.range(function.span));
+      }
+    }
+    else {
+      this.state.returnState = previousReturnState;
+    }
+
+    this.leaveGeneric(entered);
+  }
+
+  // What `for (let x in iterable)` binds to `x` (02 §07.04): `usize` for
+  // `a..b`, `&T` for a `Vec`, `Array` or `Slice` place or a shared
+  // reference to one, `&mut T` for a mutable reference, `T` for a
+  // `Sequence<T>`. Anything else is T0015.
+  let iterationElement(mut this, project: ResolvedProject, moduleIndex: usize, iterable: Expression, bindingMutable: bool): Option<Type> {
+    let module = project.modules[moduleIndex];
+
+    if (iterable.kind is .Range { start: _, end: _ }) {
+      this.inferRangeEnds(project, moduleIndex, iterable);
+      return Option.Some { value: Type.Usize };
+    }
+
+    let raw = this.inferInUse(project, moduleIndex, iterable, PlaceUse.Iterated);
+    let ty = this.resolveType(project, raw);
+
+    if (ty is .Error) {
+      return Option.None;
+    }
+
+    let mut mutable = false;
+    let mut target = ty.clone();
+
+    if (ty is .Reference { mutable: referenceMutable, target: inner }) {
+      mutable = referenceMutable;
+      target = this.resolveType(project, inner);
+    }
+
+    // A place is lent to the loop: read, or written when the binding is
+    // `let mut` (02 §06.01.06 "`for` bindings and patterns").
+    let mut written = false;
+
+    if (iterable.kind is .Unary { operator: operator, operand: _ }) {
+      written = isBorrowOrDeref(operator);
+    }
+
+    let mut lend: Option<Elaboration> = Option.None;
+
+    if (!written && this.isLocalPlace(project, module, iterable)) {
+      if (ty is .Reference { mutable: referenceMutable, target: _ }) {
+        // A `&mut` place keeps writing its elements, as before modes.
+        if (referenceMutable) {
+          lend = Option.Some { value: Elaboration.Reborrow { mutable: true; through: false } };
+        }
+      }
+      else if (bindingMutable) {
+        let _ = this.reportKeyColumnWrite(project, moduleIndex, iterable);
+
+        if (this.placeWriteProblem(project, module, iterable) is .Some { value: problem }) {
+          this.error("T0013", "cannot change the elements: {problem}", module.source.range(iterable.span));
+        }
+
+        mutable = true;
+        lend = Option.Some { value: Elaboration.Borrow { mutable: true } };
+      }
+      else {
+        lend = Option.Some { value: Elaboration.Borrow { mutable: false } };
+      }
+    }
+
+    let iterableKey = module.key(iterable.id);
+    let mut place = isReferenceType(ty);
+    let iterableKind: View<ExpressionKind> = iterable.kind;
+
+    if (iterableKind is .Name { name: _ } || iterableKind is .Field { value: _, name: _ } || iterableKind is .Index { value: _, index: _ }) {
+      place = true;
+    }
+
+    if (iterableKind is .Unary { operator: operator, operand: _ }) {
+      if (operator == UnaryOperator.Dereference) {
+        place = true;
+      }
+    }
+
+    // A table yields row views: `Row<T>`, or `RowMut<T>` through a `&mut`
+    // (02 §07.04).
+    if (this.tableIterationElement(project, moduleIndex, iterable, target.clone(), mutable, place, lend.clone()) is .Some { value: handled }) {
+      return handled.clone();
+    }
+
+    // A sequence is consumed: each element is bound by value (03 §09.04).
+    if (ty is .Named { key: key, arguments: arguments }) {
+      if (isPreludeType(key.clone(), "Sequence")) {
+        if (Vec.get(arguments, 0) is .Some { value: first }) {
+          return Option.Some { value: first.clone() };
+        }
+
+        return Option.None;
+      }
+    }
+
+    // A step's result is the chain's elements, each bound by value (02
+    // §07.04, 03 §09.04): `for (let (i, x) in Slice.enumerate(&v))`.
+    let mut step = false;
+
+    if (stage(this.declarations.catalog, iterable) is .Some { value: found }) {
+      step = found.isStep(this.declarations.catalog);
+    }
+
+    if (sequenceElement(target.clone()) is .Some { value: element }) {
+      if (step && !isReferenceType(ty)) {
+        return Option.Some { value: element.clone() };
+      }
+
+      if (place) {
+        if (lend is .Some { value: chosen }) {
+          NodeMap.insert(mut this.output.elaborations, iterableKey, chosen.clone());
+        }
+
+        return Option.Some { value: viewOf(mutable, element.clone()) };
+      }
+
+      let shown = displayType(target);
+      this.error("T0015", "a `for` loop borrows the `{shown}` it iterates, so it needs a place: bind the value to a local first", module.source.range(iterable.span));
+      return Option.None;
+    }
+
+    let shown = displayType(ty);
+    this.error("T0015", "`{shown}` can't be iterated: a `for` loop takes a `Vec`, an `Array` or a `Slice`, a reference to one, a `Sequence`, or a range `a..b`", module.source.range(iterable.span));
+    return Option.None;
+  }
+
+  // The element of a `for` over a table: Some(element) when `target` is a
+  // table, with the element None for an error; None when it is not one, or
+  // is one that isn't a place.
+  let tableIterationElement(mut this, project: ResolvedProject, moduleIndex: usize, iterable: Expression, target: Type, mutable: bool, place: bool, lend: Option<Elaboration>): Option<Option<Type>> {
+    let module = project.modules[moduleIndex];
+
+    let .Some { value: view } = tableView(target) else { return Option.None; };
+
+    let (viewKind, row) = view.clone();
+
+    if (viewKind != TableView.Table) {
+      return Option.None;
+    }
+
+    let resolvedRow = this.resolveType(project, row.clone());
+
+    if (Option.isSome(this.unionTableVariants(resolvedRow.clone()))) {
+      let range = module.source.range(iterable.span);
+      let mut text: Option<String> = Option.None;
+
+      if (module.source.slice(iterable.span) is .Some { value: sliced }) {
+        let mut trimmed = sliced.trimStart();
+
+        if (trimmed.startsWith("&")) {
+          trimmed = Option.unwrapOr(trimmed.slice(1, String.len(trimmed)), trimmed).trimStart();
+        }
+
+        if (trimmed.startsWith("mut ")) {
+          trimmed = Option.unwrapOr(trimmed.slice(4, String.len(trimmed)), trimmed);
+        }
+
+        text = Option.Some { value: String.from(trimmed.trim()) };
+      }
+
+      this.reportUnionTableOperation(resolvedRow, "a `for` loop visits a table's rows, but this is a table of the union", text, move range);
+      return Option.Some { value: Option.Some { value: Type.Error } };
+    }
+
+    if (!place) {
+      return Option.None;
+    }
+
+    if (lend is .Some { value: chosen }) {
+      NodeMap.insert(mut this.output.elaborations, module.key(iterable.id), chosen.clone());
+    }
+
+    let mut name = String.from("Row");
+
+    if (mutable) {
+      name = String.from("RowMut");
+    }
+
+    let key = SymbolKey {
+      module: Vec.from([String.from(preludeModule())]);
+      name: name;
+      kind: SymbolKind.Type;
+    };
+
+    return Option.Some {
+      value: Option.Some { value: Type.Named { key: key; arguments: Vec.from([row]) } };
+    };
+  }
+}

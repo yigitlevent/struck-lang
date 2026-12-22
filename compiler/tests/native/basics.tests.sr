@@ -1,0 +1,600 @@
+import driver(onLargeStack);
+import driver:test_helpers(mainRoot, writeFile);
+import native(backtrace, build, clangAvailable, llvmIr, runGiven);
+import native:test_helpers(checkedProject, compareGiven, comparePrinting, compareProject, linked, logs, processInputs, recordFacts, returns, returnsProject, toolAvailable);
+import target(supportedTriples);
+
+
+test "acceptsReferencesAndDereferencesNatively" {
+  let ran = compareProject(mainRoot("type Bin = \{ value: i32; }", "let bump(mut slot: i64) \{ slot = slot + 1; }let fill(mut bin: Bin, by: i32) \{ bin.value = bin.value + by; }let read(bin: Bin): i32 \{ return bin.value; }let main(): i64 \{let mut n = 10i64;bump(mut n);let r: View<i64> = n;let mut bin = Bin \{ value: 3; };fill(mut bin, 4);let b: View<Bin> = bin;let other = Bin \{ value: 100; };let mut best: View<Bin> = bin;if (other.value > best.value) \{ best = other; }return r * 1000 + i64.from(read(b) + best.value);}"));
+
+  if (ran is .Some(found)) {
+    if (found is (did, _)) {
+      assert(did == Did.Returned { value: String.from("11107") });
+    }
+  }
+}
+
+test "acceptsMethodsAndStaticCallsNatively" {
+  let ran = compareProject(mainRoot("type Vec2 = \{ x: i32; y: i32; }impl Vec2 = \{ let dot(this, other: Vec2): i32; let scale(mut this, by: i32): unit;let sum(move this: Self): i32; let make(x: i32): Vec2; }", "impl Vec2 = \{let dot(this, other) \{ return this.x * other.x + this.y * other.y; }let scale(this, by) \{ this.x = this.x * by; this.y *= by; }let sum(this) \{ return this.x + this.y; }let make(x) \{ return Vec2 \{ x: x; y: x + 1; }; }}let main(): i32 \{let mut a = Vec2.make(1);a.scale(2);let r: ViewMut<Vec2> = a;r.scale(3);let b = Vec2 \{ x: 1; y: 1; };return a.dot(b) * 100 + Vec2.make(5).sum();}"));
+
+  if (ran is .Some(found)) {
+    if (found is (did, _)) {
+      assert(did == Did.Returned { value: String.from("1811") });
+    }
+  }
+}
+
+test "acceptsLocalsDestroyedInReverseDeclarationOrderNatively" {
+  logs("", "let main(): i32 \{ let a = Guard \{ id: 1; }; let b = Guard \{ id: 2; }; return 0; }", "0", Vec.from([
+    String.from("Guard \{ id: 2 }"),
+    String.from("Guard \{ id: 1 }"),
+  ]));
+}
+
+test "acceptsNestedValuesDestroyedAfterTheirOwnerNatively" {
+  logs("type Pair = \{ a: Guard; b: Guard; } impl Pair = \{ let drop(mut this): unit; }", "impl Pair = \{ let drop(this) \{ } }let main(): i32 \{ let pair = Pair \{ b: Guard \{ id: 1; }; a: Guard \{ id: 2; }; }; return 0; }", "0", Vec.from([
+    String.from("Pair \{ a: Guard \{ id: 2 }, b: Guard \{ id: 1 } }"),
+    String.from("Guard \{ id: 1 }"),
+    String.from("Guard \{ id: 2 }"),
+  ]));
+}
+
+test "acceptsMovesThatLeaveNothingToDestroyNatively" {
+  logs("type Pair = \{ a: Guard; b: Guard; }", "let consume(move guard: Guard) \{ }let main(): i32 \{let a = Guard \{ id: 1; }; let b = Guard \{ id: 2; }; consume(move a);let p = Pair \{ a: Guard \{ id: 3; }; b: Guard \{ id: 4; }; };consume(move p.b);let c = Guard \{ id: 5; };let mut n = 0;while (n < 2) \{ let inner = Guard \{ id: 10 + n; }; if (n == 1) \{ consume(move inner); } n += 1; }if (n == 2) \{ consume(move c); }return n;}", "2", Vec.from([
+    String.from("Guard \{ id: 1 }"),
+    String.from("Guard \{ id: 4 }"),
+    String.from("Guard \{ id: 10 }"),
+    String.from("Guard \{ id: 11 }"),
+    String.from("Guard \{ id: 5 }"),
+    String.from("Guard \{ id: 3 }"),
+    String.from("Guard \{ id: 2 }"),
+  ]));
+}
+
+// Two `()`s are equal, in a tuple and as a map's values too, and both
+// sides run for their effects (01 §05.04.02 "Built-in operator traits").
+test "acceptsComparingUnitsNatively" {
+  returns("let count(mut n: i32): unit \{ n = n + 1; } let main(): i32 \{ let mut n: i32 = 0; let same = count(mut n) == count(mut n); let differ = () != (); let a = (1, ()); let b = (1, ()); let mut m: UnorderedMap<i32, unit> = UnorderedMap.new(); let mut k: UnorderedMap<i32, unit> = UnorderedMap.new(); let _ = UnorderedMap.insert(mut m, 1, ()); let _ = UnorderedMap.insert(mut k, 1, ()); let mut out = n * 1000; if (same && !differ) \{ out = out + 100; } if (a == b) \{ out = out + 10; } if (m == k) \{ out = out + 1; } return out; }", "2111");
+}
+
+test "acceptsRecordsWithAnAlignmentNatively" {
+  returnsProject("@align(16) type Wide = \{ a: i32; b: u8; } impl Wide = \{ when Copy; } type Holder = \{ tag: u8; wide: Wide; last: i64; }", "let main(): i64 \{ let mut v: Vec<Wide> = Vec.new(); for (let mut k = 0; k < 5; k = k + 1) \{ Vec.push(mut v, Wide \{ a: k * 3; b: u8.fromLossy(k); }); } let h = Holder \{ tag: 7; wide: v[3]; last: 40; }; let pair = (v[4], h.tag); let (first, tag) = pair; let mut sum: i64 = 0; for (let w in v) \{ sum = sum + i64.from(w.a) + i64.from(w.b); } return sum * 1000 + i64.from(h.wide.a) * 100 + h.last + i64.from(first.a) + i64.from(tag); }", "40959");
+}
+
+test "rejectsALinkWithoutAnImportedSymbolOrLibrary" {
+  let root = mainRoot("", "extern \"C\" \{ @effects() import let cMissing(x: i32): i32; }\n        let main(): i32 \{ unsafe \{ return cMissing(1); } }");
+  let ran = linked(root, Link.empty());
+
+  if (ran is .Some(found)) {
+    if (found is .Err(failure)) {
+      if (failure is .Link { error: link }) {
+        assert(Vec.len(link.missing) == 1);
+
+        if (link.missing[0] is (symbol, range)) {
+          assert(symbol == "cMissing");
+
+          if (range is .Some(site)) {
+            assert(site.path == "src/main.sr");
+          }
+          else {
+            assert(false);
+          }
+        }
+
+        assert(link.text().contains("`cMissing`"));
+      }
+      else {
+        assert(false);
+      }
+    }
+    else {
+      assert(false);
+    }
+  }
+
+  let plain = mainRoot("", "let main(): i32 \{ return 1; }");
+
+  let missing = Link {
+    files: Vec.new();
+    libraries: Vec.from([String.from("struckmissinglibrary")]);
+    sources: Vec.new();
+  };
+
+  let again = linked(plain, missing);
+
+  if (again is .Some(found)) {
+    if (found is .Err(failure)) {
+      if (failure is .Link { error: link }) {
+        assert(link.libraries == Vec.from([String.from("struckmissinglibrary")]));
+      }
+      else {
+        assert(false);
+      }
+    }
+    else {
+      assert(false);
+    }
+  }
+}
+
+// The IR of the project at `root` doesn't vary, and built in two places
+// it gives the same executable bytes.
+let sameBytes(root: String): Result<unit, String> {
+  let checked = checkedProject(root) |> try;
+  let first = Result.mapErr(llvmIr(checked, "main"), (error) => error.text()) |> try;
+  let second = Result.mapErr(llvmIr(checked, "main"), (error) => error.text()) |> try;
+
+  if (first != second) {
+    return Result.Err { error: String.from("the IR must not vary") };
+  }
+
+  let levels: Array<str, 2> = ["-O0", "-O2"];
+  let places: Array<str, 2> = ["one", "two"];
+
+  for (let level in levels) {
+    let mut built: Vec<Vec<u8>> = Vec.new();
+
+    for (let place in places) {
+      let folder = "{root}/{place}/{level}";
+      let _ = Directory.create(folder);
+      let exe = "{folder}/program";
+      let made = build(checked, "main", level, Passes.forLevel(level), Link.empty(), exe);
+
+      if (made is .Err(error)) {
+        return Result.Err { error: error.text() };
+      }
+
+      Vec.push(mut built, Result.expect(File.readBytes(exe), "the executable reads"));
+    }
+
+    if (built[0] != built[1]) {
+      return Result.Err { error: "{level}: the executables differ" };
+    }
+  }
+
+  return Result.Ok { value: () };
+}
+
+// The same program gives the same LLVM IR and, built in two places, the
+// same executable bytes.
+test "acceptsBuildsThatGiveTheSameBytes" {
+  if (!clangAvailable()) {
+    Console.error("skipping native runs: clang is not on PATH");
+    return;
+  }
+
+  let root = mainRoot("", "let main(): i32 \{let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 4); Vec.push(mut v, 5);print(\"built\");let f = (x: i32) => \{ return x * 3; };return f(v[0]) + v[1];}");
+  let path = root.clone();
+  let result = onLargeStack(move () => sameBytes(path.clone()));
+
+  if (result is .Err(why)) {
+    panic("{why}");
+  }
+}
+
+// The C declaration of a field of layout-facts type `ty`.
+let cFieldType(ty: str): String {
+  if (ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64") {
+    return "int{Option.unwrap(ty.slice(1, String.len(ty)))}_t";
+  }
+
+  if (ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64") {
+    return "uint{Option.unwrap(ty.slice(1, String.len(ty)))}_t";
+  }
+
+  if (ty == "i128") {
+    return String.from("__int128");
+  }
+
+  if (ty == "u128") {
+    return String.from("unsigned __int128");
+  }
+
+  if (ty == "isize") {
+    return String.from("ptrdiff_t");
+  }
+
+  if (ty == "usize") {
+    return String.from("size_t");
+  }
+
+  if (ty == "f32") {
+    return String.from("float");
+  }
+
+  if (ty == "f64") {
+    return String.from("double");
+  }
+
+  if (ty == "bool") {
+    return String.from("_Bool");
+  }
+
+  if (ty == "char") {
+    return String.from("uint32_t");
+  }
+
+  return "struct {ty}";
+}
+
+// The C source that declares each `@repr(C)` record of the project at
+// `root` (named in its order in `names`) and asserts the offsets, size and
+// alignment `layout.inspect` reports.
+let layoutSource(root: String, names: Vec<String>): Result<String, String> {
+  let checked = checkedProject(root) |> try;
+  let mut source = String.from("#include <stdint.h>\n#include <stddef.h>\n");
+
+  for (let name in names) {
+    let facts = recordFacts(checked, name);
+
+    if (facts.representation != Representation.C) {
+      return Result.Err { error: "{name} is not @repr(C)" };
+    }
+
+    String.push(mut source, "struct {name} \{\n");
+
+    for (let field in facts.fields) {
+      String.push(mut source, "  {cFieldType(field.typeName)} {field.name};\n");
+    }
+
+    String.push(mut source, "};\n");
+
+    for (let field in facts.fields) {
+      String.push(mut source, "_Static_assert(offsetof(struct {name}, {field.name}) == {field.offset}, \"{name}.{field.name}\");\n");
+    }
+
+    String.push(mut source, "_Static_assert(sizeof(struct {name}) == {facts.size}, \"{name} size\");\n");
+    String.push(mut source, "_Static_assert(_Alignof(struct {name}) == {facts.alignment}, \"{name} align\");\n");
+  }
+
+  return Result.Ok { value: source };
+}
+
+// Compiles C that declares each `@repr(C)` record of the project at `dir`
+// (named in its order in `names`) and asserts the offsets, size and
+// alignment `layout.inspect` reports, so the build fails where C disagrees.
+let assertCAgrees(dir: str, names: Vec<String>): unit {
+  let path = String.from(dir);
+  let wanted = names.clone();
+  let made = onLargeStack(move () => layoutSource(path.clone(), wanted.clone()));
+
+  if (made is .Err(why)) {
+    panic("{why}");
+  }
+
+  let source = Result.unwrap(move made);
+  let scratch = Result.expect(Scratch.create(), "a scratch folder");
+  let file = scratch.join("layout.c");
+  let _ = File.writeText(file, source);
+  let triples = supportedTriples();
+
+  for (let triple in triples) {
+    let output = Result.expect(Command.new("clang").arg("--target={triple}").arg("-ffreestanding").arg("-fsyntax-only").arg(file).output(), "clang runs");
+
+    if (!output.status.success()) {
+      let report = String.fromUtf8Lossy(output.stderr);
+      scratch.remove();
+      panic("C on {triple} disagrees with the layout facts:\n{source}\n{report}");
+    }
+  }
+
+  scratch.remove();
+}
+
+// The records a schema marks `@repr(C)`, in order.
+let reprCRecords(typesText: str): Vec<String> {
+  let mut names: Vec<String> = Vec.new();
+  let mut marked = false;
+  let spaced = typesText.replace("\n", " ");
+
+  for (let word in String.split(spaced, " ")) {
+    let trimmed = word.trim();
+
+    if (trimmed.startsWith("@repr(C)")) {
+      marked = true;
+    }
+    else if (marked && trimmed != "type" && !trimmed.startsWith("@") && String.len(trimmed) > 0) {
+      let mut end = String.len(trimmed);
+
+      while (end > 0 && String.byteAt(trimmed, end - 1) == b'=') {
+        end = end - 1;
+      }
+
+      Vec.push(mut names, String.from(Option.unwrap(trimmed.slice(0, end))));
+      marked = false;
+    }
+  }
+
+  return names;
+}
+
+// Every `@repr(C)` record of the ABI fixtures, and one of each bridge
+// scalar, has the layout a C compiler gives it on every target.
+test "acceptsReprCLayoutsThatACCompilerAgreesWith" {
+  if (!clangAvailable()) {
+    Console.error("skipping native runs: clang is not on PATH");
+    return;
+  }
+
+  let fixtures: Array<str, 2> = ["layout/valid/records", "ffi/valid/full-module"];
+  let mut counted: usize = 0;
+
+  for (let fixture in fixtures) {
+    let dir = "../tests/fixtures/conformance/{fixture}";
+    let typesText = Result.expect(File.readText("{dir}/types/main.srd"), "the fixture has a schema");
+    let names = reprCRecords(typesText);
+    counted = counted + Vec.len(names);
+    assertCAgrees(dir, names);
+  }
+
+  assert(counted >= 1);
+  let root = mainRoot("@repr(C) type Small = \{ flag: bool; letter: char; half: u16; }@repr(C) type Wide = \{ tiny: i8; small: Small; real: f32; count: usize; offset: isize; big: u64; tail: u8; }@repr(C) type Bin = \{ header: i8; payload: f64; tail: u32; wide: i128; }", "let main(): i32 \{ return 0; }");
+  assertCAgrees(root, Vec.from([String.from("Small"), String.from("Wide"), String.from("Bin")]));
+}
+
+// Whether the `llvm-dwarfdump --debug-line` table `lines` has a row for
+// `line`: an address, then the line.
+let hasRowForLine(lines: str, line: str): bool {
+  for (let row in String.lines(lines)) {
+    let mut columns: Vec<str> = Vec.new();
+
+    for (let column in String.split(row, " ")) {
+      if (String.len(column) > 0) {
+        Vec.push(mut columns, column);
+      }
+    }
+
+    if (Vec.len(columns) >= 2 && columns[0].startsWith("0x") && columns[1] == line) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// What `tool` prints to standard output for `what` of `exe`.
+let dump(tool: str, what: str, exe: str): String {
+  let output = Result.expect(Command.new(tool).arg(what).arg(exe).output(), "the tool runs");
+  return String.fromUtf8Lossy(output.stdout);
+}
+
+// The debug information of the program at `root`, which its tools read
+// back.
+let debugInformationAt(root: String): Result<unit, String> {
+  let checked = checkedProject(root) |> try;
+  let ir = Result.mapErr(llvmIr(checked, "main"), (error) => error.text()) |> try;
+
+  if (!ir.contains("!DISubprogram(name: \"main.double\"")) {
+    return Result.Err { error: "a subprogram per function {ir}" };
+  }
+
+  if (!(ir.contains("#dbg_declare(ptr %l0") && ir.contains("!DILocalVariable(name: \"x\", arg: 1"))) {
+    return Result.Err { error: "the parameter is a variable {ir}" };
+  }
+
+  let exe = "{root}/program";
+  let made = build(checked, "main", "-O0", Passes.none(), Link.empty(), exe);
+
+  if (made is .Err(error)) {
+    return Result.Err { error: error.text() };
+  }
+
+  let lines = dump("llvm-dwarfdump", "--debug-line", exe);
+
+  if (!lines.contains("src/main.sr")) {
+    return Result.Err { error: "the line table names the source {lines}" };
+  }
+
+  // Rows for lines 2 and 3 of `double`: address, line, column.
+  let wanted: Array<str, 3> = ["2", "3", "6"];
+
+  for (let line in wanted) {
+    if (!hasRowForLine(lines, line)) {
+      return Result.Err { error: "a row for line {line} {lines}" };
+    }
+  }
+
+  let info = dump("llvm-dwarfdump", "--debug-info", exe);
+  let names: Array<str, 3> = ["\"main.double\"", "\"twice\"", "\"i32\""];
+
+  for (let name in names) {
+    if (!info.contains(name)) {
+      return Result.Err { error: "{name} in the debug info {info}" };
+    }
+  }
+
+  if (!toolAvailable("gdb")) {
+    Console.error("skipping the debugger: gdb is not on PATH");
+    return Result.Ok { value: () };
+  }
+
+  let output = Result.expect(Command.new("gdb").arg("-batch").arg("-nx").arg("-ex").arg("break src/main.sr:3").arg("-ex").arg("run").arg("-ex").arg("bt").arg(exe).output(), "gdb runs");
+  let session = String.fromUtf8Lossy(output.stdout);
+
+  if (!session.contains("Breakpoint 1, main.double (x=21) at ./src/main.sr:3")) {
+    return Result.Err { error: "the breakpoint stops on the Struck line {session}" };
+  }
+
+  if (!session.contains("main.main () at ./src/main.sr:6")) {
+    return Result.Err { error: "the backtrace shows the caller's line {session}" };
+  }
+
+  return Result.Ok { value: () };
+}
+
+test "acceptsDebugInformationThatMapsCodeBackToStruckLines" {
+  if (!clangAvailable() || !toolAvailable("llvm-dwarfdump")) {
+    Console.error("skipping: clang or llvm-dwarfdump is not on PATH");
+    return;
+  }
+
+  let root = mainRoot("", "let double(x: i32): i32 \{\nlet twice = x * 2;\nreturn twice;\n}\nlet main(): i32 \{\nreturn double(21);\n}\n");
+  let path = root.clone();
+  let result = onLargeStack(move () => debugInformationAt(path.clone()));
+
+  if (result is .Err(why)) {
+    panic("{why}");
+  }
+}
+
+// The abort report of the program at `root` without a backtrace, and its
+// frames with one.
+let abortReportAt(root: String): Result<unit, String> {
+  let checked = checkedProject(root) |> try;
+  let exe = "{root}/program";
+  let made = build(checked, "main", "-O0", Passes.none(), Link.empty(), exe);
+
+  if (made is .Err(error)) {
+    return Result.Err { error: error.text() };
+  }
+
+  let plainRun = Result.expect(Command.new(exe).output(), "the program runs");
+  // The `String` is bound: a temporary is destroyed at the end of its
+  // statement (02 §06.05), and the trimmed text borrows it.
+  let plainText = String.fromUtf8Lossy(plainRun.stderr);
+  let plain = plainText.trim();
+
+  if (plain != "division by zero at src/main.sr:2:8") {
+    return Result.Err {
+      error: "without STRUCK_BACKTRACE the report is the interpreter's: {plain}";
+    };
+  }
+
+  let tracedRun = Result.expect(Command.new(exe).env("STRUCK_BACKTRACE", "1").output(), "the program runs");
+  let report = backtrace(exe, String.fromUtf8Lossy(tracedRun.stderr));
+  let lines: Vec<str> = Sequence.collect(String.lines(report));
+
+  if (Vec.len(lines) == 0 || lines[0] != plain) {
+    return Result.Err { error: "the report comes first {report}" };
+  }
+
+  let wanted: Array<str, 3> = [
+    "main.inner at src/main.sr:2:",
+    "main.outer at src/main.sr:5:",
+    "main.main at src/main.sr:8:",
+  ];
+
+  let mut frame: usize = 0;
+
+  for (let text in wanted) {
+    let start = "  #{frame} {text}";
+    let mut found = false;
+
+    for (let line in lines) {
+      if (line.startsWith(start)) {
+        found = true;
+      }
+    }
+
+    if (!found) {
+      return Result.Err { error: "frame {frame} is {text} {report}" };
+    }
+
+    frame = frame + 1;
+  }
+
+  return Result.Ok { value: () };
+}
+
+test "acceptsAbortReportsWithTheCallsThatLedToThem" {
+  if (!clangAvailable() || !toolAvailable("llvm-symbolizer")) {
+    Console.error("skipping: clang or llvm-symbolizer is not on PATH");
+    return;
+  }
+
+  let root = mainRoot("", "let inner(x: i32): i32 \{\nreturn x / (x - 7);\n}\nlet outer(x: i32): i32 \{\nreturn inner(x) + 1;\n}\nlet main(): i32 \{\nreturn outer(7);\n}\n");
+  let path = root.clone();
+  let result = onLargeStack(move () => abortReportAt(path.clone()));
+
+  if (result is .Err(why)) {
+    panic("{why}");
+  }
+}
+
+test "acceptsANestedFunctionCallingASiblingNatively" {
+  returns("let main(): i64 \{let twice(x: i64): i64 \{ return x * 2; }let thrice(x: i64): i64 \{ return twice(x) + x; }return thrice(7);}", "21");
+}
+
+test "acceptsANativeRunGivenItsInputs" {
+  let text = "\{\"lines\": [\"4\", \"quit\"], \"files\": \{\"data/orbits.txt\": \"mercury 0.39\\n\"}, \"arguments\": [\"--fast\"], \"environment\": \{\"HOME\": \"/home/test\"}, \"clock\": \{\"start\": 5, \"step\": 10}, \"entropy\": 7}";
+  let json = Result.expect(Json.parse(text), "the inputs are JSON");
+  let given = Result.expect(RunInputs.fromJson(json), "the inputs are run inputs");
+  let mut inputs = processInputs(given);
+  // The shell reads what a program would: its script is the first
+  // argument, the given ones follow.
+  let script = "read a; read b; cat data/orbits.txt; echo \"$a $b $1 $HOME $STRUCK_CLOCK $STRUCK_ENTROPY $\{USER:-none}\"";
+
+  let mut arguments: Vec<String> = Vec.from([
+    String.from("-c"),
+    String.from(script),
+    String.from("sh"),
+  ]);
+
+  for (let argument in inputs.arguments) {
+    Vec.push(mut arguments, argument.clone());
+  }
+
+  inputs.arguments = arguments;
+  let attempt = runGiven("/bin/sh", Option.None, Option.None, inputs);
+
+  if (attempt is .Err(why)) {
+    panic("the shell runs: {why.text()}");
+  }
+
+  let ran = Result.expect(move attempt, "the shell runs");
+  assert(ran.stdout == "mercury 0.39\n4 quit --fast /home/test 5,10 7 none\n");
+}
+
+test "acceptsAProgramComparedWithGivenInputs" {
+  let mut given = RunInputs.empty();
+  given.lines = Vec.from([String.from("1")]);
+  given.arguments = Vec.from([String.from("--fast")]);
+  let root = mainRoot("", "let main(): i32 \{ return 9; }");
+  let ran = compareGiven(root, Option.None, given);
+
+  if (ran is .Some(found)) {
+    if (found is (did, _, _)) {
+      assert(did == Did.Returned { value: String.from("9") });
+    }
+  }
+}
+
+test "acceptsReadingAnAssetNatively" {
+  let root = mainRoot("", "let main(): i32 \{let b = Asset.bytes(\"logo\");let e = Asset.bytes(\"empty\");return i32.from(b[0]) + i32.from(b[2]) * 1000 + i32.fromLossy(Slice.len(b)) * 100+ i32.fromLossy(Slice.len(e));}");
+  writeFile(root, "struck.json", "\{ \"name\": \"demo\", \"version\": \"0.1.0\", \"assets\": \{ \"logo\": \"logo.bin\", \"empty\": \"empty.bin\" } }");
+  let bytes: Vec<u8> = Vec.from([200u8, 0u8, 3u8]);
+  let nothing: Vec<u8> = Vec.new();
+  writeFile(root, "assets/logo.bin", "");
+  writeFile(root, "assets/empty.bin", "");
+  let _ = File.writeBytes("{root}/assets/logo.bin", bytes);
+  let _ = File.writeBytes("{root}/assets/empty.bin", nothing);
+  let ran = compareProject(root);
+
+  if (ran is .Some(found)) {
+    if (found is (did, _)) {
+      assert(did == Did.Returned { value: String.from("3500") });
+    }
+  }
+}
+
+test "acceptsABorrowedCopyReceiverReadAsAValue" {
+  let root = mainRoot("type Point = \{ x: i32; }\n\nimpl Point = \{\n  when Copy;\n  let bumped(this): i32;\n  let same(this): Point;\n}", "impl Point = \{\n  let bumped(this) \{\n    let mut held = this;\n    held.x += 1;\n    return held.x + this.x;\n  }\n\n  let same(this) \{\n    return this;\n  }\n}\n\nlet main(): i32 \{\n  let p = Point \{ x: 20 };\n  return p.bumped() + p.same().x;\n}");
+  let ran = comparePrinting(root, Option.None);
+
+  if (ran is .Some(found)) {
+    if (found is (did, _, _)) {
+      assert(did == Did.Returned { value: String.from("61") });
+    }
+  }
+}
+
+test "acceptsComputedGlobalsRunNativelyAsInterpreted" {
+  let ran = compareProject(mainRoot("", "let SQUARES: Vec<u32> = squares(5);let NAMES: Vec<String> = Vec.from([String.from(\"ada\"), String.from(\"bob\"), String.from(\"cy\")]);let LABEL: Option<String> = Option.Some \{ value: String.from(\"label\") };let squares(count: usize): Vec<u32> \{let mut built: Vec<u32> = Vec.new();for (let i in 0..count) \{ Vec.push(mut built, u32.fromLossy(i * i)); }return built;}let main(): i64 \{let mut total: i64 = 0;for (let name in NAMES) \{ total = total + i64.fromLossy(String.len(name)); }let copied = NAMES.clone();if (LABEL is .Some(text)) \{ total = total + i64.fromLossy(String.len(text)) * 10; }return i64.from(SQUARES[4]) * 1000 + total + i64.fromLossy(Vec.len(copied)) * 100;}"));
+
+  if (ran is .Some(found)) {
+    if (found is (did, _)) {
+      assert(did == Did.Returned { value: String.from("16358") });
+    }
+  }
+}

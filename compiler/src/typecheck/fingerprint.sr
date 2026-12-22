@@ -1,0 +1,282 @@
+import typecheck:nominals(zipArguments);
+
+
+// A type's shape (01 §05.09 "Shape"): its text, built from names, types
+// and order, and its fingerprint, the first 8 bytes of the text's SHA-256
+// read big-endian. Sizes and offsets never enter it, so it is the same on
+// every target.
+
+// The fingerprint of `ty`.
+export let shapeOf(types: TypeCheckOutput, ty: Type): u64 {
+  let text = shapeText(types, ty);
+  let mut bytes: Vec<u8> = Vec.new();
+
+  for (let byte in String.bytes(text)) {
+    Vec.push(mut bytes, byte);
+  }
+
+  let digest = Sha256.of(bytes);
+  let mut value: u64 = 0;
+
+  for (let index in 0..8) {
+    value = (value << 8) | u64.from(digest[index]);
+  }
+
+  return value;
+}
+
+// The text of `ty`'s shape.
+export let shapeText(types: TypeCheckOutput, ty: Type): String {
+  let mut text = String.new();
+  let mut open: Vec<Type> = Vec.new();
+  writeShape(types, ty, mut open, mut text);
+  return text;
+}
+
+let isPreludeKey(key: SymbolKey): bool {
+  return Vec.len(key.module) == 1 && key.module[0] == "core";
+}
+
+// Writes `ty`'s text; `open` holds the declared types being written, the
+// outermost first, so a type inside itself is written as `^k`.
+let writeShape(types: TypeCheckOutput, ty: Type, mut open: Vec<Type>, mut text: String): unit {
+  match (ty) {
+    | Unit => {
+        String.push(mut text, "unit");
+      }
+    | Never => {
+        String.push(mut text, "never");
+      }
+    | Bool => {
+        String.push(mut text, "bool");
+      }
+    | Char => {
+        String.push(mut text, "char");
+      }
+    | Str => {
+        String.push(mut text, "str");
+      }
+    | Integer { signed, bits } => {
+        let sign = match (signed) {
+          | true  => { "i" }
+          | false => { "u" }
+        };
+
+        String.push(mut text, "{sign}{bits}");
+      }
+    | Isize => {
+        String.push(mut text, "isize");
+      }
+    | Usize => {
+        String.push(mut text, "usize");
+      }
+    | Float { bits } => {
+        String.push(mut text, "f{bits}");
+      }
+    | Named { key, arguments } => {
+        writeNamed(types, ty, key, arguments, mut open, mut text);
+      }
+    | Reference { mutable, target } => {
+        let inner: Type = target.clone();
+
+        // `View<str>` is `str` (02 §06.01.07).
+        if (!mutable && inner is .Str) {
+          String.push(mut text, "str");
+          return;
+        }
+
+        let name = match (mutable) {
+          | true  => { "ViewMut" }
+          | false => { "View" }
+        };
+
+        String.push(mut text, "{name}<");
+        writeShape(types, target, mut open, mut text);
+        String.push(mut text, ">");
+      }
+    | Function { parameters, result } => {
+        writeCallable(types, parameters, result, mut open, mut text);
+      }
+    | Closure { lambda: _, parameters, result, generics: _ } => {
+        writeCallable(types, parameters, result, mut open, mut text);
+      }
+    | DynamicFunction { parameters, result, effects: _, capabilities: _ } => {
+        String.push(mut text, "dyn ");
+        writeCallable(types, parameters, result, mut open, mut text);
+      }
+    | DynamicTrait { traitKey, arguments: _, associated: _, effects: _, capabilities: _ } => {
+        let module = joinPath(traitKey.module);
+        String.push(mut text, "dyn {module}:{traitKey.name}");
+      }
+    | Tuple { elements } => {
+        String.push(mut text, "(");
+
+        for (let element in elements) {
+          writeShape(types, element, mut open, mut text);
+          String.push(mut text, ",");
+        }
+
+        String.push(mut text, ")");
+      }
+    | Length { value } => {
+        String.push(mut text, "{value}");
+      }
+    | Parameter { node: _, name: _, bounds: _ } => {
+        String.push(mut text, "?");
+      }
+    | Projection { base: _, traitKey: _, arguments: _, associated: _ } => {
+        String.push(mut text, "?");
+      }
+    | Variable { id: _ } => {
+        String.push(mut text, "?");
+      }
+    | Error => {
+        String.push(mut text, "?");
+      }
+  };
+}
+
+export let joinPath(parts: Vec<String>): String {
+  let mut joined = String.new();
+
+  for (let part in parts) {
+    if (String.len(joined) > 0) {
+      String.push(mut joined, ":");
+    }
+
+    String.push(mut joined, part);
+  }
+
+  return joined;
+}
+
+let writeCallable(types: TypeCheckOutput, parameters: Vec<Type>, result: Type, mut open: Vec<Type>, mut text: String): unit {
+  String.push(mut text, "Fn(");
+
+  for (let parameter in parameters) {
+    writeShape(types, parameter, mut open, mut text);
+    String.push(mut text, ",");
+  }
+
+  String.push(mut text, ")->");
+  writeShape(types, result, mut open, mut text);
+}
+
+let writeNamed(types: TypeCheckOutput, ty: Type, key: SymbolKey, arguments: Vec<Type>, mut open: Vec<Type>, mut text: String): unit {
+  if (isPreludeKey(key)) {
+    writePrelude(types, key, arguments, mut open, mut text);
+    return;
+  }
+
+  // A nominal type counts as its base type.
+  if (OrderedMap.get(types.copyTypes.nominalBases, key.clone()) is .Some(found)) {
+    let (parameters, base) = found.clone();
+    let instantiated = types.instantiate(base, zipArguments(parameters, arguments));
+    writeShape(types, instantiated, mut open, mut text);
+    return;
+  }
+
+  // A type inside itself: the count of declared types written between.
+  let depth = Vec.len(open);
+
+  for (let index in 0..depth) {
+    if (open[index] == ty) {
+      String.push(mut text, "^{depth - 1 - index}");
+      return;
+    }
+  }
+
+  let .Some(shape) = OrderedMap.get(types.declaredShapes, key.clone()) else {
+    String.push(mut text, "?");
+    return;
+  };
+
+  let map = zipArguments(shape.parameters, arguments);
+  Vec.push(mut open, ty.clone());
+  let body: View<ShapeBody> = shape.body;
+
+  match (body) {
+    | Record { fields } => {
+        writeFields(types, fields, map, mut open, mut text);
+      }
+    | Union { variants } => {
+        String.push(mut text, "|");
+
+        for (let variant in variants) {
+          if (variant is (name, payload)) {
+            String.push(mut text, name);
+
+            if (payload is .Some(fields)) {
+              writeFields(types, fields, map, mut open, mut text);
+            }
+
+            String.push(mut text, ";");
+          }
+        }
+      }
+  };
+
+  let _ = Vec.remove(mut open, depth);
+}
+
+// `{name:text;…}`, every field counted, a private one too.
+let writeFields(types: TypeCheckOutput, fields: Vec<ShapeField>, map: UnorderedMap<NodeKey, Type>, mut open: Vec<Type>, mut text: String): unit {
+  String.push(mut text, "\{");
+
+  for (let field in fields) {
+    String.push(mut text, "{field.name}:");
+    writeShape(types, types.instantiate(field.ty, map), mut open, mut text);
+    String.push(mut text, ";");
+  }
+
+  String.push(mut text, "}");
+}
+
+let isGlobalAllocator(ty: Type): bool {
+  if (ty is .Named { key, arguments: _ }) {
+    return isPreludeKey(key) && key.name == "Global";
+  }
+
+  return false;
+}
+
+// A standard library type: `[T;N]` for an array, else its name and its
+// arguments.
+let writePrelude(types: TypeCheckOutput, key: SymbolKey, arguments: Vec<Type>, mut open: Vec<Type>, mut text: String): unit {
+  if (key.name == "Array" && Vec.len(arguments) == 2) {
+    String.push(mut text, "[");
+    writeShape(types, arguments[0], mut open, mut text);
+    String.push(mut text, ";");
+    writeShape(types, arguments[1], mut open, mut text);
+    String.push(mut text, "]");
+    return;
+  }
+
+  String.push(mut text, key.name);
+
+  // The default allocator, `Global`, is left out: where the memory comes
+  // from isn't the data's shape.
+  let mut written: Vec<Type> = Vec.new();
+
+  for (let argument in arguments) {
+    if (!isGlobalAllocator(argument)) {
+      Vec.push(mut written, argument.clone());
+    }
+  }
+
+  if (Vec.len(written) > 0) {
+    String.push(mut text, "<");
+    let mut first = true;
+
+    for (let argument in written) {
+      if (!first) {
+        String.push(mut text, ",");
+      }
+
+      first = false;
+      writeShape(types, argument, mut open, mut text);
+    }
+
+    String.push(mut text, ">");
+  }
+}

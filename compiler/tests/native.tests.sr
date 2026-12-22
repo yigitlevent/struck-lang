@@ -1,0 +1,77 @@
+import native(foreign);
+import target(target);
+
+
+// A macOS build links with the system linker and SDK (04 §12.04), so off a
+// Mac it names what is missing.
+test "rejectsABuildForMacOsOffAMac" {
+  let mac = Option.unwrap(target("aarch64-apple-darwin"));
+
+  if (Env.os() == "macos") {
+    return;
+  }
+
+  let found = foreign(mac);
+
+  if (found is .Err(error) && error is .Tool(message)) {
+    assert(message
+      == "building for `aarch64-apple-darwin` needs a Mac: it links with the system linker and the macOS SDK");
+
+    return;
+  }
+
+  assert(false);
+}
+
+// `Env.architecture()` and `Env.os()` are the machine's own, named as the
+// target table names them (02 §07.06.10).
+test "acceptsTheMachinesArchitectureAndSystemFromEnv" {
+  if (Env.os() == "windows") {
+    return;
+  }
+
+  let machine = Command.new("uname").arg("-m").output();
+  let system = Command.new("uname").arg("-s").output();
+
+  if (machine is .Ok(doneMachine) && system is .Ok(doneSystem)) {
+    let arch = String.fromUtf8Lossy(doneMachine.stdout).trim().replace("arm64", "aarch64");
+    let name = String.fromUtf8Lossy(doneSystem.stdout).trim().replace("Darwin", "macos").replace("Linux", "linux");
+    assert(Env.architecture() == arch);
+    assert(Env.os() == name);
+    return;
+  }
+
+  assert(false);
+}
+
+// A Windows build links with `lld-link` and the Windows C library
+// (04 §12.04), so off Windows it names what is missing.
+test "rejectsABuildForWindowsOffWindows" {
+  if (Env.os() == "windows") {
+    return;
+  }
+
+  let windows = Option.unwrap(target("x86_64-pc-windows-msvc"));
+  let found = foreign(windows);
+
+  if (found is .Err(error) && error is .Tool(message)) {
+    assert(message
+      == "building for `x86_64-pc-windows-msvc` needs a Windows machine: it links with `lld-link` and the Windows C library");
+
+    return;
+  }
+
+  assert(false);
+}
+
+// A Windows run has no `env`: it sets the given variables, then the budget
+// and the workers, over the caller's (04 §11.01.06 "Run inputs").
+test "acceptsTheVariablesOfAWindowsRun" {
+  let mut inputs = ProcessInputs.empty();
+  Vec.push(mut inputs.environment, (String.from("NAME"), String.from("value")));
+  let variables = windowsVariables(Option.Some { value: 4 }, Option.Some { value: 2 }, inputs);
+  assert(Vec.len(variables) == 3);
+  assert(variables[0] == (String.from("NAME"), String.from("value")));
+  assert(variables[1] == (String.from("STRUCK_BUDGET"), String.from("4")));
+  assert(variables[2] == (String.from("STRUCK_WORKERS"), String.from("2")));
+}

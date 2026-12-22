@@ -1,0 +1,319 @@
+// Sequences that leave their function. A chain consumed where it is made is
+// a loop (`chains`). One returned, passed or stored is a `Box<dyn>`: the box
+// holds the chain's state (its source, its steps' functions and counters, its
+// position), and the `dyn` type's one method gives the next element or
+// `None`. Its vtable's drop destroys what the chain hasn't reached, as the
+// loop would.
+
+import lower:common(placeDeref, placeField);
+import lower:compare(compareTemp, fieldOf, namedIndex, preludeNamed, u32Constant);
+
+
+// What a `Box` holds.
+let boxedValue(ty: IrType): Option<IrType> {
+  if (ty is .Box { value }) {
+    return Option.Some { value: value.clone() };
+  }
+
+  return Option.None;
+}
+
+// The index of a `dyn` type.
+let dynIndex(ty: IrType): Option<u32> {
+  if (ty is .Dyn { index }) {
+    return Option.Some { value: index };
+  }
+
+  return Option.None;
+}
+
+// The text without any leading `_S.`.
+let withoutPrefix(text: String): String {
+  let mut current = text.clone();
+
+  while (current.startsWith("_S.")) {
+    let rest = String.from(Option.unwrap(current.slice(3, String.len(current))));
+    current = rest;
+  }
+
+  return current;
+}
+
+// A read of the value at `place`: a copy, or a move when the type isn't
+// copied.
+let readOperand(cx: Lowerer, ty: IrType, place: IrPlace): Operand {
+  if (cx.isCopy(ty)) {
+    return Operand.Copy { place: place.clone() };
+  }
+
+  return Operand.Move { place: place.clone() };
+}
+
+// Field `at` of the state `pointer` points to.
+let stateField(pointer: u32, at: usize): IrPlace {
+  return placeField(placeDeref(IrPlace.ofLocal(pointer)), u32.fromLossy(at));
+}
+
+// The state's kept copies, moved back into the state.
+let storeBack(mut body: FnLowerer, cx: Lowerer, copies: Vec<(u32, IrType)>, pointer: u32, loc: Loc): unit {
+  for (let at in 0..Vec.len(copies)) {
+    if (copies[at] is (kept, ty)) {
+      let value = readOperand(cx, ty, IrPlace.ofLocal(kept));
+      body.assign(stateField(pointer, at), Rvalue.Use { operand: value }, loc);
+    }
+  }
+}
+
+impl Lowerer = {
+  let sequenceDyn(mut this, checked: CheckedProject, element: Type): Result<u32, String> {
+    if (OrderedMap.get(this.sequenceDyns, element.clone()) is .Some(found)) {
+      return Result.Ok { value: found };
+    }
+
+    let option = preludeNamed("Option", Vec.from([element.clone()]));
+    let result = this.irType(checked, option) |> try;
+    let index = u32.fromLossy(Vec.len(this.module.dyns));
+    let label = this.typeLabel(checked, element.clone());
+    let signature = IrSignature { params: Vec.new(); result: result };
+
+    Vec.push(mut this.module.dyns, DynDef {
+      name: "Sequence<{label}>";
+      methods: Vec.from([signature]);
+    });
+
+    OrderedMap.insert(mut this.sequenceDyns, element.clone(), index);
+
+    return Result.Ok { value: index };
+  }
+}
+
+impl FnLowerer = {
+  let boxSequence(mut this, checked: CheckedProject, mut cx: Lowerer, move mut plan: LowerChainsPlan, ty: Type, span: Span): Lowered<Operand> {
+    let loc = this.loc(checked, mut cx, span);
+    this.open(cx, mut plan, loc);
+
+    let mut state: Vec<u32> = Vec.new();
+    plan.locals(mut state);
+    let mut fields: Vec<IrType> = Vec.new();
+
+    for (let at in 0..Vec.len(state)) {
+      Vec.push(mut fields, this.locals[usize.fromLossy(state[at])].ty.clone());
+    }
+
+    let boxed = this.irType(checked, mut cx, ty.clone(), span) |> try;
+
+    let .Some(inner) = boxedValue(boxed) else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("a sequence whose type isn't a box"));
+      };
+    };
+
+    let .Some(dynType) = dynIndex(inner) else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("a sequence whose type isn't a `dyn`"));
+      };
+    };
+
+    let vtable = u32.fromLossy(Vec.len(cx.module.vtables));
+    let owner = this.symbol.clone();
+    let base = "{owner}.sequence.{vtable}";
+    let envIndex = u32.fromLossy(Vec.len(cx.module.types));
+    let mut envFields: Vec<Field> = Vec.new();
+
+    for (let at in 0..Vec.len(fields)) {
+      Vec.push(mut envFields, Field { name: "_{at}"; ty: fields[at].clone() });
+    }
+
+    let envName = withoutPrefix(base.clone());
+
+    let definition = TypeDef {
+      name: envName;
+      repr: Repr.Default;
+      align: Option.None;
+      flatten: Vec.new();
+      kind: TypeDefKind.Record { fields: envFields };
+      drop: Option.None;
+      collection: Option.None;
+    };
+
+    Vec.push(mut cx.module.types, move definition);
+
+    let env = IrType.Named { index: envIndex };
+    let result = cx.module.dyns[usize.fromLossy(dynType)].methods[0].result.clone();
+    let next = "{base}.next";
+    let drop = "{base}.drop";
+
+    // The vtable goes first, so a sequence made while these are lowered
+    // gets its own index.
+    let made = Vtable {
+      dynType: dynType;
+      ty: env.clone();
+      methods: Vec.from([next.clone()]);
+      drop: Option.Some { value: drop.clone() };
+    };
+
+    Vec.push(mut cx.module.vtables, move made);
+
+    let advanced = this.generated(checked, mut cx, next, plan, state, env, move result, span, true) |> try;
+    Vec.push(mut cx.module.functions, move advanced);
+    let dropped = this.generated(checked, mut cx, drop, plan, state, env, IrType.Unit, span, false) |> try;
+    Vec.push(mut cx.module.functions, move dropped);
+
+    let mut operands: Vec<Operand> = Vec.new();
+
+    for (let at in 0..Vec.len(state)) {
+      Vec.push(mut operands, readOperand(cx, fields[at], IrPlace.ofLocal(state[at])));
+    }
+
+    let record = this.temp(cx, env.clone(), Rvalue.Aggregate {
+      kind: AggregateKind.Record { ty: envIndex };
+      operands: operands;
+    }, loc);
+
+    let pointer = this.temp(cx, IrType.Box { value: Box.new(env.clone()) }, Rvalue.Aggregate {
+      kind: AggregateKind.Box;
+      operands: Vec.from([record]);
+    }, loc);
+
+    let dynValue = this.temp(cx, move boxed, Rvalue.MakeDyn {
+      pointer: pointer;
+      vtable: vtable;
+    }, loc);
+
+    return Result.Ok { value: dynValue };
+  }
+
+  let generated(mut this, checked: CheckedProject, mut cx: Lowerer, symbol: str, plan: LowerChainsPlan, state: Vec<u32>, env: IrType, move result: IrType, span: Span, advance: bool): Lowered<IrFunction> {
+    let mut body = FnLowerer.forBody(checked, mut cx, String.from(symbol), this.module);
+    body.params = 1;
+    body.result = result.clone();
+    body.subst = this.subst.clone();
+
+    let loc = body.loc(checked, mut cx, span);
+    body.newBlock();
+
+    let pointer = body.local(IrType.pointer(true, env.clone()), Option.Some {
+      value: String.from("state");
+    });
+
+    let mut map: UnorderedMap<u32, u32> = UnorderedMap.new();
+    let mut copies: Vec<(u32, IrType)> = Vec.new();
+
+    for (let at in 0..Vec.len(state)) {
+      let ty = this.locals[usize.fromLossy(state[at])].ty.clone();
+      let kept = body.local(ty.clone(), Option.None);
+      let read = readOperand(cx, ty, stateField(pointer, at));
+      body.assign(IrPlace.ofLocal(kept), Rvalue.Use { operand: read }, loc);
+      UnorderedMap.insert(mut map, state[at], kept);
+      Vec.push(mut copies, (kept, ty.clone()));
+    }
+
+    let mut remapped = plan.clone();
+    remapped.remap(map);
+
+    if (!advance) {
+      body.close(cx, move remapped, loc);
+      body.terminate(TerminatorKind.Return { value: Operand.Const { value: Constant.Unit } }, loc);
+
+      return body.finish(checked, mut cx, span);
+    }
+
+    let .Some(optionIndex) = namedIndex(result) else {
+      return Result.Err {
+        error: body.error(checked, cx, span, String.from("a sequence whose element isn't an `Option`"));
+      };
+    };
+
+    let some = Option.unwrapOr(cx.variant(result, "Some"), 1u32);
+    let none = Option.unwrapOr(cx.variant(result, "None"), 0u32);
+    let end = body.newBlock();
+    let (value, ty) = body.nextOf(checked, mut cx, remapped, end, loc) |> try;
+    let element = body.take(cx, value, ty);
+    let out = body.local(result.clone(), Option.None);
+
+    let present = Rvalue.Aggregate {
+      kind: AggregateKind.Variant { ty: optionIndex; variant: some };
+      operands: Vec.from([element]);
+    };
+
+    body.assign(IrPlace.ofLocal(out), move present, loc);
+    storeBack(mut body, cx, copies.clone(), pointer, loc);
+
+    body.terminate(TerminatorKind.Return {
+      value: Operand.Move { place: IrPlace.ofLocal(out) };
+    }, loc);
+
+    body.switchTo(end);
+
+    let gone = body.local(result.clone(), Option.None);
+
+    let absent = Rvalue.Aggregate {
+      kind: AggregateKind.Variant { ty: optionIndex; variant: none };
+      operands: Vec.new();
+    };
+
+    body.assign(IrPlace.ofLocal(gone), move absent, loc);
+    storeBack(mut body, cx, copies.clone(), pointer, loc);
+
+    body.terminate(TerminatorKind.Return {
+      value: Operand.Move { place: IrPlace.ofLocal(gone) };
+    }, loc);
+
+    return body.finish(checked, mut cx, span);
+  }
+
+  let dynamicNext(mut this, cx: Lowerer, seq: u32, element: IrType, end: u32, loc: Loc): Lowered<u32> {
+    let sequence = this.locals[usize.fromLossy(seq)].ty.clone();
+
+    let .Some(inner) = boxedValue(sequence) else {
+      return Result.Err { error: this.errorAt(loc, "a sequence that isn't a box") };
+    };
+
+    let .Some(dynType) = dynIndex(inner) else {
+      return Result.Err { error: this.errorAt(loc, "a sequence that isn't a `dyn`") };
+    };
+
+    let option = cx.module.dyns[usize.fromLossy(dynType)].methods[0].result.clone();
+
+    if (Option.isNone(namedIndex(option))) {
+      return Result.Err { error: this.errorAt(loc, "a sequence whose element isn't an `Option`") };
+    }
+
+    let some = Option.unwrapOr(cx.variant(option, "Some"), 1u32);
+    let target = placeDeref(IrPlace.ofLocal(seq));
+
+    let receiver = this.temp(cx, IrType.pointer(true, IrType.Dyn { index: dynType }), Rvalue.Ref {
+      mutable: true;
+      place: target;
+    }, loc);
+
+    let got = this.local(option.clone(), Option.None);
+    let next = this.newBlock();
+
+    let call = TerminatorKind.Call {
+      callee: Callee.Dynamic { slot: 0 };
+      args: Vec.from([receiver]);
+      destination: Option.Some { value: IrPlace.ofLocal(got) };
+      next: Option.Some { value: next };
+    };
+
+    this.terminate(move call, loc);
+    this.switchTo(next);
+
+    let tag = this.temp(cx, IrType.Int { kind: IntKind.U32 }, Rvalue.Discriminant {
+      place: IrPlace.ofLocal(got);
+    }, loc);
+
+    let isSome = compareTemp(mut this, cx, CmpOp.Eq, move tag, u32Constant(i128.fromLossy(some)), loc);
+    let inside = this.newBlock();
+    this.terminate(TerminatorKind.Branch { condition: isSome; then: inside; otherwise: end }, loc);
+    this.switchTo(inside);
+
+    let value = this.local(element.clone(), Option.None);
+    let payload = fieldOf(IrPlace.ofLocal(got), Option.Some { value: some }, 0);
+    let read = readOperand(cx, element, payload);
+    this.assign(IrPlace.ofLocal(value), Rvalue.Use { operand: read }, loc);
+
+    return Result.Ok { value: value };
+  }
+}

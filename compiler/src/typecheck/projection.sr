@@ -1,0 +1,611 @@
+import project:prelude(preludeModule);
+import typecheck(containsUnresolvedVariable, displayType);
+import typecheck:bounds(substituteBound);
+import typecheck:generic_impls(matchPattern);
+import typecheck:generics(duplicateParameters, substitute);
+import typecheck:traits(compatible);
+
+
+// Projection types (01 §05.06): `S.Item`, the associated type `Item` that
+// the impl meeting a bound of the type parameter `S` binds. In the body that
+// declares `S` it is rigid; once `S` stands for a known type it is that
+// impl's binding.
+
+// The projection `base.associated` of the trait `traitKey<arguments>`.
+let projectionOf(base: Type, traitKey: SymbolKey, arguments: Vec<Type>, associated: String): Type {
+  return Type.Projection {
+    base: Box.new(base.clone());
+    traitKey: traitKey.clone();
+    arguments: arguments.clone();
+    associated: associated.clone();
+  };
+}
+
+impl TypeChecker = {
+  // The type `S.Item` names, written in `module` at `expression`, where `S`
+  // is the type parameter declared at `parameter`. The bounds of `S` that
+  // declare `Item` decide it: none is T0074; one that pins it (`S:
+  // Stream<Item = E>`) makes it `E`; otherwise exactly one may declare it
+  // (T0075).
+  let projectionType(mut this, project: ResolvedProject, module: ResolvedModule, expression: TypeExpression, parameter: NodeKey, name: String): Type {
+    let range = module.source.range(expression.pathSpan);
+    let parameterType = this.parameterType(project, parameter);
+    let parameterName = displayType(parameterType.clone());
+    let mut parameterModule: usize = 0;
+    let mut located = false;
+    let mut at: usize = 0;
+
+    while (at < Vec.len(project.modules) && !located) {
+      if (project.modules[at].id == parameter.module) {
+        parameterModule = at;
+        located = true;
+      }
+
+      at = at + 1;
+    }
+
+    if (!located) {
+      return Type.Error;
+    }
+
+    let declaring = this.declaringBounds(project, parameterModule, parameter, name.clone());
+
+    if (Vec.len(declaring) == 0) {
+      let hint = this.declaringTraitsHint(parameterName.clone(), name.clone());
+      let message = "`{parameterName}` has no associated type `{name}`: none of its bounds declares it{hint}";
+      this.error("T0074", move message, move range);
+      return Type.Error;
+    }
+
+    // A pinned bound wins: `S.Item` with `S: Stream<Item = E>` is `E`.
+    if (this.pinnedType(project, parameterModule, parameter, declaring.clone(), name.clone()) is Some { value: pinned }) {
+      return pinned.clone();
+    }
+
+    if (Vec.len(declaring) > 1) {
+      let mut traits: Vec<String> = Vec.new();
+
+      for (let one in declaring) {
+        let traitName = one.traitKey.name.clone();
+        Vec.push(mut traits, "`{traitName}`");
+      }
+
+      let joined = joinTraits(traits);
+      let first = declaring[0].traitKey.name.clone();
+      let message = "`{parameterName}.{name}` is ambiguous: {joined} each declare `{name}`; pin it in one bound, as in `{parameterName}: {first}<{name} = …>`";
+      this.error("T0075", move message, move range);
+      return Type.Error;
+    }
+
+    return this.declaredProjection(project, parameterModule, parameter, parameterType, declaring[0].clone(), name);
+  }
+
+  // The bounds of `parameter` whose trait declares the associated type
+  // `name`.
+  let declaringBounds(this, project: ResolvedProject, parameterModule: usize, parameter: NodeKey, name: String): Vec<Declaring> {
+    let mut declaring: Vec<Declaring> = Vec.new();
+
+    if (NodeMap.get(project.traitBounds, parameter) is Some { value: bounds }) {
+      let mut index: usize = 0;
+
+      for (let bound in bounds) {
+        if (Option.isNone(bound.callable)) {
+          let key = project.modules[parameterModule].key(bound.id);
+
+          if (this.declaringTrait(project, key, name.clone()) is Some { value: traitKey }) {
+            Vec.push(mut declaring, Declaring { traitKey: traitKey.clone(); index: index });
+          }
+        }
+
+        index = index + 1;
+      }
+    }
+
+    return declaring;
+  }
+
+  // The trait the reference at `key` names, when it declares `name`.
+  let declaringTrait(this, project: ResolvedProject, key: NodeKey, name: String): Option<SymbolKey> {
+    let .Some { value: target } = this.references.get(project.referenceIndex, key) else {
+      return Option.None;
+    };
+
+    if (target is Global { key: traitKey }) {
+      if (OrderedMap.get(this.declarations.traitDefinitions, traitKey.clone()) is Some { value: found }) {
+        let (foundModule, foundTrait) = found.clone();
+
+        for (let associated in foundTrait.associatedTypes) {
+          if (associated.name == name) {
+            return Option.Some(traitKey.clone());
+          }
+        }
+      }
+    }
+
+    return Option.None;
+  }
+
+  // The type a bound pins `name` to, written `S: Stream<Item = E>`.
+  let pinnedType(mut this, project: ResolvedProject, parameterModule: usize, parameter: NodeKey, declaring: Vec<Declaring>, name: String): Option<Type> {
+    for (let one in declaring) {
+      if (NodeMap.get(project.traitBounds, parameter) is Some { value: bounds }) {
+        let bound: View<TypeExpression> = bounds[one.index];
+
+        for (let argument in bound.associated) {
+          if (argument.name == name) {
+            return Option.Some(this.declaredType(project, parameterModule, argument.ty));
+          }
+        }
+      }
+    }
+
+    return Option.None;
+  }
+
+  // The projection through the one bound that declares `name`.
+  let declaredProjection(mut this, project: ResolvedProject, parameterModule: usize, parameter: NodeKey, parameterType: Type, declaring: Declaring, name: String): Type {
+    let mut traitModule: usize = 0;
+    let mut traitParameters: Vec<TypeParameter> = Vec.new();
+    let mut traitNode = parameter;
+    let mut known = false;
+
+    if (OrderedMap.get(this.declarations.traitDefinitions, declaring.traitKey.clone()) is Some { value: found }) {
+      let (foundModule, foundTrait) = found.clone();
+      traitModule = foundModule;
+      traitParameters = duplicateParameters(foundTrait.typeParameters);
+      traitNode = project.modules[foundModule].key(foundTrait.id);
+      known = true;
+    }
+
+    if (!known) {
+      return Type.Error;
+    }
+
+    let mut written: Vec<Type> = Vec.new();
+
+    if (NodeMap.get(project.traitBounds, parameter) is Some { value: bounds }) {
+      let bound: View<TypeExpression> = bounds[declaring.index];
+
+      for (let argument in bound.arguments) {
+        Vec.push(mut written, this.declaredType(project, parameterModule, argument));
+      }
+    }
+
+    // A wrong number of trait arguments is the bound's T0035.
+    let completed = this.completeArguments(project, traitModule, traitParameters, move written, Option.Some((traitNode, parameterType.clone())));
+    let .Some { value: arguments } = completed else { return Type.Error; };
+    return projectionOf(parameterType, declaring.traitKey.clone(), arguments, name);
+  }
+
+  // `; add the bound …` naming the traits that declare an associated type
+  // `name`, or nothing when none does.
+  let declaringTraitsHint(this, parameter: String, name: String): String {
+    let mut declaring: Vec<String> = Vec.new();
+
+    for (let entry in OrderedMap.entries(this.declarations.traitDefinitions)) {
+      let (entryModule, entryTrait) = entry.value.clone();
+
+      for (let associated in entryTrait.associatedTypes) {
+        if (associated.name == name) {
+          Vec.push(mut declaring, entryTrait.name.clone());
+        }
+      }
+    }
+
+    if (Vec.len(declaring) == 0) {
+      return String.new();
+    }
+
+    if (Vec.len(declaring) == 1) {
+      let one = declaring[0].clone();
+      return "; add the bound `{parameter}: {one}`";
+    }
+
+    let mut quoted: Vec<String> = Vec.new();
+
+    for (let traitName in declaring) {
+      Vec.push(mut quoted, "`{traitName}`");
+    }
+
+    let joined = joinTraitNames(quoted);
+    return "; add a bound naming one of the traits that declare it: {joined}";
+  }
+
+  // The type `base.associated` stands for, its parts resolved. A type
+  // parameter whose bound pins it gives the pinned type; one whose bound
+  // leaves it open keeps the projection. A known type gives what its one
+  // matching impl binds. An unknown base keeps it, to wait.
+  let normalizeProjection(this, project: ResolvedProject, base: Type, traitKey: SymbolKey, arguments: Vec<Type>, associated: String): Type {
+    if (base is Error) {
+      return Type.Error;
+    }
+
+    if (base is Variable { id: _ }) {
+      return projectionOf(base, traitKey, arguments, associated);
+    }
+
+    if (base is Parameter { node: node, name: _, bounds: _ }) {
+      if (this.parameterProjection(project, base.clone(), node, traitKey.clone(), arguments.clone(), associated.clone()) is Some { value: settled }) {
+        return settled.clone();
+      }
+    }
+    else if (containsUnresolvedVariable(base.clone())) {
+      return projectionOf(base, traitKey, arguments, associated);
+    }
+
+    let implementations = this.instantiatedImplementations(project, base.clone(), traitKey.clone(), Option.Some(arguments.clone()), 0);
+    let mut bindings: Vec<(String, Type)> = Vec.new();
+
+    if (Vec.len(implementations) == 1) {
+      bindings = implementations[0].associated.clone();
+    }
+    else if (Vec.len(implementations) == 0 && !(base is Parameter { node: _, name: _, bounds: _ })) {
+      // Numbers and the like have the operator traits built in.
+      let .Some { value: view } = this.builtinImplementation(project, base.clone(), traitKey.clone()) else {
+        return projectionOf(base, traitKey, arguments, associated);
+      };
+
+      let (viewModule, viewBindings) = view.clone();
+      bindings = viewBindings;
+    }
+    else {
+      return projectionOf(base, traitKey, arguments, associated);
+    }
+
+    for (let pair in bindings) {
+      let (pairName, pairType) = pair.clone();
+
+      if (pairName == associated) {
+        return this.resolveType(project, pairType);
+      }
+    }
+
+    return projectionOf(base, traitKey, arguments, associated);
+  }
+
+  // What the bounds of the type parameter `node` say `associated` is: the
+  // pinned type, or the projection itself when a bound leaves it open. None
+  // when no bound is of the trait.
+  let parameterProjection(this, project: ResolvedProject, base: Type, node: NodeKey, traitKey: SymbolKey, arguments: Vec<Type>, associated: String): Option<Type> {
+    let mut bounded = false;
+
+    let boundItems = this.heldBounds(node);
+
+    for (let bound in boundItems) {
+      if (this.boundTakes(project, bound.clone(), traitKey.clone(), arguments.clone())) {
+        bounded = true;
+
+        for (let pair in bound.associated) {
+          let (pairName, pairType) = pair.clone();
+
+          if (pairName == associated) {
+            return Option.Some(this.resolveType(project, pairType));
+          }
+        }
+      }
+    }
+
+    if (bounded) {
+      return Option.Some(projectionOf(base, traitKey, arguments, associated));
+    }
+
+    return Option.None;
+  }
+
+  // Whether `bound` is of `traitKey` at arguments compatible with
+  // `arguments`.
+  let boundTakes(this, project: ResolvedProject, bound: Bound, traitKey: SymbolKey, arguments: Vec<Type>): bool {
+    if (bound.traitKey != traitKey || Vec.len(bound.arguments) != Vec.len(arguments)) {
+      return false;
+    }
+
+    let mut at: usize = 0;
+
+    while (at < Vec.len(arguments)) {
+      if (!compatible(this.resolveType(project, bound.arguments[at].clone()), arguments[at].clone())) {
+        return false;
+      }
+
+      at = at + 1;
+    }
+
+    return true;
+  }
+
+  // The trait bounds the declaration of `projection`'s associated type
+  // gives it (`type Item: Show;`), with `Self`, the trait's parameters and
+  // its other associated types those of the projection's base.
+  let projectionBounds(this, project: ResolvedProject, projection: Type): Vec<Bound> {
+    let mut bounds: Vec<Bound> = Vec.new();
+
+    if (projection is Projection { base: base, traitKey: traitKey, arguments: arguments, associated: associated }) {
+      if (OrderedMap.get(this.declarations.traitDefinitions, traitKey.clone()) is Some { value: found }) {
+        let (foundModule, foundTrait) = found.clone();
+        let declaring = project.modules[foundModule];
+        let mut map: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+        let _ = UnorderedMap.insert(mut map, declaring.key(foundTrait.id), base.clone());
+        let mut at: usize = 0;
+
+        while (at < Vec.len(foundTrait.typeParameters) && at < Vec.len(arguments)) {
+          let _ = UnorderedMap.insert(mut map, declaring.key(foundTrait.typeParameters[at].id), arguments[at].clone());
+          at = at + 1;
+        }
+
+        let mut declared: Option<NodeKey> = Option.None;
+
+        for (let other in foundTrait.associatedTypes) {
+          let _ = UnorderedMap.insert(mut map, declaring.key(other.id), projectionOf(base, traitKey.clone(), arguments.clone(), other.name.clone()));
+
+          if (other.name == associated) {
+            declared = Option.Some(declaring.key(other.id));
+          }
+        }
+
+        if (declared is Some { value: node }) {
+          if (UnorderedMap.get(this.declarations.parameterBounds, node) is Some { value: held }) {
+            for (let bound in held) {
+              Vec.push(mut bounds, substituteBound(bound.clone(), map));
+            }
+          }
+        }
+      }
+    }
+
+    return bounds;
+  }
+
+  // Whether `ty` is a projection whose base still holds an inference
+  // variable, so whether it equals another type isn't known yet.
+  let projectionWaits(ty: Type): bool {
+    if (ty is Projection { base: base, traitKey: _, arguments: arguments, associated: _ }) {
+      if (containsUnresolvedVariable(base)) {
+        return true;
+      }
+
+      for (let argument in arguments) {
+        if (containsUnresolvedVariable(argument.clone())) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  // Unifies each projection equation whose base is now known; the others
+  // stay. A base never known is the instantiation's T0003.
+  let applyProjectionEquations(mut this, project: ResolvedProject): unit {
+    let mut waiting: Vec<ProjectionEquation> = Vec.new();
+
+    for (let equation in Vec.drain(mut this.deferred.projectionEquations)) {
+      Vec.push(mut waiting, move equation);
+    }
+
+    for (let equation in Vec.drain(mut waiting)) {
+      let projection = this.resolveType(project, equation.projection.clone());
+
+      if (TypeChecker.projectionWaits(projection.clone())) {
+        Vec.push(mut this.deferred.projectionEquations, move equation);
+      }
+      else {
+        let _ = this.unify(project, move projection, equation.other.clone(), equation.range.clone(), equation.context);
+      }
+    }
+  }
+}
+
+impl TypeCheckOutput = {
+  // `ty` with the type parameters `map` names replaced, then each projection
+  // whose base that made known replaced by what the matching impl binds
+  // (01 §05.06). The stages after the checker instantiate a generic body's
+  // types with it, never with `substitute` alone, so no projection reaches
+  // them.
+  let instantiate(this, ty: Type, map: UnorderedMap<NodeKey, Type>): Type {
+    return normalizeProjections(substitute(ty, map), this.implementations);
+  }
+}
+
+// `types` joined with " and ".
+let joinTraits(types: Vec<String>): String {
+  let mut text = String.new();
+  let mut at: usize = 0;
+
+  while (at < Vec.len(types)) {
+    if (at > 0) {
+      String.push(mut text, " and ");
+    }
+
+    String.push(mut text, types[at].clone());
+    at = at + 1;
+  }
+
+  return text;
+}
+
+// `types` joined with ", ".
+let joinTraitNames(types: Vec<String>): String {
+  let mut text = String.new();
+  let mut at: usize = 0;
+
+  while (at < Vec.len(types)) {
+    if (at > 0) {
+      String.push(mut text, ", ");
+    }
+
+    String.push(mut text, types[at].clone());
+    at = at + 1;
+  }
+
+  return text;
+}
+
+// The types of `types` with projections normalized.
+let normalizeAll(types: Vec<Type>, implementations: OrderedSet<Implementation>): Vec<Type> {
+  let mut all: Vec<Type> = Vec.new();
+
+  for (let ty in types) {
+    Vec.push(mut all, normalizeProjections(ty.clone(), implementations));
+  }
+
+  return all;
+}
+
+// `ty` with each projection whose base is known replaced by the type the
+// matching impl in `implementations` binds, or the operator trait a builtin
+// type has built in gives; a projection of a type parameter stays.
+export let normalizeProjections(ty: Type, implementations: OrderedSet<Implementation>): Type {
+  if (ty is Projection { base: base, traitKey: traitKey, arguments: arguments, associated: associated }) {
+    let normalBase = normalizeProjections(base, implementations);
+    let normalArguments = normalizeAll(arguments.clone(), implementations);
+
+    if (boundByImpl(normalBase.clone(), traitKey.clone(), normalArguments.clone(), associated.clone(), implementations) is Some { value: bound }) {
+      return normalizeProjections(bound, implementations);
+    }
+
+    return projectionOf(normalBase, traitKey.clone(), normalArguments, associated.clone());
+  }
+
+  if (ty is Named { key: key, arguments: arguments }) {
+    return Type.Named {
+      key: key.clone();
+      arguments: normalizeAll(arguments.clone(), implementations);
+    };
+  }
+
+  if (ty is Tuple { elements: elements }) {
+    return Type.Tuple { elements: normalizeAll(elements.clone(), implementations) };
+  }
+
+  if (ty is Reference { mutable: mutable, target: target }) {
+    return Type.Reference {
+      mutable: mutable;
+      target: Box.new(normalizeProjections(target, implementations));
+    };
+  }
+
+  if (ty is Function { parameters: parameters, result: result }) {
+    return Type.Function {
+      parameters: normalizeAll(parameters.clone(), implementations);
+      result: Box.new(normalizeProjections(result, implementations));
+    };
+  }
+
+  if (ty is Closure { lambda: lambda, parameters: parameters, result: result, generics: generics }) {
+    return Type.Closure {
+      lambda: lambda;
+      parameters: normalizeAll(parameters.clone(), implementations);
+      result: Box.new(normalizeProjections(result, implementations));
+      generics: normalizeAll(generics.clone(), implementations);
+    };
+  }
+
+  if (ty is DynamicFunction { parameters: parameters, result: result, effects: effects, capabilities: capabilities }) {
+    return Type.DynamicFunction {
+      parameters: normalizeAll(parameters.clone(), implementations);
+      result: Box.new(normalizeProjections(result, implementations));
+      effects: effects;
+      capabilities: capabilities;
+    };
+  }
+
+  if (ty is DynamicTrait { traitKey: traitKey, arguments: arguments, associated: associated, effects: effects, capabilities: capabilities }) {
+    let mut named: Vec<(String, Type)> = Vec.new();
+
+    for (let pair in associated) {
+      let (pairName, pairType) = pair.clone();
+      Vec.push(mut named, (pairName, normalizeProjections(pairType, implementations)));
+    }
+
+    return Type.DynamicTrait {
+      traitKey: traitKey.clone();
+      arguments: normalizeAll(arguments.clone(), implementations);
+      associated: named;
+      effects: effects;
+      capabilities: capabilities;
+    };
+  }
+
+  return ty.clone();
+}
+
+// What the impl of `traitKey<arguments>` for the known type `base` binds to
+// `associated`. Impls don't overlap (T0047), so the first whose target and
+// arguments match is the one.
+let boundByImpl(base: Type, traitKey: SymbolKey, arguments: Vec<Type>, associated: String, implementations: OrderedSet<Implementation>): Option<Type> {
+  if (base is Parameter { node: _, name: _, bounds: _ } || base is Variable { id: _ } || base is Error || containsUnresolvedVariable(base.clone())) {
+    return Option.None;
+  }
+
+  for (let implementation in OrderedSet.items(implementations)) {
+    if (implementation.traitKey == traitKey && Vec.len(implementation.arguments) == Vec.len(arguments)) {
+      let mut bindings: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+
+      if (implMatches(implementation, base.clone(), arguments.clone(), mut bindings)) {
+        for (let pair in implementation.associated) {
+          let (pairName, pairType) = pair.clone();
+
+          if (pairName == associated) {
+            return Option.Some(substitute(pairType, bindings));
+          }
+        }
+
+        return Option.None;
+      }
+    }
+  }
+
+  // Numbers and `bool` have the operator traits built in, with `Output` the
+  // operand's type.
+  if (builtinOperatorOutput(base.clone(), traitKey.clone(), associated)) {
+    return Option.Some(base.clone());
+  }
+
+  return Option.None;
+}
+
+// Whether `implementation`'s target matches `base` and its trait arguments
+// match `arguments`.
+let implMatches(implementation: Implementation, base: Type, arguments: Vec<Type>, mut bindings: UnorderedMap<NodeKey, Type>): bool {
+  if (!matchPattern(implementation.target.clone(), base, implementation.parameters.clone(), mut bindings)) {
+    return false;
+  }
+
+  let mut at: usize = 0;
+
+  while (at < Vec.len(arguments)) {
+    if (!matchPattern(implementation.arguments[at].clone(), arguments[at].clone(), implementation.parameters.clone(), mut bindings)) {
+      return false;
+    }
+
+    at = at + 1;
+  }
+
+  return true;
+}
+
+// Whether `base` is a number or `bool` and `traitKey` one of the prelude's
+// operator traits, whose `Output` is the operand's type.
+let builtinOperatorOutput(base: Type, traitKey: SymbolKey, associated: String): bool {
+  let operators: Array<str, 7> = ["Add", "Sub", "Mul", "Div", "Rem", "Neg", "Not"];
+  let mut operator = false;
+
+  for (let name in operators) {
+    if (traitKey.name == String.from(name)) {
+      operator = true;
+    }
+  }
+
+  let inPrelude =
+    Vec.len(traitKey.module) == 1
+    && traitKey.module[0] == String.from(preludeModule());
+
+  if (!inPrelude || !operator || associated != String.from("Output")) {
+    return false;
+  }
+
+  if (base is Integer { signed: _, bits: _ } || base is Isize || base is Usize || base is Float { bits: _ } || base is Bool) {
+    return true;
+  }
+
+  return false;
+}

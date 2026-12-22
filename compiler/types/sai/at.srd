@@ -50,6 +50,9 @@ type SymbolAt = {
   pub binding: Option<AtLocalBinding>;
   // A parameter's mode as written.
   pub mode: Option<ParameterModeName>;
+  // A global whose value isn't a constant: whether compiling it computed
+  // its value (01 §04.01 "Globals"); the hover shows it.
+  pub global: Option<GlobalInfo>;
 }
 
 // How a local holds its value.
@@ -75,7 +78,10 @@ type SymbolAtKind =
   | Local
   | Field
   // A `test "name" { … }` block (05 §13.08), by its written name.
-  | Test;
+  | Test
+  // A keyword or a word literal, which only `scope.names` gives (04
+  // §11.03.11).
+  | Keyword;
 
 impl SymbolAtKind = {
   when Copy;
@@ -89,37 +95,111 @@ type Finder = {
   // The records of this file, gathered on the first question: a file asks
   // about each of its names, and the project's records are mostly the
   // prelude's.
-  file: Option<FileRecords>;
+  pub file: Option<FileRecords>;
   // Each symbol's declarations and its methods' `.srd` signatures. Rust
   // keys it by a borrowed key; here the key is a copy.
-  declarations: Option<OrderedMap<SymbolKey, Vec<SourceRange>>>;
+  pub declarations: Option<OrderedMap<SymbolKey, Vec<SourceRange>>>;
   // Leave out what only a hover shows: effects, derived traits and a
   // derived signature.
-  brief: bool;
+  pub brief: bool;
 }
 
 // One file's share of the checker's records. Rust holds references into the
 // checked project; here the records are copies, and each map holds an index
 // into its vector.
 type FileRecords = {
-  references: Vec<ResolvedReference>;
+  pub references: Vec<ResolvedReference>;
   // The references that hold a word, by the word's first byte: indexes into
   // `references`.
-  referencesAt: UnorderedMap<usize, Vec<usize>>;
-  expressions: Vec<ExpressionInfo>;
+  pub referencesAt: UnorderedMap<usize, Vec<usize>>;
+  pub expressions: Vec<ExpressionInfo>;
   // The first expression with each range: an index into `expressions`.
-  expressionAt: UnorderedMap<(u32, u32), usize>;
-  methodCalls: Vec<MethodCall>;
-  pipelineNames: Vec<PipelineName>;
+  pub expressionAt: UnorderedMap<(u32, u32), usize>;
+  pub methodCalls: Vec<MethodCall>;
+  pub pipelineNames: Vec<PipelineName>;
   // The symbols declared in this file.
-  symbols: Vec<ResolverSymbol>;
+  pub symbols: Vec<ResolverSymbol>;
   // Each field name a record literal writes, by its first byte: the
   // literal's bytes and the variant it builds, when it names one.
-  recordFields: UnorderedMap<usize, (Span, Option<String>)>;
+  pub recordFields: UnorderedMap<usize, (Span, Option<String>)>;
 }
 
 // The field names of the record literals in a file (06 §15.07). The variant
 // is a copy of the name Rust borrows from the tree.
 type AtRecordFields = {
-  found: UnorderedMap<usize, (Span, Option<String>)>;
+  pub found: UnorderedMap<usize, (Span, Option<String>)>;
+}
+
+impl SymbolAtParams = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<SymbolAtParams, String>;
+}
+
+impl SymbolAtResult = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<SymbolAtResult, String>;
+}
+
+impl SymbolAt = {
+  // The `#[serde(skip)]` fields (`effectsComputed`, `derivedSignature`,
+  // `derivedTraits`, `receiverFields`) are neither written nor read.
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<SymbolAt, String>;
+}
+
+impl AtLocalBinding = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<AtLocalBinding, String>;
+}
+
+impl SymbolAtKind = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<SymbolAtKind, String>;
+}
+
+impl AtRecordFields = {
+  let new(): AtRecordFields;
+  let add(mut this, literal: Span, variant: Option<String>, fields: Vec<RecordInitializer>): unit;
+  // Rust's `Visitor` walk: the record literals of a function's body, its
+  // nested functions and lambdas included.
+  let visitFunction(mut this, function: Function): unit;
+  let visitBlock(mut this, block: Block): unit;
+  let visitStatement(mut this, statement: Statement): unit;
+  let visitExpression(mut this, expression: Expression): unit;
+  let visitInitializers(mut this, fields: Vec<RecordInitializer>): unit;
+}
+
+impl Finder = {
+  let new(): Finder;
+  // A finder for what a name is, without what a hover adds.
+  let brief(): Finder;
+  let declarationsOf(mut this, checked: CheckedProject, key: SymbolKey): Vec<SourceRange>;
+  // Fills `file` on the first question.
+  let file(mut this, checked: CheckedProject, path: str, text: str): unit;
+  let at(mut this, checked: CheckedProject, path: str, text: str, offset: usize): Option<SymbolAt>;
+  let testName(mut this, checked: CheckedProject, path: str, text: str, offset: usize): Option<SymbolAt>;
+  let reference(mut this, checked: CheckedProject, path: str, text: str, start: usize, end: usize, word: str, range: SourceRange): Option<SymbolAt>;
+  let pipelineStage(mut this, checked: CheckedProject, path: str, text: str, word: str, range: SourceRange): Option<SymbolAt>;
+  let methodCall(mut this, checked: CheckedProject, path: str, text: str, start: usize, end: usize, word: str, range: SourceRange): Option<SymbolAt>;
+  let fieldAccess(mut this, checked: CheckedProject, path: str, text: str, start: usize, end: usize, word: str, range: SourceRange): Option<SymbolAt>;
+  let recordField(mut this, checked: CheckedProject, path: str, text: str, start: usize, word: str, range: SourceRange): Option<SymbolAt>;
+  let fieldAt(mut this, checked: CheckedProject, path: str, text: str, word: str, range: SourceRange, move declaration: SourceRange): SymbolAt;
+  let variantPath(mut this, checked: CheckedProject, path: str, text: str, access: ExpressionInfo, start: usize, word: str): Option<SymbolKey>;
+  let subTableVariant(mut this, checked: CheckedProject, path: str, text: str, ty: Option<TypeExpr>, word: str): Option<SymbolKey>;
+  let textFunctionPath(mut this, checked: CheckedProject, path: str, text: str, start: usize, word: str, range: SourceRange): Option<SymbolAt>;
+  let builtinPath(mut this, checked: CheckedProject, path: str, text: str, start: usize, end: usize, word: str, range: SourceRange): Option<SymbolAt>;
+  let declaredHere(mut this, checked: CheckedProject, path: str, text: str, start: usize, end: usize, word: str, range: SourceRange): Option<SymbolAt>;
+  let traitMethodHere(mut this, checked: CheckedProject, path: str, text: str, start: usize, word: str, range: SourceRange): Option<SymbolAt>;
+  let global(mut this, checked: CheckedProject, path: str, text: str, key: SymbolKey, word: str, range: SourceRange, move ty: Option<TypeExpr>): SymbolAt;
+  let derivedSignature(mut this, checked: CheckedProject, path: str, text: str, key: SymbolKey): Option<String>;
+  let fieldDeclaration(mut this, checked: CheckedProject, path: str, text: str, module: str, owner: str, name: str): Option<SourceRange>;
+  let variantFieldDeclaration(mut this, checked: CheckedProject, path: str, text: str, module: str, owner: str, variant: str, name: str): Option<SourceRange>;
+  let recordFieldAt(mut this, checked: CheckedProject, path: str, text: str, start: usize, word: str): Option<SourceRange>;
+  let withBinding(mut this, checked: CheckedProject, path: str, text: str, move mut target: SymbolAt, reported: bool): SymbolAt;
+  let localType(mut this, checked: CheckedProject, node: NodeKey): Option<TypeExpr>;
+  let expressionType(mut this, checked: CheckedProject, path: str, text: str, range: SourceRange): Option<TypeExpr>;
+  // Whether `range`, in this file, holds the word `start..end`.
+  let holds(this, path: str, range: SourceRange, start: usize, end: usize): bool;
+  // Where `word` first stands as a whole word inside `range`, in this file.
+  let firstIn(this, path: str, text: str, range: SourceRange, word: str): Option<usize>;
 }

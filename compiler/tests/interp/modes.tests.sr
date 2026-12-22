@@ -1,0 +1,101 @@
+import interp:test_helpers(returns);
+
+
+// Argument marks, the borrow at a call and the read through a reference
+// (02 §06.01.06), run.
+
+let point(): str { return "type P = \{ v: i32; }"; }
+
+test "acceptsAMutArgumentThatTheCallChanges" {
+  let got = returns(point(), "let bump(mut p: P) \{ p.v = p.v + 1; }let main(): i32 \{ let mut b = P \{ v: 1; }; bump(mut b); bump(mut b); return b.v; }");
+  assert(got == "3");
+}
+
+test "acceptsAPlaceGivenToAReadParameter" {
+  let got = returns(point(), "let read(p: P): i32 \{ return p.v * 10; }let main(): i32 \{ let b = P \{ v: 4; }; return read(b) + b.v; }");
+  assert(got == "44");
+}
+
+test "acceptsReadingAndWritingThroughAReferenceWithoutAStar" {
+  let got = returns("", "let scale(mut x: i32, by: i32) \{ x = x * by + 1; }let main(): i32 \{ let mut a = 3; let k = 4; scale(mut a, k); return a; }");
+  assert(got == "13");
+}
+
+test "acceptsAMoveArgument" {
+  let got = returns(point(), "let take(move p: P): i32 \{ return p.v; }let main(): i32 \{ let b = P \{ v: 7; }; return take(move b); }");
+  assert(got == "7");
+}
+
+test "acceptsAMutPatternThatChangesAPart" {
+  let got = returns(point(), "let bumpSome(mut o: Option<P>): i32 \{return match (o) \{ Some \{ value: mut p } => \{ p.v = p.v + 1; 1 } None => \{ 0 } };}let main(): i32 \{let mut o = Option.Some \{ value: P \{ v: 1; }; };bumpSome(mut o);return match (o) \{ Some \{ value } => \{ value.v } None => \{ 0 } };}");
+  assert(got == "2");
+}
+
+// The example of 02 §06.01.06: marks, a `mut` pattern in a `for`, and reads
+// and writes with no `*`.
+test "acceptsTheAdvanceExampleWithNoReferenceExpression" {
+  let got = returns("", "let advance(mut values: Slice<f64>, rates: Slice<f64>, dt: f64) \{for (let (mut value, rate) in Slice.zipMut(mut values, rates)) \{value = value + rate * dt;}}let main(): i32 \{let mut x: Vec<f64> = Vec.new(); Vec.push(mut x, 1.0); Vec.push(mut x, 2.0);let mut v: Vec<f64> = Vec.new(); Vec.push(mut v, 10.0); Vec.push(mut v, 20.0);advance(mut x, v, 0.5);return if (x[0] == 6.0 && x[1] == 12.0) \{ 1 } else \{ 0 };}");
+  assert(got == "1");
+}
+
+// The coercions through the borrow at a call (02 §06.01.06): a `String` read
+// as a `str`, a `Vec` as a `Slice`, a `Box<T>` as a `T`.
+test "acceptsOwnedValuesReadAsTheirViews" {
+  let got = returns(point(), "let size(s: str): usize \{ return String.len(s); }let count(values: Slice<i32>): usize \{ return Slice.len(values); }let read(p: P): i32 \{ return p.v; }let main(): i32 \{let text = String.from(\"four\");let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); Vec.push(mut v, 2);let boxed = Box.new(P \{ v: 5; });let n = size(text) + count(v);return if (n == 6) \{ read(boxed) } else \{ 0 };}");
+  assert(got == "5");
+}
+
+// A `let` from an owned place that is read again views the place
+// (02 §06.01.04 "A `let` from a place").
+test "acceptsALetThatViewsAnOwnedPlace" {
+  let got = returns("type Entry = \{ name: String; id: i32; }", "let lengths(move e: Entry): usize \{let name = e.name;return String.len(name) + String.len(e.name);}let main(): i32 \{let e = Entry \{ name: String.from(\"ab\"); id: 1; };return if (lengths(move e) == 4) \{ 1 } else \{ 0 };}");
+  assert(got == "1");
+}
+
+// A `mut` parameter given on with `mut`, or to a read parameter, is lent
+// again and usable after (02 §06.01.06 "Lending at a call").
+test "acceptsAReferenceLentOnAndUsedAgain" {
+  let got = returns(point(), "let bump(mut p: P) \{ p.v = p.v + 1; }let read(p: P): i32 \{ return p.v; }let twice(mut p: P): i32 \{ bump(mut p); bump(mut p); return read(p) + read(p); }let main(): i32 \{ let mut b = P \{ v: 1; }; return twice(mut b); }");
+  assert(got == "6");
+}
+
+// A view of a `Box<T>` is read as a view of its value (02 §06.01.06).
+test "acceptsAViewOfABoxReadAsAViewOfItsValue" {
+  let got = returns("type P = \{ v: i32; } type Holder = \{ inner: Box<P>; }", "let read(p: P): i32 \{ return p.v; }let through(h: Holder): i32 \{ let inner = h.inner; return read(inner); }let main(): i32 \{ let h = Holder \{ inner: Box.new(P \{ v: 7; }); }; return through(h); }");
+  assert(got == "7");
+}
+
+// A binding in a pattern matched through a reference views its part
+// (02 §06.01.06 "`for` bindings and patterns").
+test "acceptsAPatternThatViewsAPartThroughAReference" {
+  let got = returns("", "let size(o: Option<String>): usize \{return match (o) \{ Option.Some \{ value } => \{ String.len(value) } Option.None => \{ 0 } };}let main(): i32 \{let o = Option.Some \{ value: String.from(\"abc\") };return if (size(o) == 3 && size(o) == 3) \{ 1 } else \{ 0 };}");
+  assert(got == "1");
+}
+
+// A `for` over a place lends it: `let mut` writes the elements in place
+// (02 §06.01.06 "`for` bindings and patterns").
+test "acceptsAForLoopThatWritesItsElements" {
+  let got = returns("", "let main(): i32 \{let mut v: Vec<i32> = Vec.new(); Vec.push(mut v, 1); Vec.push(mut v, 2);for (let mut x in v) \{ x = x * 10; }let mut sum = 0;for (let x in v) \{ sum = sum + x; }return sum;}");
+  assert(got == "30");
+}
+
+// A sub-slice given to a read parameter is borrowed, and a literal compares
+// with what a reference reads (02 §06.01.06).
+test "acceptsASubSliceArgumentAndALiteralComparedWithAReference" {
+  let got = returns("", "let count(s: str): usize \{ return String.len(s); }let ten(b: u8): bool \{ return b == 10; }let main(): i32 \{let text = String.from(\"hello\");let n: u8 = 10;return if (count(text[1..3]) == 2 && ten(n)) \{ 1 } else \{ 0 };}");
+  assert(got == "1");
+}
+
+// A field of the view a call returns is read in place: an `is` on it leaves
+// the value where it is, so a second call finds it (02 §06.01.06).
+test "acceptsTestingAFieldOfAReturnedViewTwice" {
+  let got = returns("type K = | Word \{ text: String } | End;\ntype T = \{ kind: K; }", "let first(v: Vec<T>): View<T> \{ return v[0]; }\nlet isWord(v: Vec<T>): bool \{ return first(v).kind is .Word \{ text: found } && String.len(found) > 0; }\nlet main(): bool \{\nlet v: Vec<T> = Vec.from([T \{ kind: K.Word \{ text: String.from(\"a\") } }]);\nlet once = isWord(v);\nreturn once && isWord(v);\n}");
+  assert(got == "true");
+}
+
+// A method that takes `mut this` and assigns the whole of `this` writes
+// through the view, so the caller's value changes (02 §06.01.06).
+test "acceptsAssigningTheWholeOfAMutReceiver" {
+  let got = returns("type Bits = nominal u8;\nimpl Bits = \{ when Copy; let add(mut this, bit: u8): unit; }", "impl Bits = \{ let add(mut this, bit: u8): unit \{ this = Bits.from(u8.from(this) | bit); } }\nlet main(): u8 \{ let mut b = Bits.from(1u8); b.add(4u8); return u8.from(b); }");
+  assert(got == "5");
+}

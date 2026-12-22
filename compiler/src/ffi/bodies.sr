@@ -1,0 +1,334 @@
+// The unsafe boundaries of a module's bodies (02 §06.06, 04 §12.05).
+
+import project:known(known, knownTable);
+import project:prelude(preludeModule);
+import typecheck(globalReference);
+
+
+// An `A0001` at `span`.
+export let pushAbi(module: ResolvedModule, span: Span, move message: String, mut diagnostics: Vec<Diagnostic>): unit {
+  pushRecord(module, span, "A0001", move message, mut diagnostics);
+}
+
+export let pushRecord(module: ResolvedModule, span: Span, code: str, move message: String, mut diagnostics: Vec<Diagnostic>): unit {
+  Vec.push(mut diagnostics, Diagnostic.error(code, move message, module.source.range(span)));
+}
+
+let isDestructor(method: Function): bool {
+  return
+    method.name == "drop"
+    && method.declaredReceiver() == Option.Some { value: ReceiverMode.Mutable };
+}
+
+// The declaration `expression` names.
+let globalOf(module: ResolvedModule, references: NodeMap<ReferenceTarget>, expression: Expression): Option<SymbolKey> {
+  if (NodeMap.get(references, module.key(expression.id)) is .Some(reference)) {
+    return globalReference(reference);
+  }
+
+  return Option.None;
+}
+
+let namesOneOf(module: ResolvedModule, references: NodeMap<ReferenceTarget>, expression: Expression, symbols: OrderedSet<SymbolKey>): bool {
+  if (globalOf(module, references, expression) is .Some(key)) {
+    return OrderedSet.contains(symbols, key.clone());
+  }
+
+  return false;
+}
+
+impl UnsafeBoundaries = {
+  let new(): UnsafeBoundaries {
+    return UnsafeBoundaries { depth: 0; destructor: false; catalog: knownTable() };
+  }
+
+  let checkBodies(mut this, module: ResolvedModule, references: NodeMap<ReferenceTarget>, foreign: ForeignImports, mut diagnostics: Vec<Diagnostic>): unit {
+    for (let declaration in module.ast.declarations) {
+      let kind: View<DeclarationKind> = declaration.kind;
+
+      if (kind is .Function { function }) {
+        this.destructor = false;
+        this.checkBody(module, references, foreign, function, mut diagnostics);
+      }
+      else if (kind is .Impl { declaration: implementation }) {
+        for (let method in implementation.methods) {
+          this.destructor = isDestructor(method);
+          this.checkBody(module, references, foreign, method, mut diagnostics);
+        }
+      }
+    }
+  }
+
+  let checkBody(mut this, module: ResolvedModule, references: NodeMap<ReferenceTarget>, foreign: ForeignImports, function: Function, mut diagnostics: Vec<Diagnostic>): unit {
+    let body: View<Option<Block>> = function.body;
+
+    if (body is .Some(block)) {
+      this.depth = 0;
+      this.visitBlock(module, references, foreign, block, mut diagnostics);
+    }
+  }
+
+  let unsafeOperation(this, module: ResolvedModule, references: NodeMap<ReferenceTarget>, callee: Expression): bool {
+    let kind: View<ExpressionKind> = callee.kind;
+
+    if (kind is .Turbofish { value, arguments: _ }) {
+      let held: View<ExpressionKind> = value.kind;
+
+      // `a::<T>::<U>` is no form, so one is all there is to look through.
+      return
+        held is .Field { value: _, name: _ }
+        && this.unsafeOperation(module, references, value);
+    }
+
+    if (kind is .Field { value, name }) {
+      // The prelude's own bodies of these operations call the operation the
+      // compiler implements (04 §11.02.16).
+      if (Vec.len(module.modulePath) == 1 && module.modulePath[0] == preludeModule()) {
+        return false;
+      }
+
+      if (globalOf(module, references, value) is .Some(key)) {
+        if (Vec.len(key.module) == 1 && key.module[0] == preludeModule()) {
+          if (known(this.catalog, key.name, name) is .Some(fact)) {
+            return fact.isUnsafe;
+          }
+        }
+      }
+    }
+
+    return false;
+  }
+
+  let checkExpression(this, module: ResolvedModule, references: NodeMap<ReferenceTarget>, foreign: ForeignImports, expression: Expression, mut diagnostics: Vec<Diagnostic>): UnsafeVisit {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is .Name { name: _ }) {
+      if (namesOneOf(module, references, expression, foreign.data)) {
+        if (this.destructor) {
+          pushRecord(module, expression.span, "O0008", String.from("destructors must be free of foreign data access outside `unsafe` blocks"), mut diagnostics);
+        }
+        else {
+          pushRecord(module, expression.span, "U0001", String.from("reading or writing foreign data requires an `unsafe` block"), mut diagnostics);
+        }
+      }
+    }
+    else if (kind is .Call { callee, arguments: _ }) {
+      if (this.unsafeOperation(module, references, callee)) {
+        pushRecord(module, callee.span, "U0001", String.from("a raw pointer's `read`, `write`, `offset` and `cast` require an `unsafe` block"), mut diagnostics);
+
+        return UnsafeVisit.Arguments;
+      }
+
+      let called: View<ExpressionKind> = callee.kind;
+
+      if (called is .Name { name: _ }) {
+        if (namesOneOf(module, references, callee, foreign.functions)) {
+          pushRecord(module, callee.span, "U0001", String.from("calling a foreign function requires an `unsafe` block"), mut diagnostics);
+        }
+      }
+    }
+    else if (kind is .Field { value: _, name: _ } || kind is .Turbofish { value: _, arguments: _ }) {
+      // Named as a value, it can be called anywhere (03 §09.01).
+      if (this.unsafeOperation(module, references, expression)) {
+        pushRecord(module, expression.span, "U0001", String.from("a raw pointer's `read`, `write`, `offset` and `cast` require an `unsafe` block, named as a value too"), mut diagnostics);
+
+        return UnsafeVisit.Nothing;
+      }
+    }
+
+    return UnsafeVisit.Everything;
+  }
+
+  let visitBlock(mut this, module: ResolvedModule, references: NodeMap<ReferenceTarget>, foreign: ForeignImports, block: Block, mut diagnostics: Vec<Diagnostic>): unit {
+    for (let statement in block.statements) {
+      this.visitStatement(module, references, foreign, statement, mut diagnostics);
+    }
+
+    if (block.tail is Some { value: tail }) {
+      this.visitExpression(module, references, foreign, tail, mut diagnostics);
+    }
+  }
+
+  let visitExpressions(mut this, module: ResolvedModule, references: NodeMap<ReferenceTarget>, foreign: ForeignImports, expressions: Vec<Expression>, mut diagnostics: Vec<Diagnostic>): unit {
+    for (let expression in expressions) {
+      this.visitExpression(module, references, foreign, expression, mut diagnostics);
+    }
+  }
+
+  let visitExpression(mut this, module: ResolvedModule, references: NodeMap<ReferenceTarget>, foreign: ForeignImports, expression: Expression, mut diagnostics: Vec<Diagnostic>): unit {
+    if (this.depth == 0) {
+      let visit = this.checkExpression(module, references, foreign, expression, mut diagnostics);
+
+      if (visit == UnsafeVisit.Arguments) {
+        let kind: View<ExpressionKind> = expression.kind;
+
+        if (kind is .Call { callee: _, arguments }) {
+          this.visitExpressions(module, references, foreign, arguments, mut diagnostics);
+        }
+      }
+
+      if (visit != UnsafeVisit.Everything) {
+        return;
+      }
+    }
+
+    this.walkExpression(module, references, foreign, expression, mut diagnostics);
+  }
+
+  let visitStatement(mut this, module: ResolvedModule, references: NodeMap<ReferenceTarget>, foreign: ForeignImports, statement: Statement, mut diagnostics: Vec<Diagnostic>): unit {
+    match (statement) {
+      | Binding { binding } => {
+          this.visitExpression(module, references, foreign, binding.value, mut diagnostics);
+        }
+      | Destructure { pattern: _, value, span: _ } => {
+          this.visitExpression(module, references, foreign, value, mut diagnostics);
+        }
+      | Function { function } => {
+          let depth = this.depth;
+          this.depth = 0;
+
+          if (function.body is Some { value: body }) {
+            this.visitBlock(module, references, foreign, body, mut diagnostics);
+          }
+
+          this.depth = depth;
+        }
+      | Return { value, span: _ } => {
+          if (value is Some { value: inner }) {
+            this.visitExpression(module, references, foreign, inner, mut diagnostics);
+          }
+        }
+      | Assignment { target, value, span: _ } => {
+          this.visitExpression(module, references, foreign, target, mut diagnostics);
+          this.visitExpression(module, references, foreign, value, mut diagnostics);
+        }
+      | CompoundAssignment { operator: _, target, value, span: _ } => {
+          this.visitExpression(module, references, foreign, target, mut diagnostics);
+          this.visitExpression(module, references, foreign, value, mut diagnostics);
+        }
+      | Expression { expression, discarded: _, span: _ } => {
+          this.visitExpression(module, references, foreign, expression, mut diagnostics);
+        }
+      | Unsafe { block, span: _ } => {
+          this.depth = this.depth + 1;
+          this.visitBlock(module, references, foreign, block, mut diagnostics);
+          this.depth = this.depth - 1;
+        }
+      | If { condition, thenBlock, elseBlock, span: _ } => {
+          this.visitExpression(module, references, foreign, condition, mut diagnostics);
+          this.visitBlock(module, references, foreign, thenBlock, mut diagnostics);
+
+          if (elseBlock is Some { value: otherwise }) {
+            this.visitBlock(module, references, foreign, otherwise, mut diagnostics);
+          }
+        }
+      | ForEach { bindingId: _, binding: _, bindingSpan: _, mutable: _, iterable, body, isParallel: _, span: _ } => {
+          this.visitExpression(module, references, foreign, iterable, mut diagnostics);
+          this.visitBlock(module, references, foreign, body, mut diagnostics);
+        }
+      | ForC { statement: forC } => {
+          this.visitExpression(module, references, foreign, forC.binding.value, mut diagnostics);
+          this.visitExpression(module, references, foreign, forC.condition, mut diagnostics);
+          this.visitExpression(module, references, foreign, forC.updateTarget, mut diagnostics);
+          this.visitExpression(module, references, foreign, forC.updateValue, mut diagnostics);
+          this.visitBlock(module, references, foreign, forC.body, mut diagnostics);
+        }
+      | While { condition, body, span: _ } => {
+          this.visitExpression(module, references, foreign, condition, mut diagnostics);
+          this.visitBlock(module, references, foreign, body, mut diagnostics);
+        }
+      | FieldLoop { bindingId: _, binding: _, bindingSpan: _, ty: _, body, span: _ } => {
+          this.visitBlock(module, references, foreign, body, mut diagnostics);
+        }
+    };
+  }
+
+  let visitInitializers(mut this, module: ResolvedModule, references: NodeMap<ReferenceTarget>, foreign: ForeignImports, fields: Vec<RecordInitializer>, mut diagnostics: Vec<Diagnostic>): unit {
+    for (let field in fields) {
+      match (field) {
+        | Field { name: _, nameSpan: _, value } => {
+            this.visitExpression(module, references, foreign, value, mut diagnostics);
+          }
+        | Update { value } => {
+            this.visitExpression(module, references, foreign, value, mut diagnostics);
+          }
+      };
+    }
+  }
+
+  let walkExpression(mut this, module: ResolvedModule, references: NodeMap<ReferenceTarget>, foreign: ForeignImports, expression: Expression, mut diagnostics: Vec<Diagnostic>): unit {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    match (kind) {
+      | Name { name: _ } => {}
+      | Literal { literal: _ } => {}
+      | Placeholder => {}
+      | Call { callee, arguments } => {
+          this.visitExpression(module, references, foreign, callee, mut diagnostics);
+
+          this.visitExpressions(module, references, foreign, arguments, mut diagnostics);
+        }
+      | Unary { operator: _, operand } => {
+          this.visitExpression(module, references, foreign, operand, mut diagnostics);
+        }
+      | Field { value, name: _ } => {
+          this.visitExpression(module, references, foreign, value, mut diagnostics);
+        }
+      | Turbofish { value, arguments: _ } => {
+          this.visitExpression(module, references, foreign, value, mut diagnostics);
+        }
+      | Index { value, index } => {
+          this.visitExpression(module, references, foreign, value, mut diagnostics);
+          this.visitExpression(module, references, foreign, index, mut diagnostics);
+        }
+      | Range { start, end } => {
+          this.visitExpression(module, references, foreign, start, mut diagnostics);
+          this.visitExpression(module, references, foreign, end, mut diagnostics);
+        }
+      | Binary { operator: _, left, right } => {
+          this.visitExpression(module, references, foreign, left, mut diagnostics);
+          this.visitExpression(module, references, foreign, right, mut diagnostics);
+        }
+      | Tuple { elements } => {
+          this.visitExpressions(module, references, foreign, elements, mut diagnostics);
+        }
+      | ArrayLiteral { elements } => {
+          this.visitExpressions(module, references, foreign, elements, mut diagnostics);
+        }
+      | Record { typePath: _, fields } => {
+          this.visitInitializers(module, references, foreign, fields, mut diagnostics);
+        }
+      | If { condition, thenBlock, elseBlock } => {
+          this.visitExpression(module, references, foreign, condition, mut diagnostics);
+          this.visitBlock(module, references, foreign, thenBlock, mut diagnostics);
+          this.visitBlock(module, references, foreign, elseBlock, mut diagnostics);
+        }
+      | Match { scrutinee, arms } => {
+          this.visitExpression(module, references, foreign, scrutinee, mut diagnostics);
+
+          for (let arm in arms) {
+            if (arm.guard is Some { value: guard }) {
+              this.visitExpression(module, references, foreign, guard, mut diagnostics);
+            }
+
+            this.visitBlock(module, references, foreign, arm.block, mut diagnostics);
+          }
+        }
+      | Variant { name: _, payload } => {
+          if (payload is Positional { arguments: arguments }) {
+            this.visitExpressions(module, references, foreign, arguments, mut diagnostics);
+          }
+
+          if (payload is Record { fields: fields }) {
+            this.visitInitializers(module, references, foreign, fields, mut diagnostics);
+          }
+        }
+      | Is { value, pattern: _ } => {
+          this.visitExpression(module, references, foreign, value, mut diagnostics);
+        }
+      | Lambda { isMove: _, parameters: _, body, parameterSpans: _ } => {
+          this.visitBlock(module, references, foreign, body, mut diagnostics);
+        }
+    };
+  }
+}

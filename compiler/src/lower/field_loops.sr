@@ -1,0 +1,73 @@
+import typecheck:field_loops(recordFieldsIn);
+
+
+// Field loops (01 §05.10), unrolled per instantiation: the body is lowered
+// once per field, the loop's field type standing for the field's type and
+// `x.name` reading the field by its name.
+
+impl FnLowerer = {
+  let fieldLoop(mut this, checked: CheckedProject, mut cx: Lowerer, bindingId: NodeId, body: Block, span: Span): Lowered<bool> {
+    let loopKey = this.key(checked, bindingId);
+    let types: View<TypeCheckOutput> = checked.analysis.types;
+
+    let .Some(written) = NodeMap.get(types.fieldLoops, loopKey) else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("a field loop with no checked type"));
+      };
+    };
+
+    let owner = types.instantiate(written.owner.clone(), this.subst);
+    let fields = recordFieldsIn(checked.analysis.types, owner);
+    let mut flows = true;
+    let mut at: usize = 0;
+
+    while (flows && at < Vec.len(fields)) {
+      let (name, ty) = fields[at].clone();
+      let _ = UnorderedMap.insert(mut this.subst, loopKey, move ty);
+      let _ = UnorderedMap.insert(mut this.fieldLoopNames, loopKey, move name);
+      let value = this.block(checked, mut cx, body) |> try;
+      flows = Option.isSome(value);
+      at = at + 1;
+    }
+
+    let _ = UnorderedMap.remove(mut this.subst, loopKey);
+    let _ = UnorderedMap.remove(mut this.fieldLoopNames, loopKey);
+
+    return Result.Ok { value: flows };
+  }
+
+  let loopFieldName(this, checked: CheckedProject, expression: Expression, name: str): String {
+    if (UnorderedMap.len(this.fieldLoopNames) > 0) {
+      let types: View<TypeCheckOutput> = checked.analysis.types;
+
+      if (NodeMap.get(types.fieldLoopAccesses, this.key(checked, expression.id)) is .Some(loopKey)) {
+        if (UnorderedMap.get(this.fieldLoopNames, loopKey) is .Some(field)) {
+          return field.clone();
+        }
+      }
+    }
+
+    return String.from(name);
+  }
+
+  let loopFieldText(this, checked: CheckedProject, expression: Expression): Option<String> {
+    if (UnorderedMap.len(this.fieldLoopNames) == 0) {
+      return Option.None;
+    }
+
+    let types: View<TypeCheckOutput> = checked.analysis.types;
+
+    let .Some(loopKey) = NodeMap.get(types.fieldNames, this.key(checked, expression.id)) else {
+      return Option.None;
+    };
+
+    let .Some(field) = UnorderedMap.get(this.fieldLoopNames, loopKey) else { return Option.None; };
+    return Option.Some(field.clone());
+  }
+
+  let loopFieldTextValue(mut this, checked: CheckedProject, mut cx: Lowerer, move text: String, expression: Expression, loc: Loc): Lowered<LowerValue> {
+    return Result.Ok {
+      value: Option.Some { value: Operand.Const { value: Constant.Str { value: text } } };
+    };
+  }
+}

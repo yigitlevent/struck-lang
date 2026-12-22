@@ -13,22 +13,17 @@ permissions:
 
 jobs:
   quality:
-    # One job per supported host and target: the target table
-    # (`layout::TARGETS`, 04 §12.1) has one entry, x86-64 Linux. A new
-    # target adds a row here and its ABI fixtures.
-    name: Format, lint, build and test (${{ matrix.target }})
-    runs-on: ${{ matrix.host }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - host: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+    # The compiler builds itself (04 §11.01.01): the pinned release
+    # (scripts/bootstrap.json) builds stage 1 from compiler/, stage 1 builds
+    # stage 2, stage 2 builds stage 3, and stages 2 and 3 must be the same
+    # bytes. Stage 2 then checks the format and runs every test of compiler/
+    # natively. The target table (04 §12.01) has a row per target: Linux
+    # here, Windows in `other-targets`, which is off for now (row 353). No
+    # macOS compiler is built (row 352).
+    name: Build, format, test (x86_64-unknown-linux-gnu)
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      # rust-toolchain.toml names the version and its components.
-      - name: Install the pinned Rust
-        run: rustup toolchain install
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The native backend builds with clang: without it the native,
       # differential and C-checked ABI tests would skip. The vectorizer
       # tests pin what LLVM 23 vectorizes, so this installs that version
@@ -39,21 +34,16 @@ jobs:
           sudo bash /tmp/llvm.sh 23
           echo "/usr/lib/llvm-23/bin" >> "$GITHUB_PATH"
           /usr/lib/llvm-23/bin/clang --version
+      - name: Build the three stages
+        run: scripts/fixed-point.sh
       - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Run Clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
-      - name: Clean build
-        run: cargo build --all-targets --locked
-      # The lib tests hold the differential suite (`native::tests`, native
-      # against the interpreter) and the C-checked layouts; the conformance
-      # test holds the ABI fixtures (`layout`, `ffi`).
-      - name: Run tests
-        run: cargo test --all-targets --locked
+        run: target/fixed/stage2 fmt --check --root compiler
+      - name: Test compiler/ with stage 2
+        run: target/fixed/stage2 test --native --root compiler
       - name: Smoke-test the CLI and SAI
         run: |
           set -euo pipefail
-          ./target/debug/struck --version | grep -q '^struck '
+          "$GITHUB_WORKSPACE/target/fixed/stage2" --version | grep -q '^struck '
           project="$RUNNER_TEMP/smoke"
           mkdir -p "$project/src"
           echo 'let main(): i32 { return 0; }' > "$project/src/main.sr"
@@ -61,20 +51,74 @@ jobs:
           printf '%s\n' \
             '{"jsonrpc":"2.0","id":1,"method":"sai.initialize","params":{"supported_schema_versions":["1.0.0"]}}' \
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"code.check\",\"params\":{\"project_root\":\"$project\"}}" \
-            | timeout 60 "$GITHUB_WORKSPACE/target/debug/struck" --stdio > responses.jsonl
+            | timeout 60 "$GITHUB_WORKSPACE/target/fixed/stage2" --stdio > responses.jsonl
           grep -q '"id":1,"result"' responses.jsonl
           grep -q '"id":2,"result":{"diagnostics":\[\]' responses.jsonl
       # Each package of `packages/` and the example that uses them, with
       # the compiler just built (05 §14.01.09). `struck package install`
-      # may fetch a dependency's repository; `cargo test` never does.
+      # may fetch a dependency's repository.
       - name: Check and test the packages
         run: |
           set -euo pipefail
-          struck="$GITHUB_WORKSPACE/target/debug/struck"
-          for project in packages/color packages/cli examples/swatch; do
+          struck="$GITHUB_WORKSPACE/target/fixed/stage2"
+          for project in packages/color packages/cli packages/ui examples/swatch; do
             echo "== $project"
             (cd "$project" && "$struck" package install && "$struck" fmt --check && "$struck" check && "$struck" test)
           done
+          # `ui` runs natively too, where every backend runs it. Its snapshots
+          # read their pins from files, which only a native run reaches: an
+          # interpreted test runs on scripted inputs (04 §11.01.06).
+          (cd packages/ui && "$struck" test --native)
+          echo "== packages/ui/snapshots"
+          (cd packages/ui/snapshots && "$struck" package install && "$struck" fmt --check && "$struck" check && "$struck" test --native)
+      # `ui` is the layer every backend shares, so it loads no `io` and names
+      # no other package: a backend's names can't resolve in it.
+      - name: Keep ui free of backends
+        run: jq -e '.stl == ["alloc", "collections"] and .dependencies == {}' packages/ui/struck.json
+      # The LLVM text of compiler/ for Windows, written by stage 2 on Linux:
+      # that machine starts from it (04 §11.01.01).
+      - name: Write the LLVM text
+        run: |
+          for triple in x86_64-pc-windows-msvc; do
+            target/fixed/stage2 build --mode release --root compiler --target "$triple" --emit ll --out "llvm/$triple.ll"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: compiler-llvm-text
+          path: llvm/
+
+  other-targets:
+    # The fixed point on Windows (04 §11.01.01): stage 1 from the
+    # LLVM text, then stages 2 and 3, then every test of compiler/ with
+    # stage 2. Off for now: harness builds crash on Windows (row 353), so
+    # the job is skipped; the matrix and steps stay for when it comes back.
+    name: The compiler builds itself (${{ matrix.target }})
+    if: false
+    needs: quality
+    runs-on: ${{ matrix.host }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: windows-latest
+            target: x86_64-pc-windows-msvc
+            exe: .exe
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: compiler-llvm-text
+          path: llvm
+      - name: Install clang (Windows)
+        if: runner.os == 'Windows'
+        run: choco install llvm -y --no-progress
+      - name: Build the three stages
+        run: scripts/fixed-point.sh --from-ll "llvm/${{ matrix.target }}.ll"
+      - name: Test compiler/ with stage 2
+        run: target/fixed/stage2${{ matrix.exe }} test --native --root compiler
 
   extension:
     name: VS Code extension
@@ -83,8 +127,8 @@ jobs:
       run:
         working-directory: editors/vscode
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       - name: Install dependencies
@@ -93,15 +137,3 @@ jobs:
         run: npm run typecheck
       - name: Build
         run: npm run build
-
-  msrv:
-    name: Minimum supported Rust version (1.85)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install Rust 1.85
-        uses: dtolnay/rust-toolchain@1.85.0
-      # `+1.85.0` overrides rust-toolchain.toml, which would otherwise
-      # build this job with the pinned version.
-      - name: Check the build
-        run: cargo +1.85.0 check --all-targets --locked

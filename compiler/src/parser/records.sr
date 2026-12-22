@@ -1,0 +1,784 @@
+impl Parser = {
+  // A match arm's pattern. At the top level a lone name is a variant.
+  let parsePattern(mut this): Option<Pattern> { return this.parsePatternAt(false); }
+
+  // An arm's or an `is` test's patterns: one, or several joined by `|`
+  // (06 §15.05 "Or-patterns"). A name bound in each takes the node of
+  // its first binding, so every stage sees one local.
+  let parseOrPattern(mut this): Option<Pattern> {
+    let .Some(first) = this.parsePattern() else { return Option.None; };
+
+    if (!this.atSymbol(Symbol.Pipe)) {
+      return Option.Some { value: first };
+    }
+
+    let start = first.span.start;
+    let mut alternatives: Vec<Pattern> = Vec.new();
+    Vec.push(mut alternatives, move first);
+    let mut failed = false;
+
+    while (!failed && Option.isSome(this.takeSymbol(Symbol.Pipe))) {
+      match (this.parsePattern()) {
+        | Some { value } => { Vec.push(mut alternatives, move value); }
+        | None           => { failed = true; }
+      };
+    }
+
+    if (failed) {
+      return Option.None;
+    }
+
+    let mut nodes: UnorderedMap<String, NodeId> = UnorderedMap.new();
+
+    let shared = shareAllNodes(move alternatives, mut nodes);
+
+    let id = this.nodeId();
+    let end = this.previous().span.end;
+
+    return Option.Some {
+      value: Pattern {
+        id: id;
+        kind: PatternKind.Or { patterns: shared };
+        span: Span { start: start; end: end };
+      };
+    };
+  }
+
+  // A pattern; `nested` inside a field or element, where a lone name
+  // binds and `_` ignores.
+  let parsePatternAt(mut this, nested: bool): Option<Pattern> {
+    let start = this.current().span.start;
+    // Rust: `self.nested(|parser| parser.parse_pattern_kind(nested))?`.
+    let mut parsed: Option<PatternKind> = Option.None;
+
+    if (this.enter()) {
+      parsed = this.parsePatternKind(nested);
+    }
+
+    this.leave(1);
+    let .Some(kind) = parsed else { return Option.None; };
+    let id = this.nodeId();
+    let end = this.previous().span.end;
+
+    return Option.Some {
+      value: Pattern { id: id; kind: kind; span: Span { start: start; end: end } };
+    };
+  }
+
+  let parsePatternKind(mut this, nested: bool): Option<PatternKind> {
+    if (this.takeKeyword(Keyword.Move)) {
+      let .Some(inner) = this.parsePatternAt(nested) else { return Option.None; };
+      return Option.Some { value: PatternKind.Move { pattern: Box.new(move inner) } };
+    }
+
+    if (this.takeKeyword(Keyword.Copy)) {
+      let .Some(inner) = this.parsePatternAt(nested) else { return Option.None; };
+      return Option.Some { value: PatternKind.Copy { pattern: Box.new(move inner) } };
+    }
+
+    if (this.atSymbol(Symbol.Underscore)) {
+      let span = this.bump().span;
+
+      if (nested) {
+        return Option.Some { value: PatternKind.Ignore };
+      }
+
+      // No wildcard arm: matching is exhaustive (settled design).
+      let range = this.source.range(span);
+      this.error("P0016", String.from("`_` is not a pattern — matching is exhaustive and has no wildcard"), move range);
+      return Option.None;
+    }
+
+    // `mut name` binds a writable part (02 §06.01.06).
+    if (this.takeKeyword(Keyword.Mut)) {
+      let .Some(named) = this.expectIdentifier("expected identifier after `mut`") else {
+        return Option.None;
+      };
+
+      let (name, _) = named;
+      return Option.Some { value: PatternKind.Reference { mutable: true; name: name } };
+    }
+
+    // `ref name` and `ref mut name` borrow the matched place.
+    if (this.atKeyword(Keyword.Ref)) {
+      this.removedRef(true);
+      let mutable = this.takeKeyword(Keyword.Mut);
+
+      let .Some(named) = this.expectIdentifier("expected identifier after `ref`") else {
+        return Option.None;
+      };
+
+      let (name, _) = named;
+      return Option.Some { value: PatternKind.Reference { mutable: mutable; name: name } };
+    }
+
+    let signed = this.takeSignedLiteral("a match pattern");
+
+    if (Option.isSome(signed)) {
+      return Option.Some { value: PatternKind.Literal { literal: Option.unwrap(move signed) } };
+    }
+
+    // `(a, b, ...)`: at least two elements.
+    if (this.atSymbol(Symbol.LeftParen)) {
+      let start = this.bump().span.start;
+      let .Some(elements) = this.parsePatternList() else { return Option.None; };
+
+      if (Vec.len(elements) < 2) {
+        let range = this.source.range(Span { start: start; end: this.previous().span.end });
+        this.error("P0017", String.from("a tuple pattern needs at least two elements"), move range);
+      }
+
+      return Option.Some { value: PatternKind.Tuple { elements: elements } };
+    }
+
+    // `{ side }`: the anonymous record variant with exactly these fields.
+    if (this.atSymbol(Symbol.LeftBrace)) {
+      let .Some(fields) = this.parseFieldPatterns() else { return Option.None; };
+      return Option.Some { value: PatternKind.Record { fields: fields } };
+    }
+
+    // `.Name`: a variant of the matched value's union, also where a lone
+    // name would bind (01 §05.03 "Cheap variants").
+    let dotted = Option.isSome(this.takeSymbol(Symbol.Dot));
+
+    let .Some(firstNamed) = this.expectIdentifier("expected a pattern") else {
+      return Option.None;
+    };
+
+    let (first, _) = firstNamed;
+    let mut path: Vec<String> = Vec.new();
+    Vec.push(mut path, move first);
+
+    while (!dotted && Option.isSome(this.takeSymbol(Symbol.Dot))) {
+      let .Some(segment) = this.expectIdentifier("expected path segment after `.`") else {
+        return Option.None;
+      };
+
+      let (segmentName, _) = segment;
+      Vec.push(mut path, move segmentName);
+    }
+
+    // `Some(n)`: the variant's one field, by position.
+    if (Option.isSome(this.takeSymbol(Symbol.LeftParen))) {
+      let .Some(elements) = this.parsePatternList() else { return Option.None; };
+
+      return Option.Some {
+        value: PatternKind.Variant {
+          path: path;
+          payload: VariantPayload.Positional { patterns: elements };
+        };
+      };
+    }
+
+    if (this.atSymbol(Symbol.LeftBrace)) {
+      let .Some(fields) = this.parseFieldPatterns() else { return Option.None; };
+
+      return Option.Some {
+        value: PatternKind.Variant {
+          path: path;
+          payload: VariantPayload.Record { fields: fields };
+        };
+      };
+    }
+
+    // `Circle c`: binds the payload.
+    if (this.current().kind == TokenKind.Identifier) {
+      let .Some(bound) = this.expectIdentifier("expected a payload binding") else {
+        return Option.None;
+      };
+
+      let (name, span) = bound;
+      let id = this.nodeId();
+
+      return Option.Some {
+        value: PatternKind.Variant {
+          path: path;
+          payload: VariantPayload.Binding { name: name; id: id; span: span };
+        };
+      };
+    }
+
+    if (nested && !dotted && Vec.len(path) == 1) {
+      return Option.Some { value: PatternKind.Binding { name: Vec.remove(mut path, 0) } };
+    }
+
+    return Option.Some { value: PatternKind.Variant { path: path; payload: VariantPayload.None } };
+  }
+
+  // The elements of a `(...)` pattern list, after the `(`, through the `)`.
+  let parsePatternList(mut this): Option<Vec<Pattern>> {
+    let mut elements: Vec<Pattern> = Vec.new();
+
+    while (!this.atSymbol(Symbol.RightParen) && !this.atEof()) {
+      let .Some(element) = this.parsePatternAt(true) else { return Option.None; };
+      Vec.push(mut elements, move element);
+
+      if (!this.atSymbol(Symbol.RightParen)) {
+        this.expectSymbol(Symbol.Comma, "expected `,` or `)` in tuple pattern");
+      }
+    }
+
+    this.expectSymbol(Symbol.RightParen, "expected `)` in tuple pattern");
+    return Option.Some { value: elements };
+  }
+
+  // `{ f, f: p, ... }`, starting at the `{`.
+  let parseFieldPatterns(mut this): Option<Vec<FieldPattern>> {
+    this.bump();
+    let mut fields: Vec<FieldPattern> = Vec.new();
+
+    while (!this.atSymbol(Symbol.RightBrace) && !this.atEof()) {
+      let .Some(named) = this.expectIdentifier("expected field name in record pattern") else {
+        return Option.None;
+      };
+
+      let (name, span) = named;
+      let mut pattern: Option<Pattern> = Option.None;
+
+      if (Option.isSome(this.takeSymbol(Symbol.Colon))) {
+        let .Some(inner) = this.parsePatternAt(true) else { return Option.None; };
+        pattern = Option.Some { value: inner };
+      }
+
+      let id = this.nodeId();
+      let end = this.previous().span.end;
+
+      Vec.push(mut fields, FieldPattern {
+        id: id;
+        name: name;
+        pattern: pattern;
+        span: Span { start: span.start; end: end };
+      });
+
+      if (!this.atSymbol(Symbol.RightBrace)) {
+        this.expectSymbol(Symbol.Comma, "expected `,` between field patterns");
+      }
+    }
+
+    this.expectSymbol(Symbol.RightBrace, "expected `}` in record pattern");
+    return Option.Some { value: fields };
+  }
+
+  let parseRecordExpression(mut this, start: u32, move typePath: Option<Vec<String>>): Option<Expression> {
+    this.expectSymbol(Symbol.LeftBrace, "expected `\{` in record expression");
+    let mut fields: Vec<RecordInitializer> = Vec.new();
+    let mut hasUpdate = false;
+    let mut running = true;
+
+    while (running) {
+      if (this.atSymbol(Symbol.RightBrace) || this.atEof()) {
+        running = false;
+      }
+      else {
+        // False after a duplicate spread: the iteration ends there.
+        let mut proceed = true;
+
+        if (this.atSymbol(Symbol.Ellipsis)) {
+          let ellipsisSpan = this.source.range(this.current().span);
+
+          if (hasUpdate) {
+            this.bump();
+            let _ = this.parseExpression();
+            this.error("P0019", String.from("unexpected duplicate spread `...` in record — only one trailing `...base` is allowed"), move ellipsisSpan);
+            proceed = false;
+          }
+          else {
+            this.bump();
+            let .Some(base) = this.parseExpression() else { return Option.None; };
+            Vec.push(mut fields, RecordInitializer.Update { value: base });
+            hasUpdate = true;
+          }
+        }
+        else {
+          let .Some(named) = this.expectIdentifier("expected a field name") else {
+            return Option.None;
+          };
+
+          let (name, nameSpan) = named;
+          this.expectSymbol(Symbol.Colon, "expected `:` after field name");
+          let .Some(value) = this.parseExpression() else { return Option.None; };
+
+          Vec.push(mut fields, RecordInitializer.Field {
+            name: name;
+            nameSpan: nameSpan;
+            value: value;
+          });
+        }
+
+        if (proceed) {
+          // Check for duplicate spread before the semicolon break handles the no-semicolon case
+          if (hasUpdate && this.atSymbol(Symbol.Ellipsis)) {
+            let ellipsisSpan = this.source.range(this.current().span);
+            this.bump();
+            let _ = this.parseExpression();
+            this.error("P0019", String.from("unexpected duplicate spread `...` in record — only one trailing `...base` is allowed"), move ellipsisSpan);
+          }
+          else if (Option.isNone(this.takeSymbol(Symbol.Semicolon))) {
+            running = false;
+          }
+          else if (hasUpdate) {
+            // After a `;`, if we already have a spread, error: spread must be trailing
+            running = false;
+
+            if (!(this.atSymbol(Symbol.RightBrace) || this.atEof())) {
+              let diagSpan = this.source.range(this.previous().span);
+              this.error("P0020", String.from("`...base` must be the last entry in a record expression"), move diagSpan);
+            }
+          }
+        }
+      }
+    }
+
+    this.expectSymbol(Symbol.RightBrace, "expected `}` after record fields");
+    let id = this.nodeId();
+    let end = this.previous().span.end;
+
+    return Option.Some {
+      value: Expression {
+        id: id;
+        kind: ExpressionKind.Record { typePath: typePath; fields: fields };
+        span: Span { start: start; end: end };
+      };
+    };
+  }
+
+  // A literal if the current token is one, consumed; otherwise nothing.
+  // `place` names where it is, for a literal with parts (P0026).
+  let takeLiteral(mut this, place: str): Option<Literal> {
+    this.plainLiteralOnly(place);
+
+    let isLiteral = match (this.current().kind) {
+      | IntegerLiteral { suffix: _, text: _ }
+      | FloatLiteral { suffix: _ }
+      | StringLiteral { value: _ }
+      | CharacterLiteral { value: _ }
+      | BooleanLiteral { value: _ }           => { true }
+      | Identifier
+      | Keyword { keyword: _ }
+      | InterpolatedString { pieces: _ }
+      | Symbol { symbol: _ }
+      | Eof                                   => { false }
+    };
+
+    if (isLiteral) {
+      return this.parseLiteral();
+    }
+
+    return Option.None;
+  }
+
+  // A literal, or a numeric literal after a `-` (`-1`, `-0.5`), as in a
+  // literal variant or pattern. The sign is kept in the literal's text.
+  let takeSignedLiteral(mut this, place: str): Option<Literal> {
+    let negative = this.atSymbol(Symbol.Minus) && recordPeekIsNumber(this, 1);
+
+    if (!negative) {
+      return this.takeLiteral(place);
+    }
+
+    this.bump();
+    let .Some(literal) = this.parseLiteral() else { return Option.None; };
+
+    return Option.Some {
+      value: match (literal) {
+        | Integer { text }   => { Literal.Integer { text: "-{text}" } }
+        | Float { text }     => { Literal.Float { text: "-{text}" } }
+        | String { text }    => { Literal.String { text: text } }
+        | Character { text } => { Literal.Character { text: text } }
+        | Boolean { value }  => { Literal.Boolean { value: value } }
+        | Unit               => { Literal.Unit }
+      };
+    };
+  }
+
+  let parseLiteral(mut this): Option<Literal> {
+    let token = this.bump();
+    let kind = token.kind.clone();
+
+    return match (kind) {
+      | IntegerLiteral { suffix: _, text } => {
+          match (text) {
+            | Some { value: written } => {
+                Option.Some { value: Literal.Integer { text: written } }
+              }
+            | None => {
+                let .Some(raw) = this.source.slice(token.span) else { return Option.None; };
+                Option.Some { value: Literal.Integer { text: String.from(raw) } }
+              }
+          }
+        }
+      | FloatLiteral { suffix: _ } => {
+          let .Some(raw) = this.source.slice(token.span) else { return Option.None; };
+          Option.Some { value: Literal.Float { text: String.from(raw) } }
+        }
+      | StringLiteral { value } => {
+          Option.Some { value: Literal.String { text: value } }
+        }
+      | CharacterLiteral { value } => {
+          Option.Some { value: Literal.Character { text: value } }
+        }
+      | BooleanLiteral { value } => {
+          Option.Some { value: Literal.Boolean { value: value } }
+        }
+      | Identifier
+      | Keyword { keyword: _ }
+      | InterpolatedString { pieces: _ }
+      | Symbol { symbol: _ }
+      | Eof => {
+          Option.None
+        }
+    };
+  }
+
+  let parsePath(mut this): Option<Vec<String>> {
+    // `Self.Circle { … }` and `Self { … }` (01 §05.04.01).
+    let mut first = String.from("Self");
+
+    if (this.atKeyword(Keyword.SelfType)) {
+      this.bump();
+    }
+    else {
+      let .Some(named) = this.expectIdentifier("expected a type or value path") else {
+        return Option.None;
+      };
+
+      let (name, _) = named;
+      first = name;
+    }
+
+    let mut path: Vec<String> = Vec.new();
+    Vec.push(mut path, move first);
+
+    while (this.atSymbol(Symbol.Dot) && recordPeekIdentifier(this, 1)) {
+      this.bump();
+      let .Some(segment) = this.takeIdentifier() else { return Option.None; };
+      Vec.push(mut path, move segment);
+    }
+
+    return Option.Some { value: path };
+  }
+
+  let looksLikeTypedRecord(this): bool {
+    if (!(this.current().kind == TokenKind.Identifier || this.atKeyword(Keyword.SelfType))) {
+      return false;
+    }
+
+    let mut offset: usize = 1;
+
+    while (recordPeekSymbol(this, offset, Symbol.Dot) && recordPeekIdentifier(this, offset + 1)) {
+      offset = offset + 2;
+    }
+
+    return recordPeekSymbol(this, offset, Symbol.LeftBrace);
+  }
+
+  // Check if the current token position starts a lambda expression
+  // by looking ahead for `(params) =>` pattern.
+  let looksLikeLambda(this): bool { return this.looksLikeLambdaAfter(0); }
+
+  // `looksLikeLambda` for the token `base` places ahead.
+  let looksLikeLambdaAfter(this, base: usize): bool {
+    if (!recordPeekSymbol(this, base, Symbol.LeftParen)) {
+      return false;
+    }
+
+    // A parameter list holds only names, types and separators, so the
+    // scan stops at the first token that can't appear in one. Nested
+    // parentheses are a tuple type (`p: (Guard, i32)`), opened only
+    // right after a `:` or inside another, so a parenthesized
+    // expression stops the scan at once and parsing stays linear.
+    let mut depth: usize = 0;
+    let mut offset: usize = 1;
+
+    while (true) {
+      let at = base + offset;
+
+      if (recordPeekSymbol(this, at, Symbol.LeftParen) && (depth > 0 || recordPeekSymbol(this, at - 1, Symbol.Colon))) {
+        depth = depth + 1;
+      }
+      else if (recordPeekSymbol(this, at, Symbol.RightParen) && depth > 0) {
+        depth = depth - 1;
+      }
+      else if (recordPeekSymbol(this, at, Symbol.RightParen)) {
+        return recordPeekSymbol(this, at + 1, Symbol.FatArrow);
+      }
+      else if (!recordInParameterList(this, at)) {
+        return false;
+      }
+
+      offset = offset + 1;
+    }
+
+    return false;
+  }
+
+  // Parse a lambda expression: `(params) => { body }`.
+  //
+  // Parameter list: comma-separated `name [":" type]`. A leading `move`
+  // (already consumed, `isMove`) makes the closure move its captures.
+  // Empty params `()` are valid (zero-argument closures).
+  // `_` may appear as a placeholder name (diagnosed later by type inference).
+  let parseLambda(mut this, isMove: bool, start: u32): Option<Expression> {
+    this.bump(); // consume `(`
+    let mut params: Vec<Parameter> = Vec.new();
+    let mut running = true;
+
+    while (running) {
+      // stop at `)`
+      if (Option.isSome(this.takeSymbol(Symbol.RightParen))) {
+        running = false;
+      }
+      else if (this.atEof()) {
+        this.unexpected("expected `)` before `=>`");
+        return Option.None;
+      }
+      else {
+        // A lambda's parameter takes a mode as a function's does (02
+        // §06.01.06 "Modes").
+        let (mode, mutable) = this.takeParameterMode();
+        // parameter name: identifier or `_`
+        let .Some(named) = this.takeThisOrParamName() else { return Option.None; };
+        let (name, nameSpan) = named;
+
+        // optional type annotation
+        let mut ty: Option<TypeExpression> = Option.None;
+
+        if (Option.isSome(this.takeSymbol(Symbol.Colon))) {
+          this.unsizedHead = true;
+          this.parameterHead = true;
+          ty = this.parseTypeExpression();
+        }
+
+        let paramEnd = if (Option.isSome(ty)) {
+          this.previous().span.end
+        }
+        else {
+          nameSpan.end
+        };
+
+        let parameterTy = this.parameterType(mode, name, nameSpan, move ty);
+        let id = this.nodeId();
+
+        Vec.push(mut params, Parameter {
+          id: id;
+          name: name;
+          ty: parameterTy;
+          mode: mode;
+          mutable: mutable;
+          span: Span { start: nameSpan.start; end: paramEnd };
+        });
+
+        // more params or end?
+        if (Option.isNone(this.takeSymbol(Symbol.Comma))) {
+          if (Option.isNone(this.takeSymbol(Symbol.RightParen))) {
+            this.unexpected("expected `,` or `)` in parameter list");
+            return Option.None;
+          }
+
+          running = false;
+        }
+      }
+    }
+
+    // consume `=>`
+    this.expectSymbol(Symbol.FatArrow, "expected `=>` after lambda parameters");
+
+    // `=> expression` is a body of that one trailing expression (06
+    // §15.08 "Lambdas").
+    let body: Block = if (this.atSymbol(Symbol.LeftBrace)) {
+      let .Some(block) = this.parseBlock(true) else { return Option.None; };
+      block
+    }
+    else {
+      let .Some(value) = this.parseExpression() else { return Option.None; };
+      let valueSpan = value.span;
+      let mut statements: Vec<Statement> = Vec.new();
+
+      Vec.push(mut statements, Statement.Return {
+        span: valueSpan;
+        value: Option.Some { value: Box.new(move value) };
+      });
+
+      Block { span: valueSpan; statements: statements; tail: Option.None }
+    };
+
+    let span = Option.unwrapOr(Span.new(start, body.span.end), body.span);
+    let id = this.nodeId();
+
+    return Option.Some {
+      value: Expression {
+        id: id;
+        kind: ExpressionKind.Lambda {
+          isMove: isMove;
+          parameters: params;
+          body: body;
+          parameterSpans: span;
+        };
+        span: span;
+      };
+    };
+  }
+}
+
+// Gives each name `pattern` binds the node `nodes` holds for it, or holds
+// its own: the alternatives of an or-pattern bind one local. Gives the
+// pattern back with those nodes.
+let shareBindingNodes(move pattern: Pattern, mut nodes: UnorderedMap<String, NodeId>): Pattern {
+  let mut id = pattern.id;
+  let span = pattern.span;
+
+  let kind = match (pattern.kind) {
+    | Binding { name } => {
+        id = shareNode(name, id, mut nodes);
+        PatternKind.Binding { name: name }
+      }
+    | Reference { mutable, name } => {
+        id = shareNode(name, id, mut nodes);
+        PatternKind.Reference { mutable: mutable; name: name }
+      }
+    | Variant { path, payload } => {
+        PatternKind.Variant { path: path; payload: sharePayloadNodes(move payload, mut nodes) }
+      }
+    | Record { fields } => {
+        PatternKind.Record { fields: shareFieldNodes(move fields, mut nodes) }
+      }
+    | Tuple { elements } => {
+        PatternKind.Tuple { elements: shareAllNodes(move elements, mut nodes) }
+      }
+    | Or { patterns } => {
+        PatternKind.Or { patterns: shareAllNodes(move patterns, mut nodes) }
+      }
+    | Move { pattern: inner } => {
+        PatternKind.Move { pattern: Box.new(shareBindingNodes(move inner, mut nodes)) }
+      }
+    | Copy { pattern: inner } => {
+        PatternKind.Copy { pattern: Box.new(shareBindingNodes(move inner, mut nodes)) }
+      }
+    | Literal { literal } => {
+        PatternKind.Literal { literal: literal }
+      }
+    | Ignore => {
+        PatternKind.Ignore
+      }
+  };
+
+  return Pattern { id: id; kind: kind; span: span };
+}
+
+let sharePayloadNodes(move payload: VariantPayload, mut nodes: UnorderedMap<String, NodeId>): VariantPayload {
+  return match (payload) {
+    | None => {
+        VariantPayload.None
+      }
+    | Binding { name, id, span } => {
+        let shared = shareNode(name, id, mut nodes);
+        VariantPayload.Binding { name: name; id: shared; span: span }
+      }
+    | Record { fields } => {
+        VariantPayload.Record { fields: shareFieldNodes(move fields, mut nodes) }
+      }
+    | Positional { patterns } => {
+        VariantPayload.Positional { patterns: shareAllNodes(move patterns, mut nodes) }
+      }
+  };
+}
+
+let shareAllNodes(move mut patterns: Vec<Pattern>, mut nodes: UnorderedMap<String, NodeId>): Vec<Pattern> {
+  let mut shared: Vec<Pattern> = Vec.new();
+
+  for (let element in Vec.drain(mut patterns)) {
+    Vec.push(mut shared, shareBindingNodes(move element, mut nodes));
+  }
+
+  return shared;
+}
+
+let shareFieldNodes(move mut fields: Vec<FieldPattern>, mut nodes: UnorderedMap<String, NodeId>): Vec<FieldPattern> {
+  let mut shared: Vec<FieldPattern> = Vec.new();
+
+  for (let field in Vec.drain(mut fields)) {
+    let mut id = field.id;
+
+    let pattern = match (field.pattern) {
+      | Some { value } => {
+          Option.Some { value: shareBindingNodes(move value, mut nodes) }
+        }
+      | None => {
+          id = shareNode(field.name, id, mut nodes);
+          Option.None
+        }
+    };
+
+    Vec.push(mut shared, FieldPattern {
+      id: id;
+      name: field.name;
+      pattern: pattern;
+      span: field.span;
+    });
+  }
+
+  return shared;
+}
+
+// The closure `share` of `share_binding_nodes`: the node `nodes` holds for
+// `name`, which holds `node` when it holds none.
+let shareNode(name: String, node: NodeId, mut nodes: UnorderedMap<String, NodeId>): NodeId {
+  if (UnorderedMap.get(nodes, name) is .Some(known)) {
+    return known;
+  }
+
+  UnorderedMap.insert(mut nodes, name.clone(), node);
+  return node;
+}
+
+// Whether the token `offset` places ahead is the symbol.
+let recordPeekSymbol(p: Parser, offset: usize, symbol: Symbol): bool {
+  return p.peekN(offset).kind is .Symbol { symbol: found } && found == symbol;
+}
+
+// Whether the token `offset` places ahead is the keyword.
+let recordPeekKeyword(p: Parser, offset: usize, keyword: Keyword): bool {
+  return p.peekN(offset).kind is .Keyword { keyword: found } && found == keyword;
+}
+
+// Whether the token `offset` places ahead is an identifier.
+let recordPeekIdentifier(p: Parser, offset: usize): bool {
+  return p.peekN(offset).kind is .Identifier;
+}
+
+// Whether the token `offset` places ahead is an integer or float literal.
+let recordPeekIsNumber(p: Parser, offset: usize): bool {
+  return match (p.peekN(offset).kind) {
+    | IntegerLiteral { suffix: _, text: _ }
+    | FloatLiteral { suffix: _ }            => { true }
+    | Identifier
+    | Keyword { keyword: _ }
+    | StringLiteral { value: _ }
+    | InterpolatedString { pieces: _ }
+    | CharacterLiteral { value: _ }
+    | BooleanLiteral { value: _ }
+    | Symbol { symbol: _ }
+    | Eof                                   => { false }
+  };
+}
+
+// Whether the token `offset` places ahead can appear in a lambda's
+// parameter list: a name, `this`, `Self`, `mut`, `move`, `dyn`, or one of
+// `,` `:` `.` `&` `&&` `_` `<` `>`.
+let recordInParameterList(p: Parser, offset: usize): bool {
+  return
+    recordPeekIdentifier(p, offset)
+    || recordPeekKeyword(p, offset, Keyword.This)
+    || recordPeekKeyword(p, offset, Keyword.SelfType)
+    || recordPeekKeyword(p, offset, Keyword.Mut)
+    || recordPeekKeyword(p, offset, Keyword.Move)
+    || recordPeekKeyword(p, offset, Keyword.Dyn)
+    || recordPeekSymbol(p, offset, Symbol.Comma)
+    || recordPeekSymbol(p, offset, Symbol.Colon)
+    || recordPeekSymbol(p, offset, Symbol.Dot)
+    || recordPeekSymbol(p, offset, Symbol.Ampersand)
+    || recordPeekSymbol(p, offset, Symbol.AndAnd)
+    || recordPeekSymbol(p, offset, Symbol.Underscore)
+    || recordPeekSymbol(p, offset, Symbol.Less)
+    || recordPeekSymbol(p, offset, Symbol.Greater);
+}

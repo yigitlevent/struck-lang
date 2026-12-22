@@ -1,0 +1,946 @@
+// Lowering `==`, `!=` and the orderings on records, unions and tuples.
+// A type with its own `eq` or `cmp` is compared through it (01 §05.04
+// "Operators"), and a type with a derived impl through its generated
+// method (01 §05.04.07), which compares variants in declaration order and
+// then each part. Within a part, a `Box`, a `Vec` and text compare what
+// they hold; NaN and different text are unordered, so of all the
+// comparisons only `!=` holds for them.
+
+import lower:common(usizeConstant, usizeType);
+import project:prelude(preludeModule);
+import semantic:info(functionAt);
+import typecheck(isPreludeType, readThroughEntry);
+
+
+// How a field-by-field comparison ended, as a `u8`.
+export let orderLess(): i128 { return 0; }
+
+export let orderEqual(): i128 { return 1; }
+
+export let orderGreater(): i128 { return 2; }
+
+export let orderUnordered(): i128 { return 3; }
+
+// How deeply a comparison looks into fields before it stops.
+export let compareDepth(): usize { return 64; }
+
+// A type of the prelude, by name.
+export let preludeNamed(name: str, move arguments: Vec<Type>): Type {
+  let key = SymbolKey {
+    module: Vec.from([String.from(preludeModule())]);
+    name: String.from(name);
+    kind: SymbolKind.Type;
+  };
+
+  return Type.Named { key: key; arguments: arguments };
+}
+
+// Field `index` of the value at `place`, in `variant` for a union.
+export let fieldOf(place: IrPlace, variant: Option<u32>, index: u32): IrPlace {
+  let mut inner = place.clone();
+
+  if (variant is .Some(written)) {
+    Vec.push(mut inner.projections, IrProjection.Variant { index: written });
+  }
+
+  Vec.push(mut inner.projections, IrProjection.Field { index: index });
+
+  return inner;
+}
+
+// The element of the array or buffer at `place` that the `usize` local
+// `position` names.
+export let indexed(place: IrPlace, position: u32): IrPlace {
+  let mut inner = place.clone();
+  Vec.push(mut inner.projections, IrProjection.Index { local: position });
+
+  return inner;
+}
+
+// A `u8` constant.
+export let u8Constant(value: i128): Operand {
+  return Operand.Const { value: Constant.Int { value: value; kind: IntKind.U8 } };
+}
+
+// A `u32` constant.
+export let u32Constant(value: i128): Operand {
+  return Operand.Const { value: Constant.Int { value: value; kind: IntKind.U32 } };
+}
+
+// A `bool` temporary holding `left op right`.
+export let compareTemp(mut lowerer: FnLowerer, cx: Lowerer, op: CmpOp, move left: Operand, move right: Operand, loc: Loc): Operand {
+  return lowerer.temp(cx, IrType.Bool, Rvalue.Compare { op: op; left: left; right: right }, loc);
+}
+
+// Whether `key` is a prelude type that owns the value it reads through to
+// (`Box`).
+export let ownsValue(key: SymbolKey): bool {
+  if (readThroughEntry(key) is .Some(entry)) {
+    return entry.owns;
+  }
+
+  return false;
+}
+
+// The index of a record or union type.
+export let namedIndex(ty: IrType): Option<u32> {
+  if (ty is .Named { index }) {
+    return Option.Some { value: index };
+  }
+
+  return Option.None;
+}
+
+// `found`, with an error that has no place put at `span`.
+export let placed(lowerer: FnLowerer, checked: CheckedProject, cx: Lowerer, span: Span, move found: Lowered<String>): Lowered<String> {
+  if (found is .Err { error }) {
+    return Result.Err { error: lowerer.at(checked, cx, span, error.clone()) };
+  }
+
+  return found;
+}
+
+// The operator's comparison on scalars.
+let comparison(operator: BinaryOperator): CmpOp {
+  if (operator == BinaryOperator.Equal) {
+    return CmpOp.Eq;
+  }
+
+  if (operator == BinaryOperator.NotEqual) {
+    return CmpOp.Ne;
+  }
+
+  if (operator == BinaryOperator.Less) {
+    return CmpOp.Lt;
+  }
+
+  if (operator == BinaryOperator.LessEqual) {
+    return CmpOp.Le;
+  }
+
+  if (operator == BinaryOperator.Greater) {
+    return CmpOp.Gt;
+  }
+
+  return CmpOp.Ge;
+}
+
+// `eq` for an equality, `cmp` for an ordering.
+let methodFor(equality: bool): String {
+  if (equality) {
+    return String.from("eq");
+  }
+
+  return String.from("cmp");
+}
+
+// Which side of an equality is a `String` (`Some(true)`) or a `&str`
+// (`Some(false)`).
+let textSide(lowerer: FnLowerer, checked: CheckedProject, cx: Lowerer, expression: Expression): Option<bool> {
+  let node = lowerer.key(checked, expression.id);
+  let found = lowerer.checkedType(checked, cx, node);
+
+  if (found is .Some(ty)) {
+    if (ty is .Named { key, arguments: _ }) {
+      if (isPreludeType(key, "String")) {
+        return Option.Some { value: true };
+      }
+    }
+
+    if (ty is .Reference { mutable: _, target }) {
+      let inner: Type = target.clone();
+
+      if (inner is .Str) {
+        return Option.Some { value: false };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// `String` or `&str` equality on two text operands.
+let textEquality(mut lowerer: FnLowerer, cx: Lowerer, operator: BinaryOperator, move left: Operand, move right: Operand, loc: Loc): Operand {
+  let mut op: CmpOp = CmpOp.Ne;
+
+  if (operator == BinaryOperator.Equal) {
+    op = CmpOp.Eq;
+  }
+
+  return compareTemp(mut lowerer, cx, op, move left, move right, loc);
+}
+
+// What one side of a comparison is peeled to: a reference's target, or what
+// a `Box` owns.
+let peelStep(ty: Type): Option<Type> {
+  if (ty is .Reference { mutable: _, target }) {
+    return Option.Some { value: target.clone() };
+  }
+
+  if (ty is .Named { key, arguments }) {
+    if (ownsValue(key) && Vec.len(arguments) > 0) {
+      return Option.Some { value: arguments[0].clone() };
+    }
+  }
+
+  return Option.None;
+}
+
+// References and boxes compare what they reach, as `derefAll` reaches it.
+let peeled(move declared: Option<Type>): Option<Type> {
+  let mut current: Option<Type> = declared;
+  let mut more = true;
+
+  while (more) {
+    more = false;
+
+    if (current is .Some(inner)) {
+      let step = peelStep(inner);
+
+      if (step is .Some(next)) {
+        current = Option.Some { value: next.clone() };
+        more = true;
+      }
+    }
+  }
+
+  return current;
+}
+
+// How the type's `eq` or `cmp` takes `this`, as its signature declares it.
+let declaredMode(checked: CheckedProject, cx: Lowerer, entry: (SymbolKey, String)): ReceiverMode {
+  if (OrderedMap.get(cx.index.signatures, entry.clone()) is .Some(site)) {
+    if (functionAt(checked.resolved, site) is .Some(function)) {
+      if (function.declaredReceiver() is .Some(mode)) {
+        return mode;
+      }
+    }
+  }
+
+  return ReceiverMode.Shared;
+}
+
+// The operand a method's `this` is: the value, or a reference to it.
+let receiverOperand(mut lowerer: FnLowerer, cx: Lowerer, mode: ReceiverMode, move place: IrPlace, ty: IrType, loc: Loc): Operand {
+  if (mode == ReceiverMode.Consume) {
+    return lowerer.read(cx, move place, ty.clone(), loc);
+  }
+
+  let mutable = mode == ReceiverMode.Mutable;
+
+  return lowerer.temp(cx, IrType.pointer(mutable, ty.clone()), Rvalue.Ref {
+    mutable: mutable;
+    place: place;
+  }, loc);
+}
+
+// The comparison and variant an operator reads from an `Ordering`.
+let orderingTest(operator: BinaryOperator): (CmpOp, String) {
+  if (operator == BinaryOperator.Less) {
+    return (CmpOp.Eq, String.from("Less"));
+  }
+
+  if (operator == BinaryOperator.Greater) {
+    return (CmpOp.Eq, String.from("Greater"));
+  }
+
+  if (operator == BinaryOperator.LessEqual) {
+    return (CmpOp.Ne, String.from("Greater"));
+  }
+
+  return (CmpOp.Ne, String.from("Less"));
+}
+
+// `order op value`, as a `bool`.
+let orderTest(mut lowerer: FnLowerer, cx: Lowerer, order: Operand, value: i128, op: CmpOp, loc: Loc): Operand {
+  return compareTemp(mut lowerer, cx, op, order.clone(), u8Constant(value), loc);
+}
+
+// The operator applied to the order a field-by-field comparison ended in.
+let orderComparison(mut lowerer: FnLowerer, cx: Lowerer, operator: BinaryOperator, order: Operand, loc: Loc): Operand {
+  if (operator == BinaryOperator.Equal) {
+    return orderTest(mut lowerer, cx, order, orderEqual(), CmpOp.Eq, loc);
+  }
+
+  if (operator == BinaryOperator.NotEqual) {
+    return orderTest(mut lowerer, cx, order, orderEqual(), CmpOp.Ne, loc);
+  }
+
+  if (operator == BinaryOperator.Less) {
+    return orderTest(mut lowerer, cx, order, orderLess(), CmpOp.Eq, loc);
+  }
+
+  if (operator == BinaryOperator.Greater) {
+    return orderTest(mut lowerer, cx, order, orderGreater(), CmpOp.Eq, loc);
+  }
+
+  if (operator == BinaryOperator.LessEqual) {
+    return orderTest(mut lowerer, cx, order, orderEqual(), CmpOp.Le, loc);
+  }
+
+  let equal = orderTest(mut lowerer, cx, order.clone(), orderEqual(), CmpOp.Eq, loc);
+  let greater = orderTest(mut lowerer, cx, order, orderGreater(), CmpOp.Eq, loc);
+
+  return lowerer.temp(cx, IrType.Bool, Rvalue.Binary {
+    op: BinOp.Or;
+    left: equal;
+    right: greater;
+  }, loc);
+}
+
+// The integer a float's total-order key is held in.
+let floatInteger(kind: FloatKind): IntKind {
+  if (kind == FloatKind.F16) {
+    return IntKind.I16;
+  }
+
+  if (kind == FloatKind.F32) {
+    return IntKind.I32;
+  }
+
+  return IntKind.I64;
+}
+
+// A local holding the total-order key of the float at `place`.
+let floatKeyPlace(mut lowerer: FnLowerer, cx: Lowerer, place: IrPlace, kind: FloatKind, loc: Loc): IrPlace {
+  let key = lowerer.totalOrderKey(cx, Operand.Copy { place: place.clone() }, kind, loc);
+  let integer = floatInteger(kind);
+  let local = lowerer.local(IrType.Int { kind: integer }, Option.None);
+  lowerer.assign(IrPlace.ofLocal(local), Rvalue.Use { operand: key }, loc);
+
+  return IrPlace.ofLocal(local);
+}
+
+// A `&str` over the text a `String` at `place` holds: its buffer (field 0)
+// and length (field 1).
+let textSlice(mut lowerer: FnLowerer, cx: Lowerer, place: IrPlace, zero: u32, loc: Loc): Operand {
+  let start = indexed(fieldOf(place, Option.None, 0), zero);
+  let length = Operand.Copy { place: fieldOf(place, Option.None, 1) };
+
+  return lowerer.temp(cx, IrType.pointer(false, IrType.Str), Rvalue.MakeSlice {
+    kind: SliceKind.Text;
+    start: start;
+    length: length;
+  }, loc);
+}
+
+// `position = position + 1`.
+export let advancePosition(mut lowerer: FnLowerer, position: u32, loc: Loc): unit {
+  let next = Rvalue.Binary {
+    op: BinOp.Add;
+    left: Operand.Copy { place: IrPlace.ofLocal(position) };
+    right: usizeConstant(1);
+  };
+
+  lowerer.assign(IrPlace.ofLocal(position), move next, loc);
+}
+
+// The fields of the record at `index` of the module's types.
+let recordFields(cx: Lowerer, index: u32): Option<Vec<Field>> {
+  let definition: View<TypeDef> = cx.module.types[usize.fromLossy(index)];
+  let kind: View<TypeDefKind> = definition.kind;
+
+  if (kind is .Record { fields }) {
+    return Option.Some { value: fields.clone() };
+  }
+
+  return Option.None;
+}
+
+// The variants of the union at `index` of the module's types.
+let unionVariants(cx: Lowerer, index: u32): Option<Vec<Variant>> {
+  let definition: View<TypeDef> = cx.module.types[usize.fromLossy(index)];
+  let kind: View<TypeDefKind> = definition.kind;
+
+  if (kind is .Union { variants }) {
+    return Option.Some { value: variants.clone() };
+  }
+
+  return Option.None;
+}
+
+// Whether the type at `index` is a `String`.
+let isTextType(cx: Lowerer, index: u32): bool {
+  let definition: View<TypeDef> = cx.module.types[usize.fromLossy(index)];
+  let found: View<Option<Collection>> = definition.collection;
+
+  if (found is .Some(collection)) {
+    return collection is .Text;
+  }
+
+  return false;
+}
+
+// Whether the type at `index` is a `Vec`.
+let isListType(cx: Lowerer, index: u32): bool {
+  let definition: View<TypeDef> = cx.module.types[usize.fromLossy(index)];
+  let found: View<Option<Collection>> = definition.collection;
+
+  if (found is .Some(collection)) {
+    return collection is .List;
+  }
+
+  return false;
+}
+
+// The element of a buffer type.
+let bufferElement(ty: IrType): Option<IrType> {
+  if (ty is .Buffer { element }) {
+    return Option.Some { value: element.clone() };
+  }
+
+  return Option.None;
+}
+
+impl FnLowerer = {
+  let compareValues(mut this, checked: CheckedProject, mut cx: Lowerer, operator: BinaryOperator, left: Expression, right: Expression, expression: Expression, loc: Loc): Lowered<LowerValue> {
+    let foundLeft = this.placeOrTemporary(checked, mut cx, left, loc) |> try;
+
+    let .Some(entryLeft) = foundLeft else { return Result.Ok { value: Option.None }; };
+
+    let foundRight = this.placeOrTemporary(checked, mut cx, right, loc) |> try;
+
+    let .Some(entryRight) = foundRight else { return Result.Ok { value: Option.None }; };
+
+    let (placeLeft, typeLeft) = entryLeft;
+    let (placeRight, typeRight) = entryRight;
+    let (a, ty) = this.derefAll(move placeLeft, move typeLeft);
+    let (b, _) = this.derefAll(move placeRight, move typeRight);
+    let node = this.key(checked, left.id);
+    let declared = this.checkedType(checked, cx, node);
+
+    return this.comparePlaces(checked, mut cx, operator, move a, move b, move ty, move declared, expression.span, loc);
+  }
+
+  let compareScalarsBehindReferences(mut this, checked: CheckedProject, mut cx: Lowerer, operator: BinaryOperator, left: Expression, right: Expression, loc: Loc): Lowered<LowerValue> {
+    let foundLeft = this.placeOrTemporary(checked, mut cx, left, loc) |> try;
+
+    let .Some(entryLeft) = foundLeft else { return Result.Ok { value: Option.None }; };
+
+    let foundRight = this.placeOrTemporary(checked, mut cx, right, loc) |> try;
+
+    let .Some(entryRight) = foundRight else { return Result.Ok { value: Option.None }; };
+
+    let (placeLeft, typeLeft) = entryLeft;
+    let (placeRight, typeRight) = entryRight;
+    let (a, _) = this.derefAll(move placeLeft, move typeLeft);
+    let (b, _) = this.derefAll(move placeRight, move typeRight);
+    let op = comparison(operator);
+
+    let value = compareTemp(mut this, cx, op, Operand.Copy { place: a }, Operand.Copy {
+      place: b;
+    }, loc);
+
+    return Result.Ok { value: Option.Some { value: value } };
+  }
+
+  let stringAgainstStr(this, checked: CheckedProject, cx: Lowerer, left: Expression, right: Expression): Option<bool> {
+    let .Some(leftIsString) = textSide(this, checked, cx, left) else { return Option.None; };
+
+    let .Some(rightIsString) = textSide(this, checked, cx, right) else { return Option.None; };
+
+    if (leftIsString != rightIsString) {
+      return Option.Some { value: leftIsString };
+    }
+
+    return Option.None;
+  }
+
+  let compareStringWithStr(mut this, checked: CheckedProject, mut cx: Lowerer, operator: BinaryOperator, left: Expression, right: Expression, stringLeft: bool, loc: Loc): Lowered<LowerValue> {
+    if (stringLeft) {
+      let foundString = this.stringAsStr(checked, mut cx, left) |> try;
+
+      let .Some(operandString) = foundString else { return Result.Ok { value: Option.None }; };
+
+      let foundText = this.expression(checked, mut cx, right) |> try;
+
+      let .Some(operandText) = foundText else { return Result.Ok { value: Option.None }; };
+
+      let value = textEquality(mut this, cx, operator, move operandString, move operandText, loc);
+
+      return Result.Ok { value: Option.Some { value: value } };
+    }
+
+    let foundText = this.expression(checked, mut cx, left) |> try;
+
+    let .Some(textFirst) = foundText else { return Result.Ok { value: Option.None }; };
+
+    let foundString = this.stringAsStr(checked, mut cx, right) |> try;
+
+    let .Some(stringSecond) = foundString else { return Result.Ok { value: Option.None }; };
+
+    let value = textEquality(mut this, cx, operator, move textFirst, move stringSecond, loc);
+
+    return Result.Ok { value: Option.Some { value: value } };
+  }
+
+  let comparePlaces(mut this, checked: CheckedProject, mut cx: Lowerer, operator: BinaryOperator, move a: IrPlace, move b: IrPlace, move ty: IrType, move declared: Option<Type>, span: Span, loc: Loc): Lowered<LowerValue> {
+    let equality = operator == BinaryOperator.Equal || operator == BinaryOperator.NotEqual;
+    let name = methodFor(equality);
+    let reached = peeled(move declared);
+
+    if (reached is .Some(present)) {
+      if (present is .Named { key, arguments }) {
+        let owner = Lowerer.unionOf(key);
+
+        if (OrderedMap.contains(cx.index.methods, (owner.clone(), name.clone()))) {
+          let ownerType = Type.Named { key: owner; arguments: arguments.clone() };
+
+          return this.compareByMethod(checked, mut cx, operator, move ownerType, name, move a, move b, move ty, span, loc);
+        }
+      }
+    }
+
+    // A record's, a union's or a tuple's derived `eq` or `cmp` (01
+    // §05.04.07).
+    if (reached is .Some(derivable)) {
+      if (cx.derives(checked, derivable, name)) {
+        let symbol = cx.derivedSymbol(checked, derivable, name, this.module, span) |> try;
+
+        return this.compareWith(checked, mut cx, operator, move symbol, ReceiverMode.Shared, move a, move b, move ty, name, span, loc);
+      }
+    }
+
+    let order = this.local(IrType.Int { kind: IntKind.U8 }, Option.None);
+    let done = this.newBlock();
+    // A `Vec` compares each element through the element's own `eq` or
+    // `cmp`, so its elements may hold `Vec`s of their own type.
+    let mut element: Option<Type> = Option.None;
+
+    if (reached is .Some(listed)) {
+      element = this.listElement(checked, mut cx, listed.clone(), span) |> try;
+    }
+
+    if (element is .Some(item)) {
+      this.orderList(checked, mut cx, move a, move b, item.clone(), order, done, equality, span, loc) |> try;
+    }
+    else {
+      this.orderFields(checked, cx, move a, move b, move ty, order, done, compareDepth(), equality, span, loc) |> try;
+    }
+
+    this.setOrder(order, orderEqual(), loc);
+    this.terminate(TerminatorKind.Goto { target: done }, loc);
+    this.switchTo(done);
+
+    let held = Operand.Copy { place: IrPlace.ofLocal(order) };
+    let value = orderComparison(mut this, cx, operator, held, loc);
+
+    return Result.Ok { value: Option.Some { value: value } };
+  }
+
+  let compareByMethod(mut this, checked: CheckedProject, mut cx: Lowerer, operator: BinaryOperator, move owner: Type, name: str, move a: IrPlace, move b: IrPlace, move ty: IrType, span: Span, loc: Loc): Lowered<LowerValue> {
+    if (owner is .Named { key, arguments }) {
+      let entry = (key.clone(), String.from(name));
+      let mode = declaredMode(checked, cx, entry);
+      let found = cx.methodSymbol(checked, key.clone(), name, arguments.clone());
+      let symbol = placed(this, checked, cx, span, move found) |> try;
+
+      return this.compareWith(checked, mut cx, operator, move symbol, mode, move a, move b, move ty, name, span, loc);
+    }
+
+    return Result.Ok { value: Option.None };
+  }
+
+  let compareWith(mut this, checked: CheckedProject, mut cx: Lowerer, operator: BinaryOperator, move symbol: String, mode: ReceiverMode, move a: IrPlace, move b: IrPlace, move ty: IrType, name: str, span: Span, loc: Loc): Lowered<LowerValue> {
+    let receiver = receiverOperand(mut this, cx, mode, move a, ty.clone(), loc);
+
+    let other = this.temp(cx, IrType.pointer(false, ty.clone()), Rvalue.Ref {
+      mutable: false;
+      place: b;
+    }, loc);
+
+    let mut result = IrType.Bool;
+
+    if (name != "eq") {
+      let ordering = preludeNamed("Ordering", Vec.new());
+      result = this.irType(checked, mut cx, ordering, span) |> try;
+    }
+
+    let destination = this.local(result.clone(), Option.None);
+    let next = this.newBlock();
+
+    let call = TerminatorKind.Call {
+      callee: Callee.Direct { symbol: symbol };
+      args: Vec.from([receiver, other]);
+      destination: Option.Some { value: IrPlace.ofLocal(destination) };
+      next: Option.Some { value: next };
+    };
+
+    this.terminate(move call, loc);
+    this.switchTo(next);
+
+    let value = Operand.Copy { place: IrPlace.ofLocal(destination) };
+
+    if (name == "eq") {
+      if (operator == BinaryOperator.NotEqual) {
+        let negated = this.temp(cx, IrType.Bool, Rvalue.Unary {
+          op: UnOp.Not;
+          operand: value;
+        }, loc);
+
+        return Result.Ok { value: Option.Some { value: negated } };
+      }
+
+      return Result.Ok { value: Option.Some { value: value } };
+    }
+
+    let (op, variantName) = orderingTest(operator);
+    let index = Option.unwrapOr(cx.variant(result, variantName), 0u32);
+
+    let held = this.temp(cx, IrType.Int { kind: IntKind.U32 }, Rvalue.Discriminant {
+      place: IrPlace.ofLocal(destination);
+    }, loc);
+
+    let tested = compareTemp(mut this, cx, op, move held, u32Constant(i128.fromLossy(index)), loc);
+
+    return Result.Ok { value: Option.Some { value: tested } };
+  }
+
+  let setOrder(mut this, order: u32, value: i128, loc: Loc): unit {
+    this.assign(IrPlace.ofLocal(order), Rvalue.Use { operand: u8Constant(value) }, loc);
+  }
+
+  let orderFields(mut this, checked: CheckedProject, cx: Lowerer, move a: IrPlace, move b: IrPlace, move ty: IrType, order: u32, done: u32, depth: usize, equality: bool, span: Span, loc: Loc): Lowered<unit> {
+    if (depth == 0) {
+      return Result.Err {
+        error: this.unsupported(checked, cx, span, "a comparison of a recursive type");
+      };
+    }
+
+    let (right, _) = this.derefAll(move b, ty.clone());
+    let (left, shape) = this.derefAll(move a, move ty);
+
+    if (shape is .Unit) {
+      return Result.Ok { value: () };
+    }
+
+    // `cmp` orders floats by their keys (04 §11.02.13); `eq` compares
+    // them as `==` does.
+    if (shape is .Float { kind: floatKind }) {
+      if (!equality) {
+        let x = floatKeyPlace(mut this, cx, left.clone(), floatKind, loc);
+        let y = floatKeyPlace(mut this, cx, right.clone(), floatKind, loc);
+        this.orderScalars(cx, move x, move y, order, done, loc);
+
+        return Result.Ok { value: () };
+      }
+    }
+
+    if (shape is .Int { kind: _ } || shape is .Float { kind: _ } || shape is .Bool || shape is .Char) {
+      this.orderScalars(cx, move left, move right, order, done, loc);
+
+      return Result.Ok { value: () };
+    }
+
+    // Text has equality and no order: different text is unordered.
+    if (shape is .Ptr { mutable: _, target }) {
+      let inner: IrType = target.clone();
+
+      if (inner is .Str) {
+        let same = compareTemp(mut this, cx, CmpOp.Eq, Operand.Copy { place: left }, Operand.Copy {
+          place: right;
+        }, loc);
+
+        this.branchOrSet(move same, order, orderUnordered(), done, loc);
+
+        return Result.Ok { value: () };
+      }
+    }
+
+    // Two `()`s are equal (01 §05.04.02 "Built-in operator traits").
+    if (shape is .Unit) {
+      return Result.Ok { value: () };
+    }
+
+    if (shape is .Tuple { elements }) {
+      return this.orderTupleFields(checked, cx, left, right, elements, order, done, depth, equality, span, loc);
+    }
+
+    // An array compares its elements in index order: both have the same
+    // length.
+    if (shape is .Array { element, length }) {
+      let elementType: IrType = element.clone();
+
+      return this.orderArrayFields(checked, cx, left, right, move elementType, length, order, done, depth, equality, span, loc);
+    }
+
+    if (shape is .Named { index }) {
+      return this.orderNamedFields(checked, cx, left, right, index, order, done, depth, equality, span, loc);
+    }
+
+    return Result.Err {
+      error: this.unsupported(checked, cx, span, "a comparison of values that aren't numbers, `bool`, `char`, text, records, unions or tuples");
+    };
+  }
+
+  // Compares each element of a tuple.
+  let orderTupleFields(mut this, checked: CheckedProject, cx: Lowerer, left: IrPlace, right: IrPlace, elements: Vec<IrType>, order: u32, done: u32, depth: usize, equality: bool, span: Span, loc: Loc): Lowered<unit> {
+    for (let index in 0..Vec.len(elements)) {
+      let x = fieldOf(left, Option.None, u32.fromLossy(index));
+      let y = fieldOf(right, Option.None, u32.fromLossy(index));
+
+      this.orderFields(checked, cx, move x, move y, elements[index].clone(), order, done, depth
+        - 1, equality, span, loc) |> try;
+    }
+
+    return Result.Ok { value: () };
+  }
+
+  // An array's elements in index order.
+  let orderArrayFields(mut this, checked: CheckedProject, cx: Lowerer, left: IrPlace, right: IrPlace, move element: IrType, length: u64, order: u32, done: u32, depth: usize, equality: bool, span: Span, loc: Loc): Lowered<unit> {
+    let position = this.local(usizeType(), Option.None);
+    this.assign(IrPlace.ofLocal(position), Rvalue.Use { operand: usizeConstant(0) }, loc);
+
+    let head = this.newBlock();
+    let inside = this.newBlock();
+    let after = this.newBlock();
+    this.terminate(TerminatorKind.Goto { target: head }, loc);
+    this.switchTo(head);
+
+    let limit = usizeConstant(i128.fromLossy(length));
+
+    let more = compareTemp(mut this, cx, CmpOp.Lt, Operand.Copy {
+      place: IrPlace.ofLocal(position);
+    }, move limit, loc);
+
+    this.terminate(TerminatorKind.Branch { condition: more; then: inside; otherwise: after }, loc);
+    this.switchTo(inside);
+
+    let x = indexed(left, position);
+    let y = indexed(right, position);
+
+    this.orderFields(checked, cx, move x, move y, move element, order, done, depth
+      - 1, equality, span, loc) |> try;
+
+    advancePosition(mut this, position, loc);
+    this.terminate(TerminatorKind.Goto { target: head }, loc);
+    this.switchTo(after);
+
+    return Result.Ok { value: () };
+  }
+
+  // A named type: text, a `Vec`, a record or a union.
+  let orderNamedFields(mut this, checked: CheckedProject, cx: Lowerer, left: IrPlace, right: IrPlace, index: u32, order: u32, done: u32, depth: usize, equality: bool, span: Span, loc: Loc): Lowered<unit> {
+    // A `String` compares as the text it holds: a `&str` over its buffer
+    // (field 0) and length (field 1).
+    if (isTextType(cx, index)) {
+      let zero = this.local(usizeType(), Option.None);
+      this.assign(IrPlace.ofLocal(zero), Rvalue.Use { operand: usizeConstant(0) }, loc);
+
+      let x = textSlice(mut this, cx, left, zero, loc);
+      let y = textSlice(mut this, cx, right, zero, loc);
+      let same = compareTemp(mut this, cx, CmpOp.Eq, move x, move y, loc);
+      this.branchOrSet(move same, order, orderUnordered(), done, loc);
+
+      return Result.Ok { value: () };
+    }
+
+    // A `Vec` compares its elements in index order, then its length, as
+    // the interpreter does.
+    if (isListType(cx, index)) {
+      return this.orderListFields(checked, cx, left, right, index, order, done, depth, equality, span, loc);
+    }
+
+    if (recordFields(cx, index) is .Some(members)) {
+      return this.orderRecordFields(checked, cx, left, right, members, order, done, depth, equality, span, loc);
+    }
+
+    if (unionVariants(cx, index) is .Some(variants)) {
+      return this.orderUnionFields(checked, cx, left, right, variants, order, done, depth, equality, span, loc);
+    }
+
+    return Result.Ok { value: () };
+  }
+
+  // A `Vec`'s elements in index order, then its length.
+  let orderListFields(mut this, checked: CheckedProject, cx: Lowerer, left: IrPlace, right: IrPlace, index: u32, order: u32, done: u32, depth: usize, equality: bool, span: Span, loc: Loc): Lowered<unit> {
+    let .Some(members) = recordFields(cx, index) else {
+      return Result.Err {
+        error: this.unsupported(checked, cx, span, "a `Vec` that isn't a record");
+      };
+    };
+
+    let .Some(element) = bufferElement(members[0].ty) else {
+      return Result.Err {
+        error: this.unsupported(checked, cx, span, "a `Vec` without its buffer");
+      };
+    };
+
+    let countLeft = fieldOf(left, Option.None, 1);
+    let countRight = fieldOf(right, Option.None, 1);
+    let position = this.local(usizeType(), Option.None);
+    this.assign(IrPlace.ofLocal(position), Rvalue.Use { operand: usizeConstant(0) }, loc);
+
+    let head = this.newBlock();
+    let inside = this.newBlock();
+    let after = this.newBlock();
+    this.terminate(TerminatorKind.Goto { target: head }, loc);
+    this.switchTo(head);
+
+    let inLeft = compareTemp(mut this, cx, CmpOp.Lt, Operand.Copy {
+      place: IrPlace.ofLocal(position);
+    }, Operand.Copy { place: countLeft.clone() }, loc);
+
+    let inRight = compareTemp(mut this, cx, CmpOp.Lt, Operand.Copy {
+      place: IrPlace.ofLocal(position);
+    }, Operand.Copy { place: countRight.clone() }, loc);
+
+    let both = this.temp(cx, IrType.Bool, Rvalue.Binary {
+      op: BinOp.And;
+      left: inLeft;
+      right: inRight;
+    }, loc);
+
+    this.terminate(TerminatorKind.Branch { condition: both; then: inside; otherwise: after }, loc);
+    this.switchTo(inside);
+
+    let x = indexed(fieldOf(left, Option.None, 0), position);
+    let y = indexed(fieldOf(right, Option.None, 0), position);
+
+    this.orderFields(checked, cx, move x, move y, move element, order, done, depth
+      - 1, equality, span, loc) |> try;
+
+    advancePosition(mut this, position, loc);
+    this.terminate(TerminatorKind.Goto { target: head }, loc);
+    this.switchTo(after);
+    this.orderScalars(cx, move countLeft, move countRight, order, done, loc);
+
+    return Result.Ok { value: () };
+  }
+
+  // Each field of a record.
+  let orderRecordFields(mut this, checked: CheckedProject, cx: Lowerer, left: IrPlace, right: IrPlace, members: Vec<Field>, order: u32, done: u32, depth: usize, equality: bool, span: Span, loc: Loc): Lowered<unit> {
+    for (let at in 0..Vec.len(members)) {
+      let x = fieldOf(left, Option.None, u32.fromLossy(at));
+      let y = fieldOf(right, Option.None, u32.fromLossy(at));
+
+      this.orderFields(checked, cx, move x, move y, members[at].ty.clone(), order, done, depth
+        - 1, equality, span, loc) |> try;
+    }
+
+    return Result.Ok { value: () };
+  }
+
+  // A union: the variant held, then the fields of that variant.
+  let orderUnionFields(mut this, checked: CheckedProject, cx: Lowerer, left: IrPlace, right: IrPlace, variants: Vec<Variant>, order: u32, done: u32, depth: usize, equality: bool, span: Span, loc: Loc): Lowered<unit> {
+    let x = this.temp(cx, IrType.Int { kind: IntKind.U32 }, Rvalue.Discriminant {
+      place: left.clone();
+    }, loc);
+
+    let y = this.temp(cx, IrType.Int { kind: IntKind.U32 }, Rvalue.Discriminant {
+      place: right.clone();
+    }, loc);
+
+    let same = compareTemp(mut this, cx, CmpOp.Eq, x.clone(), move y, loc);
+    this.branchOrSet(move same, order, orderUnordered(), done, loc);
+
+    let after = this.newBlock();
+
+    for (let at in 0..Vec.len(variants)) {
+      if (Vec.len(variants[at].fields) > 0) {
+        this.orderVariantFields(checked, cx, left, right, x.clone(), u32.fromLossy(at), variants[at].fields, order, done, after, depth, equality, span, loc) |> try;
+      }
+    }
+
+    this.terminate(TerminatorKind.Goto { target: after }, loc);
+    this.switchTo(after);
+
+    return Result.Ok { value: () };
+  }
+
+  // The fields of one variant, compared when `held` is its index.
+  let orderVariantFields(mut this, checked: CheckedProject, cx: Lowerer, left: IrPlace, right: IrPlace, held: Operand, variant: u32, members: Vec<Field>, order: u32, done: u32, after: u32, depth: usize, equality: bool, span: Span, loc: Loc): Lowered<unit> {
+    let thisOne = compareTemp(mut this, cx, CmpOp.Eq, held.clone(), u32Constant(i128.fromLossy(variant)), loc);
+    let inside = this.newBlock();
+    let other = this.newBlock();
+
+    this.terminate(TerminatorKind.Branch {
+      condition: thisOne;
+      then: inside;
+      otherwise: other;
+    }, loc);
+
+    this.switchTo(inside);
+
+    let written = Option.Some { value: variant };
+
+    for (let at in 0..Vec.len(members)) {
+      let x = fieldOf(left, written, u32.fromLossy(at));
+      let y = fieldOf(right, written, u32.fromLossy(at));
+
+      this.orderFields(checked, cx, move x, move y, members[at].ty.clone(), order, done, depth
+        - 1, equality, span, loc) |> try;
+    }
+
+    this.terminate(TerminatorKind.Goto { target: after }, loc);
+    this.switchTo(other);
+
+    return Result.Ok { value: () };
+  }
+
+  let orderScalars(mut this, cx: Lowerer, move a: IrPlace, move b: IrPlace, order: u32, done: u32, loc: Loc): unit {
+    let equal = compareTemp(mut this, cx, CmpOp.Eq, Operand.Copy {
+      place: a.clone();
+    }, Operand.Copy { place: b.clone() }, loc);
+
+    let differ = this.newBlock();
+    let next = this.newBlock();
+    this.terminate(TerminatorKind.Branch { condition: equal; then: next; otherwise: differ }, loc);
+    this.switchTo(differ);
+
+    let less = compareTemp(mut this, cx, CmpOp.Lt, Operand.Copy { place: a.clone() }, Operand.Copy {
+      place: b.clone();
+    }, loc);
+
+    let notLess = this.newBlock();
+    let isLess = this.newBlock();
+
+    this.terminate(TerminatorKind.Branch {
+      condition: less;
+      then: isLess;
+      otherwise: notLess;
+    }, loc);
+
+    this.switchTo(isLess);
+    this.setOrder(order, orderLess(), loc);
+    this.terminate(TerminatorKind.Goto { target: done }, loc);
+    this.switchTo(notLess);
+
+    let greater = compareTemp(mut this, cx, CmpOp.Gt, Operand.Copy {
+      place: a.clone();
+    }, Operand.Copy { place: b.clone() }, loc);
+
+    let isGreater = this.newBlock();
+    let unordered = this.newBlock();
+
+    this.terminate(TerminatorKind.Branch {
+      condition: greater;
+      then: isGreater;
+      otherwise: unordered;
+    }, loc);
+
+    this.switchTo(isGreater);
+    this.setOrder(order, orderGreater(), loc);
+    this.terminate(TerminatorKind.Goto { target: done }, loc);
+    this.switchTo(unordered);
+    this.setOrder(order, orderUnordered(), loc);
+    this.terminate(TerminatorKind.Goto { target: done }, loc);
+    this.switchTo(next);
+  }
+
+  let branchOrSet(mut this, move condition: Operand, order: u32, value: i128, done: u32, loc: Loc): unit {
+    let next = this.newBlock();
+    let fail = this.newBlock();
+
+    this.terminate(TerminatorKind.Branch {
+      condition: condition;
+      then: next;
+      otherwise: fail;
+    }, loc);
+
+    this.switchTo(fail);
+    this.setOrder(order, value, loc);
+    this.terminate(TerminatorKind.Goto { target: done }, loc);
+    this.switchTo(next);
+  }
+}

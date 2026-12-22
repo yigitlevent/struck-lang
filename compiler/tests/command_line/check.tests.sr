@@ -1,0 +1,105 @@
+import command_line:test_helpers(mainRange);
+import driver:test_helpers(analyzeResolved, freshRoot, mainRoot, resolveRoot);
+
+
+// `struck check`'s rendering of diagnostics and its summary line (05 §14.01).
+
+// acceptsTheCommandLineDefinition: not ported, it asserts clap's derive of `Cli`; `parseLine` takes the argument list itself and its tests are the command line's own.
+
+// A full check's diagnostics for `types` and `source`, each as `struck check`
+// prints it.
+let shownDiagnostics(types: str, source: str): Vec<String> {
+  let root = mainRoot(types, source);
+  let resolved = resolveRoot(root);
+  let mut found: Vec<Diagnostic> = resolved.diagnostics.clone();
+  let mut analysis = analyzeResolved(move resolved);
+
+  for (let diagnostic in Vec.drain(mut analysis.diagnostics)) {
+    Vec.push(mut found, move diagnostic);
+  }
+
+  let mut shown: Vec<String> = Vec.new();
+
+  for (let diagnostic in found) {
+    Vec.push(mut shown, render(root, diagnostic));
+  }
+
+  return shown;
+}
+
+// The first line of `shown` that holds `code`.
+let lineWith(shown: Vec<String>, code: str): Option<String> {
+  for (let line in shown) {
+    if (line.contains(code)) {
+      return Option.Some { value: line.clone() };
+    }
+  }
+
+  return Option.None;
+}
+
+test "acceptsADiagnosticRenderedWithItsLineColumnAndNotes" {
+  let root = mainRoot("", "let a = 1;\nlet b = a;\n");
+  let mut diagnostic = Diagnostic.error("O0001", String.from("use of a moved value"), mainRange(19));
+
+  Vec.push(mut diagnostic.related, RelatedLocation {
+    message: String.from("moved here");
+    range: mainRange(4);
+  });
+
+  let shown = render(root, diagnostic);
+
+  assert(shown
+    == "src/main.sr:2:9: error[O0001]: use of a moved value\n  = src/main.sr:1:5: moved here");
+}
+
+test "acceptsALocationByByteWhenTheFileIsGone" {
+  let root = freshRoot("command-line-gone");
+  let diagnostic = Diagnostic.error("P0001", String.from("expected `;`"), mainRange(7));
+  let shown = render(root, diagnostic);
+  assert(shown.startsWith("src/main.sr@7: error[P0001]"));
+}
+
+let diagnosticsOf(errors: usize, warnings: usize): Vec<Diagnostic> {
+  let mut all: Vec<Diagnostic> = Vec.new();
+
+  for (let index in 0..errors) {
+    Vec.push(mut all, Diagnostic.error("O0001", String.from("m"), mainRange(0)));
+  }
+
+  for (let index in 0..warnings) {
+    let mut warning = Diagnostic.error("O0001", String.from("m"), mainRange(0));
+    warning.severity = Severity.Warning;
+    Vec.push(mut all, move warning);
+  }
+
+  return all;
+}
+
+test "acceptsSummariesCountingErrorsAndWarnings" {
+  assert(summary(diagnosticsOf(0, 0)) == "no errors");
+  assert(summary(diagnosticsOf(0, 1)) == "no errors, 1 warning");
+  assert(summary(diagnosticsOf(1, 0)) == "1 error");
+  assert(summary(diagnosticsOf(2, 2)) == "2 errors, 2 warnings");
+}
+
+test "acceptsAPreludePlaceRenderedWithItsLineAndColumn" {
+  let shown = shownDiagnostics("type Bin = \{ value: i32; }\nimpl Bin = \{ let drop(mut this): unit; }\n", "impl Bin = \{\n  let drop(mut this) \{ let line = \"\{this.value}\"; }\n}\nlet main() \{}\n");
+
+  let line = lineWith(shown, "error[O0008]");
+  assert(Option.isSome(line));
+  let text = Option.unwrap(move line);
+  assert(text.startsWith("src/main.sr:2:"));
+  assert(text.contains("<core>/prelude.sr:"));
+  assert(!text.contains("@"));
+}
+
+test "acceptsAMissingTraitMethodRenderedWithItsLineAndColumn" {
+  let shown = shownDiagnostics("type Bin = \{ value: i32; }\nimpl Bin = \{ when Clone; }\n", "let main() \{}\n");
+  let line = lineWith(shown, "error[T0040]");
+  assert(Option.isSome(line));
+  let text = Option.unwrap(move line);
+  assert(text.startsWith("types/main.srd:2:"));
+  assert(text.contains("<core>/prelude.srd:"));
+  assert(!text.contains("@"));
+}

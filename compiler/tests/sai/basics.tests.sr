@@ -1,0 +1,734 @@
+import driver:test_helpers(mainRoot, writeFile);
+import sai:json(copyJson);
+import sai:test_helpers(assertAbout, at, call, callError, canonicalAt, defaultSource, defaultTypes, hasField, initializeAt, jsonAt, jsonText, layoutOf, lenAt, moveAndExternSource, moveAndExternTypes, offsetOf, readAt, saiAt, saiProject, sameJson, textAt);
+
+
+// Fails the test with `why` when `holds` is false.
+let assertWhy(holds: bool, why: str): unit {
+  if (!holds) {
+    panic("assertion failed: {why}");
+  }
+}
+
+// Whether the value at `path` is a string.
+let isText(value: Json, path: str): bool {
+  let found = at(value, path);
+  return found is .Text { value: _ };
+}
+
+// The `code` of each item of the array at `path`, joined by spaces.
+let codesText(value: Json, path: str): String {
+  let mut codes: Vec<String> = Vec.new();
+  let count = lenAt(value, path);
+  let mut index: usize = 0;
+
+  while (index < count) {
+    Vec.push(mut codes, textAt(value, "{path}.{index}.code"));
+    index = index + 1;
+  }
+
+  return joinedBy(codes, " ");
+}
+
+// `parts` joined by `separator`.
+let joinedBy(parts: Vec<String>, separator: str): String {
+  let mut text = String.new();
+  let mut first = true;
+
+  for (let part in parts) {
+    if (!first) {
+      String.push(mut text, separator);
+    }
+
+    String.push(mut text, part);
+    first = false;
+  }
+
+  return text;
+}
+
+// The text `range` (`start_byte`, `end_byte`) covers in `text`.
+let spanText(text: str, value: Json, path: str): String {
+  let start = usize.fromLossy(Option.unwrap(at(value, "{path}.start_byte").asU64()));
+  let end = usize.fromLossy(Option.unwrap(at(value, "{path}.end_byte").asU64()));
+  return String.from(Option.unwrap(text.slice(start, end)));
+}
+
+// `value`, an object, without its field `key`.
+let withoutField(value: Json, key: str): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+
+  if (value is .Object { fields: found }) {
+    for (let field in found) {
+      if (field.key != key) {
+        Vec.push(mut fields, JsonField { key: field.key.clone(); value: copyJson(field.value) });
+      }
+    }
+  }
+
+  return Json.Object { fields: fields };
+}
+
+// `value`, an object, with a field `key` holding `null` added.
+let withNullField(value: Json, key: str): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+
+  if (value is .Object { fields: found }) {
+    for (let field in found) {
+      Vec.push(mut fields, JsonField { key: field.key.clone(); value: copyJson(field.value) });
+    }
+  }
+
+  Vec.push(mut fields, JsonField { key: String.from(key); value: Json.Null });
+  return Json.Object { fields: fields };
+}
+
+// The result the session keeps for its pages.
+let keptPage(sai: Sai): Arc<Json> {
+  let pages = sai.pages.lock();
+  return keptOf(pages);
+}
+
+let keptOf(pages: Option<(String, Arc<Json>)>): Arc<Json> {
+  if (pages is .Some(entry)) {
+    if (entry is (kept, value)) {
+      return value.clone();
+    }
+  }
+
+  panic("a kept result");
+}
+
+let inspectFunction(sai: Sai, name: str): Json {
+  return call(sai, "symbol.inspect", "\{\"symbol\": \{\"module\": \"main\", \"name\": \"{name}\", \"kind\": \"function\"}}");
+}
+
+let inspectMethod(sai: Sai, name: str): Json {
+  return call(sai, "symbol.inspect", "\{\"symbol\": \{\"module\": \"main\", \"name\": \"{name}\", \"kind\": \"method\"}}");
+}
+
+let inspectType(sai: Sai, name: str): Json {
+  return call(sai, "type.inspect", "\{\"type\": \{\"module\": \"main\", \"name\": \"{name}\"}}");
+}
+
+test "acceptsCodeCheckOfTheDefaultProject" {
+  let root = saiProject(defaultTypes(), defaultSource());
+  let sai = saiAt(root);
+  let result = call(sai, "code.check", "\{\"project_root\": {jsonText(root)}}");
+  assert(lenAt(result, "diagnostics") == 0);
+  assert(lenAt(result, "checked_files") == 2);
+}
+
+test "acceptsCodeCheckPagesFactArraysWithinTheOutputBudget" {
+  let root = saiProject(moveAndExternTypes(), moveAndExternSource());
+  let sai = saiAt(root);
+  // A one-item budget serves only the highest-priority array
+  // (`diagnostics`) and defers the rest behind a continuation.
+  let first = call(sai, "code.check", "\{\"project_root\": {jsonText(root)}, \"output_budget\": \{\"max_items\": 1}}");
+  assertAbout(lenAt(first, "diagnostics") == 1, first);
+  assertAbout(sameJson(first, "safety_facts", "[]"), first);
+  assertAbout(sameJson(first, "extern_items", "[]"), first);
+  assertAbout(sameJson(first, "checked_files", "[]"), first);
+  assertAbout(jsonAt(first, "meta.truncated") == "true", first);
+  assertAbout(isText(first, "meta.continuation"), first);
+
+  // Following the continuation keeps returning the deferred facts.
+  let token = jsonText(textAt(first, "meta.continuation"));
+  let second = call(sai, "code.check", "\{\"project_root\": {jsonText(root)}, \"output_budget\": \{\"max_items\": 1}, \"continuation\": {token}}");
+  assertAbout(jsonAt(second, "meta.truncated") == "true", second);
+  assertAbout(sameJson(second, "diagnostics", "[]"), second);
+}
+
+test "acceptsThePagesOfOneCodeCheckFromOneEncoding" {
+  let root = saiProject(moveAndExternTypes(), moveAndExternSource());
+  let sai = saiAt(root);
+  let whole = call(sai, "code.check", "\{}");
+  let mut paged: Vec<String> = Vec.new();
+  let mut continuation = String.from("null");
+  let mut encoding: Option<Arc<Json>> = Option.None;
+  let mut more = true;
+
+  while (more) {
+    let page = call(sai, "code.check", "\{\"output_budget\": \{\"max_items\": 1}, \"continuation\": {continuation}}");
+
+    // A continuation reads the result the first page encoded: the session
+    // still holds it.
+    if (encoding is .Some(first)) {
+      assertWhy(Arc.strongCount(first) > 1, "a page encoded the result again");
+    }
+    else {
+      encoding = Option.Some(keptPage(sai));
+    }
+
+    let count = lenAt(page, "safety_facts");
+    let mut index: usize = 0;
+
+    while (index < count) {
+      Vec.push(mut paged, canonicalAt(page, "safety_facts.{index}"));
+      index = index + 1;
+    }
+
+    if (isText(page, "meta.continuation")) {
+      continuation = jsonText(textAt(page, "meta.continuation"));
+    }
+    else {
+      more = false;
+    }
+  }
+
+  let total = lenAt(whole, "safety_facts");
+  assertWhy(Vec.len(paged) == total, "the pages hold the facts of one call");
+  let mut index: usize = 0;
+
+  while (index < total) {
+    assertWhy(paged[index]
+      == canonicalAt(whole, "safety_facts.{index}"), "the pages hold the facts of one call");
+
+    index = index + 1;
+  }
+
+  assertWhy(Vec.len(paged) > 0, "the project has facts");
+}
+
+test "acceptsCodeCheckStaysDecodableForPhaseOneClients" {
+  let root = saiProject(defaultTypes(), defaultSource());
+  let sai = saiAt(root);
+  // An older client can negotiate 1.0.0 and still get a well-formed result;
+  // the new fact fields are additive and ignored by older clients.
+  let init = call(sai, "sai.initialize", "\{\"supported_schema_versions\": [\"1.0.0\"]}");
+  assertAbout(textAt(init, "schema_version") == "1.0.0", init);
+
+  let result = call(sai, "code.check", "\{\"project_root\": {jsonText(root)}}");
+  assertAbout(hasField(result, "", "safety_facts"), result);
+  assertAbout(hasField(result, "", "extern_items"), result);
+  // The typed decoder still round-trips the additive response back into
+  // the `CodeCheckResult` contract.
+  let typed = Result.expect(CodeCheckResult.fromJson(result), "code.check response round-trips");
+  assert(Vec.len(typed.safetyFacts) == lenAt(result, "safety_facts"));
+  assert(Vec.len(typed.externItems) == lenAt(result, "extern_items"));
+  // A 1.2.0-shaped payload lacking the new fields still decodes (they
+  // default), preserving backward compatibility for older clients.
+  let legacy = withoutField(withoutField(result, "safety_facts"), "extern_items");
+  let decoded = Result.expect(CodeCheckResult.fromJson(legacy), "legacy 1.2.0 response decodes");
+  assert(Vec.len(decoded.safetyFacts) == 0);
+  assert(Vec.len(decoded.externItems) == 0);
+  // And an unknown field is rejected, not silently ignored.
+  let poisoned = withNullField(result, "unexpected");
+  assert(Result.isErr(CodeCheckResult.fromJson(poisoned)));
+}
+
+test "acceptsNonPubFieldAccessInMirroredModule" {
+  // A mirrored module reads a field without `pub` with no R0004.
+  let root = saiProject("type Bin = \{ value: i32; }", "let main(x: i32) \{let b: Bin = \{ value: x };let _ = b.value;}");
+  let sai = saiAt(root);
+  let result = call(sai, "code.check", "\{\"project_root\": {jsonText(root)}}");
+  let count = lenAt(result, "diagnostics");
+  let mut index: usize = 0;
+
+  while (index < count) {
+    assertAbout(textAt(result, "diagnostics.{index}.code") != "R0004", result);
+    index = index + 1;
+  }
+}
+
+// A `move` parameter given to `Thread.spawn` through another function runs
+// on another thread (04 §11.03.05 "Signature and OwnershipInfo").
+test "acceptsInspectingAParameterThatRunsOnAnotherThread" {
+  let root = saiProject("", "let start<F: Send + Fn() -> usize>(move f: F): JoinHandle<usize> \{ return Thread.spawn(move f); }let launch<F: Send + Fn() -> usize>(move f: F, n: usize): JoinHandle<usize> \{ return start(move f); }let main(): usize \{ let h = launch(() => \{ return 1; }, 2); return JoinHandle.join(move h); }");
+  let current = saiAt(root);
+  initializeAt(current, "1.44.0");
+  let inspected = inspectFunction(current, "launch");
+  assertAbout(sameJson(inspected, "ownership.parameters.0.on_a_thread", "true"), inspected);
+  assertAbout(!hasField(inspected, "ownership.parameters.1", "on_a_thread"), inspected);
+
+  let older = saiAt(root);
+  initializeAt(older, "1.43.0");
+  let inspectedOlder = inspectFunction(older, "launch");
+  assertAbout(!hasField(inspectedOlder, "ownership.parameters.0", "on_a_thread"), inspectedOlder);
+}
+
+// A method gives the fields of `this` its call lends (02 §06.01.08), from
+// 1.45.0.
+test "acceptsInspectingTheFieldsAMethodCallLends" {
+  let root = saiProject("type Fleet = \{ ships: Vec<i32>; burned: i32; }impl Fleet = \{ let note(mut this, fuel: i32): unit; let log(mut this): unit; }", "let count(fleet: Fleet): i32 \{ return fleet.burned; }impl Fleet = \{let note(mut this, fuel: i32): unit \{ this.burned = this.burned + fuel; }let log(mut this): unit \{ this.burned = count(this); }}");
+  let current = saiAt(root);
+  initializeAt(current, "1.45.0");
+  let note = inspectMethod(current, "Fleet.note");
+  assertAbout(sameJson(note, "ownership.receiver_fields.writes", "[\"burned\"]"), note);
+  assertAbout(!hasField(note, "ownership.receiver_fields", "whole"), note);
+  let log = inspectMethod(current, "Fleet.log");
+
+  assertAbout(isText(log, "ownership.receiver_fields.whole")
+    && textAt(log, "ownership.receiver_fields.whole").contains("as a value"), log);
+
+  let older = saiAt(root);
+  initializeAt(older, "1.44.0");
+  let olderNote = inspectMethod(older, "Fleet.note");
+  assertAbout(!hasField(olderNote, "ownership", "receiver_fields"), olderNote);
+}
+
+// A computed set gives the call that brings each effect (03 §09.03.02),
+// from 1.46.0.
+test "acceptsInspectingTheCauseOfEachEffect" {
+  let source = "let report(n: i32) \{ let b = Box.new(n); print(\"count\"); }";
+  let root = saiProject("", source);
+  let current = saiAt(root);
+  initializeAt(current, "1.46.0");
+  let inspected = inspectFunction(current, "report");
+  let mut shown: Vec<String> = Vec.new();
+  let count = lenAt(inspected, "effects.causes");
+  let mut index: usize = 0;
+
+  while (index < count) {
+    let start = Option.unwrapOr(at(inspected, "effects.causes.{index}.range.start_byte").asU64(), 0);
+    let effect = textAt(inspected, "effects.causes.{index}.effect");
+    let what = textAt(inspected, "effects.causes.{index}.what");
+    Vec.push(mut shown, "{effect} | {what} | {start}");
+    index = index + 1;
+  }
+
+  let boxAt = offsetOf(source, "Box.new", 0);
+  let printAt = offsetOf(source, "print", 0);
+  let expected = "alloc | calls `Box.new` | {boxAt}; io | calls `print` | {printAt}";
+  assertAbout(joinedBy(shown, "; ") == expected, inspected);
+
+  let older = saiAt(root);
+  initializeAt(older, "1.45.0");
+  let olderInspected = inspectFunction(older, "report");
+  assertAbout(!hasField(olderInspected, "effects", "causes"), olderInspected);
+}
+
+test "acceptsInspectingTheCaptureFactsOfEachLambdaInAFunction" {
+  let root = saiProject("", "let main(): i32 \{let offset = 3;let mut total: i64 = 0;let add = (x: i32) => \{ total = total + 1; return x + offset; };let one = () => \{ return 1; };return add(1) + one();}");
+  let sai = saiAt(root);
+  initializeAt(sai, "1.43.0");
+  let inspected = inspectFunction(sai, "main");
+  assertAbout(lenAt(inspected, "closures") == 2, inspected);
+  let mut kinds: Vec<String> = Vec.new();
+  let count = lenAt(inspected, "closures.0.captures");
+  let mut index: usize = 0;
+
+  while (index < count) {
+    let capture = "closures.0.captures.{index}";
+    let size = Option.unwrap(at(inspected, "{capture}.estimated_size").asU64());
+    let name = textAt(inspected, "{capture}.name");
+    let kind = textAt(inspected, "{capture}.kind");
+    Vec.push(mut kinds, "{name} {kind} {size}");
+    index = index + 1;
+  }
+
+  assertAbout(joinedBy(kinds, ", ") == "total borrow_mutable 8, offset copy 4", inspected);
+  assertAbout(sameJson(inspected, "closures.0.estimated_size", "12"), inspected);
+  // The exact environment: a pointer at 0,
+  // the `i32` at 8, and 4 bytes of trailing padding.
+  assertAbout(sameJson(inspected, "closures.0.environment.size", "16"), inspected);
+  assertAbout(sameJson(inspected, "closures.0.environment.alignment", "8"), inspected);
+  assertAbout(sameJson(inspected, "closures.0.environment.padding", "4"), inspected);
+  assertAbout(textAt(inspected, "closures.0.environment.fields.1.name") == "offset", inspected);
+  assertAbout(sameJson(inspected, "closures.0.environment.fields.1.offset", "8"), inspected);
+  // From 1.43.0 a field's type is a `TypeExpr`, as in `layout.inspect`.
+  assertAbout(sameJson(inspected, "closures.0.environment.fields.1.type", "\{\"kind\": \"primitive\", \"name\": \"i32\"}"), inspected);
+  assertAbout(sameJson(inspected, "closures.1.environment.size", "0"), inspected);
+  assertAbout(lenAt(inspected, "closures.0.copy_sites") == 1, inspected);
+
+  assertAbout(canonicalAt(inspected, "closures.0.copy_sites.0")
+    == canonicalAt(inspected, "closures.0.captures.1.range"), inspected);
+
+  assertAbout(sameJson(inspected, "closures.1.captures", "[]"), inspected);
+  assertAbout(sameJson(inspected, "closures.1.estimated_size", "0"), inspected);
+}
+
+test "acceptsInspectingNoClosuresForAFunctionWithoutLambdas" {
+  let root = saiProject("", "let main(): i32 \{ return 1; }");
+  let sai = saiAt(root);
+  let inspected = inspectFunction(sai, "main");
+  assertAbout(!hasField(inspected, "", "closures"), inspected);
+}
+
+let puts(): str { return "extern \"C\" \{ @effects(io) import let puts(n: i32): i32; }"; }
+
+// `code.fix` writes every proven repair to disk and
+// reports what it fixed, what is left and the new snapshot.
+test "acceptsFixingARedundantEffectsOnDisk" {
+  let externs = puts();
+  let source = "{externs}@effects(unsafe) let log(n: i32) \{ unsafe \{ puts(n); } }let shout(n: i32) \{ log(n); }";
+  let root = mainRoot("", source);
+  let sai = saiAt(root);
+  let fixed = call(sai, "code.fix", "\{}");
+  let onDisk = readAt(root, "src/main.sr");
+  assertWhy(!onDisk.contains("@effects(unsafe) let log") && onDisk.contains("let log"), "{onDisk}");
+  assertAbout(lenAt(fixed, "edits") == 1, fixed);
+  assertAbout(codesText(fixed, "fixed") == "W0006", fixed);
+  assertAbout(sameJson(fixed, "diagnostics", "[]"), fixed);
+  let snapshot = textAt(fixed, "snapshot");
+  assertAbout(isText(fixed, "snapshot") && String.len(snapshot) > 0, fixed);
+  assertAbout(jsonAt(fixed, "meta.truncated") == "false", fixed);
+
+  // Nothing is left to fix, so a second call changes nothing.
+  let again = call(sai, "code.fix", "\{}");
+  assertAbout(sameJson(again, "edits", "[]"), again);
+  assertAbout(jsonAt(again, "snapshot") == jsonText(snapshot), again);
+
+  // The snapshot follows the sources.
+  writeFile(root, "src/other.sr", "let one(): i32 \{ return 1; }");
+  let changed = call(sai, "code.fix", "\{}");
+  assertAbout(jsonAt(changed, "snapshot") != jsonText(snapshot), changed);
+}
+
+// A section's signature and its body's types both restate the trait
+// (01 §05.04.06): `code.fix` removes them, in the `.srd` and the `.sr`.
+test "acceptsFixingASectionThatRestatesItsTrait" {
+  let root = mainRoot("type Point = \{ x: i64; }trait Join = \{ let join(this, other: Self): i64; }impl Point = \{ when Copy; when Join \{ let join(this, other: Point): i64; } }", "impl Point = \{ when Join \{ let join(this, other: Point): i64 \{ return this.x + other.x; } } }let main(): i64 \{ let p = Point \{ x: 1 }; return p.join(p); }");
+  let sai = saiAt(root);
+  let fixed = call(sai, "code.fix", "\{}");
+  let mut codes: Vec<String> = Vec.new();
+  let count = lenAt(fixed, "fixed");
+  let mut index: usize = 0;
+
+  while (index < count) {
+    Vec.push(mut codes, textAt(fixed, "fixed.{index}.code"));
+    index = index + 1;
+  }
+
+  Vec.sort(mut codes);
+  assertAbout(joinedBy(codes, " ") == "W0007 W0009 W0009", fixed);
+  assertAbout(sameJson(fixed, "diagnostics", "[]"), fixed);
+  let schemaText = readAt(root, "types/main.srd");
+  assertWhy(schemaText.contains("when Join;"), "{schemaText}");
+  let source = readAt(root, "src/main.sr");
+  assertWhy(source.contains("let join(this, other) \{"), "{source}");
+}
+
+test "acceptsCodeFixLeavesADiagnosticWithoutAProvenRepair" {
+  let source = "let f(): i32 \{ return true; }";
+  let root = mainRoot("", source);
+  let sai = saiAt(root);
+  let fixed = call(sai, "code.fix", "\{}");
+  assertAbout(sameJson(fixed, "edits", "[]"), fixed);
+  assertAbout(sameJson(fixed, "fixed", "[]"), fixed);
+  assertAbout(lenAt(fixed, "diagnostics") == 1, fixed);
+  let onDisk = readAt(root, "src/main.sr");
+  assertWhy(onDisk == source, "{onDisk}");
+  let error = callError(sai, "code.fix", "\{\"sources\": []}");
+  assert(error is .InvalidParams { message: _ });
+}
+
+// Each lambda has its effects.
+test "acceptsInspectingTheEffectsOfEachLambda" {
+  let root = saiProject("", "let main(): i32 \{let boxed = () => \{ let b = Box.new(1); return 1; };let pure = (x: i32) => \{ return x + 1; };return boxed() + pure(1);}");
+  let sai = saiAt(root);
+  let inspected = inspectFunction(sai, "main");
+  assertAbout(sameJson(inspected, "closures.0.effects", "\{\"status\": \"known\", \"names\": [\"alloc\"]}"), inspected);
+  assertAbout(sameJson(inspected, "closures.1.effects", "\{\"status\": \"known\", \"names\": []}"), inspected);
+}
+
+test "acceptsReportingOnlyTheDiagnosticsThatChangedSinceASnapshot" {
+  let root = saiProject("", "let a(): i32 \{ return true; } let b(): i32 \{ return 1; }");
+  let sai = saiAt(root);
+  initializeAt(sai, "1.5.0");
+  let before = call(sai, "code.check", "\{}");
+  assertAbout(lenAt(before, "diagnostics") == 1, before);
+  assertAbout(!hasField(before, "", "fixed"), before);
+  let snapshot = jsonAt(before, "meta.snapshot");
+  writeFile(root, "src/main.sr", "let a(): i32 \{ return 1; } let b(): i32 \{ return \"x\"; }");
+  let after = call(sai, "code.check", "\{\"since_snapshot\": {snapshot}}");
+
+  assertAbout(lenAt(after, "diagnostics") == 1
+    && textAt(after, "diagnostics.0.message").contains("str"), after);
+
+  assertAbout(lenAt(after, "fixed") == 1
+    && textAt(after, "fixed.0.message").contains("bool"), after);
+
+  // A snapshot the server doesn't remember gives every diagnostic as new.
+  let unknown = call(sai, "code.check", "\{\"since_snapshot\": \"unknown\"}");
+  assertAbout(canonicalAt(unknown, "diagnostics") == canonicalAt(after, "diagnostics"), unknown);
+  assertAbout(sameJson(unknown, "fixed", "[]"), unknown);
+}
+
+// Each allocation site in a declaration is a fact: which
+// allocator it uses and whether it gives the value back on failure.
+test "acceptsInspectingEachAllocationSite" {
+  let root = saiProject("type Bin = \{ value: i32; }", "let build(): i32 \{let arena = Arena.new();let a = Box.new(Bin \{ value: 1; });let b = Box.newIn(2, arena);let c = Box.tryNew(3);let d = Box.tryNewIn(4, arena);return a.value + b;}let plain(): i32 \{ return 1; }");
+  let sai = saiAt(root);
+  let inspected = inspectFunction(sai, "build");
+  let mut found: Vec<String> = Vec.new();
+  let count = lenAt(inspected, "allocations");
+  let mut index: usize = 0;
+
+  while (index < count) {
+    let allocator = textAt(inspected, "allocations.{index}.allocator");
+    let fallible = jsonAt(inspected, "allocations.{index}.fallible");
+    Vec.push(mut found, "{allocator} {fallible}");
+    index = index + 1;
+  }
+
+  assertAbout(joinedBy(found, ", ")
+    == "global false, arena false, global true, arena true", inspected);
+
+  let source = readAt(root, "src/main.sr");
+  assertAbout(spanText(source, inspected, "allocations.1.range") == "Box.newIn", inspected);
+  let plain = inspectFunction(sai, "plain");
+  assertAbout(!hasField(plain, "", "allocations"), plain);
+}
+
+// Each transformation chain in a declaration is a fact:
+// its steps, what ends it, and whether it fuses, with the reason if not.
+test "acceptsInspectingEachPipelineAndWhetherItFuses" {
+  let root = saiProject("", "let double(x: i32): i32 \{ return x * 2; }let totals(move v: Vec<i32>, move w: Vec<i32>): i32 \{let fused = v |> Vec.map(move $, double) |> Vec.sum();let kept: Vec<i32> = Vec.map(move w, double);return fused + Vec.sum(move kept);}let plain(): i32 \{ return 1; }");
+  let sai = saiAt(root);
+  let inspected = inspectFunction(sai, "totals");
+  let mut found: Vec<String> = Vec.new();
+  let count = lenAt(inspected, "pipelines");
+  let mut index: usize = 0;
+
+  while (index < count) {
+    let pipeline = "pipelines.{index}";
+    let mut steps: Vec<String> = Vec.new();
+    let stepCount = lenAt(inspected, "{pipeline}.steps");
+    let mut step: usize = 0;
+
+    while (step < stepCount) {
+      Vec.push(mut steps, textAt(inspected, "{pipeline}.steps.{step}"));
+      step = step + 1;
+    }
+
+    let stepsText = joinedBy(steps, " ");
+    let consumer = textAt(inspected, "{pipeline}.consumer");
+    let fused = jsonAt(inspected, "{pipeline}.fused");
+    Vec.push(mut found, "[{stepsText}] {consumer} {fused}");
+    index = index + 1;
+  }
+
+  assertAbout(joinedBy(found, ", ")
+    == "[Vec.map] Vec.sum true, [Vec.map] Vec.sum false", inspected);
+
+  assertAbout(jsonAt(inspected, "pipelines.0.reason") == "null", inspected);
+
+  assertAbout(isText(inspected, "pipelines.1.reason")
+    && textAt(inspected, "pipelines.1.reason").contains("`kept`"), inspected);
+
+  let source = readAt(root, "src/main.sr");
+
+  assertAbout(spanText(source, inspected, "pipelines.0.range")
+    == "v |> Vec.map(move $, double) |> Vec.sum()", inspected);
+
+  let plain = inspectFunction(sai, "plain");
+  assertAbout(!hasField(plain, "", "pipelines"), plain);
+}
+
+// A table declaration's options and its flattened fields.
+test "acceptsInspectingATableDeclarationWithItsHandlesAndFlattenedFields" {
+  let root = saiProject("type Vec2 = \{ x: f32; y: f32; }@handles table Player \{ @flatten position: Vec2; health: f32; }", "");
+  let sai = saiAt(root);
+  let player = inspectType(sai, "Player");
+  assertAbout(textAt(player, "kind") == "record", player);
+  assertAbout(sameJson(player, "table", "\{\"handles\": true}"), player);
+  assertAbout(textAt(player, "fields.1.name") == "position", player);
+  assertAbout(jsonAt(player, "fields.1.flatten") == "true", player);
+  assertAbout(!hasField(player, "fields.0", "flatten"), player);
+  let vec2 = inspectType(sai, "Vec2");
+  assertAbout(!hasField(vec2, "", "table"), vec2);
+}
+
+// The layout of an `Option` the niche of its payload holds.
+let assertNiche(sai: Sai, name: str, size: str): unit {
+  let option = layoutOf(sai, name);
+  assertAbout(sameJson(option, "size", size), option);
+  assertAbout(jsonAt(option, "union.niche") == "true", option);
+  assertAbout(sameJson(option, "union.tag_size", "0"), option);
+}
+
+test "acceptsLayingOutUnionsWithTagsNichesAndCodes" {
+  let root = saiProject("type Shape = | Dot | Circle \{ radius: f32; } | Rect \{ w: f64; h: f64; }@repr(u16) type Status = | Ok = 200 | Created | NotFound = 404;@handles table Player \{ health: f32; }", "let x: i32 = 0;");
+  let sai = saiAt(root);
+  let shape = layoutOf(sai, "Shape");
+  // A u8 tag, a 16-byte payload at 8.
+  assertAbout(sameJson(shape, "size", "24"), shape);
+  assertAbout(sameJson(shape, "union", "\{\"tag_size\": 1, \"payload_size\": 16, \"payload_offset\": 8, \"niche\": false}"), shape);
+  assertNiche(sai, "Option<View<i32>>", "8");
+  assertNiche(sai, "Option<Box<i32>>", "8");
+  assertNiche(sai, "Option<Pointer<i32>>", "8");
+  assertNiche(sai, "Option<PointerMut<u8>>", "8");
+  assertNiche(sai, "Option<Handle<Player>>", "8");
+  assertNiche(sai, "Option<str>", "16");
+  let plain = layoutOf(sai, "Option<i32>");
+  assertAbout(sameJson(plain, "size", "8"), plain);
+  assertAbout(jsonAt(plain, "union.niche") == "false", plain);
+  let status = layoutOf(sai, "Status");
+  assertAbout(sameJson(status, "size", "2"), status);
+  assertAbout(sameJson(status, "union.tag_size", "2"), status);
+  let result = layoutOf(sai, "Result<u8, i64>");
+  assertAbout(sameJson(result, "size", "16"), result);
+}
+
+test "acceptsReportingTableColumnsWithTheirPadding" {
+  let root = saiProject("type Vec2 = \{ x: f32; y: f32; }type Tagged = \{ tag: u8; value: f64; }table Particle \{ @flatten position: Vec2; mass: f32; info: Tagged; }@handles table Player \{ health: f32; }", "let x: i32 = 0;");
+  let sai = saiAt(root);
+  let layout = layoutOf(sai, "Table<Particle>");
+  assertAbout(sameJson(layout, "size", "24"), layout);
+  assertAbout(textAt(layout, "table.storage") == "soa", layout);
+  assertAbout(jsonAt(layout, "table.handles") == "false", layout);
+  let mut columns: Vec<String> = Vec.new();
+  let count = lenAt(layout, "table.columns");
+  let mut index: usize = 0;
+
+  while (index < count) {
+    let column = "table.columns.{index}";
+    let size = Option.unwrap(at(layout, "{column}.size").asU64());
+    let padding = Option.unwrap(at(layout, "{column}.padding").asU64());
+    let name = textAt(layout, "{column}.name");
+    let flattened = jsonAt(layout, "{column}.flattened");
+    Vec.push(mut columns, "{name} {size} {padding} {flattened}");
+    index = index + 1;
+  }
+
+  assertAbout(joinedBy(columns, ", ")
+    == "position.x 4 0 true, position.y 4 0 true, mass 4 0 false, info 16 7 false", layout);
+
+  let handles = layoutOf(sai, "Table<Player>");
+  assertAbout(sameJson(handles, "size", "64"), handles);
+  assertAbout(jsonAt(handles, "table.handles") == "true", handles);
+}
+
+// A table of a union keeps one sub-table per variant (02 §07.01): a header
+// each, and each variant's payload in its own columns.
+test "acceptsTheLayoutOfATableOfAUnion" {
+  let root = saiProject("type Vec2 = \{ x: f32; y: f32; }type schema Square = \{ side: f64; }table Shape | Circle \{ @flatten centre: Vec2; radius: f32; } | Square | Dot;", "let x: i32 = 0;");
+  let sai = saiAt(root);
+  let layout = layoutOf(sai, "Table<Shape>");
+  assertAbout(sameJson(layout, "size", "72"), layout);
+  assertAbout(textAt(layout, "table.storage") == "soa-per-variant", layout);
+  let mut variants: Vec<String> = Vec.new();
+  let count = lenAt(layout, "table.variants");
+  let mut index: usize = 0;
+
+  while (index < count) {
+    let variant = "table.variants.{index}";
+    let mut names: Vec<String> = Vec.new();
+    let columnCount = lenAt(layout, "{variant}.columns");
+    let mut column: usize = 0;
+
+    while (column < columnCount) {
+      Vec.push(mut names, textAt(layout, "{variant}.columns.{column}.name"));
+      column = column + 1;
+    }
+
+    let name = textAt(layout, "{variant}.name");
+    let namesText = joinedBy(names, " ");
+    Vec.push(mut variants, "{name}: {namesText}");
+    index = index + 1;
+  }
+
+  assertAbout(joinedBy(variants, "; ")
+    == "Circle: centre.x centre.y radius; Square: side; Dot: ", layout);
+}
+
+// `type.inspect` gives each variant's code,
+// written or implied.
+test "acceptsInspectingWrittenAndImpliedVariantCodes" {
+  let root = saiProject("@repr(u16) type Status = | Ok = 200 | Created | NotFound = 404 | 500;", "let x: i32 = 0;");
+  let sai = saiAt(root);
+  let status = inspectType(sai, "Status");
+  let mut codes: Vec<String> = Vec.new();
+  let count = lenAt(status, "variants");
+  let mut index: usize = 0;
+
+  while (index < count) {
+    let name = textAt(status, "variants.{index}.name");
+    let code = textAt(status, "variants.{index}.code");
+    Vec.push(mut codes, "{name}={code}");
+    index = index + 1;
+  }
+
+  assertAbout(joinedBy(codes, ", ") == "500=500, Created=201, NotFound=404, Ok=200", status);
+}
+
+// `symbol.inspect` gives each pair of index projections the checker
+// compared its disjointness proof (1.7.0): the proven pair is accepted,
+// the unknown one is O0004 (07 §16.03). A 1.6.0 client doesn't get the
+// field.
+test "acceptsInspectingTheIndexDisjointnessProofOfEachConflict" {
+  let root = saiProject("", "let use2<A, B>(move a: A, move b: B): unit \{ }let shift(mut v: Vec<i32>, i: usize, j: usize) \{let a: ViewMut<i32> = v[i]; let b: View<i32> = v[i + 1]; use2(a, b);let c: ViewMut<i32> = v[i]; let d: View<i32> = v[j]; use2(c, d);}");
+  let sai = saiAt(root);
+  let inspected = inspectFunction(sai, "shift");
+  assertAbout(lenAt(inspected, "index_disjointness") == 2, inspected);
+  assertAbout(textAt(inspected, "index_disjointness.0.proof") == "proven", inspected);
+  assertAbout(textAt(inspected, "index_disjointness.0.pattern") == "constant_offset", inspected);
+  assertAbout(textAt(inspected, "index_disjointness.1.proof") == "unknown", inspected);
+  assertAbout(!hasField(inspected, "index_disjointness.1", "pattern"), inspected);
+  let mut index: usize = 0;
+
+  while (index < 2) {
+    let fact = "index_disjointness.{index}";
+
+    assertAbout(Option.isSome(at(inspected, "{fact}.range.start_byte").asU64())
+      && Option.isSome(at(inspected, "{fact}.other.start_byte").asU64()), inspected);
+
+    assertAbout(isText(inspected, "{fact}.evidence"), inspected);
+    index = index + 1;
+  }
+
+  let checked = call(sai, "code.check", "\{}");
+  // Only the unknown pair is reported.
+  assertAbout(codesText(checked, "diagnostics") == "O0004", checked);
+
+  initializeAt(sai, "1.6.0");
+  let older = inspectFunction(sai, "shift");
+  assertAbout(!hasField(older, "", "index_disjointness"), older);
+}
+
+// `type.inspect` names a table of a union's storage (02 §07.01): one
+// sub-table per variant.
+test "acceptsTheTypeOfATableOfAUnion" {
+  let root = saiProject("table Shape | Circle \{ radius: f32; } | Dot;", "let x: i32 = 0;");
+  let sai = saiAt(root);
+  let shape = inspectType(sai, "Shape");
+  assertAbout(textAt(shape, "kind") == "union", shape);
+  assertAbout(sameJson(shape, "table", "\{\"handles\": false, \"storage\": \"soa-per-variant\"}"), shape);
+}
+
+// Before 1.11.0, `layout.inspect` gives a table of a union no `table`.
+test "acceptsNoTableFactsForATableOfAUnionBefore1110" {
+  let root = saiProject("table Shape | Circle \{ radius: f32; } | Dot;", "let x: i32 = 0;");
+  let sai = saiAt(root);
+  initializeAt(sai, "1.10.0");
+  let layout = layoutOf(sai, "Table<Shape>");
+  assertAbout(!hasField(layout, "", "table"), layout);
+  assertAbout(sameJson(layout, "size", "48"), layout);
+}
+
+// 02 §06.01.07 "`SliceMut<T>`": `code.fix` writes `SliceMut<T>` for each
+// `ViewMut<Slice<T>>`: a result, a type argument and a local.
+test "acceptsFixingViewMutOfASlice" {
+  let root = mainRoot("table Body \{ mass: f32; }", "let left(mut v: Vec<i32>): ViewMut<Slice<i32>> \{ return v[0..1]; }\nlet parts(mut v: Vec<i32>): Sequence<ViewMut<Slice<i32>>> \{ return Slice.chunksMut(mut v, 1); }\nlet main(): i32 \{\nlet mut t: Table<Body> = Table.new();\nlet m: ViewMut<Slice<f32>> = t.mass;\nreturn 0;\n}\n");
+  let sai = saiAt(root);
+  let fixed = call(sai, "code.fix", "\{}");
+  assertAbout(sameJson(fixed, "diagnostics", "[]"), fixed);
+  let source = readAt(root, "src/main.sr");
+
+  assertWhy(source.contains("): SliceMut<i32> \{")
+    && source.contains("Sequence<SliceMut<i32>>")
+    && source.contains("let m: SliceMut<f32> = t.mass;")
+    && !source.contains("ViewMut"), "{source}");
+}
+
+// 04 §11.03.08 "assets" (schema 1.41.0): the assets a function reads,
+// with each file's path and size.
+test "acceptsInspectingTheAssetsAFunctionReads" {
+  let root = saiProject("", "let main(): i32 \{ let b = Asset.bytes(\"logo\"); return i32.fromLossy(Slice.len(b)); }");
+  writeFile(root, "struck.json", "\{ \"name\": \"demo\", \"version\": \"0.1.0\", \"assets\": \{ \"logo\": \"img/logo.bin\" } }");
+  writeFile(root, "assets/img/logo.bin", "\u{1}\u{2}\u{3}");
+  let sai = Sai.newest(String.from(root));
+  let inspected = inspectFunction(sai, "main");
+  assertAbout(lenAt(inspected, "assets") == 1, inspected);
+  let assetRange = at(inspected, "assets.0.range");
+
+  assertAbout(textAt(inspected, "assets.0.name") == "logo"
+    && textAt(inspected, "assets.0.path") == "assets/img/logo.bin"
+    && sameJson(inspected, "assets.0.size", "3")
+    && assetRange is .Object { fields: _ }, inspected);
+
+  let plain = saiProject("", "let main(): i32 \{ return 1; }");
+  let plainInspected = inspectFunction(Sai.newest(String.from(plain)), "main");
+  assertAbout(!hasField(plainInspected, "", "assets"), plainInspected);
+}

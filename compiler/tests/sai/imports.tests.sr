@@ -1,0 +1,133 @@
+import driver:test_helpers(freshRoot, writeFile);
+import sai:test_helpers(at, call, callError, callErrorText, jsonAt, jsonText as quotedJson, lenAt, readAt, saiAt, textAt);
+
+
+// `module.imports`.
+
+// `main` imports `shapes`, which imports `geo:util`: its root.
+let importsProject(): String {
+  let root = freshRoot("sai-imports");
+  writeFile(root, "src/geo/util.sr", "export let double(x: i32): i32 \{ return x * 2; }\nexport let triple(x: i32): i32 \{ return x * 3; }\nlet hidden(): i32 \{ return 0; }\n");
+  writeFile(root, "src/shapes.sr", "import geo:util(double, triple as thrice);\nexport let area(x: i32): i32 \{ return double(x) + thrice(x); }\n");
+  writeFile(root, "src/main.sr", "import shapes(area);\nlet main(): i32 \{ return area(2); }\n");
+  return root;
+}
+
+let imports(sai: Sai, params: str): Json { return call(sai, "module.imports", params); }
+
+// The text a range covers.
+let rangeTextAt(root: str, range: Json): String {
+  let text = readAt(root, textAt(range, "path"));
+  let start = usize.fromLossy(Option.unwrap(at(range, "start_byte").asU64()));
+  let end = usize.fromLossy(Option.unwrap(at(range, "end_byte").asU64()));
+  return String.from(Option.unwrap(text.slice(start, end)));
+}
+
+// Each `module depth` of one of the result's lists, joined with `|`.
+let modules(result: Json, list: str): String {
+  let count = lenAt(result, list);
+  let mut found = String.new();
+  let mut index: usize = 0;
+
+  while (index < count) {
+    if (index > 0) {
+      String.push(mut found, "|");
+    }
+
+    let name = textAt(result, "{list}.{index}.module");
+    let depth = Option.unwrap(at(result, "{list}.{index}.depth").asU64());
+    String.push(mut found, "{name} {depth}");
+    index = index + 1;
+  }
+
+  return found;
+}
+
+test "acceptsTheDirectImportsOfAModuleWithTheNamesTaken" {
+  let root = importsProject();
+  let result = imports(saiAt(root), "\{\"module\": \"shapes\"}");
+  assert(lenAt(result, "imports") == 1);
+  assert(textAt(result, "imports.0.module") == "geo:util");
+  assert(lenAt(result, "imports.0.names") == 2);
+  assert(textAt(result, "imports.0.names.0.name") == "double");
+  assert(at(result, "imports.0.names.0.alias").isNull());
+  assert(rangeTextAt(root, at(result, "imports.0.names.0.range")) == "double");
+  assert(textAt(result, "imports.0.names.1.name") == "triple");
+  assert(textAt(result, "imports.0.names.1.alias") == "thrice");
+  assert(rangeTextAt(root, at(result, "imports.0.names.1.range")) == "triple as thrice");
+  assert(rangeTextAt(root, at(result, "imports.0.range")).startsWith("import geo:util"));
+}
+
+test "acceptsTheExportsOfAModule" {
+  let root = importsProject();
+  let result = imports(saiAt(root), "\{\"module\": \"geo:util\"}");
+  assert(lenAt(result, "exports") == 2);
+  assert(textAt(result, "exports.0.name") == "double");
+  assert(textAt(result, "exports.1.name") == "triple");
+  assert(textAt(result, "exports.0.kind") == "function");
+}
+
+test "acceptsTheTransitiveDependentsAndImports" {
+  let root = importsProject();
+  let sai = saiAt(root);
+  let util = imports(sai, "\{\"module\": \"geo:util\"}");
+  assert(modules(util, "dependents") == "shapes 1|main 2");
+  let top = imports(sai, "\{\"module\": \"main\"}");
+  assert(modules(top, "reaches") == "shapes 1|geo:util 2");
+}
+
+test "acceptsADepthThatStopsTheClosure" {
+  let root = importsProject();
+  let result = imports(saiAt(root), "\{\"module\": \"geo:util\", \"depth\": 1}");
+  assert(modules(result, "dependents") == "shapes 1");
+}
+
+test "acceptsACycleOfImportsListingEachModuleOnce" {
+  let root = freshRoot("sai-imports-cycle");
+  writeFile(root, "src/a.sr", "import b(fromB);\nexport let fromA(): i32 \{ return 1; }\nlet useB(): i32 \{ return fromB(); }\n");
+  writeFile(root, "src/b.sr", "import a(fromA);\nexport let fromB(): i32 \{ return fromA(); }\n");
+  let result = imports(saiAt(root), "\{\"module\": \"a\"}");
+  assert(modules(result, "reaches") == "b 1");
+  assert(modules(result, "dependents") == "b 1");
+}
+
+test "rejectsAnUnknownModule" {
+  let root = importsProject();
+  let error = callError(saiAt(root), "module.imports", "\{\"module\": \"nowhere\"}");
+  assert(error is .Operation { error: _ });
+  assert(callErrorText(error) == "module.not_found");
+}
+
+test "rejectsUnknownParameters" {
+  let root = importsProject();
+  let error = callError(saiAt(root), "module.imports", "\{\"module\": \"main\", \"extra\": 1}");
+  assert(error is .InvalidParams { message: _ });
+}
+
+let listCount(result: Json): usize {
+  return
+    lenAt(result, "imports")
+    + lenAt(result, "exports")
+    + lenAt(result, "dependents")
+    + lenAt(result, "reaches");
+}
+
+test "acceptsAResultCutAtItsBudgetAndContinued" {
+  let root = importsProject();
+  let sai = saiAt(root);
+  let first = imports(sai, "\{\"module\": \"geo:util\", \"output_budget\": \{\"max_items\": 1}}");
+  assert(at(first, "meta.truncated").asBool() == Option.Some(true));
+  let token = quotedJson(textAt(first, "meta.continuation"));
+  let rest = imports(sai, "\{\"module\": \"geo:util\", \"continuation\": {token}}");
+  assert(at(rest, "meta.truncated").asBool() == Option.Some(false));
+  let whole = imports(sai, "\{\"module\": \"geo:util\"}");
+  assert(listCount(first) + listCount(rest) == listCount(whole));
+}
+
+test "acceptsTheSameBytesFromTwoRuns" {
+  let root = importsProject();
+  let sai = saiAt(root);
+  let first = imports(sai, "\{\"module\": \"shapes\"}");
+  let second = imports(sai, "\{\"module\": \"shapes\"}");
+  assert(jsonAt(first, "") == jsonAt(second, ""));
+}

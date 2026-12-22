@@ -1,0 +1,133 @@
+// `file:` URIs, which LSP names documents by, to paths and back.
+
+// The value of one hex digit.
+let hexDigit(byte: u8): Option<u8> {
+  if (byte >= 48u8 && byte <= 57u8) {
+    return Option.Some { value: byte - 48u8 };
+  }
+
+  if (byte >= 65u8 && byte <= 70u8) {
+    return Option.Some { value: byte - 55u8 };
+  }
+
+  if (byte >= 97u8 && byte <= 102u8) {
+    return Option.Some { value: byte - 87u8 };
+  }
+
+  return Option.None;
+}
+
+// Rust's `u8::from_str_radix` of two bytes in base 16, which takes a `+`
+// before one digit.
+let hexByte(high: u8, low: u8): Option<u8> {
+  let second = hexDigit(low) |> try;
+
+  if (high == 43u8) {
+    return Option.Some { value: second };
+  }
+
+  let first = hexDigit(high) |> try;
+  return Option.Some { value: first * 16u8 + second };
+}
+
+// The path of a `file:` URI, percent-decoded; `None` for another scheme
+// (an unsaved `untitled:` buffer) or a URI with a host.
+export let filePath(uri: str): Option<String> { return filePathOn(uri, Env.os() == "windows"); }
+
+// `filePath`; on Windows `file:///C:/a` is the path `C:/a`, without the `/`
+// before its drive.
+export let filePathOn(uri: str, windows: bool): Option<String> {
+  let path = decodedPath(uri) |> try;
+
+  if (windows && String.len(path) >= 3 && path.startsWith("/") && String.byteAt(path, 2) == 58u8) {
+    return Option.Some { value: String.from(Option.unwrap(path.slice(1, String.len(path)))) };
+  }
+
+  return Option.Some { value: path };
+}
+
+// The percent-decoded path of a `file:` URI with no host.
+let decodedPath(uri: str): Option<String> {
+  if (!uri.startsWith("file://")) {
+    return Option.None;
+  }
+
+  let rest = uri.slice(7, String.len(uri)) |> try;
+
+  if (!rest.startsWith("/")) {
+    return Option.None;
+  }
+
+  let length = String.len(rest);
+  let mut decoded: Vec<u8> = Vec.new();
+  let mut index: usize = 0;
+
+  while (index < length) {
+    let byte = String.byteAt(rest, index);
+
+    if (byte == 37u8 && index + 2 < length) {
+      let value = hexByte(String.byteAt(rest, index + 1), String.byteAt(rest, index + 2)) |> try;
+      Vec.push(mut decoded, value);
+      index = index + 3;
+    }
+    else {
+      Vec.push(mut decoded, byte);
+      index = index + 1;
+    }
+  }
+
+  match (String.fromUtf8(move decoded)) {
+    | Ok { value }  => { return Option.Some { value: value }; }
+    | Err { error } => { return Option.None; }
+  };
+}
+
+let isUnreserved(byte: u8): bool {
+  let digit = byte >= 48u8 && byte <= 57u8;
+  let upper = byte >= 65u8 && byte <= 90u8;
+  let lower = byte >= 97u8 && byte <= 122u8;
+
+  return
+    digit
+    || upper
+    || lower
+    || byte == 45u8
+    || byte == 46u8
+    || byte == 95u8
+    || byte == 126u8
+    || byte == 47u8;
+}
+
+// The `file:` URI of `path`, escaping every byte but unreserved characters
+// and `/`, as VS Code does.
+export let fileUri(path: str): String {
+  let text = path.replace("\\", "/");
+  let digits = "0123456789ABCDEF";
+  let mut uri = String.from("file://");
+
+  if (!text.startsWith("/")) {
+    String.push(mut uri, "/");
+  }
+
+  let length = String.len(text);
+  let mut index: usize = 0;
+
+  while (index < length) {
+    let byte = String.byteAt(text, index);
+
+    if (isUnreserved(byte)) {
+      String.push(mut uri, Option.unwrap(text.slice(index, index + 1)));
+    }
+    else {
+      let high = usize.fromLossy(byte / 16u8);
+      let low = usize.fromLossy(byte % 16u8);
+      String.push(mut uri, "%");
+      String.push(mut uri, Option.unwrap(digits.slice(high, high + 1)));
+      String.push(mut uri, Option.unwrap(digits.slice(low, low + 1)));
+    }
+
+    index = index + 1;
+  }
+
+  return uri;
+}

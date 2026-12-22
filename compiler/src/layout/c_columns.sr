@@ -1,0 +1,310 @@
+// What C sees of a table (04 §12.06): its columns record, the columns that
+// cross and their C types, and the C text of the record. One answer for the
+// FFI check, lowering and `layout.inspect`.
+
+import layout:layouter(containsName, fieldParts, flattenedOf, instantiateArguments, instantiateFields);
+import typecheck(layoutTypeName);
+
+
+// `typedef struct { … } BodyColumns;`, or `BodyColumnsMut` with writable
+// pointers.
+let recordText(record: CColumns, mutable: bool): String {
+  let mut qualifier = String.from("const ");
+  let mut suffix = String.from("");
+
+  if (mutable) {
+    qualifier = String.from("");
+    suffix = String.from("Mut");
+  }
+
+  let mut text = String.from("typedef struct \{\n");
+
+  for (let column in record.columns) {
+    let cType: View<Option<String>> = column.cType;
+
+    if (cType is .Some(crossing)) {
+      String.push(mut text, "  {qualifier}{crossing} *{column.cName};\n");
+    }
+  }
+
+  String.push(mut text, "  size_t count;\n");
+
+  if (record.handles) {
+    String.push(mut text, "  const struck_handles *handles;\n");
+  }
+
+  String.push(mut text, "} {record.name}{suffix};\n");
+
+  return text;
+}
+
+impl CTable = {
+  let columns(this): Vec<CColumn> {
+    if (this is .Variants { name: _, variants }) {
+      let mut columns: Vec<CColumn> = Vec.new();
+
+      for (let variant in variants) {
+        if (variant is (_, record)) {
+          for (let column in record.columns) {
+            Vec.push(mut columns, column.clone());
+          }
+        }
+      }
+
+      return columns;
+    }
+
+    if (this is .Rows { record }) {
+      return record.columns.clone();
+    }
+
+    return Vec.new();
+  }
+
+  let name(this): String {
+    if (this is .Variants { name, variants: _ }) {
+      return name.clone();
+    }
+
+    if (this is .Rows { record }) {
+      return record.name.clone();
+    }
+
+    return String.from("");
+  }
+
+  let declaration(this): String {
+    let mut text = String.from("");
+    let choices: Array<bool, 2> = [false, true];
+
+    for (let mutable in choices) {
+      if (this is .Rows { record }) {
+        String.push(mut text, recordText(record, mutable));
+      }
+
+      if (this is .Variants { name, variants }) {
+        let mut suffix = String.from("");
+
+        if (mutable) {
+          suffix = String.from("Mut");
+        }
+
+        let mut fields = String.from("");
+
+        for (let variant in variants) {
+          if (variant is (variantName, record)) {
+            String.push(mut text, recordText(record, mutable));
+            String.push(mut fields, "  {record.name}{suffix} {variantName};\n");
+          }
+        }
+
+        String.push(mut text, "typedef struct \{\n{fields}} {name}{suffix};\n");
+      }
+    }
+
+    return text;
+  }
+}
+
+// What C sees of a table whose row type is `row`.
+export let cTable(row: Type, declared: TypeTable): Result<CTable, LayoutError> {
+  if (row is .Named { key, arguments }) {
+    let base = cIdentifier(layoutTypeName(row));
+
+    if (OrderedMap.get(declared.unions, key.clone()) is .Some(entry)) {
+      let map = instantiateArguments(key.name, entry.parameters, arguments) |> try;
+      let mut variants: Vec<(String, CColumns)> = Vec.new();
+
+      for (let variant in entry.variants) {
+        if (variant is (name, payload)) {
+          let record = variantColumns(base, name, payload, entry, map, declared) |> try;
+          Vec.push(mut variants, (name.clone(), record));
+        }
+      }
+
+      return Result.Ok { value: CTable.Variants { name: "{base}Columns"; variants: variants } };
+    }
+
+    if (OrderedMap.get(declared.records, key.clone()) is .Some(entry)) {
+      let map = instantiateArguments(key.name, entry.parameters, arguments) |> try;
+      let fields = instantiateFields(entry.fields, map, declared);
+      let columns = columnsOf(fields, entry.flattened, declared) |> try;
+
+      return Result.Ok {
+        value: CTable.Rows {
+          record: CColumns { name: "{base}Columns"; columns: columns; handles: entry.hasHandles };
+        };
+      };
+    }
+  }
+
+  return Result.Err { error: LayoutError.unsupported("a table's row type is a record") };
+}
+
+let variantColumns(base: str, name: String, payload: Option<Fields>, entry: UnionEntry, map: UnorderedMap<NodeKey, Type>, declared: TypeTable): Result<CColumns, LayoutError> {
+  let mut fields: Fields = Vec.new();
+
+  if (payload is .Some(held)) {
+    fields = instantiateFields(held, map, declared);
+  }
+
+  let flattened = flattenedOf(entry, name);
+  let columns = columnsOf(fields, flattened, declared) |> try;
+
+  return Result.Ok {
+    value: CColumns { name: "{base}{name}Columns"; columns: columns; handles: false };
+  };
+}
+
+// One column per field, a `@flatten` field one per part (02 §07.01).
+let columnsOf(fields: Fields, flattened: Vec<String>, declared: TypeTable): Result<Vec<CColumn>, LayoutError> {
+  let mut columns: Vec<CColumn> = Vec.new();
+
+  for (let field in fields) {
+    if (field is (name, ty)) {
+      let parts = fieldParts(name, ty, containsName(flattened, name), declared) |> try;
+
+      for (let part in parts) {
+        if (part is (column, columnType)) {
+          Vec.push(mut columns, CColumn {
+            name: column.clone();
+            cName: column.replace(".", "_");
+            cType: cTypeOf(columnType, declared);
+          });
+        }
+      }
+    }
+  }
+
+  return Result.Ok { value: columns };
+}
+
+let some(text: str): Option<String> { return Option.Some { value: String.from(text) }; }
+
+// The C type of a column's element: a scalar, a union with no payloads as
+// its code's integer, or a `@repr(C)` record. `None` for any other.
+let cTypeOf(ty: Type, declared: TypeTable): Option<String> {
+  if (ty is .Bool) {
+    return some("bool");
+  }
+
+  if (ty is .Char) {
+    return some("uint32_t");
+  }
+
+  if (ty is .Integer { signed, bits }) {
+    if (signed) {
+      return Option.Some { value: "int{bits}_t" };
+    }
+
+    return Option.Some { value: "uint{bits}_t" };
+  }
+
+  if (ty is .Isize) {
+    return some("intptr_t");
+  }
+
+  if (ty is .Usize) {
+    return some("size_t");
+  }
+
+  if (ty is .Float { bits }) {
+    if (bits == 16) {
+      return some("_Float16");
+    }
+
+    if (bits == 32) {
+      return some("float");
+    }
+
+    return some("double");
+  }
+
+  if (ty is .Named { key, arguments }) {
+    if (Vec.len(arguments) > 0) {
+      return Option.None;
+    }
+
+    if (OrderedMap.get(declared.unions, key.clone()) is .Some(entry)) {
+      let codes: View<Option<UnionCodes>> = entry.codes;
+
+      if (codes is .Some(stated)) {
+        return cTypeOf(stated.repr, declared);
+      }
+
+      return Option.None;
+    }
+
+    if (OrderedMap.get(declared.records, key.clone()) is .Some(entry)) {
+      if (reprC(entry, declared)) {
+        return Option.Some { value: "struct {key.name}" };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// Whether a declaration is marked `@repr(C)`.
+export let isMarkedC(attributes: Vec<Attribute>): bool {
+  for (let attribute in attributes) {
+    if (attribute.name == "repr") {
+      for (let argument in attribute.arguments) {
+        if (argument is .Identifier { name }) {
+          if (name == "C") {
+            return true;
+          }
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+// Whether a record has `@repr(C)` and only fields C can hold.
+let reprC(entry: RecordEntry, declared: TypeTable): bool {
+  if (!isMarkedC(entry.attributes)) {
+    return false;
+  }
+
+  for (let field in entry.fields) {
+    if (field is (_, ty)) {
+      if (Option.isNone(cTypeOf(ty, declared))) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+let isAlphanumeric(character: u8): bool {
+  return
+    (character >= b'a' && character <= b'z')
+    || (character >= b'A' && character <= b'Z')
+    || (character >= b'0' && character <= b'9');
+}
+
+// `Pair<i32>` as a C identifier: `Pair_i32`.
+let cIdentifier(text: str): String {
+  let mut identifier: Vec<u8> = Vec.new();
+  let mut pending = false;
+  let characters = String.bytes(text);
+
+  for (let character in characters) {
+    if (isAlphanumeric(character)) {
+      if (pending) {
+        Vec.push(mut identifier, b'_');
+      }
+
+      pending = false;
+      Vec.push(mut identifier, character);
+    }
+    else {
+      pending = true;
+    }
+  }
+
+  return String.fromUtf8Lossy(identifier);
+}

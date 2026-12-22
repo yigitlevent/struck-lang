@@ -1,0 +1,93 @@
+import driver:test_helpers(analyzeSource);
+
+
+// The fields of `this` a method's call lends (02 §06.01.08).
+
+let fleet(): str {
+  return "type Ship = \{ fuel: i32; } type Fleet = \{ ships: Vec<Ship>; burned: i32; name: i32; }";
+}
+
+// The lists of `Fleet.method`, from a project whose `impl Fleet` declares
+// `signatures` and defines `bodies`, after `extra` code.
+let usesOf(signatures: str, extra: str, bodies: str, method: str): FieldUse {
+  let analysis = analyzeSource("{fleet()} impl Fleet = \{ {signatures} }", "{extra}impl Fleet = \{ {bodies} }");
+  let wanted = SymbolKey.memberName("Fleet", method);
+
+  for (let entry in OrderedMap.entries(analysis.methodFields)) {
+    if (entry.key.name == wanted) {
+      return entry.value.clone();
+    }
+  }
+
+  panic("no lists for {method}");
+}
+
+let keyNames(map: OrderedMap<String, Reach>): Vec<String> {
+  let mut names: Vec<String> = Vec.new();
+
+  for (let key in OrderedMap.keys(map)) {
+    Vec.push(mut names, key.clone());
+  }
+
+  return names;
+}
+
+let isOnly(names: Vec<String>, name: str): bool { return Vec.len(names) == 1 && names[0] == name; }
+
+let has(names: Vec<String>, name: str): bool {
+  for (let each in names) {
+    if (each == name) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+test "acceptsListingTheFieldsABodyReadsAndWrites" {
+  let uses = usesOf("let note(mut this, fuel: i32): unit;", "", "let note(mut this, fuel: i32): unit \{ this.burned = this.name + fuel; }", "note");
+  assert(Option.isNone(uses.whole));
+  let reads = keyNames(uses.reads);
+  let writes = keyNames(uses.writes);
+  assert(has(reads, "name"));
+  assert(isOnly(writes, "burned"));
+  assert(!has(reads, "ships"));
+}
+
+test "acceptsListingAFieldReachedThroughAnotherMethod" {
+  let uses = usesOf("let tally(mut this): unit; let run(mut this): unit;", "", "let tally(mut this): unit \{ this.burned = 0; } let run(mut this): unit \{ this.tally(); }", "run");
+  assert(isOnly(keyNames(uses.writes), "burned"));
+  let reach = OrderedMap.get(uses.writes, String.from("burned"));
+  assert(Option.isSome(reach));
+  let through = Option.unwrap(reach).through.clone();
+  assert(Option.isSome(through));
+  let name = Option.unwrap(move through);
+  assert(name.contains("tally"));
+}
+
+test "acceptsListingMethodsThatCallEachOther" {
+  let signatures = "let ping(mut this, n: i32): unit; let pong(mut this, n: i32): unit;";
+  let bodies = "let ping(mut this, n: i32): unit \{ if (n > 0) \{ this.burned = n; this.pong(n - 1); } } let pong(mut this, n: i32): unit \{ if (n > 0) \{ let a = this.name; this.ping(n - 1); } }";
+  let methods: Array<str, 2> = ["ping", "pong"];
+
+  for (let method in methods) {
+    let uses = usesOf(signatures, "", bodies, method);
+    assert(Option.isNone(uses.whole));
+    assert(isOnly(keyNames(uses.writes), "burned"));
+    assert(has(keyNames(uses.reads), "name"));
+  }
+}
+
+// Whether `method` lends the whole record for a reason with `reason`.
+let wholeFor(signatures: str, bodies: str, method: str, reason: str): bool {
+  let extra = "let count(fleet: Fleet): i32 \{ return fleet.burned + 1; } ";
+  let uses = usesOf(signatures, extra, bodies, method);
+  return Option.isSome(uses.whole) && Option.unwrap(uses.whole.clone()).contains(reason);
+}
+
+test "acceptsLendingTheWholeRecordWhenTheBodyUsesThisAsAValue" {
+  assert(wholeFor("let log(mut this): unit;", "let log(mut this): unit \{ this.burned = count(this); }", "log", "value"));
+  assert(wholeFor("let take(move this): i32;", "let take(move this): i32 \{ return this.burned; }", "take", "move this"));
+  assert(wholeFor("let later(this): i32;", "let later(this): i32 \{ let f = () => \{ return this.burned; }; return f(); }", "later", "lambda"));
+  assert(wholeFor("let first(this): View<Vec<Ship>>;", "let first(this): View<Vec<Ship>> \{ return this.ships; }", "first", "view"));
+}

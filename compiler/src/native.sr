@@ -1,0 +1,2365 @@
+import ast(joinTexts);
+import driver:type_text(debugString);
+import ir:verify(verifyModule);
+import llvm(emitSplit);
+import lower(lowerFrom, lowerTests);
+import native:runtime_object(cSourceObject, processId, runtimeObject);
+import opt(optimize);
+import project:packages:strings(claimFolder, ioMessage, joinPath, stripPrefix, textBytes);
+import project:prelude(preludeModules);
+import runtime(entryAssertLeft, entryAssertRight, entryDrop, entryError, entryOutput, entryPrint, entryResult, runtimeSource);
+import target(hostTarget);
+import workers(inParallel, threadsFrom);
+
+
+// Native code: lower a checked program, emit LLVM IR, compile and link it
+// with the runtime through `clang`, and run it (04 §11.02 Native backend
+// contract). The comparison harness runs every program here and in the
+// reference interpreter and compares what they did.
+
+// How long a program may run before the harness stops it, in seconds.
+let timeLimit(): u32 { return 20; }
+
+// Whether `status` is the exit status `wanted`.
+let statusIs(status: Option<i32>, wanted: i32): bool {
+  if (status is .Some(code)) {
+    return code == wanted;
+  }
+
+  return false;
+}
+
+impl NativeRun = {
+  // The entry function's result, rendered as the interpreter renders values
+  // (`19`, `1.5`, `'a'`), when the program returned.
+  let returned(this): Option<String> {
+    if (!statusIs(this.status, 0)) {
+      return Option.None;
+    }
+
+    let texts = entryTexts(this.stdout, entryResult());
+
+    if (Vec.len(texts) == 0) {
+      return Option.None;
+    }
+
+    return Option.Some { value: texts[Vec.len(texts) - 1].clone() };
+  }
+
+  // The status `Process.exit` ended the program with (02 §07.06.10): a run
+  // that wrote no result and made no abort report.
+  let exited(this): Option<i32> {
+    if (Option.isSome(this.returned()) || Option.isSome(this.report())) {
+      return Option.None;
+    }
+
+    return this.status;
+  }
+
+  // Each value a destructor ran for, rendered, in order.
+  let destroyed(this): Vec<String> { return entryTexts(this.stdout, entryDrop()); }
+  // Each `print` message, in order.
+  let printed(this): Vec<String> { return entryTexts(this.stdout, entryPrint()); }
+
+  // The bytes written to standard output, as text (02 §07.06.09). Each byte
+  // is an entry of its own, holding its value in digits.
+  let output(this): String {
+    let digits = entryTexts(this.stdout, entryOutput());
+    let mut bytes: Vec<u8> = Vec.new();
+
+    for (let text in digits) {
+      if (u8.parse(text) is .Ok(byte)) {
+        Vec.push(mut bytes, byte);
+      }
+    }
+
+    return String.fromUtf8Lossy(bytes);
+  }
+
+  // Each line written to standard error, in order (02 §07.06.09).
+  let errors(this): Vec<String> { return entryTexts(this.stdout, entryError()); }
+
+  // A false `assert`'s two sides, rendered, when it wrote them (05 §13.08).
+  let assertSides(this): Option<(String, String)> {
+    let left = entryTexts(this.stdout, entryAssertLeft());
+    let right = entryTexts(this.stdout, entryAssertRight());
+
+    if (Vec.len(left) == 0 || Vec.len(right) == 0) {
+      return Option.None;
+    }
+
+    return Option.Some { value: (left[0].clone(), right[0].clone()) };
+  }
+
+  // The abort report, when the program aborted with status 101.
+  let report(this): Option<String> {
+    if (!statusIs(this.status, 101)) {
+      return Option.None;
+    }
+
+    return Option.Some { value: String.from(trimEndNewlines(this.stderr)) };
+  }
+}
+
+// `text` without the newlines at its end.
+let trimEndNewlines(text: str): str {
+  let mut end = String.len(text);
+
+  while (end > 0 && String.byteAt(text, end - 1) == 10) {
+    end = end - 1;
+  }
+
+  return Option.unwrap(text.slice(0, end));
+}
+
+// The text of each entry of kind `wanted`, in order.
+let entryTexts(stdout: str, wanted: u8): Vec<String> {
+  let found = entries(stdout);
+  let mut texts: Vec<String> = Vec.new();
+
+  for (let entry in found) {
+    if (entry is (kind, text)) {
+      if (kind == wanted) {
+        Vec.push(mut texts, text.clone());
+      }
+    }
+  }
+
+  return texts;
+}
+
+// The text of a lower-level failure, as one line.
+let lowerText(error: LowerError): String {
+  return "{error.text()}: the native backend can't compile this construct yet; the program is valid, so rewrite this construct to build it natively";
+}
+
+let lowerFailed(move error: LowerError): NativeError { return NativeError.Lower { error: error }; }
+
+impl NativeError = {
+  // The failure as one line; a construct the backend can't lower is placed
+  // at its line and column in the file under `root`.
+  let located(this, root: str): String {
+    if (this is .Lower { error }) {
+      let range: View<Option<SourceRange>> = error.range;
+
+      if (range is .Some(found)) {
+        if (lineOf(root, found) is .Some(position)) {
+          let without = LowerError { range: Option.None; message: error.message.clone() };
+          return "{found.path}:{position.line}:{position.column}: {lowerText(without)}";
+        }
+      }
+    }
+
+    return this.text();
+  }
+
+  let text(this): String {
+    return match (this) {
+      | Lower { error } => {
+          lowerText(error)
+        }
+      | Verify { message } => {
+          "the IR doesn't verify: {message}"
+        }
+      | Emit { message } => {
+          "{message}: the native backend can't compile this construct yet; the program is valid, so rewrite the code that needs it to build natively"
+        }
+      | Tool { message } => {
+          message.clone()
+        }
+      | Link { error } => {
+          error.text()
+        }
+    };
+  }
+}
+
+// The line and column of `range`'s start in its file under `root`.
+let lineOf(root: str, range: SourceRange): Option<LineColumn> {
+  let read = File.readText(joinPath(root, range.path));
+
+  if (read is .Ok(text)) {
+    let made = SourceFile.new(range.path.clone(), text.clone());
+
+    if (made is .Ok(file)) {
+      return file.lineColumn(range.startByte);
+    }
+  }
+
+  return Option.None;
+}
+
+impl Link = {
+  let empty(): Link { return Link { files: Vec.new(); libraries: Vec.new(); sources: Vec.new() }; }
+
+  let withManifests(this, project, manifest) {
+    let mut link = this.clone();
+
+    for (let package in project.packages.packages) {
+      addManifest(mut link, package.folder, package.manifest);
+    }
+
+    if (manifest is .Some(own)) {
+      addManifest(mut link, project.root, own);
+    }
+
+    return link;
+  }
+}
+
+impl LinkError = {
+  let text(this): String {
+    let mut parts: Vec<String> = Vec.new();
+
+    for (let entry in this.missing) {
+      if (entry is (symbol, declared)) {
+        Vec.push(mut parts, missingText(symbol, declared));
+      }
+    }
+
+    for (let library in this.libraries) {
+      Vec.push(mut parts, "the library `{library}` wasn't found");
+    }
+
+    let joined = joinTexts(parts, "; ");
+    return "the link failed: {joined}";
+  }
+}
+
+let missingText(symbol: str, declared: Option<SourceRange>): String {
+  if (declared is .Some(range)) {
+    return "no linked object defines `{symbol}`, imported at {range.path}:{range.startByte}";
+  }
+
+  return "no linked object defines `{symbol}`";
+}
+
+// Whether `items` holds `text`.
+let listHas(items: Vec<String>, text: str): bool {
+  for (let item in items) {
+    if (item == text) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// What follows the first `marker` in `line`.
+let afterMarker(line: str, marker: str): Option<String> {
+  let at = line.find(marker) |> try;
+  let rest = line.slice(at + String.len(marker), String.len(line)) |> try;
+  return Option.Some { value: String.from(rest) };
+}
+
+// The symbol a line of a linker's report says is undefined, as GNU `ld` and
+// `lld` word it.
+let undefinedSymbol(line: str): Option<String> {
+  if (afterMarker(line, "undefined reference to `") is .Some(rest)) {
+    if (rest.find("'") is .Some(end)) {
+      return Option.Some { value: String.from(Option.unwrap(rest.slice(0, end))) };
+    }
+  }
+
+  if (afterMarker(line, "undefined symbol: ") is .Some(rest)) {
+    return Option.Some { value: String.from(rest.trim()) };
+  }
+
+  return Option.None;
+}
+
+// The library a line of a linker's report says wasn't found.
+let missingLibrary(line: str): Option<String> {
+  let mut found = afterMarker(line, "cannot find -l");
+
+  if (Option.isNone(found)) {
+    found = afterMarker(line, "unable to find library -l");
+  }
+
+  let rest = found |> try;
+  let mut end: usize = 0;
+
+  while (end < String.len(rest) && String.byteAt(rest, end) != b':' && String.byteAt(rest, end) != b' ') {
+    end = end + 1;
+  }
+
+  return Option.Some { value: String.from(Option.unwrap(rest.slice(0, end))) };
+}
+
+// The undefined symbols and missing libraries of a linker's report, as GNU
+// `ld` and `lld` word them.
+let linkFailures(report: str): (Vec<String>, Vec<String>) {
+  let mut symbols: Vec<String> = Vec.new();
+  let mut libraries: Vec<String> = Vec.new();
+
+  for (let line in report.lines()) {
+    if (undefinedSymbol(line) is .Some(symbol)) {
+      if (!listHas(symbols, symbol)) {
+        Vec.push(mut symbols, symbol.clone());
+      }
+    }
+
+    if (missingLibrary(line) is .Some(library)) {
+      if (!listHas(libraries, library)) {
+        Vec.push(mut libraries, library.clone());
+      }
+    }
+  }
+
+  return (symbols, libraries);
+}
+
+// Whether `tool` runs; the harness skips native runs without `clang`.
+let runs(tool: str): bool {
+  return match (Command.new(tool).arg("--version").output()) {
+    | Ok { value }     => { value.status.success() }
+    | Err { error: _ } => { false }
+  };
+}
+
+// Whether `clang` runs. The harness skips native runs without it.
+export let clangAvailable(): bool { return runs("clang"); }
+
+// The LLVM IR of `checked`'s entry function `entry` and all it reaches.
+export let llvmIr(checked: CheckedProject, entry: str): Result<String, NativeError> {
+  let ir = programIr(checked, entry, Passes.none()) |> try;
+  return Result.Ok { value: ir.text.clone() };
+}
+
+// `llvmIr` after the IR passes of optimization level `level`.
+export let llvmIrAt(checked: CheckedProject, entry: str, level: str): Result<String, NativeError> {
+  let ir = programIr(checked, entry, Passes.forLevel(level)) |> try;
+  return Result.Ok { value: ir.text.clone() };
+}
+
+// `llvmIr`, with where each imported C symbol is declared.
+export let programIr(checked: CheckedProject, entry: str, passes: Passes): Result<NativeIr, NativeError> {
+  return programIrFor(checked, Option.Some {
+    value: String.from(entry);
+  }, passes, hostTarget(), true, false);
+}
+
+// `programIr` for `target`, with or without an entry and with or without
+// debug information (04 §11.02.04), and with `parts` a large program
+// comes as the parts to compile side by side (04 §11.02.01 "Compiling in
+// parts").
+export let programIrFor(checked: CheckedProject, entry: Option<String>, passes: Passes, target: TargetEntry, debugInfo: bool, parts: bool): Result<NativeIr, NativeError> {
+  let prepared = prepareFrom(checked, entry, passes) |> try;
+  let locate = locator(checked, prepared.program.module.files);
+  let mut limit: usize = 0;
+
+  if (parts) {
+    limit = splitBytes();
+  }
+
+  let emitted = emitSplit(prepared.program.module, prepared.program.entry, move locate, target, debugInfo, limit, mostParts());
+
+  return match (emitted) {
+    | Ok { value } => {
+        Result.Ok {
+          value: NativeIr {
+            text: value.text.clone();
+            parts: value.parts.clone();
+            imports: prepared.program.imports.clone();
+          };
+        }
+      }
+    | Err { error } => {
+        Result.Err { error: NativeError.Emit { message: error } }
+      }
+  };
+}
+
+// The verified IR of `checked`'s entry function `entry` and all it reaches,
+// after the IR passes `passes`, with their remarks.
+export let prepare(checked: CheckedProject, entry: str, passes: Passes): Result<Prepared, NativeError> {
+  return prepareFrom(checked, Option.Some { value: String.from(entry) }, passes);
+}
+
+// `prepare`, with or without an entry.
+export let prepareFrom(checked: CheckedProject, entry: Option<String>, passes: Passes): Result<Prepared, NativeError> {
+  let lowered = Result.mapErr(lowerFrom(checked, entry), (error) => lowerFailed(move error)) |> try;
+  let mut program = lowered;
+  verified(program.module, "") |> try;
+  let mut remarks: Vec<Remark> = Vec.new();
+
+  if (passes != Passes.none()) {
+    remarks = optimize(mut program.module, passes);
+    verified(program.module, "after the optimization passes: ") |> try;
+  }
+
+  return Result.Ok { value: Prepared { program: program; remarks: remarks } };
+}
+
+// The verifier's errors on `module`, each after the text `after`.
+let verified(module: IrModule, after: str): Result<unit, NativeError> {
+  return match (verifyModule(module)) {
+    | Ok { value: _ } => {
+        Result.Ok { value: () }
+      }
+    | Err { error } => {
+        Result.Err { error: NativeError.Verify { message: "{after}{verifyText(error)}" } }
+      }
+  };
+}
+
+let verifyText(errors: Vec<VerifyError>): String {
+  let mut parts: Vec<String> = Vec.new();
+
+  for (let error in errors) {
+    Vec.push(mut parts, error.text());
+  }
+
+  return joinTexts(parts, "; ");
+}
+
+// The verified IR of a program of `tests` (05 §13.08), unoptimized: the
+// passes find little in code that runs once.
+export let prepareTests(checked: CheckedProject, tests: Vec<SymbolKey>): Result<Program, NativeError> {
+  let program = Result.mapErr(lowerTests(checked, tests), (error) => lowerFailed(move error)) |> try;
+
+  if (verifyModule(program.module) is .Err(errors)) {
+    return Result.Err { error: NativeError.Verify { message: verifyText(errors) } };
+  }
+
+  return Result.Ok { value: program };
+}
+
+// Names a location `path:line:column`, or by its file alone.
+export let locator(checked: CheckedProject, files: Vec<String>): Locator {
+  let mut map: Option<SourceMap> = Option.None;
+
+  match (checked.project.sourceMap()) {
+    | Ok { value }     => { map = Option.Some { value: value }; }
+    | Err { error: _ } => {}
+  };
+
+  return Locator { files: files.clone(); map: map };
+}
+
+// `locator`, with lines and columns in the dependencies' and the prelude's
+// files too, from which inlined and instantiated code comes (04 §11.04).
+export let preludeLocator(checked: CheckedProject, files: Vec<String>): Locator {
+  let prelude = preludeModules(checked.project);
+  let mut sources: Vec<SourceFile> = Vec.new();
+  addSources(mut sources, checked.project.modules);
+
+  for (let package in checked.project.packages.packages) {
+    addSources(mut sources, package.modules);
+  }
+
+  addSources(mut sources, prelude);
+  let mut map: Option<SourceMap> = Option.None;
+
+  match (SourceMap.fromSources(move sources)) {
+    | Ok { value }     => { map = Option.Some { value: value }; }
+    | Err { error: _ } => {}
+  };
+
+  return Locator { files: files.clone(); map: map };
+}
+
+// Each module's source file, rebuilt from its path and text.
+let addSources(mut sources: Vec<SourceFile>, modules: Vec<ModuleSource>): unit {
+  for (let module in modules) {
+    let made = SourceFile.new(String.from(module.source.path()), String.from(module.source.text()));
+    Vec.push(mut sources, Result.expect(move made, "a loaded source is below 4 GiB"));
+  }
+}
+
+// Builds `checked`'s entry function `entry` at optimization level `level`
+// (`-O0`, `-O2`), runs it and returns what it did. With a `budget`, at most
+// that many allocations may be live at once, as with the interpreter's
+// `Limits` (the runtime reads it from `STRUCK_BUDGET`).
+export let buildAndRun(checked: CheckedProject, entry: str, level: str, budget: Option<usize>): Result<NativeRun, NativeError> {
+  return buildAndRunLinked(checked, entry, level, budget, Link.empty());
+}
+
+// `buildAndRun`, linking `link`'s files and libraries too.
+export let buildAndRunLinked(checked: CheckedProject, entry: str, level: str, budget: Option<usize>, link: Link): Result<NativeRun, NativeError> {
+  let dir = Scratch.create() |> try;
+  let result = buildAndRunIn(dir, checked, entry, level, budget, link);
+  dir.remove();
+  return result;
+}
+
+// The rest of the function above, in the scratch folder `dir`.
+let buildAndRunIn(dir: Scratch, checked: CheckedProject, entry: str, level: str, budget: Option<usize>, link: Link): Result<NativeRun, NativeError> {
+  let exe = dir.join("program");
+  build(checked, entry, level, Passes.forLevel(level), link, exe) |> try;
+  return runProgram(exe, budget);
+}
+
+// `buildAndRun`, the program given `inputs` (04 §11.01.06 "Run inputs").
+export let buildAndRunGiven(checked: CheckedProject, entry: str, level: str, budget: Option<usize>, inputs: ProcessInputs): Result<NativeRun, NativeError> {
+  let dir = Scratch.create() |> try;
+  let result = buildAndRunGivenIn(dir, checked, entry, level, budget, inputs);
+  dir.remove();
+  return result;
+}
+
+// The rest of the function above, in the scratch folder `dir`.
+let buildAndRunGivenIn(dir: Scratch, checked: CheckedProject, entry: str, level: str, budget: Option<usize>, inputs: ProcessInputs): Result<NativeRun, NativeError> {
+  let exe = dir.join("program");
+  let mut options = BuildOptions.standard();
+  options.optimize = String.from(level);
+  let chosen: View<Option<TargetEntry>> = inputs.target;
+
+  if (chosen is .Some(target)) {
+    options.target = target.clone();
+  }
+
+  let ir = programIrFor(checked, Option.Some {
+    value: String.from(entry);
+  }, Passes.forLevel(level), options.target, options.debugInfo, false) |> try;
+
+  compile(ir.text, ir.imports, options, exe) |> try;
+  return runGiven(exe, budget, Option.None, inputs);
+}
+
+// Builds `checked`'s entry function `entry` at optimization level
+// `level`, after the IR passes `passes`, into the executable `exe`,
+// linking `link`'s files and libraries. The same program, compiler and
+// `clang` give the same bytes wherever they are built: `clang` runs in a
+// scratch folder on relative names, so no temporary path reaches the
+// executable.
+export let build(checked: CheckedProject, entry: str, level: str, passes: Passes, link: Link, exe: str): Result<unit, NativeError> {
+  let ir = programIr(checked, entry, passes) |> try;
+  let mut options = BuildOptions.standard();
+  options.optimize = String.from(level);
+  options.link = link.clone();
+  return compile(ir.text, ir.imports, options, exe);
+}
+
+impl NativeMode = {
+  let all(): Vec<NativeMode> {
+    let modes: Vec<NativeMode> = Vec.from([NativeMode.Debug, NativeMode.Release, NativeMode.Small]);
+    return modes;
+  }
+
+  // The mode's name, which is also its output folder.
+  let name(this): String {
+    return match (this) {
+      | Debug   => { String.from("debug") }
+      | Release => { String.from("release") }
+      | Small   => { String.from("small") }
+    };
+  }
+
+  // The `clang` optimization level.
+  let optimize(this): String {
+    return match (this) {
+      | Debug   => { String.from("-O0") }
+      | Release => { String.from("-O2") }
+      | Small   => { String.from("-Oz") }
+    };
+  }
+
+  // Whether the build keeps its DWARF.
+  let debugInfo(this): bool { return this == NativeMode.Debug; }
+}
+
+impl BuildOptions = {
+  // Rust's `BuildOptions::default()`.
+  let standard(): BuildOptions {
+    return BuildOptions {
+      optimize: String.from("-O0");
+      debugInfo: true;
+      target: hostTarget();
+      output: NativeOutput.Executable;
+      link: Link.empty();
+      standalone: false;
+      system: false;
+      threadSanitizer: false;
+      parts: false;
+    };
+  }
+
+  // The options of `mode`, the rest as by default.
+  let forMode(mode: NativeMode): BuildOptions {
+    let mut options = BuildOptions.standard();
+    options.optimize = mode.optimize();
+    options.debugInfo = mode.debugInfo();
+    return options;
+  }
+}
+
+// The LLVM IR `buildFor` would compile: `options` pick the passes and the
+// target. `struck build` keys its incremental builds on it.
+export let buildIr(checked: CheckedProject, entry: Option<String>, options: BuildOptions): Result<NativeIr, NativeError> {
+  if (options.output == NativeOutput.Executable && Option.isNone(entry)) {
+    return Result.Err {
+      error: NativeError.Lower {
+        error: LowerError {
+          range: Option.None;
+          message: String.from("an executable needs an entry function such as `main`");
+        };
+      };
+    };
+  }
+
+  return programIrFor(checked, entry, Passes.forLevel(options.optimize), options.target, options.debugInfo, options.parts
+    && partsAvailable(options));
+}
+
+// Builds `checked` as `options` say into `out`: an executable from the
+// entry function `entry`, or an object file of what `extern` blocks export.
+export let buildFor(checked: CheckedProject, entry: Option<String>, options: BuildOptions, out: str): Result<unit, NativeError> {
+  let ir = buildIr(checked, entry, options) |> try;
+  return compile(ir.text, ir.imports, options, out);
+}
+
+// The linker flag that drops the sections nothing reaches: Apple's linker
+// spells it `-dead_strip`; GNU `ld`, LLD and `wasm-ld` `--gc-sections`.
+let unreachedSectionsFlag(triple: str): String {
+  if (triple.contains("-apple-")) {
+    return String.from("-Wl,-dead_strip");
+  }
+
+  if (triple.contains("-windows-")) {
+    return String.from("-Wl,/OPT:REF");
+  }
+
+  return String.from("-Wl,--gc-sections");
+}
+
+// The target is Windows, which has no `-pthread`, `libm` or `--strip-debug`.
+export let windowsTarget(target: TargetEntry): bool { return target.triple.contains("-windows-"); }
+
+// Clang's builtins library for a Windows target, which holds the helpers of
+// 128-bit arithmetic (`__divti3` and the like): the MSVC link doesn't add it
+// as Linux's and macOS's do (04 §12.04). `None` for the other targets.
+export let linkBuiltins(target: TargetEntry): Option<String> {
+  if (!windowsTarget(target)) {
+    return Option.None;
+  }
+
+  let result = Command.new("clang").arg("--target={target.triple}").arg("-rtlib=compiler-rt").arg("-print-libgcc-file-name").output();
+
+  if (result is .Ok(found)) {
+    if (found.status.success()) {
+      let text = String.fromUtf8Lossy(found.stdout);
+      let path = text.trim();
+
+      if (path != "") {
+        return Option.Some { value: String.from(path) };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// The system libraries a Windows program links: sockets, entropy, and wait
+// and wake.
+let windowsLibraries(): Vec<String> {
+  return Vec.from([String.from("ws2_32"), String.from("bcrypt"), String.from("synchronization")]);
+}
+
+// The flags the runtime is compiled with for `options`: the program's
+// level, target and sections, and the defines and sanitizer of its kind.
+let runtimeFlags(options: BuildOptions): Vec<String> {
+  let mut flags: Vec<String> = Vec.new();
+  Vec.push(mut flags, options.optimize.clone());
+  Vec.push(mut flags, String.from("-w"));
+
+  if (!windowsTarget(options.target)) {
+    Vec.push(mut flags, String.from("-pthread"));
+  }
+
+  Vec.push(mut flags, String.from("-ffunction-sections"));
+  Vec.push(mut flags, String.from("-fdata-sections"));
+  Vec.push(mut flags, "--target={options.target.triple}");
+
+  if (foreign(options.target) is .Ok(known)) {
+    if (known is .Some(found)) {
+      Vec.push(mut flags, "--sysroot={found.sysroot}");
+    }
+  }
+
+  if (options.output == NativeOutput.Object) {
+    Vec.push(mut flags, String.from("-DSTRUCK_NO_MAIN"));
+  }
+
+  if (options.standalone) {
+    Vec.push(mut flags, String.from("-DSTRUCK_STANDALONE"));
+  }
+  else if (options.system) {
+    Vec.push(mut flags, String.from("-DSTRUCK_SYSTEM"));
+  }
+
+  if (options.threadSanitizer) {
+    Vec.push(mut flags, String.from("-fsanitize=thread"));
+    Vec.push(mut flags, String.from("-g"));
+  }
+
+  return flags;
+}
+
+// The arguments `clang` gets to compile `program.ll` and link it with the
+// runtime object `runtime` into `exe`; `here` is the folder the link files
+// are named from, and `builtins` clang's builtins library when the target's
+// link needs it named (`linkBuiltins`).
+export let clangArguments(options: BuildOptions, known: Option<Foreign>, runtime: str, here: str, exe: str, inputs: Vec<String>, builtins: Option<String>): Vec<String> {
+  let parts = Vec.len(inputs);
+  let mut arguments: Vec<String> = Vec.new();
+  Vec.push(mut arguments, options.optimize.clone());
+  Vec.push(mut arguments, "--target={options.target.triple}");
+  Vec.push(mut arguments, String.from("-w"));
+
+  if (!windowsTarget(options.target)) {
+    Vec.push(mut arguments, String.from("-pthread"));
+  }
+
+  // One section per function and per datum, so the link can drop what
+  // nothing reaches (04 §11.02.01 "The standard library and the C
+  // runtime").
+  Vec.push(mut arguments, String.from("-ffunction-sections"));
+  Vec.push(mut arguments, String.from("-fdata-sections"));
+
+  if (known is .Some(found)) {
+    Vec.push(mut arguments, "--sysroot={found.sysroot}");
+  }
+
+  if (Option.isSome(known) || parts > 1) {
+    Vec.push(mut arguments, String.from("-fuse-ld=lld"));
+  }
+
+  if (parts > 1) {
+    // The parts' ThinLTO link, which inlines across them, on as many
+    // threads as there are parts, or cores (04 §11.02.01 "Compiling in
+    // parts").
+    let jobs = Math.min(parts, threadsFrom("STRUCK_BUILD_THREADS"));
+    Vec.push(mut arguments, String.from("-flto=thin"));
+    Vec.push(mut arguments, "-Wl,--thinlto-jobs={jobs}");
+  }
+
+  if (options.output == NativeOutput.Object) {
+    // A relocatable link: one object with the program and the runtime,
+    // without the runtime's `main` (`runtimeFlags`). Its user's link drops
+    // the rest.
+    Vec.push(mut arguments, String.from("-r"));
+  }
+  else {
+    Vec.push(mut arguments, unreachedSectionsFlag(options.target.triple));
+  }
+
+  if (options.threadSanitizer) {
+    Vec.push(mut arguments, String.from("-fsanitize=thread"));
+    Vec.push(mut arguments, String.from("-g"));
+  }
+
+  if (!options.debugInfo && !windowsTarget(options.target)) {
+    // Apple's linker strips debug symbols with `-S`.
+    let strip = if (options.target.triple.contains("-apple-")) {
+      "-Wl,-S"
+    }
+    else {
+      "-Wl,--strip-debug"
+    };
+
+    Vec.push(mut arguments, String.from(strip));
+  }
+
+  Vec.push(mut arguments, String.from("-o"));
+  Vec.push(mut arguments, joinPath(here, exe));
+
+  for (let input in inputs) {
+    Vec.push(mut arguments, input.clone());
+  }
+
+  Vec.push(mut arguments, String.from(runtime));
+
+  for (let file in options.link.files) {
+    Vec.push(mut arguments, joinPath(here, file));
+  }
+
+  if (options.output == NativeOutput.Executable) {
+    if (windowsTarget(options.target)) {
+      // What the runtime's Windows sections call (04 §12.04).
+      let libraries = windowsLibraries();
+
+      for (let library in libraries) {
+        Vec.push(mut arguments, "-l{library}");
+      }
+
+      if (builtins is .Some(path)) {
+        Vec.push(mut arguments, path.clone());
+      }
+
+      // No time stamp in the executable, so the same input links to the
+      // same bytes (04 §11.01.01).
+      Vec.push(mut arguments, String.from("-Wl,/Brepro"));
+      // The main thread's stack is 8 MiB, as Linux gives it, not Windows'
+      // 1 MiB, so a program nests as deep on both (04 §12.04).
+      Vec.push(mut arguments, String.from("-Wl,/STACK:8388608"));
+    }
+    else {
+      Vec.push(mut arguments, String.from("-lm"));
+    }
+
+    for (let library in options.link.libraries) {
+      Vec.push(mut arguments, "-l{library}");
+    }
+  }
+
+  return arguments;
+}
+
+// A command as Rust's `{:?}` writes it, with its folder.
+let commandText(folder: str, program: str, arguments: Vec<String>): String {
+  let mut parts: Vec<String> = Vec.new();
+  Vec.push(mut parts, debugString(program));
+
+  for (let argument in arguments) {
+    Vec.push(mut parts, debugString(argument));
+  }
+
+  let joined = joinTexts(parts, " ");
+  return "cd {debugString(folder)} && {joined}";
+}
+
+// Why `clang` failed with `report` on its standard error: a link that
+// missed symbols or libraries, else the command's own failure.
+let clangFailure(report: String, shown: String, imports: OrderedMap<String, SourceRange>): NativeError {
+  let (symbols, libraries) = linkFailures(report);
+
+  if (Vec.len(symbols) > 0 || Vec.len(libraries) > 0) {
+    let mut missing: Vec<(String, Option<SourceRange>)> = Vec.new();
+
+    for (let symbol in symbols) {
+      let mut declared: Option<SourceRange> = Option.None;
+
+      if (OrderedMap.get(imports, symbol) is .Some(range)) {
+        declared = Option.Some { value: range.clone() };
+      }
+
+      Vec.push(mut missing, (symbol.clone(), declared));
+    }
+
+    return NativeError.Link {
+      error: LinkError { missing: missing; libraries: libraries; output: report.clone() };
+    };
+  }
+
+  return NativeError.Tool { message: "`{shown}` failed:\n{report}" };
+}
+
+// Compiles the LLVM IR `ir` with the runtime and the options' link files
+// into `out`, with `clang` at the options' level for their target. `imports`
+// names the `extern` item of each imported symbol, for link errors.
+export let compile(ir: str, imports: OrderedMap<String, SourceRange>, options: BuildOptions, out: str): Result<unit, NativeError> {
+  return compileParts(ir, Vec.new(), imports, options, out);
+}
+
+// `compile` of `ir`, written whole or as the parts the emitter wrote.
+export let compileIr(ir: NativeIr, options: BuildOptions, out: str): Result<unit, NativeError> {
+  return compileParts(ir.text, ir.parts.clone(), ir.imports, options, out);
+}
+
+let compileParts(ir: str, parts: Vec<String>, imports: OrderedMap<String, SourceRange>, options: BuildOptions, out: str): Result<unit, NativeError> {
+  if (options.output == NativeOutput.Object && Vec.len(options.link.libraries) > 0) {
+    return Result.Err {
+      error: NativeError.Tool {
+        message: String.from("an object file links no libraries; pass them to the program that links it");
+      };
+    };
+  }
+
+  let known = foreign(options.target) |> try;
+  let dir = Scratch.create() |> try;
+  let result = compileIn(dir, ir, parts, imports, options, out, known);
+  dir.remove();
+  return result;
+}
+
+// The rest of the function above, in the scratch folder `dir`.
+let compileIn(dir: Scratch, ir: str, parts: Vec<String>, imports: OrderedMap<String, SourceRange>, options: BuildOptions, out: str, known: Option<Foreign>): Result<unit, NativeError> {
+  let mut inputs: Vec<String> = Vec.new();
+
+  if (Vec.len(parts) > 0) {
+    inputs = compileWritten(dir.path, parts, options, known) |> try;
+  }
+  else {
+    writeText(dir.join("program.ll"), ir) |> try;
+  }
+
+  let (runtime, compiled) = runtimeObject(runtimeSource(), runtimeFlags(options)) |> try;
+  let here = currentFolder() |> try;
+
+  if (Vec.len(parts) == 0) {
+    inputs = splitAndCompile(dir.path, ir, options, known) |> try;
+  }
+
+  let objects = sourceObjects(options) |> try;
+
+  for (let object in objects) {
+    Vec.push(mut inputs, object.clone());
+  }
+
+  let builtins = linkBuiltins(options.target);
+  let arguments = clangArguments(options, known, runtime, here, out, inputs, builtins);
+  let mut command = Command.new("clang").folder(dir.path);
+
+  for (let argument in arguments) {
+    command = command.arg(argument);
+  }
+
+  let result = command.output();
+
+  if (result is .Err(error)) {
+    return Result.Err { error: toolMissing("clang", error) };
+  }
+
+  let finished = Result.expect(move result, "the clang run was checked");
+
+  if (!finished.status.success()) {
+    let report = String.fromUtf8Lossy(finished.stderr);
+    let shown = commandText(dir.path, "clang", arguments);
+    return Result.Err { error: clangFailure(report, shown, imports) };
+  }
+
+  return Result.Ok { value: () };
+}
+
+// Programs with less LLVM text than this compile whole.
+let splitBytes(): usize { return 16777216; }
+
+// The most parts a program compiles in.
+let mostParts(): usize { return 16; }
+
+// Whether `options` allow a program to be compiled in parts: an
+// executable for a Linux target, and `ld.lld` to link them (04 §11.02.01
+// "Compiling in parts").
+let partsAvailable(options: BuildOptions): bool {
+  if (options.output == NativeOutput.Object || windowsTarget(options.target) || options.target.triple.contains("-apple-")) {
+    return false;
+  }
+
+  return runs("ld.lld");
+}
+
+// How many parts `ir` compiles in: one for a small program, an object
+// file, a Windows or Apple target, or without `llvm-split` and `ld.lld`;
+// else one per thread, at most `mostParts()` (04 §11.02.01 "Compiling in
+// parts").
+let partCount(ir: str, options: BuildOptions): usize {
+  if (String.len(ir) < splitBytes() || options.output == NativeOutput.Object || windowsTarget(options.target) || options.target.triple.contains("-apple-")) {
+    return 1;
+  }
+
+  let threads = threadsFrom("STRUCK_BUILD_THREADS");
+
+  if (threads <= 1 || !runs("llvm-split") || !runs("ld.lld")) {
+    return 1;
+  }
+
+  if (threads > mostParts()) {
+    return mostParts();
+  }
+
+  return threads;
+}
+
+// The files in `folder` the link takes for `program.ll`: the file itself,
+// or for a large program the objects of its parts, split by `llvm-split`
+// and compiled side by side (04 §11.02.01 "Compiling in parts").
+let splitAndCompile(folder: str, ir: str, options: BuildOptions, known: Option<Foreign>): Result<Vec<String>, NativeError> {
+  let count = partCount(ir, options);
+  let mut inputs: Vec<String> = Vec.new();
+
+  if (count <= 1) {
+    Vec.push(mut inputs, String.from("program.ll"));
+    return Result.Ok { value: inputs };
+  }
+
+  let split: Vec<String> = Vec.from([
+    String.from("-j"),
+    "{count}",
+    String.from("-o"),
+    String.from("part"),
+    String.from("program.ll"),
+  ]);
+
+  runTool(folder, "llvm-split", split) |> try;
+  return compileSplit(folder, count, options, known);
+}
+
+// The parts `parts` hold, written to `folder` and compiled there side by
+// side: their objects.
+let compileWritten(folder: str, parts: Vec<String>, options: BuildOptions, known: Option<Foreign>): Result<Vec<String>, NativeError> {
+  let count = Vec.len(parts);
+
+  for (let index in 0..count) {
+    writeText(joinPath(folder, "part{index}"), parts[index]) |> try;
+  }
+
+  return compileSplit(folder, count, options, known);
+}
+
+// The objects of the `count` files `part0` up to `part{count - 1}` in
+// `folder`, compiled in as many threads as the machine has.
+let compileSplit(folder: str, count: usize, options: BuildOptions, known: Option<Foreign>): Result<Vec<String>, NativeError> {
+  let flags = partFlags(options, known);
+
+  let mut compiled = inParallel(threadsFrom("STRUCK_BUILD_THREADS"), count, (index: usize) => {
+    let mut arguments = flags.clone();
+    Vec.push(mut arguments, String.from("-c"));
+    Vec.push(mut arguments, String.from("-x"));
+    Vec.push(mut arguments, String.from("ir"));
+    Vec.push(mut arguments, "part{index}");
+    Vec.push(mut arguments, String.from("-o"));
+    Vec.push(mut arguments, "part{index}.o");
+    return runTool(folder, "clang", arguments);
+  });
+
+  for (let one in Vec.drain(mut compiled)) {
+    one |> try;
+  }
+
+  let mut inputs: Vec<String> = Vec.new();
+
+  for (let index in 0..count) {
+    Vec.push(mut inputs, "part{index}.o");
+  }
+
+  return Result.Ok { value: inputs };
+}
+
+// The flags `clang` compiles one part with: those of the whole program's
+// compile, without its link, to ThinLTO bitcode.
+let partFlags(options: BuildOptions, known: Option<Foreign>): Vec<String> {
+  let mut flags: Vec<String> = Vec.new();
+  Vec.push(mut flags, options.optimize.clone());
+  Vec.push(mut flags, "--target={options.target.triple}");
+  Vec.push(mut flags, String.from("-w"));
+
+  if (!windowsTarget(options.target)) {
+    Vec.push(mut flags, String.from("-pthread"));
+  }
+
+  Vec.push(mut flags, String.from("-ffunction-sections"));
+  Vec.push(mut flags, String.from("-fdata-sections"));
+  Vec.push(mut flags, String.from("-flto=thin"));
+
+  if (known is .Some(found)) {
+    Vec.push(mut flags, "--sysroot={found.sysroot}");
+  }
+
+  if (options.threadSanitizer) {
+    Vec.push(mut flags, String.from("-fsanitize=thread"));
+    Vec.push(mut flags, String.from("-g"));
+  }
+
+  return flags;
+}
+
+// Runs `program` with `arguments` in `folder`; its standard error is the
+// failure's message.
+let runTool(folder: str, program: str, arguments: Vec<String>): Result<unit, NativeError> {
+  let mut command = Command.new(program).folder(folder);
+
+  for (let argument in arguments) {
+    command = command.arg(argument);
+  }
+
+  let result = command.output();
+
+  if (result is .Err(error)) {
+    return Result.Err { error: toolMissing(program, error) };
+  }
+
+  let finished = Result.expect(move result, "the run was checked");
+
+  if (!finished.status.success()) {
+    let report = String.fromUtf8Lossy(finished.stderr);
+    let shown = commandText(folder, program, arguments);
+    return Result.Err { error: NativeError.Tool { message: "`{shown}` failed:\n{report}" } };
+  }
+
+  return Result.Ok { value: () };
+}
+
+// The folder the process works in.
+let currentFolder(): Result<String, NativeError> {
+  return match (Directory.current()) {
+    | Ok { value } => {
+        Result.Ok { value: value.text.clone() }
+      }
+    | Err { error } => {
+        Result.Err {
+          error: NativeError.Tool {
+            message: "couldn't read the current folder: {ioMessage(error)}";
+          };
+        }
+      }
+  };
+}
+
+// `report`, an abort report of the executable `exe` run with
+// `STRUCK_BACKTRACE=1`, with each frame line the runtime wrote
+// (`  #0 0x1234`) named from `exe`'s debug information:
+// `  #0 main.inner at src/main.sr:3:12`. It needs `llvm-symbolizer`; without
+// it the frames stay addresses.
+export let backtrace(exe: str, report: str): String {
+  let mut addresses: Vec<String> = Vec.new();
+
+  for (let line in report.lines()) {
+    if (frameOf(line) is .Some(frame)) {
+      if (frame is (number, address)) {
+        Vec.push(mut addresses, address.clone());
+      }
+    }
+  }
+
+  if (Vec.len(addresses) == 0) {
+    return String.from(report);
+  }
+
+  let mut command = Command.new("llvm-symbolizer").arg("--no-inlines").arg("--relativenames").arg("--functions=short").arg("--obj={exe}");
+
+  for (let address in addresses) {
+    command = command.arg(address);
+  }
+
+  let result = command.output();
+
+  if (result is .Err(error)) {
+    return String.from(report);
+  }
+
+  let finished = Result.expect(move result, "the symbolizer run was checked");
+  let names = symbolNames(String.fromUtf8Lossy(finished.stdout));
+  return namedFrames(report, names);
+}
+
+// The frame a line of an abort report writes: its number and its address,
+// which keeps its `0x`.
+let frameOf(line: str): Option<(String, String)> {
+  let rest = stripPrefix(line, "  #") |> try;
+  let space = rest.find(" ") |> try;
+  let number = Option.unwrap(rest.slice(0, space));
+  let address = Option.unwrap(rest.slice(space + 1, String.len(rest)));
+
+  if (Result.isErr(u32.parse(number))) {
+    return Option.None;
+  }
+
+  if (!address.startsWith("0x")) {
+    return Option.None;
+  }
+
+  return Option.Some { value: (String.from(number), String.from(address)) };
+}
+
+// The function and place the symbolizer wrote for each address: two lines
+// each, then a blank.
+let symbolNames(text: String): Vec<(String, String)> {
+  let mut names: Vec<(String, String)> = Vec.new();
+
+  for (let entry in String.split(text, "\n\n")) {
+    let trimmed = trimNewlines(entry);
+    let mut functionName = String.from("??");
+    let mut place = String.from("??");
+    let mut index: usize = 0;
+
+    for (let line in trimmed.lines()) {
+      if (index == 0) {
+        functionName = String.from(line);
+      }
+
+      if (index == 1) {
+        place = withoutDotSlash(line);
+      }
+
+      index = index + 1;
+    }
+
+    Vec.push(mut names, (functionName, place));
+  }
+
+  return names;
+}
+
+// `text` without the newlines at both its ends.
+let trimNewlines(text: str): String {
+  let mut start: usize = 0;
+  let mut end = String.len(text);
+
+  while (start < end && String.byteAt(text, start) == 10) {
+    start = start + 1;
+  }
+
+  while (end > start && String.byteAt(text, end - 1) == 10) {
+    end = end - 1;
+  }
+
+  return String.from(Option.unwrap(text.slice(start, end)));
+}
+
+// `text` without any number of `./` in front.
+let withoutDotSlash(text: str): String {
+  let mut rest = String.from(text);
+
+  while (rest.startsWith("./")) {
+    rest = String.from(Option.unwrap(rest.slice(2, String.len(rest))));
+  }
+
+  return rest;
+}
+
+// `report` with each frame line named by the next of `names`, or left as its
+// address when the symbolizer didn't know the function.
+let namedFrames(report: str, names: Vec<(String, String)>): String {
+  let mut out = String.new();
+  let mut used: usize = 0;
+
+  for (let line in report.lines()) {
+    if (frameOf(line) is .Some(frame)) {
+      if (frame is (number, address)) {
+        String.push(mut out, frameLine(number, address, names, used));
+        used = used + 1;
+      }
+    }
+    else {
+      String.push(mut out, line);
+      String.push(mut out, "\n");
+    }
+  }
+
+  return out;
+}
+
+// One frame line: named from `names[used]` when it holds a function.
+let frameLine(number: str, address: str, names: Vec<(String, String)>, used: usize): String {
+  if (used < Vec.len(names)) {
+    let entry: View<(String, String)> = names[used];
+
+    if (entry is (name, place)) {
+      if (name != "??") {
+        return "  #{number} {name} at {place}\n";
+      }
+    }
+  }
+
+  return "  #{number} {address}\n";
+}
+
+// Runs an executable within the time limit.
+let runProgram(exe: str, budget: Option<usize>): Result<NativeRun, NativeError> {
+  return runGiven(exe, budget, Option.None, ProcessInputs.empty());
+}
+
+impl ProcessInputs = {
+  let empty(): ProcessInputs {
+    return ProcessInputs {
+      stdin: String.new();
+      files: Vec.new();
+      arguments: Vec.new();
+      environment: Vec.new();
+      program: Option.None;
+      target: Option.None;
+    };
+  }
+}
+
+// The text of `triple` before its first `-`.
+let architectureOf(triple: str): String {
+  if (triple.find("-") is .Some(at)) {
+    return String.from(Option.unwrap(triple.slice(0, at)));
+  }
+
+  return String.from(triple);
+}
+
+// `None` for this machine's own target; for another Linux target, its C
+// library in `/usr/<arch>-linux-gnu`, its `ld.lld` link and its
+// `qemu-<arch>` emulator, or an error that names the tool missing and the
+// triple (04 §12.04).
+export let foreign(target: TargetEntry): Result<Option<Foreign>, NativeError> {
+  let triple = target.triple.clone();
+  let arch = architectureOf(triple);
+  let linux = triple.endsWith("-linux-gnu");
+
+  if (linux && arch == Env.architecture() && Env.os() == "linux") {
+    return Result.Ok { value: Option.None };
+  }
+
+  if (triple.contains("-windows-")) {
+    if (Env.os() == "windows") {
+      return Result.Ok { value: Option.None };
+    }
+
+    return Result.Err {
+      error: NativeError.Tool {
+        message: "building for `{triple}` needs a Windows machine: it links with `lld-link` and the Windows C library";
+      };
+    };
+  }
+
+  if (triple.endsWith("-apple-darwin")) {
+    if (Env.os() == "macos" && arch == Env.architecture()) {
+      return Result.Ok { value: Option.None };
+    }
+
+    return Result.Err {
+      error: NativeError.Tool {
+        message: "building for `{triple}` needs a Mac: it links with the system linker and the macOS SDK";
+      };
+    };
+  }
+
+  if (!linux) {
+    return Result.Err {
+      error: NativeError.Tool { message: "building for `{triple}` needs a machine of that system" };
+    };
+  }
+
+  let sysroot = "/usr/{arch}-linux-gnu";
+
+  if (!Directory.exists(joinPath(sysroot, "lib"))) {
+    return Result.Err {
+      error: NativeError.Tool {
+        message: "building for `{triple}` needs its C library in {sysroot}; install the `{arch}-linux-gnu` C library";
+      };
+    };
+  }
+
+  if (!runs("ld.lld")) {
+    return Result.Err {
+      error: NativeError.Tool {
+        message: "building for `{triple}` needs the linker `ld.lld`; install LLD";
+      };
+    };
+  }
+
+  let emulator = "qemu-{arch}";
+
+  if (!runs(emulator)) {
+    return Result.Err {
+      error: NativeError.Tool {
+        message: "running a program built for `{triple}` needs `{emulator}`; install QEMU's user-mode emulators";
+      };
+    };
+  }
+
+  return Result.Ok {
+    value: Option.Some { value: Foreign { sysroot: sysroot; emulator: emulator } };
+  };
+}
+
+// `exe` as an absolute path.
+let absoluteExe(exe: str): Result<String, NativeError> {
+  if (Path.isAbsolute(Path.of(exe))) {
+    return Result.Ok { value: String.from(exe) };
+  }
+
+  return match (Directory.current()) {
+    | Ok { value } => {
+        Result.Ok { value: joinPath(value.text, exe) }
+      }
+    | Err { error } => {
+        Result.Err {
+          error: NativeError.Tool { message: "couldn't find {exe}: {ioMessage(error)}" };
+        }
+      }
+  };
+}
+
+// How a program that ended with exit code `code` crashed, as a test report
+// names it: on Windows a crash ends the process with its exception code,
+// not a signal, so a stack overflow is named as one and the other common
+// codes as the signal Linux gives (05 §14.01.03). `None` for an ordinary
+// exit code, and for every code off Windows.
+export let crashOf(code: i32, windows: bool): Option<String> {
+  if (!windows) {
+    return Option.None;
+  }
+
+  // 0xC00000FD.
+  if (code == -1073741571) {
+    return Option.Some { value: String.from("stack overflow") };
+  }
+
+  // 0xC0000005 access violation.
+  if (code == -1073741819) {
+    return Option.Some { value: String.from("signal 11") };
+  }
+
+  // 0xC000001D illegal instruction, 0xC0000096 privileged instruction.
+  if (code == -1073741795 || code == -1073741674) {
+    return Option.Some { value: String.from("signal 4") };
+  }
+
+  // 0xC0000094 integer division by zero.
+  if (code == -1073741676) {
+    return Option.Some { value: String.from("signal 8") };
+  }
+
+  // 0xC0000409 a fast fail, which `abort` raises.
+  if (code == -1073740791) {
+    return Option.Some { value: String.from("signal 6") };
+  }
+
+  return Option.None;
+}
+
+// The arguments of the `timeout` that runs the program: `env -i` clears the
+// variables, with `NAME=value` arguments for the given ones, and
+// `--argv0=<name>` sets the program's first argument; the emulator runs a
+// program of another target with its C library and gives it its first
+// argument. `timeout` ends the program when the time limit is up, with
+// status 124, and raises on itself the signal that stopped its child.
+let timeoutArguments(exe: str, budget: Option<usize>, workers: Option<usize>, inputs: ProcessInputs, known: Option<Foreign>): Vec<String> {
+  let mut arguments: Vec<String> = Vec.new();
+  Vec.push(mut arguments, "{timeLimit()}");
+  Vec.push(mut arguments, String.from("env"));
+  Vec.push(mut arguments, String.from("-i"));
+  let program: View<Option<String>> = inputs.program;
+
+  // Windows has no separate first argument; Unix does, but not through an
+  // emulator, which takes it with `-0`.
+  if (program is .Some(name)) {
+    if (Option.isNone(known)) {
+      Vec.push(mut arguments, "--argv0={name}");
+    }
+  }
+
+  for (let entry in inputs.environment) {
+    if (entry is (name, value)) {
+      Vec.push(mut arguments, "{name}={value}");
+    }
+  }
+
+  if (budget is .Some(limit)) {
+    Vec.push(mut arguments, "STRUCK_BUDGET={limit}");
+  }
+
+  if (workers is .Some(count)) {
+    Vec.push(mut arguments, "STRUCK_WORKERS={count}");
+  }
+
+  if (known is .Some(found)) {
+    Vec.push(mut arguments, found.emulator.clone());
+    Vec.push(mut arguments, String.from("-L"));
+    Vec.push(mut arguments, found.sysroot.clone());
+
+    if (program is .Some(name)) {
+      Vec.push(mut arguments, String.from("-0"));
+      Vec.push(mut arguments, name.clone());
+    }
+  }
+
+  Vec.push(mut arguments, String.from(exe));
+
+  for (let argument in inputs.arguments) {
+    Vec.push(mut arguments, argument.clone());
+  }
+
+  return arguments;
+}
+
+// The command that runs `exe` on Windows, which has no `timeout` or `env`:
+// the program itself, with the given variables over the caller's and no
+// time limit (04 §11.01.06 "Run inputs"). Windows has no separate first
+// argument, so the program's name is not passed.
+let windowsCommand(exe: str, folder: str, budget: Option<usize>, workers: Option<usize>, inputs: ProcessInputs): Command {
+  let mut command = Command.new(exe).folder(folder);
+
+  for (let argument in inputs.arguments) {
+    command = command.arg(argument);
+  }
+
+  let variables = windowsVariables(budget, workers, inputs);
+
+  for (let entry in variables) {
+    if (entry is (name, value)) {
+      command = command.env(name, value);
+    }
+  }
+
+  return command;
+}
+
+// The variables a Windows run sets: the given ones, then the budget and the
+// workers, as `timeoutArguments` passes them to `env`.
+let windowsVariables(budget: Option<usize>, workers: Option<usize>, inputs: ProcessInputs): Vec<(String, String)> {
+  let mut variables: Vec<(String, String)> = Vec.new();
+
+  for (let entry in inputs.environment) {
+    if (entry is (name, value)) {
+      Vec.push(mut variables, (name.clone(), value.clone()));
+    }
+  }
+
+  if (budget is .Some(limit)) {
+    Vec.push(mut variables, (String.from("STRUCK_BUDGET"), "{limit}"));
+  }
+
+  if (workers is .Some(count)) {
+    Vec.push(mut variables, (String.from("STRUCK_WORKERS"), "{count}"));
+  }
+
+  return variables;
+}
+
+// The target's foreign facts when `inputs` name a target.
+let foreignOf(inputs: ProcessInputs): Result<Option<Foreign>, NativeError> {
+  let chosen: View<Option<TargetEntry>> = inputs.target;
+
+  if (chosen is .Some(target)) {
+    return foreign(target);
+  }
+
+  return Result.Ok { value: Option.None };
+}
+
+// Writes the files `inputs` give into `folder`.
+let placeFiles(folder: Scratch, inputs: ProcessInputs): Result<unit, NativeError> {
+  for (let entry in inputs.files) {
+    if (entry is (name, text)) {
+      let path = folder.join(name);
+      let parent = Path.parent(Path.of(path));
+
+      if (parent is .Some(above)) {
+        if (Directory.create(above.text) is .Err(error)) {
+          return Result.Err {
+            error: NativeError.Tool { message: "couldn't make {above.text}: {ioMessage(error)}" };
+          };
+        }
+      }
+
+      writeText(path, text) |> try;
+    }
+  }
+
+  return Result.Ok { value: () };
+}
+
+// Writes `bytes` to a child's input, then closes it. A thread of its own
+// does it, so a program that reads no input and a full pipe can't block each
+// other.
+let feedPipe(move mut pipe: Pipe, bytes: Vec<u8>): unit {
+  let written = pipe.writeAll(bytes);
+}
+
+// What a child's output or error pipe holds up to its end.
+let readPipe(move mut pipe: Pipe): Vec<u8> {
+  let mut text: Vec<u8> = Vec.new();
+  let read = pipe.readAll(mut text);
+  return text;
+}
+
+// Runs the executable `exe` with `workers` threads running each `parallel
+// for`, the caller's included, instead of one for each core (03 §10.02), the
+// program given `inputs`. It runs in a folder of its own holding only
+// `inputs.files`, and sees no variable of the caller's environment.
+export let runGiven(exe: str, budget: Option<usize>, workers: Option<usize>, inputs: ProcessInputs): Result<NativeRun, NativeError> {
+  let folder = Scratch.create() |> try;
+  let result = runGivenIn(folder, exe, budget, workers, inputs);
+  folder.remove();
+  return result;
+}
+
+// The rest of the function above, in the scratch folder `folder`.
+let runGivenIn(folder: Scratch, exe: str, budget: Option<usize>, workers: Option<usize>, inputs: ProcessInputs): Result<NativeRun, NativeError> {
+  placeFiles(folder, inputs) |> try;
+  let path = absoluteExe(exe) |> try;
+  let known = foreignOf(inputs) |> try;
+  // A program of another target runs through its emulator, which only
+  // Linux has.
+  let windows = Env.os() == "windows" && Option.isNone(known);
+  let mut command = Command.new("timeout").folder(folder.path);
+  let mut tool = String.from("timeout");
+
+  if (windows) {
+    command = windowsCommand(path, folder.path, budget, workers, inputs);
+    tool = path.clone();
+  }
+  else {
+    let arguments = timeoutArguments(path, budget, workers, inputs, known);
+
+    for (let argument in arguments) {
+      command = command.arg(argument);
+    }
+  }
+
+  let started = command.spawn();
+
+  if (started is .Err(error)) {
+    return Result.Err { error: toolMissing(tool, error) };
+  }
+
+  let mut child = Result.expect(move started, "the spawn was checked");
+  let input = Option.unwrap(child.takeInput());
+  let outPipe = Option.unwrap(child.takeOutput());
+  let errPipe = Option.unwrap(child.takeErrors());
+  let lines = textBytes(inputs.stdin);
+  let feeding = Thread.spawn(() => { return feedPipe(move input, lines); });
+  let reading = Thread.spawn(() => { return readPipe(move outPipe); });
+  let failing = Thread.spawn(() => { return readPipe(move errPipe); });
+  let waited = child.wait();
+
+  if (waited is .Err(error)) {
+    return Result.Err {
+      error: NativeError.Tool { message: "waiting for the program: {ioMessage(error)}" };
+    };
+  }
+
+  let stdout = JoinHandle.join(move reading);
+  let stderr = JoinHandle.join(move failing);
+  JoinHandle.join(move feeding);
+  let ended = Result.expect(move waited, "the wait was checked");
+  let mut status: Option<i32> = Option.None;
+
+  match (ended) {
+    | Exited { code } => {
+        if (!windows && code == 124) {
+          return Result.Err {
+            error: NativeError.Tool { message: "{path} ran longer than {timeLimit()}s" };
+          };
+        }
+
+        // A Windows crash is an exit code; it ended with no status, as a
+        // signal does.
+        if (Option.isNone(crashOf(code, windows))) {
+          status = Option.Some { value: code };
+        }
+      }
+    | Signaled { signal: _ } => {}
+  };
+
+  let mut changed: Vec<(String, String)> = Vec.new();
+  folderFiles(folder.path, "", mut changed);
+
+  return Result.Ok {
+    value: NativeRun {
+      status: status;
+      stdout: String.fromUtf8Lossy(stdout);
+      stderr: String.fromUtf8Lossy(stderr);
+      changedFiles: changedSince(changed, inputs);
+    };
+  };
+}
+
+// The files of `found` that `inputs` didn't give as they are, sorted.
+let changedSince(found: Vec<(String, String)>, inputs: ProcessInputs): Vec<(String, String)> {
+  let mut changed: Vec<(String, String)> = Vec.new();
+
+  for (let entry in found) {
+    if (entry is (path, text)) {
+      if (!given(inputs.files, path, text)) {
+        Vec.push(mut changed, (path.clone(), text.clone()));
+      }
+    }
+  }
+
+  Vec.sort(mut changed);
+  return changed;
+}
+
+// Whether `files` holds `path` with exactly `text`.
+let given(files: Vec<(String, String)>, path: str, text: str): bool {
+  for (let entry in files) {
+    if (entry is (name, was)) {
+      if (name == path && was == text) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+// Every file below `dir`, by its path from the run's folder (`prefix` names
+// `dir`), with its text.
+let folderFiles(dir: str, prefix: str, mut files: Vec<(String, String)>): unit {
+  let listed = Directory.list(dir);
+
+  if (listed is .Ok(listing)) {
+    for (let entry in listing) {
+      let path = pathIn(prefix, entry.name);
+
+      if (isFolder(entry)) {
+        folderFiles(entry.path.text, path, mut files);
+      }
+      else if (File.readBytes(entry.path.text) is .Ok(bytes)) {
+        Vec.push(mut files, (path, String.fromUtf8Lossy(bytes)));
+      }
+    }
+  }
+}
+
+// `name` below `prefix`, which is empty for the run's folder.
+let pathIn(prefix: str, name: str): String {
+  if (String.len(prefix) == 0) {
+    return String.from(name);
+  }
+
+  return "{prefix}/{name}";
+}
+
+// Whether a folder's entry is a folder, a link to one included.
+let isFolder(entry: DirectoryEntry): bool {
+  if (entry.kind == EntryKind.Folder) {
+    return true;
+  }
+
+  return entry.kind == EntryKind.Link && Directory.exists(entry.path.text);
+}
+
+// `clang` or another tool that couldn't run.
+export let toolMissing(tool: str, error: IoError): NativeError {
+  return NativeError.Tool {
+    message: "couldn't run `{tool}` ({ioMessage(error)}); install {tool} and put it on PATH";
+  };
+}
+
+export let writeText(path: str, text: str): Result<unit, NativeError> {
+  return match (File.writeText(path, text)) {
+    | Ok { value: _ } => {
+        Result.Ok { value: () }
+      }
+    | Err { error } => {
+        Result.Err {
+          error: NativeError.Tool { message: "couldn't write {path}: {ioMessage(error)}" };
+        }
+      }
+  };
+}
+
+// The entries of a program's output, each rendered as the interpreter
+// displays values (see `runtime/struck_rt.c` for the stream). A program
+// stopped partway leaves its last entry unfinished; it is dropped.
+let entries(stdout: str): Vec<(u8, String)> {
+  let length = String.len(stdout);
+  let mut found: Vec<(u8, String)> = Vec.new();
+  let mut at: usize = 0;
+  let mut open = false;
+  let mut kind: u8 = 0;
+  let mut text: Vec<u8> = Vec.new();
+
+  while (at < length) {
+    let byte = String.byteAt(stdout, at);
+    at = at + 1;
+
+    if (byte == 2 && at < length) {
+      open = true;
+      kind = String.byteAt(stdout, at);
+      text = Vec.new();
+      at = at + 1;
+    }
+    else if (byte == 3) {
+      if (open) {
+        Vec.push(mut found, (kind, String.fromUtf8Lossy(text)));
+        open = false;
+      }
+    }
+    else if (byte == 1 && at < length) {
+      let valueKind = String.byteAt(stdout, at);
+      let (shown, next) = entryValue(stdout, valueKind, at + 1);
+      at = next;
+
+      if (open) {
+        pushText(mut text, shown);
+      }
+    }
+    else if (open) {
+      pushLatin(mut text, byte);
+    }
+  }
+
+  return found;
+}
+
+// The text of one value of an entry: its kind byte `kind` came just before
+// `start`. Gives it and where the entry goes on.
+let entryValue(stdout: str, kind: u8, start: usize): (String, usize) {
+  let length = String.len(stdout);
+
+  if (kind == b'd' || kind == b'f') {
+    let mut width: usize = 8;
+
+    if (kind == b'd') {
+      width = 16;
+    }
+
+    let end = minimum(start + width, length);
+    let bits = hexBits(stdout, start, end);
+
+    if (kind == b'd') {
+      return (doubleText(bits), end);
+    }
+
+    return (singleText(u32.fromLossy(bits)), end);
+  }
+
+  if (kind == b'c') {
+    let (code, next) = numberUntil(stdout, start, b';');
+    return (charText(code), next);
+  }
+
+  // A string, quoted as a value or as written ('b').
+  if (kind == b's' || kind == b'b') {
+    let (size, next) = numberUntil(stdout, start, b':');
+    let end = minimum(next + usize.fromLossy(size), length);
+    let text = lossyBytes(stdout, next, end);
+
+    if (kind == b's') {
+      return (debugString(text), end);
+    }
+
+    return (text, end);
+  }
+
+  return (String.new(), start);
+}
+
+let minimum(first: usize, second: usize): usize {
+  if (first < second) {
+    return first;
+  }
+
+  return second;
+}
+
+// The bytes of `stdout` from `start` up to `end` as text; the empty text
+// when `start` is past `end`.
+let lossyBytes(stdout: str, start: usize, end: usize): String {
+  let mut bytes: Vec<u8> = Vec.new();
+  let mut at = start;
+
+  while (at < end) {
+    Vec.push(mut bytes, String.byteAt(stdout, at));
+    at = at + 1;
+  }
+
+  return String.fromUtf8Lossy(bytes);
+}
+
+// The digits of `stdout` up to the byte `stop`, as a number (0 when they
+// aren't one), and the place after `stop`.
+let numberUntil(stdout: str, start: usize, stop: u8): (u64, usize) {
+  let length = String.len(stdout);
+  let mut at = start;
+
+  while (at < length && String.byteAt(stdout, at) != stop) {
+    at = at + 1;
+  }
+
+  let mut value: u64 = 0;
+
+  if (stdout.slice(start, at) is .Some(digits)) {
+    if (u64.parse(digits) is .Ok(parsed)) {
+      value = parsed;
+    }
+  }
+
+  return (value, at + 1);
+}
+
+// The hexadecimal digits of `stdout` from `start` up to `end` as a number;
+// 0 when they aren't all digits.
+let hexBits(stdout: str, start: usize, end: usize): u64 {
+  let mut value: u64 = 0;
+  let mut at = start;
+
+  while (at < end) {
+    let byte = String.byteAt(stdout, at);
+    let mut digit: Option<u64> = Option.None;
+
+    if (byte >= b'0' && byte <= b'9') {
+      digit = Option.Some { value: u64.from(byte - b'0') };
+    }
+    else if (byte >= b'a' && byte <= b'f') {
+      digit = Option.Some { value: u64.from(byte - b'a' + 10) };
+    }
+    else if (byte >= b'A' && byte <= b'F') {
+      digit = Option.Some { value: u64.from(byte - b'A' + 10) };
+    }
+
+    if (digit is .Some(found)) {
+      value = value * 16 + found;
+    }
+    else {
+      return 0;
+    }
+
+    at = at + 1;
+  }
+
+  return value;
+}
+
+// Appends the bytes of `text`.
+let pushText(mut bytes: Vec<u8>, text: str): unit {
+  for (let byte in String.bytes(text)) {
+    Vec.push(mut bytes, byte);
+  }
+}
+
+// Appends `byte` as the character of that code (a `byte as char`), in UTF-8.
+let pushLatin(mut bytes: Vec<u8>, byte: u8): unit {
+  if (byte < 128) {
+    Vec.push(mut bytes, byte);
+  }
+  else {
+    Vec.push(mut bytes, 192 | (byte >> 6));
+    Vec.push(mut bytes, 128 | (byte & 63));
+  }
+}
+
+// The UTF-8 bytes of the Unicode scalar `scalar`.
+let utf8Of(scalar: u32): Vec<u8> {
+  let mut bytes: Vec<u8> = Vec.new();
+
+  if (scalar < 128) {
+    Vec.push(mut bytes, u8.fromLossy(scalar));
+  }
+  else if (scalar < 2048) {
+    Vec.push(mut bytes, u8.fromLossy(192 | (scalar >> 6)));
+    Vec.push(mut bytes, u8.fromLossy(128 | (scalar & 63)));
+  }
+  else if (scalar < 65536) {
+    Vec.push(mut bytes, u8.fromLossy(224 | (scalar >> 12)));
+    Vec.push(mut bytes, u8.fromLossy(128 | ((scalar >> 6) & 63)));
+    Vec.push(mut bytes, u8.fromLossy(128 | (scalar & 63)));
+  }
+  else {
+    Vec.push(mut bytes, u8.fromLossy(240 | (scalar >> 18)));
+    Vec.push(mut bytes, u8.fromLossy(128 | ((scalar >> 12) & 63)));
+    Vec.push(mut bytes, u8.fromLossy(128 | ((scalar >> 6) & 63)));
+    Vec.push(mut bytes, u8.fromLossy(128 | (scalar & 63)));
+  }
+
+  return bytes;
+}
+
+// The character of `code` as Rust's `{:?}` writes it: quoted, with the
+// escapes of a string, and `\u{fffd}` for a number that is no scalar.
+let charText(code: u64): String {
+  let mut scalar = u32.fromLossy(code);
+
+  if (scalar > 0x10FFFF || (scalar >= 0xD800 && scalar <= 0xDFFF)) {
+    scalar = 0xFFFD;
+  }
+
+  let bytes = utf8Of(scalar);
+  let character = String.fromUtf8Lossy(bytes);
+
+  if (character == "'") {
+    return String.from("'\\''");
+  }
+
+  if (character == "\"") {
+    return String.from("'\"'");
+  }
+
+  let quoted = debugString(character);
+  return "'{Option.unwrap(quoted.slice(1, String.len(quoted) - 1))}'";
+}
+
+// `2` to the power `exponent`, exactly, for each power a float holds.
+let powerOfTwo(exponent: i32): f64 {
+  let mut result: f64 = 1.0;
+  let mut base: f64 = 2.0;
+  let mut left = exponent;
+
+  if (exponent < 0) {
+    base = 0.5;
+    left = 0 - exponent;
+  }
+
+  while (left > 0) {
+    if (left % 2 == 1) {
+      result = result * base;
+    }
+
+    base = base * base;
+    left = left / 2;
+  }
+
+  return result;
+}
+
+// The text of the `f64` whose bits are `bits`, as Rust's `{}` writes it:
+// the shortest digits that read back, never with an exponent.
+let doubleText(bits: u64): String {
+  let negative = (bits >> 63u32) == 1u64;
+  let exponent = u32.fromLossy((bits >> 52u32) & 2047u64);
+  let mantissa = bits & 4503599627370495u64;
+  let mut magnitude: f64 = 0.0;
+
+  if (exponent == 2047) {
+    return specialText(negative, mantissa != 0u64);
+  }
+
+  if (exponent == 0) {
+    magnitude = f64.fromLossy(mantissa) * powerOfTwo(-1074);
+  }
+  else {
+    magnitude =
+      f64.fromLossy(mantissa + 4503599627370496u64)
+      * powerOfTwo(i32.fromLossy(exponent) - 1075);
+  }
+
+  if (mantissa == 0u64 && exponent == 0) {
+    return signedText(negative, "0");
+  }
+
+  return signedText(negative, plainDecimal("{magnitude}"));
+}
+
+// The text of the `f32` whose bits are `bits`, as Rust's `{}` writes it.
+let singleText(bits: u32): String {
+  let negative = (bits >> 31u32) == 1;
+  let exponent = (bits >> 23u32) & 255;
+  let mantissa = bits & 8388607;
+  let mut magnitude: f64 = 0.0;
+
+  if (exponent == 255) {
+    return specialText(negative, mantissa != 0);
+  }
+
+  if (mantissa == 0 && exponent == 0) {
+    return signedText(negative, "0");
+  }
+
+  if (exponent == 0) {
+    magnitude = f64.fromLossy(mantissa) * powerOfTwo(-149);
+  }
+  else {
+    magnitude = f64.fromLossy(mantissa + 8388608) * powerOfTwo(i32.fromLossy(exponent) - 150);
+  }
+
+  let single = f32.fromLossy(magnitude);
+  return signedText(negative, plainDecimal("{single}"));
+}
+
+let specialText(negative: bool, notANumber: bool): String {
+  if (notANumber) {
+    return String.from("NaN");
+  }
+
+  return signedText(negative, "inf");
+}
+
+let signedText(negative: bool, text: str): String {
+  if (negative) {
+    return "-{text}";
+  }
+
+  return String.from(text);
+}
+
+// `shown`, a positive float's text with a point and maybe an exponent
+// (`1.5`, `1.0e16`), as digits with no exponent and no needless zeros: Rust's
+// `{}` (`1`, `1.5`, `10000000000000000`, `0.00000015`).
+let plainDecimal(shown: str): String {
+  let mut digits: Vec<u8> = Vec.new();
+  let mut point: i64 = 0;
+  let mut pointSeen = false;
+  let mut exponent: i64 = 0;
+  let mut at: usize = 0;
+  let end = String.len(shown);
+
+  while (at < end) {
+    let byte = String.byteAt(shown, at);
+
+    if (byte == b'.') {
+      pointSeen = true;
+    }
+    else if (byte == b'e') {
+      if (shown.slice(at + 1, end) is .Some(written)) {
+        if (i64.parse(written) is .Ok(parsed)) {
+          exponent = parsed;
+        }
+      }
+
+      at = end;
+    }
+    else if (byte >= b'0' && byte <= b'9') {
+      if (!pointSeen) {
+        point = point + 1;
+      }
+
+      Vec.push(mut digits, byte);
+    }
+
+    at = at + 1;
+  }
+
+  let mut first: usize = 0;
+
+  while (first + 1 < Vec.len(digits) && digits[first] == b'0') {
+    first = first + 1;
+    point = point - 1;
+  }
+
+  let mut last = Vec.len(digits);
+
+  while (last > first + 1 && digits[last - 1] == b'0') {
+    last = last - 1;
+  }
+
+  return placedDigits(digits, first, last, point + exponent);
+}
+
+// The digits `first` to `last` of `digits`, with the decimal point
+// `place` digits from their start (0 puts it before them, a negative
+// number puts zeros between).
+let placedDigits(digits: Vec<u8>, first: usize, last: usize, place: i64): String {
+  let count = i64.fromLossy(last - first);
+  let mut out: Vec<u8> = Vec.new();
+
+  if (place <= 0) {
+    Vec.push(mut out, b'0');
+    Vec.push(mut out, b'.');
+    pushZeros(mut out, 0 - place);
+    pushDigits(mut out, digits, first, last);
+  }
+  else if (place >= count) {
+    pushDigits(mut out, digits, first, last);
+    pushZeros(mut out, place - count);
+  }
+  else {
+    let split = first + usize.fromLossy(place);
+    pushDigits(mut out, digits, first, split);
+    Vec.push(mut out, b'.');
+    pushDigits(mut out, digits, split, last);
+  }
+
+  return String.fromUtf8Lossy(out);
+}
+
+let pushZeros(mut out: Vec<u8>, count: i64): unit {
+  let mut left = count;
+
+  while (left > 0) {
+    Vec.push(mut out, b'0');
+    left = left - 1;
+  }
+}
+
+let pushDigits(mut out: Vec<u8>, digits: Vec<u8>, first: usize, last: usize): unit {
+  let mut at = first;
+
+  while (at < last) {
+    Vec.push(mut out, digits[at]);
+    at = at + 1;
+  }
+}
+
+// A built program's scratch folder.
+impl Scratch = {
+  // A folder of its own, `struck-native-<process>-<n>` of the temporary
+  // folder, `n` the first free number. It is claimed, so threads that build
+  // at once, and processes on a system without a process number, never
+  // share one.
+  let create(): Result<Scratch, NativeError> {
+    let base = Directory.temporary().text;
+    let process = processId();
+
+    return match (claimFolder(base, "struck-native-{process}")) {
+      | Ok { value } => {
+          Result.Ok { value: Scratch { path: value } }
+        }
+      | Err { error } => {
+          Result.Err {
+            error: NativeError.Tool {
+              message: "couldn't make a folder in {base}: {ioMessage(error)}";
+            };
+          }
+        }
+    };
+  }
+
+  // The path of `name` in the folder.
+  let join(this, name: str): String { return joinPath(this.path, name); }
+
+  // Removes the folder and everything in it.
+  let remove(this): unit {
+    let removed = Directory.remove(this.path);
+  }
+}
+
+// Adds the C files and libraries `manifest` names to `link`, each once; a C
+// file is named by its full path, read from `folder`.
+let addManifest(mut link: Link, folder: str, manifest: Manifest): unit {
+  let base = fullPath(folder);
+
+  for (let entry in manifest.cSources) {
+    if (entry is (path, _)) {
+      let full = fullPath(joinPath(base, path));
+
+      if (!hasSource(link.sources, full)) {
+        Vec.push(mut link.sources, CSource {
+          path: full;
+          folder: base.clone();
+          package: manifest.name.clone();
+        });
+      }
+    }
+  }
+
+  for (let entry in manifest.links) {
+    if (entry is (name, _)) {
+      if (!hasText(link.libraries, name)) {
+        Vec.push(mut link.libraries, name.clone());
+      }
+    }
+  }
+}
+
+// Whether `texts` holds `text`.
+let hasText(texts: Vec<String>, text: str): bool {
+  for (let one in texts) {
+    if (one == text) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// `path` made canonical, or as written when it can't be.
+let fullPath(path: str): String {
+  return match (Path.of(path).canonical()) {
+    | Ok { value }     => { value.text.clone() }
+    | Err { error: _ } => { String.from(path) }
+  };
+}
+
+// Whether `sources` holds the file `path`.
+let hasSource(sources: Vec<CSource>, path: str): bool {
+  for (let source in sources) {
+    if (source.path == path) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The flags a package's C file compiles with (05 §14.01.08 "Linking C
+// code"): the runtime's for the build's level and target, without its own
+// defines, and `-I` for the package's folder.
+export let cSourceFlags(options: BuildOptions, source: CSource): Vec<String> {
+  let mut flags: Vec<String> = Vec.new();
+
+  let base = runtimeFlags(options);
+
+  for (let flag in base) {
+    if (!flag.startsWith("-DSTRUCK_")) {
+      Vec.push(mut flags, flag.clone());
+    }
+  }
+
+  if (options.debugInfo && !hasText(flags, "-g")) {
+    Vec.push(mut flags, String.from("-g"));
+  }
+
+  Vec.push(mut flags, "-I{source.folder}");
+  return flags;
+}
+
+// The objects of the options' package C files, each from the cache when it
+// is there.
+export let sourceObjects(options: BuildOptions): Result<Vec<String>, NativeError> {
+  let mut objects: Vec<String> = Vec.new();
+
+  for (let source in options.link.sources) {
+    let object = cSourceObject(source, cSourceFlags(options, source)) |> try;
+    Vec.push(mut objects, move object);
+  }
+
+  return Result.Ok { value: objects };
+}
+
+// The file name of the shared library `stem` for `target`: `libstem.so` on
+// Linux, `libstem.dylib` on macOS, `stem.dll` on Windows.
+export let sharedLibraryFile(target: TargetEntry, stem: str): String {
+  if (windowsTarget(target)) {
+    return "{stem}.dll";
+  }
+
+  if (target.triple.contains("-apple-")) {
+    return "lib{stem}.dylib";
+  }
+
+  return "lib{stem}.so";
+}
+
+// Links the options' C code, the packages' C files and the files and
+// libraries the link names, into the shared library `out` for the options'
+// target, with its C library: what an interpreted run loads to call the C
+// code a native run links (05 §14.01.08 "Linking C code").
+export let linkShared(options: BuildOptions, out: str): Result<unit, NativeError> {
+  let windows = windowsTarget(options.target);
+  let mut objects: Vec<String> = Vec.new();
+
+  for (let source in options.link.sources) {
+    let mut flags = cSourceFlags(options, source);
+
+    if (!windows) {
+      Vec.push(mut flags, String.from("-fPIC"));
+    }
+
+    let object = cSourceObject(source, flags) |> try;
+    Vec.push(mut objects, move object);
+  }
+
+  let known = foreign(options.target) |> try;
+  let mut arguments: Vec<String> = Vec.new();
+  Vec.push(mut arguments, "--target={options.target.triple}");
+  Vec.push(mut arguments, String.from("-shared"));
+  Vec.push(mut arguments, String.from("-w"));
+
+  if (!windows) {
+    Vec.push(mut arguments, String.from("-fPIC"));
+  }
+
+  if (known is .Some(found)) {
+    Vec.push(mut arguments, "--sysroot={found.sysroot}");
+    Vec.push(mut arguments, String.from("-fuse-ld=lld"));
+  }
+
+  Vec.push(mut arguments, String.from("-o"));
+  Vec.push(mut arguments, String.from(out));
+
+  for (let object in objects) {
+    Vec.push(mut arguments, object.clone());
+  }
+
+  for (let file in options.link.files) {
+    Vec.push(mut arguments, file.clone());
+  }
+
+  for (let library in options.link.libraries) {
+    Vec.push(mut arguments, "-l{library}");
+  }
+
+  let mut command = Command.new("clang");
+
+  for (let argument in arguments) {
+    command = command.arg(argument);
+  }
+
+  let result = command.output();
+
+  if (result is .Err(error)) {
+    return Result.Err { error: toolMissing("clang", error) };
+  }
+
+  let finished = Result.expect(move result, "the clang run was checked");
+
+  if (!finished.status.success()) {
+    let report = String.fromUtf8Lossy(finished.stderr);
+
+    return Result.Err {
+      error: NativeError.Tool { message: "linking the shared library `{out}` failed:\n{report}" };
+    };
+  }
+
+  return Result.Ok { value: () };
+}

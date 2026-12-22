@@ -1,0 +1,193 @@
+// Facts for `symbol.inspect`: what each method call resolved to, and the
+// allocations, assets, loops, threads and chains inside a range.
+
+import project:manifest(assetsFolder);
+import project:packages:strings(joinPath);
+
+
+// Whether `inner` lies inside `outer`.
+export let containsRange(outer: SourceRange, inner: SourceRange): bool {
+  return
+    outer.startByte <= inner.startByte
+    && inner.endByte <= outer.endByte
+    && outer.path == inner.path;
+}
+
+// The path of the asset `name` below the assets folder.
+let assetPath(manifest: Manifest, name: str): Option<String> {
+  for (let asset in manifest.assets) {
+    if (asset.name == name) {
+      return Option.Some { value: asset.path.clone() };
+    }
+  }
+
+  return Option.None;
+}
+
+// The asset `name` read at `range`; `None` for a file the manifest check
+// found missing.
+let assetRead(manifest: Manifest, folder: str, name: str, range: SourceRange): Option<AssetInfo> {
+  let path = assetPath(manifest, name) |> try;
+
+  if (File.size(joinPath(folder, path)) is .Ok(size)) {
+    return Option.Some {
+      value: AssetInfo {
+        range: range.clone();
+        name: String.from(name);
+        path: "{assetsFolder()}/{path}";
+        size: size;
+      };
+    };
+  }
+
+  return Option.None;
+}
+
+// The assets the calls inside `within` read, in source order. A file the
+// manifest check found missing is left out.
+export let assetFacts(types: TypeCheckOutput, manifest: Option<Manifest>, root: str, within: SourceRange): Vec<AssetInfo> {
+  let mut reads: Vec<AssetInfo> = Vec.new();
+  let .Some(stated) = manifest else { return reads; };
+  let folder = joinPath(root, assetsFolder());
+
+  for (let read in NodeMap.values(types.assetReads)) {
+    if (read is (name, range)) {
+      if (containsRange(within, range)) {
+        if (assetRead(stated, folder, name, range) is .Some(info)) {
+          Vec.push(mut reads, info.clone());
+        }
+      }
+    }
+  }
+
+  Vec.sortBy(mut reads, (read) => (read.range.startByte, read.range.endByte));
+
+  return reads;
+}
+
+let allocatorInfo(allocator: Type): AllocatorInfo {
+  if (allocator is .Named { key, arguments: _ }) {
+    if (key.name == "Global") {
+      return AllocatorInfo.Global;
+    }
+
+    if (key.name == "Arena") {
+      return AllocatorInfo.Arena;
+    }
+  }
+
+  return AllocatorInfo.Unknown;
+}
+
+// The allocation sites inside `within`, in source order.
+export let allocationFacts(types: TypeCheckOutput, within: SourceRange): Vec<AllocationInfo> {
+  let mut sites: Vec<AllocationInfo> = Vec.new();
+
+  for (let site in NodeMap.values(types.allocations)) {
+    if (containsRange(within, site.range)) {
+      Vec.push(mut sites, AllocationInfo {
+        range: site.range.clone();
+        allocator: allocatorInfo(site.allocator);
+        fallible: site.fallible;
+      });
+    }
+  }
+
+  Vec.sortBy(mut sites, (site) => (site.range.startByte, site.range.endByte));
+
+  return sites;
+}
+
+// The accepted `parallel for` loops inside `within`, in source order.
+export let parallelLoopFacts(loops: Vec<ParallelLoop>, within: SourceRange): Vec<ParallelLoopInfo> {
+  let mut found: Vec<ParallelLoopInfo> = Vec.new();
+
+  for (let accepted in loops) {
+    if (containsRange(within, accepted.range)) {
+      let mut places: Vec<ParallelPlaceInfo> = Vec.new();
+
+      for (let reached in accepted.places) {
+        if (reached is (place, rule)) {
+          Vec.push(mut places, ParallelPlaceInfo { place: place.clone(); rule: rule.clone() });
+        }
+      }
+
+      Vec.push(mut found, ParallelLoopInfo { range: accepted.range.clone(); places: places });
+    }
+  }
+
+  Vec.sortBy(mut found, (accepted) => accepted.range.startByte);
+
+  return found;
+}
+
+// The calls of kind `site` inside `within`, in source order.
+export let threadSiteFacts(sites: Vec<ThreadSiteCall>, within: SourceRange, site: ThreadSite): Vec<ThreadSiteInfo> {
+  let mut found: Vec<ThreadSiteInfo> = Vec.new();
+
+  for (let call in sites) {
+    if (call.site == site && containsRange(within, call.range)) {
+      Vec.push(mut found, ThreadSiteInfo {
+        range: call.range.clone();
+        operation: call.operation.clone();
+      });
+    }
+  }
+
+  return found;
+}
+
+let viaInfo(via: MethodVia): MethodViaInfo {
+  if (via == MethodVia.Inherent) {
+    return MethodViaInfo.Inherent;
+  }
+
+  if (via == MethodVia.Impl) {
+    return MethodViaInfo.Impl;
+  }
+
+  if (via == MethodVia.Bound) {
+    return MethodViaInfo.Bound;
+  }
+
+  return MethodViaInfo.Dyn;
+}
+
+// The method calls whose callee lies inside `within`, in source order.
+export let methodCallFacts(types: TypeCheckOutput, within: SourceRange): Vec<MethodCallInfo> {
+  let mut calls: Vec<MethodCallInfo> = Vec.new();
+
+  for (let call in NodeMap.values(types.methodCalls)) {
+    if (containsRange(within, call.range)) {
+      Vec.push(mut calls, MethodCallInfo {
+        range: call.range.clone();
+        name: call.name.clone();
+        via: viaInfo(call.via);
+        traitName: call.traitName.clone();
+      });
+    }
+  }
+
+  Vec.sortBy(mut calls, (call) => (call.range.startByte, call.range.endByte));
+
+  return calls;
+}
+
+// The transformation chains inside `within`, in source order.
+export let pipelineFacts(pipelines: Vec<Pipeline>, within: SourceRange): Vec<PipelineInfo> {
+  let mut found: Vec<PipelineInfo> = Vec.new();
+
+  for (let chain in pipelines) {
+    if (containsRange(within, chain.range)) {
+      Vec.push(mut found, PipelineInfo {
+        range: chain.range.clone();
+        steps: chain.steps.clone();
+        consumer: chain.consumer.clone();
+        fused: chain.fused;
+        reason: chain.reason.clone();
+      });
+    }
+  }
+
+  return found;
+}

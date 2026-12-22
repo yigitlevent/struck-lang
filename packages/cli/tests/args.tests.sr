@@ -26,3 +26,88 @@ test "colored help" {
   assert(help("demo", "demo [--verbose] FILE")
     == String.from("\u{1B}[38;2;64;160;255mdemo\u{1B}[0m: demo [--verbose] FILE"));
 }
+
+// The command line `text` names, split at spaces, with a program name in
+// front.
+let commandLine(text: str): Vec<String> {
+  let mut all: Vec<String> = Vec.from([String.from("demo")]);
+
+  for (let part in text.split(" ")) {
+    Vec.push(mut all, String.from(part));
+  }
+
+  return all;
+}
+
+let specs(): Vec<ArgSpec> {
+  return Vec.from([
+    ArgSpec.flag("--json", ""),
+    ArgSpec.value("--root", ""),
+    ArgSpec.value("--link", ""),
+    ArgSpec.value("--library", "-l"),
+    ArgSpec.flag("--github", "-g"),
+    ArgSpec.hyphenValue("--level"),
+    ArgSpec.optionalValue("--changed", "HEAD"),
+  ]);
+}
+
+// What failed `result`, or the empty text.
+let failure(result: Result<Args, String>): String {
+  return match (result) {
+    | Ok { value }  => { String.new() }
+    | Err { error } => { error.clone() }
+  };
+}
+
+test "an option takes the next word or the word after `=`" {
+  let args = Args.parseWith(commandLine("--root a --json --link=b.c x"), specs()) |> Result.unwrap;
+  assert(args.value("--root") == Option.Some { value: String.from("a") });
+  assert(args.value("--link") == Option.Some { value: String.from("b.c") });
+  assert(args.has("--json"));
+  assert(Vec.len(args.positional) == 1);
+  assert(args.value("--missing") == Option.None);
+}
+
+test "an option repeats and a short option takes its value attached" {
+  let args = Args.parseWith(commandLine("-l m -lz -l=c --library d"), specs()) |> Result.unwrap;
+  let libraries = args.valuesOf("--library");
+  assert(Vec.len(libraries) == 4);
+  assert(libraries[0] == "m" && libraries[1] == "z" && libraries[2] == "c" && libraries[3] == "d");
+}
+
+test "short switches cluster and the last may take a value" {
+  let args = Args.parseWith(commandLine("-gl m"), specs()) |> Result.unwrap;
+  assert(args.has("--github"));
+  assert(args.value("--library") == Option.Some { value: String.from("m") });
+}
+
+test "a lone dash and the words after `--` are positional" {
+  let args = Args.parseWith(commandLine("- -- --json -l"), specs()) |> Result.unwrap;
+  assert(Vec.len(args.positional) == 3);
+  assert(!args.has("--json"));
+}
+
+test "an optional value is taken only from a word that is not an option" {
+  let given = Args.parseWith(commandLine("--changed v1"), specs()) |> Result.unwrap;
+  assert(given.value("--changed") == Option.Some { value: String.from("v1") });
+  let none = Args.parseWith(commandLine("--changed --json"), specs()) |> Result.unwrap;
+  assert(none.value("--changed") == Option.Some { value: String.from("HEAD") });
+  assert(none.has("--json"));
+}
+
+test "only a hyphen value option takes a word that starts with a dash" {
+  let args = Args.parseWith(commandLine("--level -O2"), specs()) |> Result.unwrap;
+  assert(args.value("--level") == Option.Some { value: String.from("-O2") });
+  assert(Result.isErr(Args.parseWith(commandLine("--root -O2"), specs())));
+}
+
+test "errors are worded as clap words them" {
+  assert(failure(Args.parseWith(commandLine("--bogus"), specs()))
+    == "unexpected argument '--bogus' found");
+
+  assert(failure(Args.parseWith(commandLine("--root"), specs()))
+    == "a value is required for '--root <ROOT>' but none was supplied");
+
+  assert(failure(Args.parseWith(commandLine("--json=1"), specs()))
+    == "unexpected value '1' for '--json' found; no more were expected");
+}

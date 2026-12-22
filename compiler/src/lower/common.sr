@@ -1,0 +1,667 @@
+// What every part of lowering shares: the syntax a site names, and facts
+// about types and prelude operations.
+
+import ast(joinTexts);
+import project:known(indexCheck, primitive);
+import project:prelude(preludeModule);
+import typecheck(isNumberTypeName);
+import typecheck:conversions(isNumberConversion);
+
+
+// The symbol of a Struck item: `_S`, its module path and its name, joined by
+// dots (04 §11.02 Artifacts).
+export let mangle(modulePath: Vec<String>, name: str): String {
+  let path = joinTexts(modulePath, ".");
+
+  return "_S.{path}.{name}";
+}
+
+export let isPrelude(key: SymbolKey): bool {
+  return Vec.len(key.module) > 0 && key.module[0] == preludeModule();
+}
+
+// The prelude types whose methods are lowered like the project's own: their
+// bodies are plain Struck. The others' bodies stand for the runtime or call
+// methods of numbers.
+let loweredPreludeTypes(): Vec<str> {
+  return Vec.from([
+    "Sequence",
+    "Json",
+    "File",
+    "RawFile",
+    "Path",
+    "Directory",
+    "Command",
+    "ExitStatus",
+    "Pipe",
+    "Child",
+    "Console",
+    "StandardInput",
+    "StandardOutput",
+    "RawConsole",
+    "HandleBook",
+    "Math",
+    "IpAddress",
+    "SocketAddress",
+    "Net",
+    "RawNet",
+    "Vector2D",
+    "Vector3D",
+    "Vector4D",
+    "Duration",
+    "Instant",
+    "RawClock",
+    "Date",
+    "Time",
+    "DateTime",
+    "Crc32",
+    "Hash64",
+    "Random",
+    "Sha256",
+    "Process",
+    "Env",
+    "RawProcess",
+    "Box",
+    "Wrapping",
+    "Checked",
+    "ByteReader",
+    "BufferedReader",
+    "BufferedWriter",
+    "Saturating",
+    "Reverse",
+    "Arena",
+    "Table",
+    "Handle",
+    "Option",
+    "Result",
+    "Vec",
+    "Deque",
+    "PriorityQueue",
+    "BitSet",
+    "String",
+    "Slice",
+    "RawBuffer",
+    "Array",
+    "Rc",
+    "Weak",
+    "Arc",
+    "WeakArc",
+    "Cell",
+    "RefCell",
+    "Ref",
+    "RefMut",
+    "AtomicBool",
+    "AtomicI32",
+    "AtomicU32",
+    "AtomicI64",
+    "AtomicU64",
+    "AtomicUsize",
+    "AtomicPtr",
+    "Thread",
+    "JoinHandle",
+    "RawThread",
+    "Scope",
+    "Mutex",
+    "MutexGuard",
+    "RwLock",
+    "ReadGuard",
+    "WriteGuard",
+    "Condvar",
+    "Channel",
+    "Sender",
+    "Receiver",
+    "ThreadPool",
+    "CancelToken",
+    "Task",
+    "Executor",
+    "TypeInfo",
+    "FieldInfo",
+    "VariantInfo",
+    "Hex",
+    "Base64",
+    "Base32",
+    "UnorderedMap",
+    "UnorderedSet",
+    "OrderedMap",
+    "OrderedSet",
+  ]);
+}
+
+export let isOneOf(name: str, names: Vec<str>): bool {
+  for (let candidate in names) {
+    if (candidate == name) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// A prelude type whose methods are not lowered.
+export let isUnloweredPrelude(key: SymbolKey): bool {
+  return isPrelude(key) && !isOneOf(key.name, loweredPreludeTypes());
+}
+
+// Whether a call of `ty.name` is expanded where it is written instead of
+// calling a function, so the operation has no function to name as a value.
+export let expandsInPlace(cx: Lowerer, ty: SymbolKey, name: str): bool {
+  if (isNumberConversion(name) && isNumberTypeName(ty.name)) {
+    return true;
+  }
+
+  if (!isPrelude(ty)) {
+    return false;
+  }
+
+  if (isUnloweredPrelude(ty) || Option.isSome(primitive(cx.primitives, ty.name, name))) {
+    return true;
+  }
+
+  if (expandsByName(ty.name, name)) {
+    return true;
+  }
+
+  return indexCheck(cx.known, ty.name, name) != IndexCheck.None;
+}
+
+let expandsByName(ty: str, name: str): bool {
+  if (ty == "Box") {
+    return isOneOf(name, Vec.from(["new", "newIn", "tryNew", "tryNewIn"]));
+  }
+
+  if (ty == "Table") {
+    return name == "row" || name == "rowMut";
+  }
+
+  if (ty == "String") {
+    return isOneOf(name, Vec.from(["fromUtf8", "fromUtf8Lossy", "len", "byteAt"]));
+  }
+
+  if (ty == "Row") {
+    return name == "toOwned";
+  }
+
+  if (ty == "Array") {
+    return name == "filled" || name == "len";
+  }
+
+  if (ty == "Vec") {
+    return name == "from";
+  }
+
+  return ty == "Slice" && isOneOf(name, Vec.from(["len", "splitAt", "splitAtMut", "swap"]));
+}
+
+// `value` as a float of `bits` bits holds it, as the interpreter rounds.
+export let roundTo(value: f64, bits: u8): f64 {
+  if (bits == 32u8) {
+    return f64.from(f32.fromLossy(value));
+  }
+
+  return value;
+}
+
+export let floatKind(bits: u8): FloatKind {
+  if (bits == 16u8) {
+    return FloatKind.F16;
+  }
+
+  if (bits == 32u8) {
+    return FloatKind.F32;
+  }
+
+  return FloatKind.F64;
+}
+
+let integerKind(signed: bool, bits: u8): Option<IntKind> {
+  let kinds: Vec<(bool, u8, IntKind)> = Vec.from([
+    (true, 8u8, IntKind.I8),
+    (true, 16u8, IntKind.I16),
+    (true, 32u8, IntKind.I32),
+    (true, 64u8, IntKind.I64),
+    (true, 128u8, IntKind.I128),
+    (false, 8u8, IntKind.U8),
+    (false, 16u8, IntKind.U16),
+    (false, 32u8, IntKind.U32),
+    (false, 64u8, IntKind.U64),
+    (false, 128u8, IntKind.U128),
+  ]);
+
+  for (let entry in kinds) {
+    if (entry is (isSigned, width, kind)) {
+      if (isSigned == signed && width == bits) {
+        return Option.Some { value: kind };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+export let intKind(ty: Type): Option<IntKind> {
+  if (ty is .Integer { signed, bits }) {
+    return integerKind(signed, u8.fromLossy(bits));
+  }
+
+  if (ty is .Isize) {
+    return Option.Some { value: IntKind.Isize };
+  }
+
+  if (ty is .Usize) {
+    return Option.Some { value: IntKind.Usize };
+  }
+
+  return Option.None;
+}
+
+// The type of a scalar constant: a number, a `bool` or a `char`.
+export let constantScalarType(constant: Constant): Option<IrType> {
+  if (constant is .Bool { value: _ }) {
+    return Option.Some { value: IrType.Bool };
+  }
+
+  if (constant is .Char { value: _ }) {
+    return Option.Some { value: IrType.Char };
+  }
+
+  if (constant is .Int { value: _, kind }) {
+    return Option.Some { value: IrType.Int { kind: kind } };
+  }
+
+  if (constant is .Float { value: _, kind }) {
+    return Option.Some { value: IrType.Float { kind: kind } };
+  }
+
+  return Option.None;
+}
+
+export let usizeType(): IrType { return IrType.Int { kind: IntKind.Usize }; }
+
+// A `usize` constant.
+export let usizeConstant(value: i128): Operand {
+  return Operand.Const { value: Constant.Int { value: value; kind: IntKind.Usize } };
+}
+
+// A field of a place.
+export let placeField(place: IrPlace, index: u32): IrPlace {
+  let mut inner = place.clone();
+  Vec.push(mut inner.projections, IrProjection.Field { index: index });
+
+  return inner;
+}
+
+// What a pointer at `place` points to.
+export let placeDeref(place: IrPlace): IrPlace {
+  let mut inner = place.clone();
+  Vec.push(mut inner.projections, IrProjection.Deref);
+
+  return inner;
+}
+
+// The expression at `site`.
+export let expressionAt(checked: CheckedProject, site: SyntaxSite): Option<View<Expression>> {
+  return syntaxAt(checked, site).expression;
+}
+
+// The function at `site`: a declared one, a method, or one nested in a body.
+export let functionOf(checked: CheckedProject, site: SyntaxSite): Option<View<Function>> {
+  let module: View<ResolvedModule> = checked.resolved.modules[usize.fromLossy(u32.from(site.module))];
+
+  for (let declaration in module.ast.declarations) {
+    let kind: View<DeclarationKind> = declaration.kind;
+
+    if (kind is .Function { function }) {
+      if (function.id == site.node) {
+        return Option.Some { value: function };
+      }
+    }
+
+    if (kind is .Impl { declaration: implementation }) {
+      for (let method in implementation.methods) {
+        if (method.id == site.node) {
+          return Option.Some { value: method };
+        }
+      }
+    }
+
+    if (kind is .Trait { declaration: declared }) {
+      for (let method in declared.methods) {
+        if (method.id == site.node) {
+          return Option.Some { value: method };
+        }
+      }
+    }
+  }
+
+  return syntaxAt(checked, site).function;
+}
+
+// The global `let` at `site`.
+export let bindingAt(checked: CheckedProject, site: SyntaxSite): Option<View<Binding>> {
+  let module: View<ResolvedModule> = checked.resolved.modules[usize.fromLossy(u32.from(site.module))];
+
+  for (let declaration in module.ast.declarations) {
+    let kind: View<DeclarationKind> = declaration.kind;
+
+    if (kind is .Binding { binding }) {
+      if (binding.id == site.node) {
+        return Option.Some { value: binding };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+let nothing(): SyntaxFound {
+  return SyntaxFound { expression: Option.None; function: Option.None };
+}
+
+let isFound(found: SyntaxFound): bool {
+  return Option.isSome(found.expression) || Option.isSome(found.function);
+}
+
+let holds(span: Span, site: SyntaxSite): bool {
+  return span.start <= site.span.start && site.span.end <= span.end;
+}
+
+let syntaxAt(checked: CheckedProject, site: SyntaxSite): SyntaxFound {
+  let module: View<ResolvedModule> = checked.resolved.modules[usize.fromLossy(u32.from(site.module))];
+
+  for (let declaration in module.ast.declarations) {
+    let found = inDeclaration(declaration.kind, site);
+
+    if (isFound(found)) {
+      return found;
+    }
+  }
+
+  return nothing();
+}
+
+let inDeclaration(kind: DeclarationKind, site: SyntaxSite): SyntaxFound {
+  if (kind is .Function { function }) {
+    return inFunction(function, site);
+  }
+
+  if (kind is .Binding { binding }) {
+    return inExpression(binding.value, site);
+  }
+
+  if (kind is .Impl { declaration: implementation }) {
+    return inMethods(implementation.methods, site);
+  }
+
+  if (kind is .Trait { declaration: declared }) {
+    return inMethods(declared.methods, site);
+  }
+
+  return nothing();
+}
+
+let inMethods(methods: Vec<Function>, site: SyntaxSite): SyntaxFound {
+  for (let method in methods) {
+    let found = inFunction(method, site);
+
+    if (isFound(found)) {
+      return found;
+    }
+  }
+
+  return nothing();
+}
+
+let inFunction(function: Function, site: SyntaxSite): SyntaxFound {
+  if (function.id == site.node) {
+    return SyntaxFound { expression: Option.None; function: Option.Some { value: function } };
+  }
+
+  if (holds(function.span, site)) {
+    if (function.body is .Some { value: body }) {
+      return inBlock(body, site);
+    }
+  }
+
+  return nothing();
+}
+
+let inBlock(block: Block, site: SyntaxSite): SyntaxFound {
+  for (let statement in block.statements) {
+    let found = inStatement(statement, site);
+
+    if (isFound(found)) {
+      return found;
+    }
+  }
+
+  if (block.tail is .Some { value: tail }) {
+    return inExpression(tail, site);
+  }
+
+  return nothing();
+}
+
+let orIn(found: SyntaxFound, expression: Expression, site: SyntaxSite): SyntaxFound {
+  if (isFound(found)) {
+    return found;
+  }
+
+  return inExpression(expression, site);
+}
+
+let orInBlock(found: SyntaxFound, block: Block, site: SyntaxSite): SyntaxFound {
+  if (isFound(found)) {
+    return found;
+  }
+
+  return inBlock(block, site);
+}
+
+let inStatement(statement: Statement, site: SyntaxSite): SyntaxFound {
+  return match (statement) {
+    | Binding { binding } => {
+        inExpression(binding.value, site)
+      }
+    | Destructure { pattern: _, value, span: _ } => {
+        inExpression(value, site)
+      }
+    | Function { function } => {
+        inFunction(function, site)
+      }
+    | Return { value, span: _ } => {
+        inOptional(value, site)
+      }
+    | Assignment { target, value, span: _ } => {
+        orIn(inExpression(target, site), value, site)
+      }
+    | CompoundAssignment { operator: _, target, value, span: _ } => {
+        orIn(inExpression(target, site), value, site)
+      }
+    | Expression { expression, discarded: _, span: _ } => {
+        inExpression(expression, site)
+      }
+    | Unsafe { block, span: _ } => {
+        inBlock(block, site)
+      }
+    | If { condition, thenBlock, elseBlock, span: _ } => {
+        inElse(orInBlock(inExpression(condition, site), thenBlock, site), elseBlock, site)
+      }
+    | ForEach { bindingId: _, binding: _, bindingSpan: _, mutable: _, iterable, body, isParallel: _, span: _ } => {
+        orInBlock(inExpression(iterable, site), body, site)
+      }
+    | ForC { statement: written } => {
+        inForC(written, site)
+      }
+    | While { condition, body, span: _ } => {
+        orInBlock(inExpression(condition, site), body, site)
+      }
+    | FieldLoop { bindingId: _, binding: _, bindingSpan: _, ty: _, body, span: _ } => {
+        orInBlock(SyntaxFound { expression: Option.None; function: Option.None }, body, site)
+      }
+  };
+}
+
+let inOptional(value: Option<Box<Expression>>, site: SyntaxSite): SyntaxFound {
+  if (value is .Some { value: inner }) {
+    return inExpression(inner, site);
+  }
+
+  return nothing();
+}
+
+let inElse(found: SyntaxFound, block: Option<Box<Block>>, site: SyntaxSite): SyntaxFound {
+  if (block is .Some { value: otherwise }) {
+    return orInBlock(found, otherwise, site);
+  }
+
+  return found;
+}
+
+let inForC(written: ForCStatement, site: SyntaxSite): SyntaxFound {
+  let header = orIn(inExpression(written.binding.value, site), written.condition, site);
+  let update = orIn(orIn(header, written.updateTarget, site), written.updateValue, site);
+
+  return orInBlock(update, written.body, site);
+}
+
+let inExpressions(expressions: Vec<Expression>, site: SyntaxSite): SyntaxFound {
+  for (let expression in expressions) {
+    let found = inExpression(expression, site);
+
+    if (isFound(found)) {
+      return found;
+    }
+  }
+
+  return nothing();
+}
+
+let inInitializers(fields: Vec<RecordInitializer>, site: SyntaxSite): SyntaxFound {
+  for (let field in fields) {
+    let found = match (field) {
+      | Field { name: _, nameSpan: _, value } => { inExpression(value, site) }
+      | Update { value }                      => { inExpression(value, site) }
+    };
+
+    if (isFound(found)) {
+      return found;
+    }
+  }
+
+  return nothing();
+}
+
+let inArms(arms: Vec<MatchArm>, site: SyntaxSite): SyntaxFound {
+  for (let arm in arms) {
+    let found = inArm(arm, site);
+
+    if (isFound(found)) {
+      return found;
+    }
+  }
+
+  return nothing();
+}
+
+let inArm(arm: MatchArm, site: SyntaxSite): SyntaxFound {
+  if (arm.guard is .Some { value: guard }) {
+    return orInBlock(inExpression(guard, site), arm.block, site);
+  }
+
+  return inBlock(arm.block, site);
+}
+
+let inPayload(payload: VariantArguments, site: SyntaxSite): SyntaxFound {
+  return match (payload) {
+    | None                     => { nothing() }
+    | Positional { arguments } => { inExpressions(arguments, site) }
+    | Record { fields }        => { inInitializers(fields, site) }
+  };
+}
+
+let orFound(found: SyntaxFound, other: SyntaxFound): SyntaxFound {
+  if (isFound(found)) {
+    return found;
+  }
+
+  return other;
+}
+
+let isLetElse(kind: ExpressionKind): bool {
+  if (kind is .Match { scrutinee: _, arms }) {
+    return Vec.len(arms) > 0 && arms[0].fromLetElse;
+  }
+
+  return false;
+}
+
+let inExpression(expression: Expression, site: SyntaxSite): SyntaxFound {
+  if (expression.id == site.node) {
+    return SyntaxFound { expression: Option.Some { value: expression }; function: Option.None };
+  }
+
+  let kind: View<ExpressionKind> = expression.kind;
+
+  // The `match` of a `let … else` has the range of that statement, and the
+  // rest of the block in an arm (06 §15.10 "Let-else").
+  if (!holds(expression.span, site) && !isLetElse(kind)) {
+    return nothing();
+  }
+
+  return match (kind) {
+    | Name { name: _ } => {
+        nothing()
+      }
+    | Literal { literal: _ } => {
+        nothing()
+      }
+    | Placeholder => {
+        nothing()
+      }
+    | Call { callee, arguments } => {
+        orFound(inExpression(callee, site), inExpressions(arguments, site))
+      }
+    | Unary { operator: _, operand } => {
+        inExpression(operand, site)
+      }
+    | Field { value, name: _ } => {
+        inExpression(value, site)
+      }
+    | Turbofish { value, arguments: _ } => {
+        inExpression(value, site)
+      }
+    | Index { value, index } => {
+        orIn(inExpression(value, site), index, site)
+      }
+    | Range { start, end } => {
+        orIn(inExpression(start, site), end, site)
+      }
+    | Binary { operator: _, left, right } => {
+        orIn(inExpression(left, site), right, site)
+      }
+    | Tuple { elements } => {
+        inExpressions(elements, site)
+      }
+    | ArrayLiteral { elements } => {
+        inExpressions(elements, site)
+      }
+    | Record { typePath: _, fields } => {
+        inInitializers(fields, site)
+      }
+    | If { condition, thenBlock, elseBlock } => {
+        orInBlock(orInBlock(inExpression(condition, site), thenBlock, site), elseBlock, site)
+      }
+    | Match { scrutinee, arms } => {
+        orFound(inExpression(scrutinee, site), inArms(arms, site))
+      }
+    | Variant { name: _, payload } => {
+        inPayload(payload, site)
+      }
+    | Is { value, pattern: _ } => {
+        inExpression(value, site)
+      }
+    | Lambda { isMove: _, parameters: _, body, parameterSpans: _ } => {
+        inBlock(body, site)
+      }
+  };
+}

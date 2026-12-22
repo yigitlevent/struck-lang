@@ -1,0 +1,188 @@
+// A backend with no screen, for tests: it keeps the model and the tree,
+// sends messages through `update`, builds and lays out the tree again after
+// each, and shows the screen as text. It measures text as a terminal does,
+// one cell a `char` (`CellMeasure`).
+type Driver<Model, Msg> = {
+  program: Program<Model, Msg>;
+  model: Model;
+  tree: Element<Msg>;
+  laid: Laid;
+  size: Size;
+  actions: Vec<Action<Msg>>;
+  patches: Vec<Patch>;
+  // The path of the element that has the focus.
+  focus: Option<Vec<usize>>;
+  // Whether the window or the terminal has the focus.
+  windowFocused: bool;
+  // The time since the program started, which the next event carries.
+  now: Duration;
+  // The path of the deepest element under the pointer.
+  hovered: Option<Vec<usize>>;
+  // The primary button held down, since where and when.
+  pressed: Option<Pressed>;
+  // The last click, for a double click.
+  lastClick: Option<Clicked>;
+  // How far each scroll element is scrolled down, by its key or else its
+  // path.
+  scrolls: Vec<(String, f32)>;
+  // The timers not yet fired, in the order they were set.
+  timers: Vec<Timer<Msg>>;
+  // The file and HTTP actions with no reply yet, each by its path in
+  // `actions`: its index, then its index in each batch.
+  pending: Vec<Vec<usize>>;
+  clipboard: String;
+  // The values `Store` kept, by key.
+  store: Vec<(String, String)>;
+  quitted: bool;
+  // What the program listens to for the model now.
+  subscriptions: Subscription<Msg>;
+  // The intervals it listens to, each with its next tick.
+  intervals: Vec<Interval>;
+}
+
+// An interval of the subscriptions, by its id: its length and when it
+// ticks next.
+type Interval = {
+  id: String;
+  interval: Duration;
+  next: Duration;
+}
+
+// A message due at a time.
+type Timer<Msg> = {
+  due: Duration;
+  message: Msg;
+}
+
+// What the driver does at once for an action: the timers it sets, the
+// actions that wait for a reply, and the messages that answer now.
+type Started<Msg> = {
+  timers: Vec<Timer<Msg>>;
+  pending: Vec<Vec<usize>>;
+  messages: Vec<Msg>;
+  quit: bool;
+}
+
+// A test's reply to a waiting action.
+type Reply =
+  | Text { text: String }
+  | Done
+  | Response { response: HttpResponse }
+  | Failure { reason: String }
+
+// A primary press not yet released: the path of the element it hit, where
+// it was, and whether it became a drag.
+type Pressed = {
+  path: Vec<usize>;
+  at: Point;
+  dragging: bool;
+}
+
+// A click: the path of the element that took it, where and when.
+type Clicked = {
+  path: Vec<usize>;
+  at: Point;
+  time: Duration;
+}
+
+// What reaches the focused element and its parents.
+type Input =
+  | Pressed { press: KeyPress }
+  | Typed { text: String }
+  | Pasted { text: String }
+
+impl<Model, Msg: Clone> Driver<Model, Msg> = {
+  // The driver of `program` from `model`, on a screen of `size`.
+  let new(move model: Model, move program: Program<Model, Msg>, size: Size): Driver<Model, Msg>;
+  // Runs `update` for `message`, keeps its action unless it asks for no
+  // work, and builds the tree again.
+  let send(mut this, move message: Msg): unit;
+  // Sends the message of a click on the element with `key`. False when no
+  // element has the key or it gives no message for a click.
+  let clickKey(mut this, key: str): bool;
+  // Sends the message the element with `key` gives for `text`. False when
+  // no element has the key or it gives no message.
+  let typeInto(mut this, key: str, text: str): bool;
+  // Takes `event`: a key, text or a paste goes to the focused element, then
+  // to each parent up to the root until one gives a message; a key with no
+  // element focused goes to the root, text and a paste to none. A resize
+  // lays the tree out again and reaches each `Resizes` subscription; the
+  // window's focus leaves the element's.
+  let event(mut this, move event: Event): unit;
+  let press(mut this, key: Key): unit;
+  let pressWith(mut this, key: Key, modifiers: Modifiers): unit;
+  let typeText(mut this, text: str): unit;
+  let paste(mut this, text: str): unit;
+  let resize(mut this, size: Size): unit;
+  // The time moves on by `by`: each timer and interval due by then fires
+  // at its time, the earliest first; at the same time, timers before ticks,
+  // each in the order it was set.
+  let advance(mut this, by: Duration): unit;
+  // The file and HTTP actions waiting for a reply, a line each, oldest
+  // first: `read <path>`, `write <path>` or `request <method> <url>`.
+  let pending(this): String;
+  // Replies to the waiting read at `index` with its text. False when no
+  // read waits there; the others reply the same way to their own kind.
+  let replyText(mut this, index: usize, text: str): bool;
+  let replyDone(mut this, index: usize): bool;
+  let replyResponse(mut this, index: usize, move response: HttpResponse): bool;
+  // Replies to any waiting action at `index` with a failure.
+  let replyFailure(mut this, index: usize, reason: str): bool;
+  // The clipboard's text: what the last `CopyText` put there.
+  let clipboard(this): String;
+  // The value `Store` kept under `key`.
+  let stored(this, key: str): Option<String>;
+  // Whether `update` asked for `Quit`.
+  let quitted(this): bool;
+  let pointerMove(mut this, x: f32, y: f32): unit;
+  let pointerPress(mut this, x: f32, y: f32): unit;
+  let pointerRelease(mut this, x: f32, y: f32): unit;
+  // A primary press and release at `x`, `y`.
+  let click(mut this, x: f32, y: f32): unit;
+  // The wheel turned `dy` units down at `x`, `y`: the scroll element under
+  // the pointer scrolls.
+  let wheel(mut this, x: f32, y: f32, dy: f32): unit;
+  // The key of the deepest element under the pointer that has one.
+  let hoveredKey(this): Option<String>;
+  // How far the scroll element with `key` is scrolled down.
+  let scrollOffset(this, key: str): f32;
+  // Gives the focus to the element with `key`. False when none has it.
+  let focusKey(mut this, key: str): bool;
+  // The key of the element that has the focus, if it has one.
+  let focusedKey(this): Option<String>;
+  // The path of the element that has the focus.
+  let focusPath(this): Option<Vec<usize>>;
+  let windowFocused(this): bool;
+  let model(this): View<Model>;
+  let tree(this): View<Element<Msg>>;
+  // The tree laid out on the screen, its edges snapped to whole cells.
+  let laid(this): View<Laid>;
+  // The patches from the tree before the last message to the tree now.
+  let patches(this): Slice<Patch>;
+  // The actions `update` asked for, oldest first, with none that asked
+  // for no work. The driver runs each as a backend would: timers on
+  // `advance`, the clipboard and the store at once, files and HTTP when a
+  // test replies.
+  let actions(this): Slice<Action<Msg>>;
+  // The screen as text: a line with the size, an empty line, the screen's
+  // cells in a frame, an empty line, then the tree, one element a line,
+  // each child indented two spaces below its parent, with its rectangle.
+  let screen(this): String;
+}
+
+// The cells an element may draw on: columns from `left` up to `right`, rows
+// from `top` up to `bottom`.
+type Clip = {
+  left: i64;
+  top: i64;
+  right: i64;
+  bottom: i64;
+}
+
+impl Clip = {
+  // The cells of `rect` that are also inside this clip.
+  let within(this, rect: Rect): Clip;
+  // Whether the cell at `column`, `row` is inside.
+  let holds(this, column: i64, row: i64): bool;
+  when Copy;
+}

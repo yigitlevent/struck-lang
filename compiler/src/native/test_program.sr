@@ -1,0 +1,104 @@
+import llvm(emitTests);
+import native(compile, crashOf, locator, prepareTests);
+import project:packages:strings(ioMessage);
+import target(hostTarget);
+
+
+// A project's tests as one native program (05 §13.08): it runs the test
+// whose index `STRUCK_TEST` holds, so each test runs in a child process of
+// its own and a panic or a crash ends only that test.
+
+impl TestProgram = {
+  // Builds `tests`, functions of `checked`'s test modules, into one program
+  // at `-O1` for the machine it runs on, linking `link`'s files and
+  // libraries.
+  let build(checked: CheckedProject, tests: Vec<SymbolKey>, link: Link): Result<TestProgram, NativeError> {
+    let program = prepareTests(checked, tests) |> try;
+    let locate = locator(checked, program.module.files);
+    let host = hostTarget();
+    let emitted = emitTests(program.module, program.tests, move locate, host.clone());
+    let mut ir = String.new();
+
+    match (emitted) {
+      | Ok { value }  => { ir = value; }
+      | Err { error } => { return Result.Err { error: NativeError.Emit { message: error } }; }
+    };
+
+    let folder = Scratch.create() |> try;
+    let exe = folder.join("tests");
+    let options = testProgramOptions(host, link);
+    compile(ir, program.imports, options, exe) |> try;
+    return Result.Ok { value: TestProgram { folder: folder; exe: exe } };
+  }
+
+  // Runs test `index`, the order `build` was given, in the folder `root`
+  // with the caller's environment; with the signal that stopped it, if one
+  // did.
+  let run(this, index: usize, root: str): Result<(NativeRun, Option<String>), NativeError> {
+    let mut command = Command.new(this.exe).folder(root).env("STRUCK_TEST", "{index}");
+
+    // 04 §11.01.03 "Parallel checking": tests already run side by side, so
+    // a check inside one runs on its own thread unless the caller says
+    // otherwise.
+    if (Option.isNone(Env.get("STRUCK_CHECK_THREADS"))) {
+      command = command.env("STRUCK_CHECK_THREADS", "1");
+    }
+
+    return match (command.output()) {
+      | Ok { value } => {
+          finishedRun(value)
+        }
+      | Err { error } => {
+          Result.Err {
+            error: NativeError.Tool { message: "couldn't run {this.exe}: {ioMessage(error)}" };
+          }
+        }
+    };
+  }
+
+  // Removes the program's folder.
+  let remove(this): unit {
+    this.folder.remove();
+  }
+}
+
+// A test program's build options: `-O1` for `host`, linking `link` (05
+// §14.01.03). It meets the system and writes the harness's entries.
+let testProgramOptions(host: TargetEntry, link: Link): BuildOptions {
+  let mut options = BuildOptions.standard();
+  options.optimize = String.from("-O1");
+  options.target = host.clone();
+  options.system = true;
+  options.link = link.clone();
+  return options;
+}
+
+// What a finished test run did, and how it crashed, if it did: `signal N`,
+// or a Windows crash as `crashOf` names it.
+let finishedRun(output: Output): Result<(NativeRun, Option<String>), NativeError> {
+  let mut status: Option<i32> = Option.None;
+  let mut crash: Option<String> = Option.None;
+  let ended: View<ExitStatus> = output.status;
+
+  match (ended) {
+    | Exited { code } => {
+        crash = crashOf(code, Env.os() == "windows");
+
+        if (Option.isNone(crash)) {
+          status = Option.Some { value: code };
+        }
+      }
+    | Signaled { signal: stopped } => {
+        crash = Option.Some { value: "signal {stopped}" };
+      }
+  };
+
+  let finished = NativeRun {
+    status: status;
+    stdout: String.fromUtf8Lossy(output.stdout);
+    stderr: String.fromUtf8Lossy(output.stderr);
+    changedFiles: Vec.new();
+  };
+
+  return Result.Ok { value: (finished, crash) };
+}

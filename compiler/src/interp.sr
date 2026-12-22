@@ -1,0 +1,186 @@
+// The reference interpreter (04 §11.01.06): runs the typed IR lowering
+// makes from a checked project, to say what a program does. `struck check`
+// runs the pure tests in it and `struck test` every test; tests compare its
+// result, abort report and destruction order with what they expect, and the
+// native backend's tests compare native code with it.
+
+import interp:ir(runMain, runMainWith, runProgramWith);
+
+
+// Runs the function `entry` of the project's code modules with no
+// arguments, within `limits`. The project must have checked without errors.
+export let runWith(checked: CheckedProject, entry: str, limits: Limits): Run {
+  return runWithInputs(checked, entry, limits, RunInputs.empty());
+}
+
+// `runWith`, the run given `inputs` (04 §11.01.06 "Run inputs").
+export let runWithInputs(checked: CheckedProject, entry: str, limits: Limits, inputs: RunInputs): Run {
+  return runMain(checked, entry, limits, inputs);
+}
+
+// Runs the project's `main` on the host (05 §14.01.04 "`struck run
+// --interpreted`"): it reads and writes the machine's console, files,
+// clock, entropy, resolver and processes, and sees `arguments`.
+export let runOnHost(checked: CheckedProject, arguments: Vec<String>): Run {
+  return runMainWith(checked, "main", Limits.none(), Inputs.host(arguments));
+}
+
+// `runOnHost` watched by `options`: its output kept as a test's, or a flag
+// and a time limit that stop it (05 §14.01.04 "Watching").
+export let runOnHostWith(checked: CheckedProject, arguments: Vec<String>, options: HostOptions): Run {
+  return runMainWith(checked, "main", Limits.none(), Inputs.hostWith(arguments, options));
+}
+
+// `runOnHostWith` of `program`, lowered from `checked` already: the run
+// that may call C through a helper (04 §12.05 "C calls from the
+// interpreter").
+export let runProgramOnHost(checked: CheckedProject, program: Program, arguments: Vec<String>, options: HostOptions): Run {
+  return runProgramWith(checked, program, Inputs.hostWith(arguments, options));
+}
+
+// A host run's status, as a native build's (05 §14.01.04): `main`'s
+// integer value, `Process.exit`'s code, 101 for an abort and 1 for what the
+// interpreter can't run; and what to write on standard error, if anything.
+export let runStatus(run: Run): (i32, Option<String>) {
+  let ended: View<InterpOutcome> = run.outcome;
+
+  return match (ended) {
+    | Returned { value } => {
+        let status = match (i64.parse(value)) {
+          | Ok { value: number } => { i32.fromLossy(number) }
+          | Err { error: _ }     => { 0 }
+        };
+
+        (status, Option.None)
+      }
+    | Exited { code } => {
+        (code, Option.None)
+      }
+    | Aborted { abort } => {
+        (101, Option.Some { value: Option.unwrapOr(run.report.clone(), abort.describe()) })
+      }
+    | Unsupported { what } => {
+        (1, Option.Some { value: unsupportedText(what) })
+      }
+    | Fault { what } => {
+        if (what.startsWith("C: ")) {
+          (1, Option.Some { value: unsupportedText(what) })
+        }
+        else {
+          (1, Option.Some {
+            value: "struck run: the interpreter stopped at a state the checker rules out: {what}";
+          })
+        }
+      }
+    | Limit { limit } => {
+        if (limit == Limit.Stopped) {
+          (1, Option.Some { value: String.from("struck run: the run was stopped") })
+        }
+        else {
+          (1, Option.Some { value: String.from("struck run: the run went past a limit") })
+        }
+      }
+  };
+}
+
+// The message for what the interpreter can't run: a C function names the
+// call and says to build natively (05 §14.01.04).
+let unsupportedText(what: str): String {
+  if (what.startsWith("C: ")) {
+    let rest = Option.unwrapOr(what.slice(3, String.len(what)), "");
+    return "struck run: {rest}";
+  }
+
+  // A limit of the interpreter's own, said in full.
+  if (what.startsWith("the program ")) {
+    return "struck run: {what}";
+  }
+
+  if (what.startsWith("function `") && !what.startsWith("function `struck_")) {
+    let name = Option.unwrapOr(what.slice(10, String.len(what) - 1), String.from(what));
+    return "struck run: the program calls the C function `{name}`, which an interpreted run can't call; build it with `struck build` and run that";
+  }
+
+  return "struck run: the interpreter can't run {what}";
+}
+
+impl Abort = {
+  // What aborted, without its place: `panic: stop`, `overflow`.
+  let describe(this): String {
+    let (what, _, message) = this.parts();
+
+    return match (message) {
+      | Some { value: text } => { String.withText(String.withText(move what, ": "), text) }
+      | None                 => { what }
+    };
+  }
+
+  // Where it aborted.
+  let range(this): SourceRange {
+    let (_, range, _) = this.parts();
+    return range;
+  }
+
+  // What aborted, where, and what it says.
+  let parts(this): (String, SourceRange, Option<String>) {
+    return match (this) {
+      | Overflow { range } => {
+          (String.from("overflow"), range.clone(), Option.None)
+        }
+      | DivisionByZero { range } => {
+          (String.from("division by zero"), range.clone(), Option.None)
+        }
+      | Panic { message, range } => {
+          (String.from("panic"), range.clone(), Option.Some { value: message.clone() })
+        }
+      | OutOfMemory { range } => {
+          (String.from("out of memory"), range.clone(), Option.None)
+        }
+      | Assert { left, right, range } => {
+          let mut said: Option<String> = Option.None;
+
+          if (left is .Some(leftText)) {
+            if (right is .Some(rightText)) {
+              let mut text = String.from("left ");
+              String.push(mut text, leftText);
+              String.push(mut text, ", right ");
+              String.push(mut text, rightText);
+              said = Option.Some { value: text };
+            }
+          }
+
+          (String.from("assert failed"), range.clone(), said)
+        }
+      | OutOfBounds { index, length, range } => {
+          let mut text = String.with(String.from("index "), index);
+          String.push(mut text, ", length ");
+          text = String.with(move text, length);
+          (String.from("index out of bounds"), range.clone(), Option.Some { value: text })
+        }
+      | Unreachable { range } => {
+          (String.from("unreachable"), range.clone(), Option.None)
+        }
+    };
+  }
+}
+
+impl Limits = {
+  // No budget and no limit: Rust's `Limits::default()`.
+  let none(): Limits {
+    return Limits {
+      budget: Option.None;
+      reverseParallel: false;
+      steps: Option.None;
+      depth: Option.None;
+    };
+  }
+}
+
+impl Runner = {
+  let new(move tests: InterpTestProgram): Runner { return Runner { tests: tests }; }
+
+  // Runs the test `symbol` within `limits`.
+  let run(mut this, checked: CheckedProject, symbol: SymbolKey, limits: Limits): Run {
+    return this.tests.run(checked, symbol, limits);
+  }
+}

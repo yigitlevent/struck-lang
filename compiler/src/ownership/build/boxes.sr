@@ -1,0 +1,444 @@
+// Boxes: constructors, the borrows a box holds, and boxes that escape.
+import ownership(captureUses);
+import ownership:borrow_ops(borrowOperand);
+import ownership:build(branchValues, callParts, holdsArena, partialArguments, withoutTurbofish);
+import typecheck(isBox, isBoxConstructorName, isPreludeType);
+
+
+// The names joined with `, `, as a message lists them.
+export let joinNames(names: Vec<String>): String {
+  let mut joined = String.from("");
+  let mut index: usize = 0;
+
+  while (index < Vec.len(names)) {
+    if (index > 0) {
+      String.push(mut joined, ", ");
+    }
+
+    String.push(mut joined, names[index]);
+    index = index + 1;
+  }
+
+  return joined;
+}
+
+impl CfgBuilder = {
+  // The argument of a `Box.new(value)` call.
+  let boxNewArgument(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, expression: Expression): Option<View<Expression>> {
+    let .Some(constructor) = this.boxConstructor(context, project, types, expression) else {
+      return Option.None;
+    };
+
+    let (name, arguments) = constructor;
+
+    if ((name == "new" || name == "tryNew") && Vec.len(arguments) == 1) {
+      return Option.Some(arguments[0]);
+    }
+
+    return Option.None;
+  }
+
+  // A call of a box constructor (`new`, `newIn`, `tryNew`, `tryNewIn`): its
+  // name and arguments.
+  let boxConstructor(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, expression: Expression): Option<(String, Vec<View<Expression>>)> {
+    let .Some(parts) = callParts(expression) else { return Option.None; };
+    let (callee, arguments) = parts;
+    let kind: View<ExpressionKind> = callee.kind;
+    let .Field { value: value, name: name } = kind else { return Option.None; };
+    let mut namesBox = false;
+
+    if (NodeMap.get(project.referenceIndex, this.key(value.id)) is .Some(target)) {
+      if (target is .Global { key: key }) {
+        namesBox = isBox(key.clone());
+      }
+    }
+
+    if (namesBox && isBoxConstructorName(name)) {
+      return Option.Some((name.clone(), arguments));
+    }
+
+    return Option.None;
+  }
+
+  // The value and the allocator of a `Box.newIn(value, &arena)` or
+  // `Box.tryNewIn` call, or the allocator of a `Vec.newIn(&arena)`,
+  // `String.newIn(&arena)` or `Table.newIn(&arena)`: the result borrows the
+  // allocator (02 §06.03).
+  let boxInArguments(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, expression: Expression): Option<(Option<View<Expression>>, View<Expression>)> {
+    let constructed = this.boxConstructor(context, project, types, expression);
+
+    if (Option.isSome(constructed)) {
+      let (constructor, spent) = Option.unwrap(move constructed);
+
+      if (constructor == "newIn" || constructor == "tryNewIn") {
+        let .Some(parts) = callParts(expression) else { return Option.None; };
+        let (callee, arguments) = parts;
+
+        if (Vec.len(arguments) == 2) {
+          return Option.Some((Option.Some(arguments[0]), arguments[1]));
+        }
+
+        return Option.None;
+      }
+    }
+
+    let .Some(parts) = callParts(expression) else { return Option.None; };
+    let (callee, arguments) = parts;
+    let kind: View<ExpressionKind> = callee.kind;
+    let .Field { value: value, name: name } = kind else { return Option.None; };
+    let namesCollection = this.namesCollection(project, value);
+
+    if (namesCollection && name == "newIn" && Vec.len(arguments) == 1) {
+      let boxed: Option<View<Expression>> = Option.None;
+      return Option.Some((boxed, arguments[0]));
+    }
+
+    return Option.None;
+  }
+
+  // Whether `value` names the prelude `Vec`, `String` or `Table`.
+  let namesCollection(this, project: ResolvedProject, value: Expression): bool {
+    let mut names = false;
+
+    if (NodeMap.get(project.referenceIndex, this.key(value.id)) is .Some(target)) {
+      if (target is .Global { key: key }) {
+        let collections: Array<str, 3> = ["Vec", "String", "Table"];
+
+        for (let collection in collections) {
+          if (isPreludeType(key.clone(), collection)) {
+            names = true;
+          }
+        }
+      }
+    }
+
+    return names;
+  }
+
+  // Whether `expression` is a box in an `Arena`, or the `Result` that
+  // `Box.tryNewIn` gives: it keeps the borrow of its arena.
+  let isArenaBox(this, context: OwnershipContext, expression: Expression): bool {
+    if (this.ty(context, expression) is .Some(ty)) {
+      return holdsArena(ty);
+    }
+
+    return false;
+  }
+
+  // Whether `expression` is a box that may keep borrows: a boxed callable,
+  // or a box in an `Arena`.
+  let isBorrowingBox(this, context: OwnershipContext, expression: Expression): bool {
+    return this.isBoxedCallable(context, expression) || this.isArenaBox(context, expression);
+  }
+
+  // How a message names the borrowing box `value`, and what to do instead.
+  let boxWords(this, context: OwnershipContext, value: Expression): (String, String) {
+    if (this.isBoxedCallable(context, value)) {
+      return (String.from("`Box<dyn Fn>`"), String.from("; capture by `move` instead"));
+    }
+
+    if (this.ty(context, value) is .Some(ty)) {
+      if (ty is .Named { key: key, arguments: _ }) {
+        if (isPreludeType(key.clone(), "Vec")) {
+          return (String.from("`Vec` in an `Arena`"), String.from(""));
+        }
+
+        if (isPreludeType(key.clone(), "String")) {
+          return (String.from("`String` in an `Arena`"), String.from(""));
+        }
+      }
+    }
+
+    return (String.from("box in an `Arena`"), String.from(""));
+  }
+
+  // A returned `Box<dyn Fn>` may keep borrows only of parameters (02
+  // §06.01 rule 5): a borrowed local is O0005.
+  let returnedBox(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, value: Expression): unit {
+    if (!this.isBorrowingBox(context, value)) {
+      return;
+    }
+
+    let (locals, parameters) = this.boxBorrows(context, project, types, module, value);
+
+    if (Vec.len(locals) > 0) {
+      let (kind, instead) = this.boxWords(context, value);
+      let kept = joinNames(locals);
+      let range = this.range(project, value);
+      this.report("O0005", "a returned {kind} cannot keep {kept}{instead}", move range);
+    }
+
+    let items = OrderedSet.items(parameters);
+
+    for (let parameter in items) {
+      if (OrderedMap.contains(this.returnable, parameter)) {
+        OrderedSet.insert(mut this.usedSources, parameter);
+      }
+    }
+  }
+
+  // A `Box<dyn Fn>` that keeps a borrow may be bound, called, borrowed or
+  // returned `from` its sources, but not stored in a record or passed by
+  // value, where nothing tracks the borrow (02 §06.01 rule 5).
+  let escapingBox(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, value: Expression, into: str): unit {
+    if (!this.isBorrowingBox(context, value)) {
+      return;
+    }
+
+    let (found, parameters) = this.boxBorrows(context, project, types, module, value);
+    let mut kept = found;
+    let items = OrderedSet.items(parameters);
+
+    for (let parameter in items) {
+      if (OrderedMap.get(this.borrowedParameters, parameter) is .Some(name)) {
+        Vec.push(mut kept, "`{name}`");
+      }
+    }
+
+    if (Vec.len(kept) > 0) {
+      let (kind, instead) = this.boxWords(context, value);
+      let joined = joinNames(kept);
+      let range = this.range(project, value);
+      this.report("O0005", "a {kind} that keeps {joined} cannot be {into}{instead}", move range);
+    }
+  }
+
+  // What a boxed callable keeps: descriptions of the borrows of locals, and
+  // the borrowed parameters it captures.
+  let boxBorrows(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, value: Expression): (Vec<String>, OrderedSet<NodeKey>) {
+    let mut locals: Vec<String> = Vec.new();
+    let mut parameters: OrderedSet<NodeKey> = OrderedSet.new();
+    this.collectBoxBorrows(context, project, types, module, value, mut locals, mut parameters);
+    Vec.dedup(mut locals);
+    return (locals, parameters);
+  }
+
+  // A borrow `lender` passes on: a borrowed parameter, or a borrow of
+  // something else.
+  let lendBorrow(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, lender: Expression, mut locals: Vec<String>, mut parameters: OrderedSet<NodeKey>): unit {
+    if (this.referenceLocal(context, project, types, lender) is .Some(source)) {
+      if (OrderedMap.contains(this.borrowedParameters, source)) {
+        OrderedSet.insert(mut parameters, source);
+        return;
+      }
+    }
+
+    if (Option.isSome(borrowOperand(lender)) || this.isReference(context, lender)) {
+      Vec.push(mut locals, String.from("a borrowed argument"));
+    }
+  }
+
+  // The borrows of an allocator named by `Box.newIn(value, &arena)` (and the
+  // value, when it is a box too).
+  let collectAllocatorBorrows(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, found: (Option<View<Expression>>, View<Expression>), mut locals: Vec<String>, mut parameters: OrderedSet<NodeKey>): unit {
+    let (boxed, allocator) = found;
+    // `&arena` of a local names it; a reference passed on is lent.
+    let mut named = false;
+
+    if (borrowOperand(allocator) is .Some(operand)) {
+      if (operand is (inner, flag)) {
+        if (this.place(context, project, types, inner) is .Some(place)) {
+          if (!OrderedMap.contains(this.borrowedParameters, place.declaration)) {
+            Vec.push(mut locals, "a borrow of `{place.name}`");
+            named = true;
+          }
+        }
+      }
+    }
+
+    if (!named) {
+      this.lendBorrow(context, project, types, allocator, mut locals, mut parameters);
+    }
+
+    if (boxed is .Some(inner)) {
+      this.collectBoxBorrows(context, project, types, module, inner, mut locals, mut parameters);
+    }
+  }
+
+  // Whether the closure local `local` holds a loan on something that is not
+  // a borrowed parameter: a loan on a borrowed parameter's target, or taken
+  // through it, is that parameter's borrow.
+  let holdsForeignLoan(this, local: NodeKey): bool {
+    let mut holds = false;
+
+    if (OrderedMap.get(this.loansOf, local) is .Some(loans)) {
+      for (let loan in loans) {
+        let data: View<LoanData> = this.graph.loans[loan];
+        let mut foreign = !OrderedMap.contains(this.borrowedParameters, data.place.declaration);
+
+        if (foreign && data.through is .Some(through)) {
+          if (OrderedMap.contains(this.borrowedParameters, through)) {
+            foreign = false;
+          }
+        }
+
+        if (foreign) {
+          holds = true;
+        }
+      }
+    }
+
+    return holds;
+  }
+
+  // What a call returning a box keeps: the borrows its `from` clause names.
+  let collectCallBorrows(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, callee: Expression, arguments: Vec<View<Expression>>, mut locals: Vec<String>, mut parameters: OrderedSet<NodeKey>): unit {
+    let stripped = withoutTurbofish(callee);
+    let (receiver, mode, sources) = this.callSources(context, project, types, module, stripped);
+
+    let offset: usize = if (Option.isSome(mode)) {
+      1
+    }
+    else {
+      0
+    };
+
+    let mut lenders: Vec<View<Expression>> = Vec.new();
+
+    if (sources is .Some(indices)) {
+      for (let index in indices) {
+        if (index >= offset) {
+          if (index - offset < Vec.len(arguments)) {
+            Vec.push(mut lenders, arguments[index - offset]);
+          }
+        }
+        else if (receiver is .Some(owner)) {
+          // A receiver that isn't a reference is a place the method
+          // borrows.
+          if (this.isReference(context, owner)) {
+            Vec.push(mut lenders, owner);
+          }
+          else {
+            Vec.push(mut locals, String.from("its borrowed receiver"));
+          }
+        }
+      }
+    }
+    else {
+      let mut at: usize = 0;
+
+      while (at < Vec.len(arguments)) {
+        Vec.push(mut lenders, arguments[at]);
+        at = at + 1;
+      }
+    }
+
+    let mut next: usize = 0;
+
+    while (next < Vec.len(lenders)) {
+      this.lendBorrow(context, project, types, lenders[next], mut locals, mut parameters);
+      next = next + 1;
+    }
+  }
+
+  let collectBoxBorrows(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, value: Expression, mut locals: Vec<String>, mut parameters: OrderedSet<NodeKey>): unit {
+    let newArgument = this.boxNewArgument(context, project, types, value);
+
+    if (Option.isSome(newArgument)) {
+      let argument: View<Expression> = Option.unwrap(move newArgument);
+      this.collectBoxBorrows(context, project, types, module, argument, mut locals, mut parameters);
+      return;
+    }
+
+    let inArguments = this.boxInArguments(context, project, types, value);
+
+    if (Option.isSome(inArguments)) {
+      let found = Option.unwrap(move inArguments);
+      this.collectAllocatorBorrows(context, project, types, module, found, mut locals, mut parameters);
+      return;
+    }
+
+    // Either branch may be the value.
+    let branchesFound = branchValues(value);
+
+    if (Option.isSome(branchesFound)) {
+      let branches = Option.unwrap(move branchesFound);
+      let mut at: usize = 0;
+
+      while (at < Vec.len(branches)) {
+        this.collectBoxBorrows(context, project, types, module, branches[at], mut locals, mut parameters);
+        at = at + 1;
+      }
+
+      return;
+    }
+
+    let kind: View<ExpressionKind> = value.kind;
+
+    if (kind is .Lambda { isMove: _, parameters: _, body: _, parameterSpans: _ }) {
+      let captures = this.captures(context, project, types, this.key(value.id));
+      let uses = captureUses(captures);
+      let mut index: usize = 0;
+
+      while (index < Vec.len(captures)) {
+        let capture: View<Capture> = captures[index];
+        let used: View<Expression> = uses[index];
+        index = index + 1;
+        // `this` reads as its target, not as a reference.
+        let mut parameter = this.borrowedParameter(context, project, types, used);
+
+        if (Option.isNone(parameter)) {
+          parameter = this.referenceLocal(context, project, types, used);
+        }
+
+        if (parameter is .Some(source)) {
+          if (OrderedMap.contains(this.borrowedParameters, source)) {
+            OrderedSet.insert(mut parameters, source);
+          }
+          else {
+            Vec.push(mut locals, "`{capture.name}`");
+          }
+        }
+        else if (capture.kind is .Borrow || capture.kind is .BorrowMutable) {
+          Vec.push(mut locals, "`{capture.name}`");
+        }
+        else {
+          // A closure or box moved or copied in keeps what it holds.
+          this.collectBoxBorrows(context, project, types, module, used, mut locals, mut parameters);
+        }
+      }
+
+      return;
+    }
+
+    if (partialArguments(value) is .Some(arguments)) {
+      if (Option.isSome(this.borrowedReceiver(context, project, types, value))) {
+        Vec.push(mut locals, String.from("its borrowed receiver"));
+      }
+
+      let mut at: usize = 0;
+
+      while (at < Vec.len(arguments)) {
+        this.lendBorrow(context, project, types, arguments[at], mut locals, mut parameters);
+        at = at + 1;
+      }
+
+      return;
+    }
+
+    // A call returning a box keeps what its result is declared `from`; an
+    // unknown callee may keep any borrowed argument.
+    if (Option.isSome(callParts(value)) && this.isBorrowingBox(context, value)) {
+      let .Some(parts) = callParts(value) else { return; };
+      let (callee, arguments) = parts;
+      this.collectCallBorrows(context, project, types, module, callee, arguments, mut locals, mut parameters);
+      return;
+    }
+
+    if (this.closureLocal(context, project, types, value) is .Some(local)) {
+      if (OrderedMap.get(this.capturedParameters, local) is .Some(held)) {
+        let items = OrderedSet.items(held);
+
+        for (let parameter in items) {
+          OrderedSet.insert(mut parameters, parameter);
+        }
+      }
+
+      let holdsLocal = this.holdsForeignLoan(local);
+
+      if (holdsLocal) {
+        Vec.push(mut locals, String.from("a borrow it holds"));
+      }
+    }
+  }
+}

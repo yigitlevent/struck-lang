@@ -1,0 +1,1642 @@
+import driver:test_helpers(eachInParallel, freshRoot, writeFile);
+import lexer:helpers(isAlphanumeric, isDigit);
+import project:path(stripPrefix);
+import sai(jsonObject, jsonPut, saiError);
+
+
+// What the checks of the design pages and of their examples share
+// (AGENTS.md "Design pages"). The working directory of a test is
+// `compiler/`, so the docs are `../docs/…`.
+
+// ── Text ────────────────────────────────────────────────────────────────
+
+// The text of `text` from byte `start` on; empty past its end.
+export let tail(text: str, start: usize): String {
+  return String.from(Option.unwrapOr(text.slice(start, String.len(text)), ""));
+}
+
+// Whether `list`, words with a space between, holds `word`.
+export let hasWord(list: str, word: str): bool {
+  for (let part in list.split(" ")) {
+    if (part == word) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Whether `list` holds `text`.
+export let hasText(list: Vec<String>, text: str): bool {
+  for (let item in list) {
+    if (item == text) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// `parts` with `separator` between each two.
+export let joinWith(parts: Vec<String>, separator: str): String {
+  let mut joined = String.new();
+  let mut first = true;
+
+  for (let part in parts) {
+    if (!first) {
+      String.push(mut joined, separator);
+    }
+
+    first = false;
+    String.push(mut joined, part);
+  }
+
+  return joined;
+}
+
+// A path as a report shows it: from the repository root.
+export let shown(path: str): String {
+  if (path.startsWith("../")) {
+    return tail(path, 3);
+  }
+
+  return String.from(path);
+}
+
+export let isWordByte(byte: u8): bool { return isAlphanumeric(byte) || byte == b'_'; }
+
+// The text between the first `quote` of `text` and the next one.
+let betweenQuotes(text: str): Option<String> {
+  let rest = tail(text, 1);
+
+  if (!text.startsWith("\"")) {
+    return Option.None;
+  }
+
+  let end = rest.find("\"");
+
+  if (Option.isSome(end)) {
+    return Option.Some {
+      value: String.from(Option.unwrapOr(rest.slice(0, Option.unwrap(move end)), ""));
+    };
+  }
+
+  return Option.None;
+}
+
+// ── Files ───────────────────────────────────────────────────────────────
+
+// The files below `folder` whose extension `extensions` (words) holds, in
+// name order, leaving out the folders `skip` (words) names.
+export let filesWith(folder: str, extensions: str, skip: str, mut files: Vec<String>): unit {
+  let .Ok { value: entries } = Directory.list(folder) else { return; };
+
+  for (let entry in entries) {
+    if (entry.kind is .Folder) {
+      if (!hasWord(skip, entry.name)) {
+        filesWith(entry.path.text, extensions, skip, mut files);
+      }
+    }
+    else if (entry.path.extension() is .Some(found)) {
+      if (hasWord(extensions, found)) {
+        Vec.push(mut files, slashed(entry.path.text, Env.os() == "windows"));
+      }
+    }
+  }
+}
+
+// `path` with `/` between its parts: a listed path on Windows takes `\`,
+// and the pages, links and the summary name files with `/`.
+export let slashed(path: str, windows: bool): String {
+  if (windows) {
+    return path.replace("\\", "/");
+  }
+
+  return String.from(path);
+}
+
+export let docsRoot(): str { return "../docs"; }
+
+export let designRoot(): str { return "../docs/design"; }
+
+// The pages of the reference: every Markdown file under `docs/design/`.
+export let designPages(): Vec<String> {
+  let mut pages: Vec<String> = Vec.new();
+  filesWith(designRoot(), "md", "", mut pages);
+  return pages;
+}
+
+// The pages of the docs site: the entry page, the changelog, the tutorial
+// and the design pages.
+export let sitePages(): Vec<String> {
+  let docs = docsRoot();
+  let mut pages: Vec<String> = Vec.new();
+  Vec.push(mut pages, "{docs}/introduction.md");
+  Vec.push(mut pages, "{docs}/changelog.md");
+  filesWith("{docs}/changelog", "md", "", mut pages);
+  filesWith("{docs}/learn", "md", "", mut pages);
+
+  let design = designPages();
+
+  for (let page in design) {
+    Vec.push(mut pages, page.clone());
+  }
+
+  return pages;
+}
+
+// The roadmap's pages: on the docs site, and no design page links one.
+export let roadmapPages(): Vec<String> {
+  let docs = docsRoot();
+  let mut pages: Vec<String> = Vec.new();
+  filesWith("{docs}/roadmap", "md", "", mut pages);
+  return pages;
+}
+
+// The text of a page, a source or a script.
+export let readText(path: str): String {
+  return Result.expect(File.readText(path), "the file is text");
+}
+
+export let fileName(path: str): String {
+  return Option.unwrapOr(Path.of(path).fileName(), String.new());
+}
+
+// Whether `path` is a file or a folder.
+export let exists(path: str): bool { return File.exists(path) || Directory.exists(path); }
+
+// `folder/../page.md` without the `..`, so that a link's target can be
+// compared with a page's path. A leading `..` stays.
+export let normalized(path: str): String {
+  let mut parts: Vec<String> = Vec.new();
+
+  for (let part in path.split("/")) {
+    if (part == "" || part == ".") {
+      // nothing
+    }
+    else if (part == "..") {
+      let count = Vec.len(parts);
+
+      if (count > 0 && parts[count - 1] != "..") {
+        let _ = Vec.remove(mut parts, count - 1);
+      }
+      else {
+        Vec.push(mut parts, String.from(part));
+      }
+    }
+    else {
+      Vec.push(mut parts, String.from(part));
+    }
+  }
+
+  return joinWith(parts, "/");
+}
+
+// The folder of `path`.
+export let folderOf(path: str): String {
+  let parent = Path.of(path).parent();
+
+  if (parent is .Some(found)) {
+    return found.text.clone();
+  }
+
+  return String.new();
+}
+
+// ── Markdown ────────────────────────────────────────────────────────────
+
+// The lines of a page outside fenced code blocks, with their numbers.
+export let proseLines(text: str): Vec<PageLine> {
+  let mut lines: Vec<PageLine> = Vec.new();
+  let mut fenced = false;
+  let mut number: usize = 0;
+
+  for (let line in text.lines()) {
+    number = number + 1;
+
+    if (line.trimStart().startsWith("```")) {
+      fenced = !fenced;
+    }
+    else if (!fenced) {
+      Vec.push(mut lines, PageLine { number: number; text: String.from(line) });
+    }
+  }
+
+  return lines;
+}
+
+// A line without its inline code spans.
+export let withoutCodeSpans(line: str): String {
+  let mut kept: Vec<String> = Vec.new();
+  let mut index: usize = 0;
+
+  for (let part in line.split("`")) {
+    if (index % 2 == 0) {
+      Vec.push(mut kept, String.from(part));
+    }
+
+    index = index + 1;
+  }
+
+  return joinWith(kept, " ");
+}
+
+// The targets of the Markdown links on a line: the text between `](` and
+// `)`.
+export let linkTargets(line: str): Vec<String> {
+  let mut targets: Vec<String> = Vec.new();
+  let mut at: usize = 0;
+  let mut more = true;
+
+  while (more) {
+    let rest = tail(line, at);
+    let opened = rest.find("](");
+    more = false;
+
+    if (Option.isSome(opened)) {
+      let position = Option.unwrap(move opened);
+      let after = tail(rest, position + 2);
+      let closed = after.find(")");
+
+      if (Option.isSome(closed)) {
+        let end = Option.unwrap(move closed);
+        Vec.push(mut targets, String.from(Option.unwrapOr(after.slice(0, end), "")));
+        at = at + position + 2 + end;
+        more = true;
+      }
+    }
+  }
+
+  return targets;
+}
+
+export let isOutsideLink(target: str): bool {
+  return
+    target.startsWith("http://")
+    || target.startsWith("https://")
+    || target.startsWith("mailto:");
+}
+
+// The text of a heading line, without its `#` marks.
+export let headingText(line: str): Option<String> {
+  let mut count: usize = 0;
+
+  while (count < String.len(line) && String.byteAt(line, count) == b'#') {
+    count = count + 1;
+  }
+
+  if (count == 0) {
+    return Option.None;
+  }
+
+  let rest = tail(line, count);
+
+  if (!rest.startsWith(" ")) {
+    return Option.None;
+  }
+
+  return Option.Some { value: String.from(rest.trim()) };
+}
+
+// The anchor a Markdown viewer gives a heading: lower case, spaces as
+// hyphens, and nothing but letters, digits, hyphens and underscores.
+export let anchorOf(heading: str): String {
+  let mut anchor = String.new();
+  let mut index: usize = 0;
+
+  while (index < String.len(heading)) {
+    let byte = String.byteAt(heading, index);
+    let piece = String.from(Option.unwrapOr(heading.slice(index, index + 1), ""));
+
+    if (byte == b' ') {
+      String.push(mut anchor, "-");
+    }
+    else if (byte == b'-' || byte == b'_') {
+      String.push(mut anchor, piece);
+    }
+    else if (isAlphanumeric(byte)) {
+      String.push(mut anchor, piece.toAsciiLower());
+    }
+
+    index = index + 1;
+  }
+
+  return anchor;
+}
+
+// The anchors of the headings of a page.
+export let anchorsOf(text: str): Vec<String> {
+  let mut anchors: Vec<String> = Vec.new();
+
+  let lines = proseLines(text);
+
+  for (let line in lines) {
+    if (headingText(line.text) is .Some(heading)) {
+      Vec.push(mut anchors, anchorOf(heading));
+    }
+  }
+
+  return anchors;
+}
+
+// A name as the code cites it and as a page writes it, made comparable: no
+// code marks, no section number in front, no closing punctuation.
+export let label(raw: str): String {
+  let replaced = raw.replace("`", "");
+  let mut text = String.from(replaced.trim());
+
+  if (text.startsWith("§")) {
+    let rest = tail(text, String.len("§"));
+    let mut skipped: usize = 0;
+
+    while (skipped < String.len(rest) && (isDigit(String.byteAt(rest, skipped)) || String.byteAt(rest, skipped) == b'.')) {
+      skipped = skipped + 1;
+    }
+
+    text = String.from(tail(rest, skipped).trim());
+  }
+
+  let mut more = true;
+
+  while (more) {
+    more = false;
+
+    if (text.endsWith(".") || text.endsWith(":")) {
+      text = String.from(Option.unwrapOr(text.slice(0, String.len(text) - 1), ""));
+      more = true;
+    }
+  }
+
+  return text.toAsciiLower();
+}
+
+// The names a page can be cited by: its headings and its bold lead-ins.
+export let labelsOf(text: str): Vec<String> {
+  let mut labels: Vec<String> = Vec.new();
+  let lines = proseLines(text);
+
+  for (let line in lines) {
+    if (headingText(line.text) is .Some(heading)) {
+      Vec.push(mut labels, label(heading));
+    }
+
+    let mut index: usize = 0;
+
+    for (let bold in line.text.split("**")) {
+      if (index % 2 == 1) {
+        Vec.push(mut labels, label(bold));
+      }
+
+      index = index + 1;
+    }
+  }
+
+  return labels;
+}
+
+// ── Citations of the design ─────────────────────────────────────────────
+
+// The folder of design document `number` (`"04"` gives `04-compiler`).
+export let documentFolder(number: str): Option<String> {
+  let .Ok { value: entries } = Directory.list(designRoot()) else { return Option.None; };
+
+  for (let entry in entries) {
+    if (entry.kind is .Folder) {
+      if (entry.name.startsWith("{number}-")) {
+        return Option.Some { value: slashed(entry.path.text, Env.os() == "windows") };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// The pages of section `section` below `folder`: the file or subfolder
+// named `<section>-…`, or for a top-level section (`§06`) every `6.…`
+// entry.
+export let sectionPages(folder: str, section: str, mut pages: Vec<String>): unit {
+  let .Ok { value: entries } = Directory.list(folder) else { return; };
+
+  for (let entry in entries) {
+    let named = entry.name.startsWith("{section}-") || entry.name.startsWith("{section}.");
+
+    if (entry.kind is .Folder) {
+      if (named) {
+        filesWith(entry.path.text, "md", "", mut pages);
+      }
+      else {
+        sectionPages(entry.path.text, section, mut pages);
+      }
+    }
+    else if (named) {
+      Vec.push(mut pages, slashed(entry.path.text, Env.os() == "windows"));
+    }
+  }
+}
+
+// The citations of the design on a line: `02 §06.01`,
+// `04 §11.01 "Check time"` or `06 "Formatting"`.
+export let citations(line: str): Vec<PageCitation> {
+  let mut found: Vec<PageCitation> = Vec.new();
+  let length = String.len(line);
+  let mut at: usize = 0;
+
+  while (at + 3 < length) {
+    let second = String.byteAt(line, at + 1);
+
+    let mut starts =
+      String.byteAt(line, at) == b'0'
+      && second >= b'1'
+      && second <= b'7'
+      && String.byteAt(line, at + 2) == b' ';
+
+    if (starts && at > 0) {
+      let before = String.byteAt(line, at - 1);
+
+      if (isAlphanumeric(before) || before == b'.') {
+        starts = false;
+      }
+    }
+
+    if (starts) {
+      let document = String.from(Option.unwrapOr(line.slice(at, at + 2), ""));
+      let rest = tail(line, at + 3);
+
+      if (rest.startsWith("§")) {
+        let after = tail(rest, String.len("§"));
+        let mut size: usize = 0;
+
+        while (size < String.len(after) && (isDigit(String.byteAt(after, size)) || String.byteAt(after, size) == b'.')) {
+          size = size + 1;
+        }
+
+        let number = String.from(Option.unwrapOr(after.slice(0, size), ""));
+        let name = betweenQuotes(tail(after, size).trimStart());
+        let mut section = number.clone();
+
+        while (section.endsWith(".")) {
+          section = String.from(Option.unwrapOr(section.slice(0, String.len(section) - 1), ""));
+        }
+
+        let empty = String.len(section) == 0;
+        let mut kept: Option<String> = Option.None;
+
+        if (!empty) {
+          kept = Option.Some { value: section.clone() };
+        }
+
+        Vec.push(mut found, PageCitation {
+          document: document;
+          section: kept;
+          name: name;
+          unnumbered: empty;
+        });
+      }
+      else if (betweenQuotes(rest) is .Some(name)) {
+        Vec.push(mut found, PageCitation {
+          document: document;
+          section: Option.None;
+          name: Option.Some { value: name.clone() };
+          unnumbered: false;
+        });
+      }
+    }
+
+    at = at + 1;
+  }
+
+  return found;
+}
+
+// Whether the page at `path` can be cited by `wanted` (a `label`); each
+// page's names are read once.
+export let pageHasLabel(mut cache: UnorderedMap<String, Vec<String>>, path: str, wanted: str): bool {
+  if (!UnorderedMap.contains(cache, String.from(path))) {
+    let _ = UnorderedMap.insert(mut cache, String.from(path), labelsOf(readText(path)));
+  }
+
+  if (UnorderedMap.get(cache, String.from(path)) is .Some(labels)) {
+    return hasText(labels, wanted);
+  }
+
+  return false;
+}
+
+// Why a citation leads nowhere, or `None` when it leads to a page.
+export let problemWith(mut cache: UnorderedMap<String, Vec<String>>, citation: PageCitation): Option<String> {
+  if (citation.unnumbered) {
+    return Option.Some { value: String.from("cite the section by its number") };
+  }
+
+  let found = documentFolder(citation.document);
+
+  if (Option.isNone(found)) {
+    return Option.Some { value: "no design document {citation.document}" };
+  }
+
+  let folder = Option.unwrap(move found);
+  let mut pages: Vec<String> = Vec.new();
+  let section: View<Option<String>> = citation.section;
+
+  if (section is .Some(number)) {
+    sectionPages(folder, number, mut pages);
+  }
+  else {
+    filesWith(folder, "md", "", mut pages);
+  }
+
+  if (Vec.len(pages) == 0) {
+    return Option.Some { value: "no such section in {shown(folder)}" };
+  }
+
+  let named: View<Option<String>> = citation.name;
+
+  if (named is .Some(name)) {
+    let wanted = label(name);
+
+    for (let page in pages) {
+      if (pageHasLabel(mut cache, page, wanted)) {
+        return Option.None;
+      }
+    }
+
+    return Option.Some { value: "no heading \"{name}\" there" };
+  }
+
+  return Option.None;
+}
+
+// The citations of the design in the files of `folders` (words, below the
+// repository root), as `path:line: problem: line`, and how many files
+// held a citation.
+export let citationProblems(files: Vec<String>): Vec<String> {
+  let mut cache: UnorderedMap<String, Vec<String>> = UnorderedMap.new();
+  let mut found: Vec<String> = Vec.new();
+
+  for (let file in files) {
+    if (File.readText(file) is .Ok { value: text }) {
+      let mut number: usize = 0;
+      let place = shown(file);
+
+      for (let line in text.lines()) {
+        number = number + 1;
+        let cited = citations(line);
+
+        for (let citation in cited) {
+          if (problemWith(mut cache, citation) is .Some(problem)) {
+            let written = line.trim();
+            Vec.push(mut found, "{place}:{number}: {problem}: {written}");
+          }
+        }
+      }
+    }
+  }
+
+  return found;
+}
+
+// ── Examples ────────────────────────────────────────────────────────────
+
+export let checkedKinds(): Array<str, 3> { return ["struck", "struck-types", "struck-tests"]; }
+
+export let isChecked(kind: str): bool {
+  let kinds = checkedKinds();
+
+  for (let known in kinds) {
+    if (known == kind) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The block's file below the scratch project: `file=PATH`, else by kind.
+export let blockPath(block: PageBlock): String {
+  let written: View<Option<String>> = block.file;
+
+  if (written is .Some(path)) {
+    return path.clone();
+  }
+
+  if (block.kind == "struck-types") {
+    return String.from("types/main.srd");
+  }
+
+  if (block.kind == "struck-tests") {
+    return String.from("tests/main.tests.sr");
+  }
+
+  return String.from("src/main.sr");
+}
+
+// The block an info string and its lines make: `struck id=a uses=b alone`.
+export let makeBlock(info: str, first: usize, move lines: Vec<String>): PageBlock {
+  let mut kind = String.new();
+  let mut id: Option<String> = Option.None;
+  let mut uses: Vec<String> = Vec.new();
+  let mut file: Option<String> = Option.None;
+  let mut alone = false;
+  let mut position: usize = 0;
+
+  for (let word in info.split(" ")) {
+    if (String.len(word) > 0) {
+      if (position == 0) {
+        kind = String.from(word);
+      }
+      else if (stripPrefix(word, "id=") is .Some(value)) {
+        id = Option.Some { value: value.clone() };
+      }
+      else if (stripPrefix(word, "uses=") is .Some(value)) {
+        Vec.push(mut uses, value.clone());
+      }
+      else if (stripPrefix(word, "file=") is .Some(value)) {
+        file = Option.Some { value: value.clone() };
+      }
+      else if (word == "alone") {
+        alone = true;
+      }
+
+      position = position + 1;
+    }
+  }
+
+  return PageBlock {
+    kind: kind;
+    firstLine: first;
+    lines: lines;
+    id: id;
+    uses: uses;
+    file: file;
+    alone: alone;
+  };
+}
+
+// The fenced blocks of a page.
+export let blocksOf(text: str): Vec<PageBlock> {
+  let mut blocks: Vec<PageBlock> = Vec.new();
+  let mut open = false;
+  let mut info = String.new();
+  let mut first: usize = 0;
+  let mut lines: Vec<String> = Vec.new();
+  let mut number: usize = 0;
+
+  for (let line in text.lines()) {
+    number = number + 1;
+    let trimmed = String.from(line.trimStart());
+
+    if (open) {
+      if (trimmed.startsWith("```")) {
+        let taken = Mem.replace(mut lines, Vec.new());
+        Vec.push(mut blocks, makeBlock(info, first, move taken));
+        open = false;
+      }
+      else {
+        Vec.push(mut lines, String.from(line));
+      }
+    }
+    else if (trimmed.startsWith("```")) {
+      open = true;
+      info = tail(trimmed, 3);
+      first = number + 1;
+    }
+  }
+
+  return blocks;
+}
+
+let isCodeLetter(byte: u8): bool {
+  return
+    byte == b'L'
+    || byte == b'P'
+    || byte == b'R'
+    || byte == b'T'
+    || byte == b'O'
+    || byte == b'U'
+    || byte == b'A'
+    || byte == b'B'
+    || byte == b'F'
+    || byte == b'M'
+    || byte == b'V'
+    || byte == b'W';
+}
+
+// Whether `rest` starts with a code: a letter of a code's prefix, four
+// digits and nothing alphanumeric after.
+let startsWithCode(rest: str): bool {
+  if (String.len(rest) < 5 || !isCodeLetter(String.byteAt(rest, 0))) {
+    return false;
+  }
+
+  let mut index: usize = 1;
+
+  while (index < 5) {
+    if (!isDigit(String.byteAt(rest, index))) {
+      return false;
+    }
+
+    index = index + 1;
+  }
+
+  if (String.len(rest) > 5) {
+    return !isAlphanumeric(String.byteAt(rest, 5));
+  }
+
+  return true;
+}
+
+// The codes a line's comment starts with: `// O0004`, `// T0045: …`,
+// `// O0003, O0010`. A code named later in the comment's prose is not a
+// pin.
+export let pinnedCodes(line: str): Vec<String> {
+  let mut codes: Vec<String> = Vec.new();
+  let start = line.find("//");
+
+  if (Option.isNone(start)) {
+    return codes;
+  }
+
+  let mut rest = String.from(tail(line, Option.unwrap(move start) + 2).trimStart());
+  let mut more = true;
+
+  while (more) {
+    more = false;
+
+    if (startsWithCode(rest)) {
+      Vec.push(mut codes, String.from(Option.unwrapOr(rest.slice(0, 5), "")));
+      rest = String.from(tail(rest, 5).trimStart());
+
+      if (rest.startsWith(",")) {
+        rest = String.from(tail(rest, 1).trimStart());
+        more = true;
+      }
+      else if (rest.startsWith("and ")) {
+        rest = String.from(tail(rest, 4).trimStart());
+        more = true;
+      }
+    }
+  }
+
+  return codes;
+}
+
+export let hasPin(pins: Vec<PagePin>, line: usize, code: str): bool {
+  for (let pin in pins) {
+    if (pin.line == line && pin.code == code) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Adds a pin the set has not.
+export let addPin(mut pins: Vec<PagePin>, line: usize, code: str): unit {
+  if (!hasPin(pins, line, code)) {
+    Vec.push(mut pins, PagePin { line: line; code: String.from(code) });
+  }
+}
+
+// The `(line in the block, code)` pairs a block's comments pin.
+export let blockPins(block: PageBlock): Vec<PagePin> {
+  let mut pins: Vec<PagePin> = Vec.new();
+  let mut index: usize = 0;
+
+  while (index < Vec.len(block.lines)) {
+    let codes = pinnedCodes(block.lines[index]);
+
+    for (let code in codes) {
+      addPin(mut pins, index + 1, code);
+    }
+
+    index = index + 1;
+  }
+
+  return pins;
+}
+
+// Whether two sets of pins hold the same.
+export let samePins(left: Vec<PagePin>, right: Vec<PagePin>): bool {
+  if (Vec.len(left) != Vec.len(right)) {
+    return false;
+  }
+
+  for (let pin in left) {
+    if (!hasPin(right, pin.line, pin.code)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+// The pins of `left` that `right` has not.
+export let pinsWithout(left: Vec<PagePin>, right: Vec<PagePin>): Vec<PagePin> {
+  let mut rest: Vec<PagePin> = Vec.new();
+
+  for (let pin in left) {
+    if (!hasPin(right, pin.line, pin.code)) {
+      addPin(mut rest, pin.line, pin.code);
+    }
+  }
+
+  return rest;
+}
+
+// A set of pins as a report shows it: `O0004@3 T0045@7`, or `nothing`.
+export let showPins(pins: Vec<PagePin>): String {
+  if (Vec.len(pins) == 0) {
+    return String.from("nothing");
+  }
+
+  let mut sorted: Vec<PagePin> = Vec.new();
+
+  for (let pin in pins) {
+    Vec.push(mut sorted, PagePin { line: pin.line; code: pin.code.clone() });
+  }
+
+  Vec.sortBy(mut sorted, (pin) => (pin.line, pin.code.clone()));
+
+  let mut parts: Vec<String> = Vec.new();
+
+  for (let pin in sorted) {
+    Vec.push(mut parts, "{pin.code}@{pin.line}");
+  }
+
+  return joinWith(parts, " ");
+}
+
+// A block every unit of its page is checked with: a `struck-types` block,
+// or a `struck` block of `impl` declarations only (the bodies of the
+// signatures a types block gives), that pins nothing and has no name or
+// file of its own.
+export let isShared(block: PageBlock): bool {
+  let named: View<Option<String>> = block.id;
+  let filed: View<Option<String>> = block.file;
+
+  if (Option.isSome(named) || Option.isSome(filed) || Vec.len(blockPins(block)) > 0) {
+    return false;
+  }
+
+  if (block.kind == "struck-types") {
+    return true;
+  }
+
+  if (block.kind != "struck") {
+    return false;
+  }
+
+  let mut any = false;
+
+  for (let line in block.lines) {
+    let top = !line.startsWith(" ") && !line.startsWith("}");
+    let blank = String.len(line.trim()) == 0 || line.trimStart().startsWith("//");
+
+    if (top && !blank) {
+      any = true;
+
+      if (!line.startsWith("impl")) {
+        return false;
+      }
+    }
+  }
+
+  return any;
+}
+
+// A code line without the attributes before a declaration on its line:
+// `@repr(C) type Point` gives ` type Point`.
+let withoutAttributes(line: str): String {
+  let mut code = String.from(line);
+  let mut more = true;
+
+  while (more) {
+    let trimmed = String.from(code.trimStart());
+    more = false;
+
+    if (trimmed.startsWith("@")) {
+      let rest = tail(trimmed, 1);
+      let mut nameEnd: usize = 0;
+
+      while (nameEnd < String.len(rest) && isWordByte(String.byteAt(rest, nameEnd))) {
+        nameEnd = nameEnd + 1;
+      }
+
+      let after = tail(rest, nameEnd);
+      more = true;
+
+      if (after.startsWith("(")) {
+        let inner = tail(after, 1);
+        let close = inner.find(")");
+
+        if (Option.isSome(close)) {
+          code = tail(inner, Option.unwrap(move close) + 1);
+        }
+        else {
+          code = String.new();
+        }
+      }
+      else {
+        code = after;
+      }
+    }
+  }
+
+  return code;
+}
+
+// The identifier words of a line.
+export let wordsOf(code: str): Vec<String> {
+  let mut words: Vec<String> = Vec.new();
+  let length = String.len(code);
+  let mut start: usize = 0;
+  let mut inWord = false;
+  let mut index: usize = 0;
+
+  while (index <= length) {
+    let isWord = index < length && isWordByte(String.byteAt(code, index));
+
+    if (isWord && !inWord) {
+      start = index;
+      inWord = true;
+    }
+    else if (!isWord && inWord) {
+      Vec.push(mut words, String.from(Option.unwrapOr(code.slice(start, index), "")));
+      inWord = false;
+    }
+
+    index = index + 1;
+  }
+
+  return words;
+}
+
+let isPrimitiveName(word: str): bool {
+  let names: Array<str, 8> = ["i32", "i64", "u8", "u32", "f32", "f64", "bool", "str"];
+
+  for (let name in names) {
+    if (name == word) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+let startsUpper(word: str): bool {
+  return String.len(word) > 0 && String.byteAt(word, 0) >= b'A' && String.byteAt(word, 0) <= b'Z';
+}
+
+// What a block declares: its types, traits, tables and functions by name,
+// each method as `Type.method` and each `when` section as `Type:Trait`.
+// Two blocks of one file that declare one name are never joined.
+export let declaredNames(block: PageBlock): Vec<String> {
+  let mut names: Vec<String> = Vec.new();
+  let mut target: Option<String> = Option.None;
+
+  for (let line in block.lines) {
+    let before = String.from(Option.unwrapOr(Sequence.first(line.split("//")), ""));
+    let top = !before.startsWith(" ");
+    let code = withoutAttributes(before);
+    let words = wordsOf(code);
+
+    if (top) {
+      target = Option.None;
+
+      if (Vec.len(words) > 0 && words[0] == "impl") {
+        let mut index: usize = 1;
+
+        while (index < Vec.len(words) && Option.isNone(target)) {
+          if (startsUpper(words[index]) || isPrimitiveName(words[index])) {
+            target = Option.Some { value: words[index].clone() };
+          }
+
+          index = index + 1;
+        }
+
+        let mut position: usize = 0;
+        let mut whenAt: Option<usize> = Option.None;
+
+        while (position < Vec.len(words) && Option.isNone(whenAt)) {
+          if (words[position] == "when") {
+            whenAt = Option.Some { value: position };
+          }
+
+          position = position + 1;
+        }
+
+        let chosen: View<Option<String>> = target;
+
+        if (chosen is .Some(owner) && Option.isSome(whenAt)) {
+          let next = Option.unwrap(move whenAt) + 1;
+
+          if (next < Vec.len(words)) {
+            let traitName = words[next].clone();
+            Vec.push(mut names, "{owner}:{traitName}");
+          }
+        }
+      }
+      else if (Vec.len(words) >= 2 && isDeclarationWord(words[0])) {
+        Vec.push(mut names, words[1].clone());
+      }
+      else if (Vec.len(words) >= 3 && words[0] == "pub" && isDeclarationWord(words[1])) {
+        Vec.push(mut names, words[2].clone());
+      }
+
+      if (!code.trimEnd().endsWith("\{") && !code.contains("= \{")) {
+        target = Option.None;
+      }
+    }
+    else {
+      let owner: View<Option<String>> = target;
+
+      if (owner is .Some(name)) {
+        if (Vec.len(words) >= 3 && words[0] == "let" && words[1] == "mut") {
+          let member = words[2].clone();
+          Vec.push(mut names, "{name}.{member}");
+        }
+        else if (Vec.len(words) >= 2 && words[0] == "let") {
+          let member = words[1].clone();
+          Vec.push(mut names, "{name}.{member}");
+        }
+        else if (Vec.len(words) >= 2 && words[0] == "when") {
+          let traitName = words[1].clone();
+          Vec.push(mut names, "{name}:{traitName}");
+        }
+      }
+    }
+  }
+
+  return names;
+}
+
+let isDeclarationWord(word: str): bool {
+  return word == "type" || word == "trait" || word == "table" || word == "let";
+}
+
+// Whether the names of `left` and of `right` have none in common.
+let disjointNames(left: Vec<String>, right: Vec<String>): bool {
+  for (let name in left) {
+    if (hasText(right, name)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+// The index in `declared` of the entry of `path`, made when there is none.
+let declaredIndex(mut declared: Vec<PageDeclared>, path: str): usize {
+  let mut index: usize = 0;
+
+  while (index < Vec.len(declared)) {
+    if (declared[index].path == path) {
+      return index;
+    }
+
+    index = index + 1;
+  }
+
+  Vec.push(mut declared, PageDeclared { path: String.from(path); names: Vec.new() });
+  return Vec.len(declared) - 1;
+}
+
+// Adds block `index` to a unit's blocks when it is not there.
+let addMember(mut members: Vec<usize>, index: usize): unit {
+  for (let member in members) {
+    if (member == index) {
+      return;
+    }
+  }
+
+  Vec.push(mut members, index);
+}
+
+// The index in `files` of the file of `path`, made when there is none.
+let fileIndex(mut files: Vec<PageFile>, path: str): usize {
+  let mut index: usize = 0;
+
+  while (index < Vec.len(files)) {
+    if (files[index].path == path) {
+      return index;
+    }
+
+    index = index + 1;
+  }
+
+  Vec.push(mut files, PageFile { path: String.from(path); text: String.new(); count: 0 });
+  return Vec.len(files) - 1;
+}
+
+// The index in `got` of the entry of `block`, made when there is none.
+let gotIndex(mut got: Vec<PageGot>, block: usize): usize {
+  let mut index: usize = 0;
+
+  while (index < Vec.len(got)) {
+    if (got[index].block == block) {
+      return index;
+    }
+
+    index = index + 1;
+  }
+
+  Vec.push(mut got, PageGot { block: block; pins: Vec.new() });
+  return Vec.len(got) - 1;
+}
+
+// The position of the file a diagnostic's path names: the path itself, or
+// one that ends with it below the project's folder.
+let fileOf(files: Vec<PageFile>, path: str): Option<usize> {
+  let mut index: usize = 0;
+
+  while (index < Vec.len(files)) {
+    let own = files[index].path.clone();
+
+    if (path == own || path.endsWith("/{own}")) {
+      return Option.Some { value: index };
+    }
+
+    index = index + 1;
+  }
+
+  return Option.None;
+}
+
+// The line of byte `start` of `text`, counted from 1.
+let lineOf(text: str, start: u32): usize {
+  let end = usize.fromLossy(start);
+  let before = text.slice(0, end);
+
+  if (before is .Some(found)) {
+    let mut lines: usize = 1;
+
+    for (let byte in String.bytes(found)) {
+      if (byte == b'\n') {
+        lines = lines + 1;
+      }
+    }
+
+    return lines;
+  }
+
+  return 1;
+}
+
+// The codes of a signature whose body the page does not show: R0013 (a
+// method), R0016 (a module) and T0040 (a trait's item).
+let isUnshownBody(code: str): bool { return code == "R0013" || code == "R0016" || code == "T0040"; }
+
+// Every diagnostic `code.check` gives for the project at `root`.
+let diagnosticsOf(root: str): Result<Vec<PageFound>, String> {
+  let sai = Sai.new(String.from(root));
+  let mut found: Vec<PageFound> = Vec.new();
+  let mut continuation: Json = Json.Null;
+  let mut more = true;
+
+  while (more) {
+    let mut params: Vec<JsonField> = Vec.new();
+    jsonPut(mut params, "continuation", move continuation);
+    continuation = Json.Null;
+
+    let answer = match (sai.dispatch("code.check", jsonObject(move params))) {
+      | Ok { value }  => { value }
+      | Err { error } => { return Result.Err { error: saiError(error) }; }
+    };
+
+    let mut result = match (CodeCheckResult.fromJson(answer)) {
+      | Ok { value }  => { value }
+      | Err { error } => { return Result.Err { error: error }; }
+    };
+
+    more = false;
+
+    if (result.meta.continuation is .Some(next) && result.meta.truncated) {
+      continuation = Json.Text { value: next.clone() };
+      more = true;
+    }
+
+    for (let diagnostic in Vec.drain(mut result.diagnostics)) {
+      Vec.push(mut found, PageFound {
+        code: diagnostic.code.clone();
+        path: diagnostic.primary.path.clone();
+        startByte: diagnostic.primary.startByte;
+      });
+    }
+  }
+
+  return Result.Ok { value: found };
+}
+
+// A failure of block `which` of a page, as the report prints it, or `None`
+// when the block gives the codes it pins and nothing else. The block is
+// checked with the page's shared blocks, unless it says `alone`, and with
+// each block it names by `uses=`.
+export let checkUnit(page: str, blocks: Vec<PageBlock>, which: usize): Option<String> {
+  let firstLine = blocks[which].firstLine;
+  let mut members: Vec<usize> = Vec.new();
+  Vec.push(mut members, which);
+  let mut declared: Vec<PageDeclared> = Vec.new();
+  let ownSlot = declaredIndex(mut declared, blockPath(blocks[which]));
+
+  let ownNames = declaredNames(blocks[which]);
+
+  for (let name in ownNames) {
+    Vec.push(mut declared[ownSlot].names, name.clone());
+  }
+
+  if (!blocks[which].alone) {
+    // The nearest shared block before the block first, then those after it:
+    // a page that shows a type twice gets the version the block follows.
+    let mut order: Vec<usize> = Vec.new();
+    let mut back = which;
+
+    while (back > 0) {
+      back = back - 1;
+      Vec.push(mut order, back);
+    }
+
+    let mut next = which + 1;
+
+    while (next < Vec.len(blocks)) {
+      Vec.push(mut order, next);
+      next = next + 1;
+    }
+
+    let mut cursor: usize = 0;
+
+    while (cursor < Vec.len(order)) {
+      let index = order[cursor];
+      cursor = cursor + 1;
+
+      if (isShared(blocks[index])) {
+        let names = declaredNames(blocks[index]);
+        let slot = declaredIndex(mut declared, blockPath(blocks[index]));
+
+        if (disjointNames(names, declared[slot].names)) {
+          for (let name in names) {
+            Vec.push(mut declared[slot].names, name.clone());
+          }
+
+          addMember(mut members, index);
+        }
+      }
+    }
+  }
+
+  let mut pending: Vec<String> = Vec.new();
+
+  for (let used in blocks[which].uses) {
+    Vec.push(mut pending, used.clone());
+  }
+
+  let mut seen: Vec<String> = Vec.new();
+
+  while (Vec.len(pending) > 0) {
+    let name = Vec.remove(mut pending, Vec.len(pending) - 1);
+
+    if (!hasText(seen, name)) {
+      Vec.push(mut seen, name.clone());
+      let mut position: Option<usize> = Option.None;
+      let mut index: usize = 0;
+
+      while (index < Vec.len(blocks)) {
+        let named: View<Option<String>> = blocks[index].id;
+
+        if (named is .Some(id) && id == name) {
+          position = Option.Some { value: index };
+        }
+
+        index = index + 1;
+      }
+
+      if (Option.isNone(position)) {
+        return Option.Some {
+          value: "{page}:{firstLine} uses `{name}`, which no block of the page names";
+        };
+      }
+
+      let found = Option.unwrap(move position);
+      addMember(mut members, found);
+
+      for (let used in blocks[found].uses) {
+        Vec.push(mut pending, used.clone());
+      }
+    }
+  }
+
+  Vec.sortBy(mut members, (index) => index);
+
+  // Write the files: each file's blocks in page order.
+  let mut files: Vec<PageFile> = Vec.new();
+  let mut placed: Vec<PagePlaced> = Vec.new();
+  let mut member: usize = 0;
+
+  while (member < Vec.len(members)) {
+    let index = members[member];
+    member = member + 1;
+    let path = blockPath(blocks[index]);
+    let slot = fileIndex(mut files, path);
+
+    Vec.push(mut placed, PagePlaced {
+      block: index;
+      path: path.clone();
+      first: files[slot].count + 1;
+    });
+
+    for (let line in blocks[index].lines) {
+      String.push(mut files[slot].text, line);
+      String.push(mut files[slot].text, "\n");
+      files[slot].count = files[slot].count + 1;
+    }
+  }
+
+  let tag = "docs-example:{page}:{firstLine}";
+  let root = freshRoot(tag);
+
+  for (let file in files) {
+    writeFile(root, file.path, file.text);
+  }
+
+  let mainPresent = fileOf(files, "src/main.sr");
+
+  if (Option.isNone(mainPresent)) {
+    let _ = Directory.create("{root}/src");
+  }
+
+  let answer = diagnosticsOf(root);
+  let _ = Directory.remove(root);
+
+  let found = match (answer) {
+    | Ok { value } => {
+        value
+      }
+    | Err { error } => {
+        return Option.Some { value: "{page}:{firstLine} code.check failed: {error}" };
+      }
+  };
+
+  // Each diagnostic, as the block it falls in and the line there.
+  let mut got: Vec<PageGot> = Vec.new();
+  let mut outside: Vec<String> = Vec.new();
+
+  for (let diagnostic in found) {
+    let slot = fileOf(files, diagnostic.path);
+    let mut line: usize = 0;
+    let mut path = String.from(diagnostic.path);
+    let mut inBlock = false;
+    let mut blockAt: usize = 0;
+    let mut lineAt: usize = 0;
+
+    if (Option.isSome(slot)) {
+      let index = Option.unwrap(move slot);
+      path = files[index].path.clone();
+      line = lineOf(files[index].text, diagnostic.startByte);
+
+      for (let place in placed) {
+        if (place.path == path && line >= place.first && line < place.first + Vec.len(blocks[place.block].lines)) {
+          inBlock = true;
+          blockAt = place.block;
+          lineAt = line - place.first + 1;
+        }
+      }
+    }
+
+    if (inBlock) {
+      let entry = gotIndex(mut got, blockAt);
+      addPin(mut got[entry].pins, lineAt, diagnostic.code);
+    }
+    else if (line > 0) {
+      Vec.push(mut outside, "{diagnostic.code} at {path}:{line}");
+    }
+    else {
+      Vec.push(mut outside, "{diagnostic.code} at {path}");
+    }
+  }
+
+  // A page shows a type's signatures in one block and their bodies in
+  // another, or not at all: a `struck-types` block that is context, or a
+  // block with no `struck` block beside it, is not asked for the bodies.
+  let mut bodies = false;
+
+  let mut at: usize = 0;
+
+  while (at < Vec.len(members)) {
+    if (blocks[members[at]].kind == "struck") {
+      bodies = true;
+    }
+
+    at = at + 1;
+  }
+
+  let mut kept: Vec<PageGot> = Vec.new();
+
+  for (let entry in got) {
+    let mut pins: Vec<PagePin> = Vec.new();
+
+    if (blocks[entry.block].kind == "struck-types" && (entry.block != which || !bodies)) {
+      let own = blockPins(blocks[entry.block]);
+
+      for (let pin in entry.pins) {
+        if (hasPin(own, pin.line, pin.code) || !isUnshownBody(pin.code)) {
+          addPin(mut pins, pin.line, pin.code);
+        }
+      }
+    }
+    else {
+      for (let pin in entry.pins) {
+        addPin(mut pins, pin.line, pin.code);
+      }
+    }
+
+    Vec.push(mut kept, PageGot { block: entry.block; pins: pins });
+  }
+
+  Vec.sortBy(mut kept, (entry) => entry.block);
+
+  let mut problems: Vec<String> = Vec.new();
+  let ownPins = blockPins(blocks[which]);
+  let mut ownGot: Vec<PagePin> = Vec.new();
+
+  for (let entry in kept) {
+    if (entry.block == which) {
+      for (let pin in entry.pins) {
+        addPin(mut ownGot, pin.line, pin.code);
+      }
+    }
+  }
+
+  if (!samePins(ownGot, ownPins)) {
+    let wanted = showPins(ownPins);
+    let gave = showPins(ownGot);
+    Vec.push(mut problems, "pins {wanted} gives {gave}");
+  }
+
+  for (let entry in kept) {
+    if (entry.block != which) {
+      let extra = pinsWithout(entry.pins, blockPins(blocks[entry.block]));
+
+      if (Vec.len(extra) > 0) {
+        let line = blocks[entry.block].firstLine;
+        let gave = showPins(extra);
+        Vec.push(mut problems, "context block at line {line} gives {gave}");
+      }
+    }
+  }
+
+  if (Vec.len(outside) > 0) {
+    let list = joinWith(outside, ", ");
+    Vec.push(mut problems, "outside the blocks: {list}");
+  }
+
+  if (Vec.len(problems) > 0) {
+    let list = joinWith(problems, "; ");
+    let kind = blocks[which].kind.clone();
+    return Option.Some { value: "{page}:{firstLine} [{kind}] {list}" };
+  }
+
+  return Option.None;
+}
+
+// ── The parts the examples are checked in ──────────────────────────────
+
+// The names of the parts, each a test of its own, so that none takes more
+// than the suite's time limit alone (AGENTS.md "Heavy runs").
+export let partNames(): Array<str, 4> { return ["learn", "memory", "syntax", "design"]; }
+
+// Whether `page`, a path below `docs/`, is in `part`.
+export let inPart(part: str, page: str): bool {
+  if (part == "learn") {
+    return page.startsWith("learn/");
+  }
+
+  if (part == "memory") {
+    return page.startsWith("design/02-memory/");
+  }
+
+  if (part == "syntax") {
+    return page.startsWith("design/06-syntax/") || page.startsWith("design/07-validation/");
+  }
+
+  return
+    page.startsWith("design/00-intro.md")
+    || page.startsWith("design/01-foundation/")
+    || page.startsWith("design/03-functional/")
+    || page.startsWith("design/04-compiler/")
+    || page.startsWith("design/05-tooling/");
+}
+
+// The parts that hold `page`.
+export let partsOf(page: str): Vec<String> {
+  let mut found: Vec<String> = Vec.new();
+  let names = partNames();
+
+  for (let part in names) {
+    if (inPart(part, page)) {
+      Vec.push(mut found, String.from(part));
+    }
+  }
+
+  return found;
+}
+
+// Every page with examples, as its path below `docs/`.
+export let allExamplePages(): Vec<String> {
+  let mut pages: Vec<String> = Vec.new();
+  let docs = docsRoot();
+  filesWith("{docs}/learn", "md", "", mut pages);
+  filesWith(designRoot(), "md", "", mut pages);
+  let mut relative: Vec<String> = Vec.new();
+
+  for (let page in pages) {
+    Vec.push(mut relative, tail(page, String.len(docs) + 1));
+  }
+
+  return relative;
+}
+
+// The pages of `part`, less those `STRUCK_DOCS_ONLY` leaves out, as paths
+// from `compiler/`.
+export let examplePages(part: str): Vec<String> {
+  let only = Option.unwrapOr(Env.get("STRUCK_DOCS_ONLY"), String.new());
+  let mut found: Vec<String> = Vec.new();
+  let docs = docsRoot();
+  let every = allExamplePages();
+
+  for (let page in every) {
+    if (inPart(part, page)) {
+      let full = "{docs}/{page}";
+      let mut wanted = String.len(only.trim()) == 0;
+
+      for (let text in only.split(",")) {
+        if (String.len(text) > 0 && full.contains(text)) {
+          wanted = true;
+        }
+      }
+
+      if (wanted) {
+        Vec.push(mut found, move full);
+      }
+    }
+  }
+
+  return found;
+}
+
+// The failures of every example of the pages of `part`, sorted, each as
+// `page:line [kind] problems`, and the count of examples checked in front,
+// as `checked <n>`.
+export let partFailures(part: str): Vec<String> {
+  let mut pages: Vec<PageBlocks> = Vec.new();
+  let paths = examplePages(part);
+
+  for (let path in paths) {
+    let mut all = blocksOf(readText(path));
+    let mut kept: Vec<PageBlock> = Vec.new();
+
+    for (let block in Vec.drain(mut all)) {
+      if (isChecked(block.kind) || block.kind == "struck-sketch") {
+        Vec.push(mut kept, move block);
+      }
+    }
+
+    Vec.push(mut pages, PageBlocks { name: shown(path); blocks: kept });
+  }
+
+  let mut failures: Vec<String> = Vec.new();
+  let mut units: usize = 0;
+
+  // A page a sweep case (`eachInParallel`).
+  let mut results = eachInParallel(Vec.len(pages), (at: usize) => {
+    let page: View<PageBlocks> = pages[at];
+    let mut found: Vec<String> = Vec.new();
+    let mut count: usize = 0;
+    let mut index: usize = 0;
+
+    while (index < Vec.len(page.blocks)) {
+      if (isChecked(page.blocks[index].kind)) {
+        count = count + 1;
+
+        if (checkUnit(page.name, page.blocks, index) is .Some(failure)) {
+          Vec.push(mut found, failure.clone());
+        }
+      }
+
+      index = index + 1;
+    }
+
+    return (count, found);
+  });
+
+  for (let result in Vec.drain(mut results)) {
+    let (count, found) = result;
+    units = units + count;
+
+    for (let failure in found) {
+      Vec.push(mut failures, failure.clone());
+    }
+  }
+
+  Vec.sortBy(mut failures, (failure) => failure.clone());
+  Vec.insert(mut failures, 0, "checked {units}");
+  return failures;
+}

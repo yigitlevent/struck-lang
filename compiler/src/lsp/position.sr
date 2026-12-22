@@ -1,0 +1,123 @@
+// Byte offsets, which SAI speaks, to LSP positions and back. An LSP
+// position is a line and a column; the column counts UTF-16 code units
+// unless the client and server agreed on UTF-8 bytes.
+
+impl Encoding = {
+  let width(this, ch: char): usize {
+    let scalar = u32.from(ch);
+
+    match (this) {
+      | Utf8 => {
+          if (scalar < 0x80) {
+            return 1;
+          }
+
+          if (scalar < 0x800) {
+            return 2;
+          }
+
+          if (scalar < 0x10000) {
+            return 3;
+          }
+
+          return 4;
+        }
+      | Utf16 => {
+          if (scalar < 0x10000) {
+            return 1;
+          }
+
+          return 2;
+        }
+    };
+  }
+}
+
+// Whether byte `offset` of `text` starts a character, or is its end.
+let isCharBoundary(text: str, offset: usize): bool {
+  if (offset == 0 || offset >= String.len(text)) {
+    return offset <= String.len(text);
+  }
+
+  return (String.byteAt(text, offset) & 0xC0u8) != 0x80u8;
+}
+
+// The position of byte `offset` in `text`. An offset past the end is the
+// end; one inside a character is that character's start.
+export let positionOf(text: str, offset: usize, encoding: Encoding): LspPosition {
+  let mut at = Math.min(offset, String.len(text));
+
+  while (!isCharBoundary(text, at)) {
+    at = at - 1;
+  }
+
+  let mut line: usize = 0;
+  let mut lineStart: usize = 0;
+  let mut index: usize = 0;
+
+  while (index < at) {
+    if (String.byteAt(text, index) == 10u8) {
+      line = line + 1;
+      lineStart = index + 1;
+    }
+
+    index = index + 1;
+  }
+
+  let mut column: usize = 0;
+
+  for (let ch in String.chars(Option.unwrap(text.slice(lineStart, at)))) {
+    column = column + encoding.width(ch);
+  }
+
+  return LspPosition.new(toU32(line), toU32(column));
+}
+
+// The byte offset of `position` in `text`. A line past the end is the end
+// of the text; a column past the line's end is the end of the line; a
+// column inside a character is that character's start.
+export let offsetOf(text: str, position: LspPosition, encoding: Encoding): usize {
+  let length = String.len(text);
+  let mut lineStart: usize = 0;
+  let mut lines: u32 = 0;
+
+  while (lines < position.line) {
+    let mut index = lineStart;
+
+    while (index < length && String.byteAt(text, index) != 10u8) {
+      index = index + 1;
+    }
+
+    if (index >= length) {
+      return length;
+    }
+
+    lineStart = index + 1;
+    lines = lines + 1;
+  }
+
+  let mut lineEnd = lineStart;
+
+  while (lineEnd < length && String.byteAt(text, lineEnd) != 10u8) {
+    lineEnd = lineEnd + 1;
+  }
+
+  let wanted = usize.fromLossy(position.character);
+  let mut column: usize = 0;
+  let mut index = lineStart;
+
+  for (let ch in String.chars(Option.unwrap(text.slice(lineStart, lineEnd)))) {
+    let width = encoding.width(ch);
+
+    if (column + width > wanted) {
+      return index;
+    }
+
+    column = column + width;
+    index = index + Encoding.Utf8.width(ch);
+  }
+
+  return lineEnd;
+}
+
+let toU32(value: usize): u32 { return u32.tryFrom(value) |> Option.unwrapOr(4294967295u32); }

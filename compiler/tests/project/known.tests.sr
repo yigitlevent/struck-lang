@@ -1,0 +1,429 @@
+import driver:test_helpers(checkCodes);
+import lexer(lex);
+import lexer:helpers(isAlphanumeric);
+import parser(parse);
+import project:path(stripPrefix);
+import project:prelude(preludeNames, preludePath, preludeSource);
+
+
+// The inherent methods `prelude.srd` declares, as type and name.
+let preludeOperations(): Vec<String> {
+  let mut all: Vec<String> = Vec.new();
+  let source = Result.unwrap(SourceFile.new(String.from(preludePath()), preludeSource()));
+  let parsed = parse(source, lex(source));
+
+  for (let declaration in parsed.tree.declarations) {
+    let kind: View<DeclarationKind> = declaration.kind;
+
+    if (kind is .Impl { declaration: block }) {
+      let mut ty = String.new();
+      let last = Vec.len(block.target.path);
+
+      if (last > 0) {
+        ty = block.target.path[last - 1].clone();
+      }
+
+      for (let method in block.methods) {
+        Vec.push(mut all, qualified(ty, method.name));
+      }
+    }
+  }
+
+  return all;
+}
+
+// The type of an item written `Vec.push`.
+let ownerOf(item: str): str {
+  let dot = Option.unwrap(item.find("."));
+  return Option.unwrap(item.slice(0, dot));
+}
+
+// The name of an item written `Vec.push`.
+let memberName(item: str): str {
+  let dot = Option.unwrap(item.find("."));
+  return Option.unwrap(item.slice(dot + 1, String.len(item)));
+}
+
+let listed(names: Vec<String>, name: str): bool {
+  let mut found = false;
+
+  for (let candidate in names) {
+    if (candidate == name) {
+      found = true;
+    }
+  }
+
+  return found;
+}
+
+// Panics with `what` and `names` when `names` is not empty.
+let expectNone(names: Vec<String>, what: str): unit {
+  if (Vec.len(names) > 0) {
+    let mut joined = String.new();
+
+    for (let name in names) {
+      String.push(mut joined, " ");
+      String.push(mut joined, name);
+    }
+
+    panic("{what}:{joined}");
+  }
+}
+
+// The item `ty.name` as the table writes it.
+let qualified(ty: str, name: str): String { return "{ty}.{name}"; }
+
+// An entry names an item the prelude declares, or is
+// marked as built into the checker and the prelude doesn't declare it.
+test "acceptsEveryKnownOperationDeclaredInThePrelude" {
+  let declared = preludeOperations();
+  let mut wrong: Vec<String> = Vec.new();
+
+  let catalog = knownTable();
+
+  for (let entry in catalog) {
+    if (listed(declared, qualified(entry.ty, entry.name)) != entry.declared) {
+      Vec.push(mut wrong, qualified(entry.ty, entry.name));
+    }
+  }
+
+  expectNone(wrong, "each entry is declared exactly when it says so");
+}
+
+// The primitives are exactly the operations the prelude declares on its
+// raw types and its pointers (04 §11.02, 02 §06.06).
+test "acceptsTheOperationsOfTheRawTypesAsThePrimitives" {
+  let mut declared: Vec<String> = Vec.new();
+
+  let operations = preludeOperations();
+
+  for (let item in operations) {
+    let ty = ownerOf(item);
+    let name = memberName(item);
+    // `min`, `max` and `clamp` are Struck (02 §07.06.11).
+    let isMath = ty == "Math" && name != "min" && name != "max" && name != "clamp";
+
+    // `Mem.replace` moves a value in place (02 §06.01.03).
+    if (ty.startsWith("Raw") || ty.startsWith("Pointer") || isMath || ty == "Mem") {
+      Vec.push(mut declared, item.clone());
+    }
+  }
+
+  let catalog = primitives();
+  let mut listedNames: Vec<String> = Vec.new();
+
+  for (let entry in catalog) {
+    Vec.push(mut listedNames, qualified(entry.ty, entry.name));
+  }
+
+  let mut missing: Vec<String> = Vec.new();
+
+  for (let name in declared) {
+    if (!listed(listedNames, name)) {
+      Vec.push(mut missing, name.clone());
+    }
+  }
+
+  for (let name in listedNames) {
+    if (!listed(declared, name)) {
+      Vec.push(mut missing, name.clone());
+    }
+  }
+
+  expectNone(missing, "the declared operations and the primitives differ");
+  assert(Vec.len(declared) == Vec.len(listedNames));
+  assert(Option.isSome(primitive(catalog, "RawBuffer", "resize")));
+  assert(Option.isNone(primitive(catalog, "Vec", "push")));
+}
+
+test "rejectsADuplicateKnownOperation" {
+  let mut seen: Vec<String> = Vec.new();
+  let mut repeated: Vec<String> = Vec.new();
+
+  let catalog = knownTable();
+
+  for (let entry in catalog) {
+    let name = qualified(entry.ty, entry.name);
+
+    if (listed(seen, name)) {
+      Vec.push(mut repeated, name.clone());
+    }
+
+    Vec.push(mut seen, move name);
+  }
+
+  expectNone(repeated, "an item has one entry");
+}
+
+// The direction that catches a new item left out of the table: every
+// chain item the prelude declares has an entry with its role.
+test "acceptsEveryPreludeStepAndConsumerAsKnown" {
+  let catalog = knownTable();
+  let steps: Array<str, 5> = ["map", "filter", "zip", "zipMut", "enumerate"];
+  let consumers: Array<str, 7> = ["fold", "sum", "count", "any", "all", "find", "collect"];
+  let mut seen: usize = 0;
+  let mut wrong: Vec<String> = Vec.new();
+
+  let operations = preludeOperations();
+
+  for (let item in operations) {
+    let ty = ownerOf(item);
+    let name = memberName(item);
+
+    if (ty == "Slice" || ty == "Vec" || ty == "Sequence") {
+      let mut expected: Chain = Chain.None;
+
+      for (let step in steps) {
+        if (name == step) {
+          expected = Chain.Step;
+        }
+      }
+
+      for (let consumer in consumers) {
+        if (name == consumer) {
+          expected = Chain.Consumer;
+        }
+      }
+
+      if (expected != Chain.None) {
+        seen = seen + 1;
+
+        if (chainRole(catalog, ty, name) != expected) {
+          Vec.push(mut wrong, item.clone());
+        }
+      }
+    }
+  }
+
+  expectNone(wrong, "a chain item has the wrong role");
+  assert(seen >= 30);
+}
+
+// The names of the table's entries that `holds` selects, against `before`.
+let sameSet(before: Vec<String>, now: Vec<String>, what: str): unit {
+  let mut differ: Vec<String> = Vec.new();
+
+  for (let name in before) {
+    if (!listed(now, name)) {
+      Vec.push(mut differ, "-{name}");
+    }
+  }
+
+  for (let name in now) {
+    if (!listed(before, name)) {
+      Vec.push(mut differ, "+{name}");
+    }
+  }
+
+  expectNone(differ, what);
+  assert(Vec.len(before) == Vec.len(now));
+}
+
+// The table states what the lists it replaced stated.
+let allocatingBefore(): Vec<String> {
+  let mut all: Vec<String> = Vec.new();
+  Vec.push(mut all, String.from("Box.new"));
+  Vec.push(mut all, String.from("Box.newIn"));
+  Vec.push(mut all, String.from("Box.tryNew"));
+  Vec.push(mut all, String.from("Box.tryNewIn"));
+  Vec.push(mut all, String.from("RawBuffer.resize"));
+  Vec.push(mut all, String.from("RawShared.new"));
+  Vec.push(mut all, String.from("Rc.new"));
+  Vec.push(mut all, String.from("Arc.new"));
+  Vec.push(mut all, String.from("RawShared.tryAllocate"));
+  Vec.push(mut all, String.from("RawThread.new"));
+  Vec.push(mut all, String.from("ThreadPool.execute"));
+  Vec.push(mut all, String.from("Executor.spawn"));
+  Vec.push(mut all, String.from("Rc.tryNew"));
+  Vec.push(mut all, String.from("Arc.tryNew"));
+  Vec.push(mut all, String.from("Slice.map"));
+  Vec.push(mut all, String.from("Slice.filter"));
+  Vec.push(mut all, String.from("Slice.zip"));
+  Vec.push(mut all, String.from("Slice.zipMut"));
+  Vec.push(mut all, String.from("Slice.enumerate"));
+  Vec.push(mut all, String.from("Vec.map"));
+  Vec.push(mut all, String.from("Vec.zip"));
+  Vec.push(mut all, String.from("Vec.enumerate"));
+  Vec.push(mut all, String.from("Vec.collect"));
+  Vec.push(mut all, String.from("Vec.withCapacity"));
+  Vec.push(mut all, String.from("Vec.from"));
+  Vec.push(mut all, String.from("Vec.push"));
+  Vec.push(mut all, String.from("Vec.tryPush"));
+  Vec.push(mut all, String.from("Vec.insert"));
+  Vec.push(mut all, String.from("Vec.tryInsert"));
+  Vec.push(mut all, String.from("Vec.reserve"));
+  Vec.push(mut all, String.from("Vec.tryReserve"));
+  Vec.push(mut all, String.from("Vec.extend"));
+  Vec.push(mut all, String.from("Vec.tryExtend"));
+  Vec.push(mut all, String.from("String.from"));
+  Vec.push(mut all, String.from("String.push"));
+  Vec.push(mut all, String.from("String.tryPush"));
+  Vec.push(mut all, String.from("String.fromUtf8Lossy"));
+  Vec.push(mut all, String.from("Table.push"));
+  Vec.push(mut all, String.from("Table.pushHandle"));
+  Vec.push(mut all, String.from("Table.tryPush"));
+  Vec.push(mut all, String.from("Table.tryPushHandle"));
+  Vec.push(mut all, String.from("Table.insert"));
+  Vec.push(mut all, String.from("Table.tryInsert"));
+  Vec.push(mut all, String.from("Table.reserve"));
+  Vec.push(mut all, String.from("Table.tryReserve"));
+  Vec.push(mut all, String.from("Table.extend"));
+  Vec.push(mut all, String.from("Table.tryExtend"));
+  Vec.push(mut all, String.from("Table.extendRows"));
+  Vec.push(mut all, String.from("Table.tryExtendRows"));
+  Vec.push(mut all, String.from("Table.add"));
+  Vec.push(mut all, String.from("Table.tryAdd"));
+  Vec.push(mut all, String.from("Table.addHandle"));
+  Vec.push(mut all, String.from("Table.tryAddHandle"));
+  Vec.push(mut all, String.from("Deque.withCapacity"));
+  Vec.push(mut all, String.from("Deque.pushBack"));
+  Vec.push(mut all, String.from("Deque.pushFront"));
+  Vec.push(mut all, String.from("PriorityQueue.withCapacity"));
+  Vec.push(mut all, String.from("PriorityQueue.push"));
+  Vec.push(mut all, String.from("BitSet.insert"));
+  Vec.push(mut all, String.from("BitSet.union"));
+  return all;
+}
+
+let droppingBefore(): Vec<String> {
+  let mut all: Vec<String> = Vec.new();
+  Vec.push(mut all, String.from("Vec.filter"));
+  Vec.push(mut all, String.from("Vec.find"));
+  Vec.push(mut all, String.from("Vec.any"));
+  Vec.push(mut all, String.from("Vec.all"));
+  Vec.push(mut all, String.from("Vec.count"));
+  Vec.push(mut all, String.from("Vec.zip"));
+  Vec.push(mut all, String.from("Vec.clear"));
+  Vec.push(mut all, String.from("Vec.retain"));
+  Vec.push(mut all, String.from("Deque.clear"));
+  Vec.push(mut all, String.from("PriorityQueue.clear"));
+  Vec.push(mut all, String.from("RawShared.destroy"));
+  Vec.push(mut all, String.from("Sequence.filter"));
+  Vec.push(mut all, String.from("Sequence.find"));
+  Vec.push(mut all, String.from("Sequence.any"));
+  Vec.push(mut all, String.from("Sequence.all"));
+  Vec.push(mut all, String.from("Sequence.count"));
+  Vec.push(mut all, String.from("Sequence.zip"));
+  Vec.push(mut all, String.from("Vec.tryFold"));
+  Vec.push(mut all, String.from("Vec.tryForEach"));
+  Vec.push(mut all, String.from("Sequence.tryFold"));
+  Vec.push(mut all, String.from("Sequence.tryForEach"));
+  Vec.push(mut all, String.from("Sequence.takeWhile"));
+  Vec.push(mut all, String.from("Sequence.first"));
+  Vec.push(mut all, String.from("Sequence.last"));
+  Vec.push(mut all, String.from("Sequence.contains"));
+  Vec.push(mut all, String.from("Sequence.min"));
+  Vec.push(mut all, String.from("Sequence.max"));
+  return all;
+}
+
+let sourcesBefore(): Vec<String> {
+  let mut all: Vec<String> = Vec.new();
+  Vec.push(mut all, String.from("Slice.sequence"));
+  Vec.push(mut all, String.from("Slice.sequenceMut"));
+  Vec.push(mut all, String.from("Slice.chunks"));
+  Vec.push(mut all, String.from("Slice.chunksMut"));
+  Vec.push(mut all, String.from("Slice.windows"));
+  Vec.push(mut all, String.from("Slice.groupBy"));
+  Vec.push(mut all, String.from("Sequence.unfold"));
+  Vec.push(mut all, String.from("String.bytes"));
+  Vec.push(mut all, String.from("String.chars"));
+  Vec.push(mut all, String.from("String.split"));
+  Vec.push(mut all, String.from("String.lines"));
+  Vec.push(mut all, String.from("Table.rows"));
+  Vec.push(mut all, String.from("Table.rowsMut"));
+  Vec.push(mut all, String.from("Vec.drain"));
+  Vec.push(mut all, String.from("Receiver.sequence"));
+  return all;
+}
+
+test "acceptsTheSameAllocatingOperationsAsBefore" {
+  let mut now: Vec<String> = Vec.new();
+
+  let catalog = knownTable();
+
+  for (let entry in catalog) {
+    if (entry.allocates) {
+      Vec.push(mut now, qualified(entry.ty, entry.name));
+    }
+  }
+
+  sameSet(allocatingBefore(), now, "the table and the lists differ");
+}
+
+test "acceptsTheSameElementDroppingOperationsAsBefore" {
+  let mut now: Vec<String> = Vec.new();
+
+  let catalog = knownTable();
+
+  for (let entry in catalog) {
+    if (entry.dropsElements) {
+      Vec.push(mut now, qualified(entry.ty, entry.name));
+    }
+  }
+
+  sameSet(droppingBefore(), now, "the table and the lists differ");
+}
+
+test "acceptsTheSameSequenceSourcesAsBefore" {
+  let mut now: Vec<String> = Vec.new();
+
+  let catalog = knownTable();
+
+  for (let entry in catalog) {
+    if (entry.chain == Chain.Source) {
+      Vec.push(mut now, qualified(entry.ty, entry.name));
+    }
+  }
+
+  sameSet(sourcesBefore(), now, "the table and the lists differ");
+}
+
+// Every type and trait the prelude declares is reserved for it (R0017,
+// 02 §08.02.02).
+test "acceptsEveryPreludeDeclarationAsAReservedName" {
+  let reserved = preludeNames();
+  let private = privateTypes();
+  let keywords: Array<str, 3> = ["type ", "trait ", "table "];
+  let text = preludeSource();
+  let mut missing: Vec<String> = Vec.new();
+
+  for (let rawLine in text.lines()) {
+    let line = Option.unwrapOr(stripPrefix(rawLine, "@dyn "), String.from(rawLine));
+
+    for (let keyword in keywords) {
+      let rest = stripPrefix(line, keyword);
+
+      if (Option.isSome(rest)) {
+        let found = Option.unwrap(move rest);
+        let afterSchema = Option.unwrapOr(stripPrefix(found, "schema "), found.clone());
+        let name = declaredName(afterSchema);
+
+        if (!listed(reserved, name) && !listed(private, name)) {
+          Vec.push(mut missing, move name);
+        }
+      }
+    }
+  }
+
+  expectNone(missing, "not in the reserved names");
+}
+
+// The leading alphanumeric run of `text`.
+let declaredName(text: str): String {
+  let mut end: usize = 0;
+
+  while (end < String.len(text) && isAlphanumeric(String.byteAt(text, end))) {
+    end = end + 1;
+  }
+
+  return String.from(Option.unwrapOr(text.slice(0, end), ""));
+}
+
+// A built-in operation whose stl body forwards a marked argument
+// (`RawFile.readInto(handle, mut into)`) is still a placeholder after the
+// checker adds its borrows, so its `@effects` is no W0006 (03 §09.03.01).
+test "acceptsAnEmptyProgramWithoutStlDiagnostics" {
+  let found = checkCodes("", "let main(): i32 \{ return 0; }");
+  assert(found == "");
+}

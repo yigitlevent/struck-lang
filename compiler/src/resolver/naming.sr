@@ -1,0 +1,739 @@
+// Names in the wrong case (R0031, 06 §15.03 "Naming"): types, variants,
+// traits and type parameters are PascalCase; a module-level immutable
+// variable is SCREAMING_SNAKE_CASE; functions, other values, fields and
+// parameters are camelCase. Names in `extern` blocks are the C symbol and
+// are exempt (04 §12.05).
+
+let isUpper(byte: u8): bool { return byte >= b'A' && byte <= b'Z'; }
+
+let isLower(byte: u8): bool { return byte >= b'a' && byte <= b'z'; }
+
+let isDigitByte(byte: u8): bool { return byte >= b'0' && byte <= b'9'; }
+
+let isNameByte(byte: u8): bool {
+  return isUpper(byte) || isLower(byte) || isDigitByte(byte) || byte == b'_';
+}
+
+let lowerOf(byte: u8): u8 {
+  if (isUpper(byte)) {
+    return byte + 32;
+  }
+
+  return byte;
+}
+
+let upperOf(byte: u8): u8 {
+  if (isLower(byte)) {
+    return byte - 32;
+  }
+
+  return byte;
+}
+
+// How many `_` start `name`.
+let leadingUnderscores(name: str): usize {
+  let length = String.len(name);
+  let mut count: usize = 0;
+
+  while (count < length && String.byteAt(name, count) == b'_') {
+    count = count + 1;
+  }
+
+  return count;
+}
+
+// Whether `name` has the byte from index `origin` on.
+let hasByteFrom(name: str, origin: usize, byte: u8): bool {
+  let length = String.len(name);
+  let mut index = origin;
+  let mut found = false;
+
+  while (index < length && !found) {
+    found = String.byteAt(name, index) == byte;
+    index = index + 1;
+  }
+
+  return found;
+}
+
+// Whether `name` has an ASCII lowercase letter from index `origin` on.
+let hasLowerFrom(name: str, origin: usize): bool {
+  let length = String.len(name);
+  let mut index = origin;
+  let mut found = false;
+
+  while (index < length && !found) {
+    found = isLower(String.byteAt(name, index));
+    index = index + 1;
+  }
+
+  return found;
+}
+
+// Whether `name` has two `_` in a row from index `origin` on.
+let hasDoubleUnderscoreFrom(name: str, origin: usize): bool {
+  let length = String.len(name);
+  let mut index = origin;
+  let mut found = false;
+
+  while (index + 1 < length && !found) {
+    found = String.byteAt(name, index) == b'_' && String.byteAt(name, index + 1) == b'_';
+    index = index + 1;
+  }
+
+  return found;
+}
+
+impl NamingCase = {
+  // Whether `name` is written in this case.
+  let holds(this, name: str): bool {
+    let length = String.len(name);
+
+    return match (this) {
+      | Pascal => {
+          length > 0 && isUpper(String.byteAt(name, 0)) && !hasByteFrom(name, 0, b'_')
+        }
+      | Camel => {
+          // A leading `_` marks a name kept unused.
+          let lead = leadingUnderscores(name);
+          lead == length || (!isUpper(String.byteAt(name, lead)) && !hasByteFrom(name, lead, b'_'))
+        }
+      | Screaming => {
+          let lead = leadingUnderscores(name);
+
+          lead < length
+            && isUpper(String.byteAt(name, lead))
+            && !hasLowerFrom(name, lead)
+            && !hasDoubleUnderscoreFrom(name, lead)
+            && String.byteAt(name, length - 1) != b'_'
+        }
+    };
+  }
+
+  // `name` in this case: its `_`-separated words joined, each after the
+  // first capitalized (camelCase) or every one (PascalCase).
+  let apply(this, name: str): String {
+    if (this is .Screaming) {
+      return screaming(name);
+    }
+
+    let camel = this is .Camel;
+    let length = String.len(name);
+    let lead = leadingUnderscores(name);
+    let mut out: Vec<u8> = Vec.new();
+
+    if (camel) {
+      let mut index: usize = 0;
+
+      while (index < lead) {
+        Vec.push(mut out, b'_');
+        index = index + 1;
+      }
+    }
+
+    // `LEFT_PAREN` is two words, not two acronyms.
+    let isScreaming = !hasLowerFrom(name, 0);
+    let mut source: Vec<u8> = Vec.new();
+
+    for (let byte in String.bytes(name)) {
+      if (isScreaming) {
+        Vec.push(mut source, lowerOf(byte));
+      }
+      else {
+        Vec.push(mut source, byte);
+      }
+    }
+
+    let mut wordIndex: usize = 0;
+    let mut index: usize = 0;
+
+    while (index < length) {
+      if (source[index] == b'_') {
+        index = index + 1;
+      }
+      else {
+        let start = index;
+
+        while (index < length && source[index] != b'_') {
+          index = index + 1;
+        }
+
+        let wordLength = index - start;
+
+        if (wordIndex == 0 && camel) {
+          // `HTTPServer` → `httpServer`: lower the run of capitals but the
+          // one that starts the next word.
+          let mut run: usize = 0;
+
+          while (run < wordLength && isUpper(source[start + run])) {
+            run = run + 1;
+          }
+
+          let mut lowered: usize = if (run > 1 && run < wordLength) {
+            run - 1
+          }
+          else {
+            run
+          };
+
+          if (lowered == 0) {
+            lowered = 1;
+          }
+
+          let mut at: usize = 0;
+
+          while (at < wordLength) {
+            if (at < lowered) {
+              Vec.push(mut out, lowerOf(source[start + at]));
+            }
+            else {
+              Vec.push(mut out, source[start + at]);
+            }
+
+            at = at + 1;
+          }
+        }
+        else {
+          Vec.push(mut out, upperOf(source[start]));
+          let mut at: usize = 1;
+
+          while (at < wordLength) {
+            Vec.push(mut out, source[start + at]);
+            at = at + 1;
+          }
+        }
+
+        wordIndex = wordIndex + 1;
+      }
+    }
+
+    return String.fromUtf8Lossy(out);
+  }
+
+  let describe(this): str {
+    return match (this) {
+      | Pascal    => { "PascalCase" }
+      | Camel     => { "camelCase" }
+      | Screaming => { "SCREAMING_SNAKE_CASE" }
+    };
+  }
+}
+
+// `name` in SCREAMING_SNAKE_CASE: a `_` before each capital that starts a
+// word (`maxSize` → `MAX_SIZE`, `HTTPServer` → `HTTP_SERVER`).
+let screaming(name: str): String {
+  let length = String.len(name);
+  let mut out: Vec<u8> = Vec.new();
+  let mut index: usize = 0;
+
+  while (index < length) {
+    let current = String.byteAt(name, index);
+    let mut startsWord = false;
+
+    if (isUpper(current) && index > 0) {
+      let previous = String.byteAt(name, index - 1);
+      let nextLower = index + 1 < length && isLower(String.byteAt(name, index + 1));
+      startsWord = isLower(previous) || isDigitByte(previous) || (isUpper(previous) && nextLower);
+    }
+
+    if (startsWord && Vec.len(out) > 0 && out[Vec.len(out) - 1] != b'_') {
+      Vec.push(mut out, b'_');
+    }
+
+    Vec.push(mut out, upperOf(current));
+    index = index + 1;
+  }
+
+  return String.fromUtf8Lossy(out);
+}
+
+impl NamingNames = {
+  // Whether `name` is the C symbol of an exported declaration.
+  let isCName(this, name: str): bool {
+    let mut found = false;
+
+    for (let known in this.cNames) {
+      if (known == name) {
+        found = true;
+      }
+    }
+
+    return found;
+  }
+
+  let add(this, module: ResolvedModule, mut found: Vec<Declared>, name: str, what: str, case: NamingCase, span: Span, move binding: Option<NamingBinding>): unit {
+    if (case.holds(name) || name.contains("#") || this.isCName(name)) {
+      return;
+    }
+
+    let range = module.source.range(nameSpan(module, name, span));
+
+    Vec.push(mut found, Declared {
+      name: String.from(name);
+      what: String.from(what);
+      case: case;
+      range: range;
+      binding: binding;
+    });
+  }
+
+  let typeParameters(this, module: ResolvedModule, mut found: Vec<Declared>, parameters: Vec<TypeParameter>): unit {
+    for (let parameter in parameters) {
+      this.add(module, mut found, parameter.name, "type parameter", NamingCase.Pascal, parameter.span, Option.None);
+    }
+  }
+
+  // A function's name and type parameters; its parameters are locals.
+  let functionName(this, module: ResolvedModule, mut found: Vec<Declared>, function: Function, what: str, move binding: Option<NamingBinding>): unit {
+    if (Option.isNone(function.testName)) {
+      this.add(module, mut found, function.name, what, NamingCase.Camel, function.span, move binding);
+    }
+
+    this.typeParameters(module, mut found, function.typeParameters);
+  }
+
+  let fields(this, module: ResolvedModule, mut found: Vec<Declared>, fields: Vec<FieldDeclaration>): unit {
+    for (let field in fields) {
+      this.add(module, mut found, field.name, "field", NamingCase.Camel, field.span, Option.None);
+    }
+  }
+
+  let typeDeclaration(this, module: ResolvedModule, mut found: Vec<Declared>, declaration: TypeDeclaration): unit {
+    let binding = globalKey(module, declaration.name, SymbolKind.Type);
+    this.add(module, mut found, declaration.name, "type", NamingCase.Pascal, declaration.span, move binding);
+    this.typeParameters(module, mut found, declaration.typeParameters);
+    let definition: View<TypeDefinition> = declaration.definition;
+
+    match (definition) {
+      | Record { fields } => {
+          this.fields(module, mut found, fields);
+        }
+      | Schema { fields } => {
+          this.fields(module, mut found, fields);
+        }
+      | Union { variants } => {
+          for (let variant in variants) {
+            if (variant.form is .Named) {
+              this.add(module, mut found, variant.name, "variant", NamingCase.Pascal, variant.span, Option.None);
+            }
+          }
+
+          for (let variant in variants) {
+            if (variant.fields is .Some(variantFields)) {
+              this.fields(module, mut found, variantFields);
+            }
+          }
+        }
+      | Nominal { ty: _ } => {}
+      | Alias { ty: _ } => {}
+    };
+  }
+
+  let traitDeclaration(this, module: ResolvedModule, mut found: Vec<Declared>, declaration: TraitDeclaration): unit {
+    let binding = globalKey(module, declaration.name, SymbolKind.Trait);
+    this.add(module, mut found, declaration.name, "trait", NamingCase.Pascal, declaration.span, move binding);
+    this.typeParameters(module, mut found, declaration.typeParameters);
+
+    for (let associated in declaration.associatedTypes) {
+      this.add(module, mut found, associated.name, "associated type", NamingCase.Pascal, associated.span, Option.None);
+    }
+
+    for (let method in declaration.methods) {
+      this.functionName(module, mut found, method, "method", Option.None);
+    }
+  }
+}
+
+let globalKey(module: ResolvedModule, name: str, kind: SymbolKind): Option<NamingBinding> {
+  let key = SymbolKey { module: module.modulePath.clone(); name: String.from(name); kind: kind };
+  return Option.Some { value: NamingBinding.Global { key: key } };
+}
+
+// The declarations an `extern` block exports under their own name: that
+// name is the C symbol (04 §12.05).
+let cNames(module: ResolvedModule): Vec<String> {
+  let mut names: Vec<String> = Vec.new();
+
+  for (let declaration in module.ast.declarations) {
+    let kind: View<DeclarationKind> = declaration.kind;
+
+    if (kind is Extern { declaration: block }) {
+      for (let item in block.items) {
+        let written: View<ExternItem> = item;
+
+        match (written) {
+          | Function { function } => {
+              if (function.direction is .Export && Option.isNone(function.linkName)) {
+                Vec.push(mut names, function.name.clone());
+              }
+            }
+          | Data { data } => {
+              if (data.direction is .Export && Option.isNone(data.linkName)) {
+                Vec.push(mut names, data.name.clone());
+              }
+            }
+        };
+      }
+    }
+  }
+
+  return names;
+}
+
+// The index of the module whose source is at `path`.
+export let moduleIndexOfPath(modules: Vec<ResolvedModule>, path: str): Option<usize> {
+  let mut index: usize = 0;
+
+  while (index < Vec.len(modules)) {
+    if (modules[index].sourcePath == path) {
+      return Option.Some { value: index };
+    }
+
+    index = index + 1;
+  }
+
+  return Option.None;
+}
+
+// Each place in `span` where `name` is a whole word.
+export let words(text: str, name: str, span: Span): Vec<Span> {
+  let mut found: Vec<Span> = Vec.new();
+  let textLength = String.len(text);
+  let nameLength = String.len(name);
+  let start = usize.fromLossy(span.start);
+  let mut end = usize.fromLossy(span.end);
+
+  if (end > textLength) {
+    end = textLength;
+  }
+
+  if (nameLength == 0 || start > end) {
+    return found;
+  }
+
+  if (text.slice(start, end) is .Some(window)) {
+    let windowLength = String.len(window);
+    let mut offset: usize = 0;
+    let mut more = true;
+
+    while (more) {
+      more = false;
+
+      if (window.slice(offset, windowLength) is .Some(rest)) {
+        if (rest.find(name) is .Some(at)) {
+          let first = start + offset + at;
+          let last = first + nameLength;
+          let before = first > 0 && isNameByte(String.byteAt(text, first - 1));
+          let after = last < textLength && isNameByte(String.byteAt(text, last));
+
+          if (!before && !after) {
+            Vec.push(mut found, Span { start: u32.fromLossy(first); end: u32.fromLossy(last) });
+          }
+
+          offset = offset + at + nameLength;
+          more = true;
+        }
+      }
+    }
+  }
+
+  return found;
+}
+
+// The span of the first word `name` within `span`, or `span` when the text
+// doesn't hold it.
+let nameSpan(module: ResolvedModule, name: str, span: Span): Span {
+  let found = words(module.source.text(), name, span);
+
+  if (Vec.len(found) > 0) {
+    return found[0];
+  }
+
+  return span;
+}
+
+export let wrongCaseNames(output: ResolvedProject): Vec<Declared> {
+  let mut found: Vec<Declared> = Vec.new();
+
+  for (let module in output.modules) {
+    let names = NamingNames { cNames: cNames(module) };
+
+    for (let item in module.ast.declarations) {
+      let kind: View<DeclarationKind> = item.kind;
+
+      match (kind) {
+        | Type { declaration } => {
+            names.typeDeclaration(module, mut found, declaration);
+          }
+        | Function { function } => {
+            let binding = globalKey(module, function.name, SymbolKind.Function);
+            names.functionName(module, mut found, function, "function", move binding);
+          }
+        | Binding { binding } => {
+            // A module-level variable that can't change is a constant:
+            // SCREAMING_SNAKE_CASE.
+            let case: NamingCase = if (binding.mutable) {
+              NamingCase.Camel
+            }
+            else {
+              NamingCase.Screaming
+            };
+
+            let symbol = globalKey(module, binding.name, SymbolKind.Value);
+            names.add(module, mut found, binding.name, "variable", case, binding.span, move symbol);
+          }
+        | Impl { declaration: block } => {
+            if (!block.section) {
+              names.typeParameters(module, mut found, block.typeParameters);
+
+              for (let method in block.methods) {
+                names.functionName(module, mut found, method, "method", Option.None);
+              }
+            }
+          }
+        | Trait { declaration } => {
+            names.traitDeclaration(module, mut found, declaration);
+          }
+        | Import { declaration: _ } => {}
+        | Extern { declaration: _ } => {}
+      };
+    }
+  }
+
+  for (let local in output.locals) {
+    if (local.name != "this" && !NamingCase.Camel.holds(local.name)) {
+      if (moduleIndexOfPath(output.modules, local.declaration.path) is .Some(index)) {
+        let module: View<ResolvedModule> = output.modules[index];
+        let span = Span { start: local.declaration.startByte; end: local.declaration.endByte };
+        let range = module.source.range(nameSpan(module, local.name, span));
+        let binding = Option.Some { value: NamingBinding.Local { node: local.node } };
+
+        Vec.push(mut found, Declared {
+          name: local.name.clone();
+          what: String.from("local");
+          case: NamingCase.Camel;
+          range: range;
+          binding: binding;
+        });
+      }
+    }
+  }
+
+  return found;
+}
+
+// Reports R0031 at each name of the project's own modules in the wrong
+// case. The repair renames the declaration with every use the resolver
+// followed, and is proven when nothing else is named so in the files it
+// touches. Other packages may use an exported name, so its repair is
+// suggested. For a name whose uses the type checker finds (a field, a
+// method, a variant, a type parameter) it renames the declaration alone and
+// is suggested.
+export let checkNameCase(output: ResolvedProject, mut diagnostics: Vec<Diagnostic>): unit {
+  let found = wrongCaseNames(output);
+  let mut declarations: OrderedMap<NamingBinding, Vec<SourceRange>> = OrderedMap.new();
+
+  for (let declared in found) {
+    if (declared.binding is .Some(binding)) {
+      if (!OrderedMap.contains(declarations, binding.clone())) {
+        OrderedMap.insert(mut declarations, binding.clone(), Vec.new());
+      }
+
+      if (OrderedMap.getMut(mut declarations, binding.clone()) is .Some(ranges)) {
+        Vec.push(mut ranges, declared.range.clone());
+      }
+    }
+  }
+
+  for (let declared in found) {
+    let fixed = declared.case.apply(declared.name);
+    let message = "{declared.what} `{declared.name}` is not {declared.case.describe()}: write `{fixed}`";
+    let mut diagnostic = Diagnostic.error("R0031", move message, declared.range.clone());
+
+    let mut uses: Option<Vec<SourceRange>> = Option.None;
+    let mut proven = false;
+
+    if (declared.binding is .Some(binding)) {
+      let known = OrderedMap.get(declarations, binding.clone());
+
+      if (known is .Some(sameBinding)) {
+        let all = usesOf(output, binding, declared.name, sameBinding);
+
+        if (isFree(output, all, fixed)) {
+          proven = !exported(output, binding);
+          uses = Option.Some { value: all };
+        }
+      }
+    }
+
+    let mut ranges: Vec<SourceRange> = Vec.new();
+
+    if (uses is .Some(all)) {
+      for (let range in all) {
+        Vec.push(mut ranges, range.clone());
+      }
+    }
+    else {
+      Vec.push(mut ranges, declared.range.clone());
+    }
+
+    let mut edits: Vec<TextEdit> = Vec.new();
+
+    for (let range in ranges) {
+      Vec.push(mut edits, TextEdit { range: range.clone(); replacement: fixed.clone() });
+    }
+
+    let certainty: RepairCertainty = if (proven) {
+      RepairCertainty.Proven
+    }
+    else {
+      RepairCertainty.Suggested
+    };
+
+    Vec.push(mut diagnostic.repairs, Repair {
+      label: "rename `{declared.name}` to `{fixed}`";
+      certainty: certainty;
+      edits: edits;
+    });
+
+    Vec.push(mut diagnostics, move diagnostic);
+  }
+}
+
+let exported(output: ResolvedProject, binding: NamingBinding): bool {
+  if (binding is Global { key: key }) {
+    for (let symbol in output.symbols) {
+      if (symbol.key == key && symbol.exported) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+// The ranges of `name` in the items of `item` when it is an import of
+// `key`'s module.
+let importUses(output: ResolvedProject, module: ResolvedModule, item: Declaration, key: SymbolKey, name: str, mut ranges: Vec<SourceRange>): unit {
+  let kind: View<DeclarationKind> = item.kind;
+
+  if (kind is Import { declaration: imported } && imported.module == key.module) {
+    for (let importItem in imported.items) {
+      if (importItem.name == name) {
+        let range = module.source.range(importItem.span);
+
+        if (wordIn(output, range, name, false) is .Some(found)) {
+          Vec.push(mut ranges, found.clone());
+        }
+      }
+    }
+  }
+}
+
+// The declarations of `binding`, each reference to it and each `import`
+// item that names it, sorted and without repeats.
+let usesOf(output: ResolvedProject, binding: NamingBinding, name: str, declarations: Vec<SourceRange>): Vec<SourceRange> {
+  let mut ranges: Vec<SourceRange> = Vec.new();
+
+  for (let declaration in declarations) {
+    Vec.push(mut ranges, declaration.clone());
+  }
+
+  for (let reference in output.references) {
+    let mut refers = false;
+    let target: View<ReferenceTarget> = reference.target;
+
+    if (binding is Global { key: wanted }) {
+      if (target is Global { key: key }) {
+        refers = key == wanted;
+      }
+    }
+
+    if (binding is Local { node: wanted }) {
+      if (target is Local { name: _, declaration: _, node: node }) {
+        refers = node == wanted;
+      }
+    }
+
+    if (refers) {
+      if (wordIn(output, reference.range, name, true) is .Some(range)) {
+        Vec.push(mut ranges, range.clone());
+      }
+    }
+  }
+
+  if (binding is Global { key: key }) {
+    for (let module in output.modules) {
+      for (let item in module.ast.declarations) {
+        importUses(output, module, item, key, name, mut ranges);
+      }
+    }
+  }
+
+  Vec.sortBy(mut ranges, (range) => (range.path.clone(), range.startByte));
+  let mut unique: Vec<SourceRange> = Vec.new();
+
+  for (let range in ranges) {
+    let last = Vec.len(unique);
+
+    if (last == 0 || unique[last - 1].path != range.path || unique[last - 1].startByte != range.startByte) {
+      Vec.push(mut unique, range.clone());
+    }
+  }
+
+  return unique;
+}
+
+// The range of the word `name` within `range`: its last occurrence for a
+// reference (`geo.Point`), its first for an import item (`Point as P`).
+let wordIn(output: ResolvedProject, range: SourceRange, name: str, last: bool): Option<SourceRange> {
+  let index = moduleIndexOfPath(output.modules, range.path) |> try;
+  let module: View<ResolvedModule> = output.modules[index];
+  let span = Span { start: range.startByte; end: range.endByte };
+  let found = words(module.source.text(), name, span);
+  let count = Vec.len(found);
+
+  if (count == 0) {
+    return Option.None;
+  }
+
+  let at: Span = if (last) {
+    found[count - 1]
+  }
+  else {
+    found[0]
+  };
+
+  return Option.Some { value: module.source.range(at) };
+}
+
+// No symbol is named `fixed`, and no file the rename touches uses it as a
+// word, so the renamed binding takes no other name's place.
+let isFree(output: ResolvedProject, uses: Vec<SourceRange>, fixed: str): bool {
+  for (let symbol in output.symbols) {
+    if (symbol.key.name == fixed) {
+      return false;
+    }
+  }
+
+  for (let module in output.modules) {
+    let mut touched = false;
+
+    for (let range in uses) {
+      if (range.path == module.sourcePath) {
+        touched = true;
+      }
+    }
+
+    if (touched) {
+      let text = module.source.text();
+      let all = Span { start: 0; end: u32.fromLossy(String.len(text)) };
+
+      if (Vec.len(words(text, fixed, all)) > 0) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}

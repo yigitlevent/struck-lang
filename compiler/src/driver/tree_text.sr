@@ -1,0 +1,861 @@
+import ast(joinTexts);
+
+
+// The text of a syntax tree, which the `parse` stage prints and the tests
+// compare with the Rust compiler's (04 §11.01.01): a line for each node,
+// indented two spaces for each level, `<Kind> <start> <end>` and then the
+// node's other fields in a fixed order, each as `name=value`. A list is the
+// node's child lines in order, and an optional or ambiguous child follows a
+// line that names it (`Else`, `Guard`, `Bounds`).
+
+// The tree of `module`, a line for each node.
+export let treeText(module: Module): String {
+  let mut text = String.new();
+  line(mut text, 0, "Module {module.numbers.text()}");
+
+  for (let declaration in module.declarations) {
+    declarationText(mut text, 1, declaration);
+  }
+
+  return text;
+}
+
+// `value` in quotes: a `\` or `"` after a `\`, and a control character as
+// `\u` with its decimal code and a `;`.
+export let quoted(value: str): String {
+  let mut text = String.from("\"");
+
+  for (let c in String.chars(value)) {
+    let code = u32.from(c);
+
+    if (c == '\\' || c == '"') {
+      String.push(mut text, "\\{c}");
+    }
+    else if (code < 32 || code == 127) {
+      String.push(mut text, "\\u{code};");
+    }
+    else {
+      String.push(mut text, "{c}");
+    }
+  }
+
+  String.push(mut text, "\"");
+  return text;
+}
+
+let at(span: Span): String { return "{span.start} {span.end}"; }
+
+let range(span: Option<Span>): String {
+  return match (span) {
+    | Some { value } => { "{value.start}-{value.end}" }
+    | None           => { String.from("-") }
+  };
+}
+
+let effectsText(set: EffectSet): String {
+  let names = joinTexts(set.names(), ",");
+
+  if (names == "") {
+    return String.from("-");
+  }
+
+  return names;
+}
+
+let optional(value: Option<String>): String {
+  return match (value) {
+    | Some { value: text } => { quoted(text) }
+    | None                 => { String.from("-") }
+  };
+}
+
+let literalText(literal: Literal): String {
+  return match (literal) {
+    | Integer { text }   => { "integer {quoted(text)}" }
+    | Float { text }     => { "float {quoted(text)}" }
+    | String { text }    => { "string {quoted(text)}" }
+    | Character { text } => { "character {quoted(text)}" }
+    | Boolean { value }  => { "boolean {value}" }
+    | Unit               => { String.from("unit") }
+  };
+}
+
+let unaryText(operator: UnaryOperator): str {
+  return match (operator) {
+    | Not           => { "Not" }
+    | Positive      => { "Positive" }
+    | Negative      => { "Negative" }
+    | BorrowShared  => { "BorrowShared" }
+    | BorrowMutable => { "BorrowMutable" }
+    | Dereference   => { "Dereference" }
+    | Try           => { "Try" }
+    | Mut           => { "Mut" }
+    | Move          => { "Move" }
+  };
+}
+
+let binaryText(operator: BinaryOperator): str {
+  return match (operator) {
+    | Pipeline     => { "Pipeline" }
+    | Or           => { "Or" }
+    | And          => { "And" }
+    | Equal        => { "Equal" }
+    | NotEqual     => { "NotEqual" }
+    | Less         => { "Less" }
+    | LessEqual    => { "LessEqual" }
+    | Greater      => { "Greater" }
+    | GreaterEqual => { "GreaterEqual" }
+    | Add          => { "Add" }
+    | Subtract     => { "Subtract" }
+    | Multiply     => { "Multiply" }
+    | Divide       => { "Divide" }
+    | Remainder    => { "Remainder" }
+    | BitAnd       => { "BitAnd" }
+    | BitOr        => { "BitOr" }
+    | BitXor       => { "BitXor" }
+    | ShiftLeft    => { "ShiftLeft" }
+    | ShiftRight   => { "ShiftRight" }
+  };
+}
+
+let modeText(mode: ParameterMode): str {
+  return match (mode) {
+    | Read => { "Read" }
+    | Mut  => { "Mut" }
+    | Move => { "Move" }
+  };
+}
+
+let directionText(direction: ExternDirection): str {
+  return match (direction) {
+    | Import => { "Import" }
+    | Export => { "Export" }
+  };
+}
+
+let line(mut text: String, depth: usize, content: String): unit {
+  for (let level in 0..depth) {
+    String.push(mut text, "  ");
+  }
+
+  String.push(mut text, content);
+  String.push(mut text, "\n");
+}
+
+let declarationText(mut text: String, depth: usize, declaration: Declaration): unit {
+  line(mut text, depth, "Declaration {at(declaration.span)} exported={declaration.exported}");
+
+  for (let attribute in declaration.attributes) {
+    attributeText(mut text, depth + 1, attribute);
+  }
+
+  let inner = depth + 1;
+
+  let kind: View<DeclarationKind> = declaration.kind;
+
+  match (kind) {
+    | Type { declaration: written } => {
+        typeDeclarationText(mut text, inner, written);
+      }
+    | Function { function } => {
+        functionText(mut text, inner, function);
+      }
+    | Binding { binding } => {
+        bindingText(mut text, inner, binding);
+      }
+    | Impl { declaration: written } => {
+        implText(mut text, inner, written);
+      }
+    | Trait { declaration: written } => {
+        traitText(mut text, inner, written);
+      }
+    | Import { declaration: written } => {
+        let module = joinTexts(written.module.clone(), ":");
+        line(mut text, inner, "Import {at(written.span)} module={quoted(module)}");
+
+        for (let item in written.items) {
+          line(mut text, inner
+            + 1, "ImportItem {at(item.span)} name={quoted(item.name)} alias={optional(item.alias.clone())}");
+        }
+      }
+    | Extern { declaration: written } => {
+        externText(mut text, inner, written);
+      }
+  };
+}
+
+let attributeText(mut text: String, depth: usize, attribute: Attribute): unit {
+  line(mut text, depth, "Attribute {at(attribute.span)} name={quoted(attribute.name)}");
+  let mut index: usize = 0;
+
+  for (let argument in attribute.arguments) {
+    let place = match (Vec.get(attribute.argumentSpans, index)) {
+      | Some { value } => { at(value) }
+      | None           => { String.from("- -") }
+    };
+
+    let content = match (argument) {
+      | Identifier { name } => { "identifier {quoted(name)}" }
+      | Literal { literal } => { literalText(literal) }
+    };
+
+    line(mut text, depth + 1, "Argument {place} {content}");
+    index = index + 1;
+  }
+}
+
+let typeDeclarationText(mut text: String, depth: usize, declaration: TypeDeclaration): unit {
+  let tableOptions: View<Option<TableOptions>> = declaration.tableOptions;
+
+  let tableText = match (tableOptions) {
+    | Some { value } => { "table handles={value.handles} sortedSpan={range(value.sortedSpan)}" }
+    | None           => { String.from("table=-") }
+  };
+
+  line(mut text, depth, "Type {at(declaration.span)} name={quoted(declaration.name)} {tableText}");
+  typeParametersText(mut text, depth + 1, declaration.typeParameters);
+
+  if (declaration.tableOptions is Some { value: options }) {
+    for (let column in options.sorted) {
+      line(mut text, depth + 1, "SortColumn {at(column.span)} name={quoted(column.name)}");
+    }
+  }
+
+  let inner = depth + 1;
+
+  let definition: View<TypeDefinition> = declaration.definition;
+
+  match (definition) {
+    | Record { fields } => {
+        line(mut text, inner, String.from("Record"));
+
+        for (let field in fields) {
+          fieldText(mut text, inner + 1, field);
+        }
+      }
+    | Schema { fields } => {
+        line(mut text, inner, String.from("Schema"));
+
+        for (let field in fields) {
+          fieldText(mut text, inner + 1, field);
+        }
+      }
+    | Union { variants } => {
+        line(mut text, inner, String.from("Union"));
+
+        for (let variant in variants) {
+          variantText(mut text, inner + 1, variant);
+        }
+      }
+    | Nominal { ty } => {
+        line(mut text, inner, String.from("Nominal"));
+        typeExpressionText(mut text, inner + 1, ty);
+      }
+    | Alias { ty } => {
+        line(mut text, inner, String.from("Alias"));
+        typeExpressionText(mut text, inner + 1, ty);
+      }
+  };
+}
+
+let fieldText(mut text: String, depth: usize, field: FieldDeclaration): unit {
+  line(mut text, depth, "Field {at(field.span)} name={quoted(field.name)} pub={field.isPub} flatten={field.flatten}");
+  typeExpressionText(mut text, depth + 1, field.ty);
+}
+
+let variantText(mut text: String, depth: usize, variant: VariantDeclaration): unit {
+  let form = match (variant.form) {
+    | Named           => { "Named" }
+    | AnonymousRecord => { "AnonymousRecord" }
+    | LiteralValue    => { "Literal" }
+  };
+
+  let declared: View<Option<Literal>> = variant.constant;
+
+  let constant = match (declared) {
+    | Some { value } => { literalText(value) }
+    | None           => { String.from("-") }
+  };
+
+  let fields = if (Option.isSome(variant.fields)) {
+    "some"
+  }
+  else {
+    "none"
+  };
+
+  line(mut text, depth, "Variant {at(variant.span)} name={quoted(variant.name)} form={form} fields={fields} constant={constant}");
+
+  if (variant.fields is Some { value: written }) {
+    for (let field in written) {
+      fieldText(mut text, depth + 1, field);
+    }
+  }
+}
+
+let typeParametersText(mut text: String, depth: usize, parameters: Vec<TypeParameter>): unit {
+  for (let parameter in parameters) {
+    let constant = if (parameter.constant) {
+      " constant=true"
+    }
+    else {
+      ""
+    };
+
+    line(mut text, depth, "TypeParameter {at(parameter.span)} id={u32.from(parameter.id)} name={quoted(parameter.name)}{constant}");
+    boundsText(mut text, depth + 1, parameter.bounds);
+
+    if (parameter.default is Some { value: default }) {
+      line(mut text, depth + 1, String.from("Default"));
+      typeExpressionText(mut text, depth + 2, default);
+    }
+  }
+}
+
+let boundsText(mut text: String, depth: usize, bounds: Vec<TypeExpression>): unit {
+  if (Vec.len(bounds) == 0) {
+    return;
+  }
+
+  line(mut text, depth, String.from("Bounds"));
+
+  for (let bound in bounds) {
+    typeExpressionText(mut text, depth + 1, bound);
+  }
+}
+
+let typeExpressionText(mut text: String, depth: usize, ty: TypeExpression): unit {
+  let mut references: Vec<String> = Vec.new();
+
+  for (let reference in ty.references) {
+    match (reference) {
+      | Shared  => { Vec.push(mut references, String.from("&")); }
+      | Mutable => { Vec.push(mut references, String.from("&mut")); }
+    };
+  }
+
+  let referencesText = if (Vec.len(references) == 0) {
+    String.from("-")
+  }
+  else {
+    joinTexts(references, ",")
+  };
+
+  let constant = match (ty.constant) {
+    | Some { value } => { "{value}" }
+    | None           => { String.from("-") }
+  };
+
+  let path = joinTexts(ty.path.clone(), ".");
+
+  line(mut text, depth, "TypeExpression {at(ty.span)} id={u32.from(ty.id)} path={quoted(path)} package={optional(ty.package.clone())} references={referencesText} dynamic={ty.dynamic} tuple={ty.tuple} effects={effectsText(ty.effects)} send={ty.capabilities.send} sync={ty.capabilities.sync} constant={constant} pathSpan={range(Option.Some { value: ty.pathSpan })}");
+
+  for (let argument in ty.arguments) {
+    typeExpressionText(mut text, depth + 1, argument);
+  }
+
+  for (let argument in ty.associated) {
+    line(mut text, depth + 1, "Associated {at(argument.span)} name={quoted(argument.name)}");
+    typeExpressionText(mut text, depth + 2, argument.ty);
+  }
+
+  if (ty.callable is Some { value: callable }) {
+    line(mut text, depth
+      + 1, "Callable effects={effectsText(callable.effects)} stated={callable.effectsStated}");
+
+    let mut index: usize = 0;
+
+    for (let parameter in callable.parameters) {
+      // The two lists are in step; `zip` stops at the shorter.
+      if (index < Vec.len(callable.modes)) {
+        line(mut text, depth + 2, "CallableParameter mode={modeText(callable.modes[index])}");
+        typeExpressionText(mut text, depth + 3, parameter);
+      }
+
+      index = index + 1;
+    }
+
+    line(mut text, depth + 2, String.from("CallableResult"));
+    typeExpressionText(mut text, depth + 3, callable.result);
+  }
+}
+
+let effectsDeclared(declared: Option<Effects>): String {
+  return match (declared) {
+    | Some { value } => { "{effectsText(value.set)}@{range(Option.Some { value: value.span })}" }
+    | None           => { String.from("-") }
+  };
+}
+
+let functionText(mut text: String, depth: usize, function: Function): unit {
+  let effects = effectsDeclared(function.effects.clone());
+
+  let testName: View<Option<(String, Span)>> = function.testName;
+
+  let testText = match (testName) {
+    | Some { value: (name, span) } => { "{quoted(name)}@{range(Option.Some { value: span })}" }
+    | None                         => { String.from("-") }
+  };
+
+  line(mut text, depth, "Function {at(function.span)} id={u32.from(function.id)} name={quoted(function.name)} recursive={function.recursive} attributeStart={function.attributeStart} effects={effects} test={testText}");
+  typeParametersText(mut text, depth + 1, function.typeParameters);
+
+  for (let parameter in function.parameters) {
+    parameterText(mut text, depth + 1, parameter);
+  }
+
+  if (function.result is Some { value: result }) {
+    line(mut text, depth + 1, String.from("Result"));
+    typeExpressionText(mut text, depth + 2, result);
+  }
+
+  for (let predicate in function.whereClause) {
+    let fields = if (predicate.fields) {
+      " fields"
+    }
+    else {
+      ""
+    };
+
+    line(mut text, depth + 1, "Where{fields} {at(predicate.span)}");
+    typeExpressionText(mut text, depth + 2, predicate.ty);
+    boundsText(mut text, depth + 2, predicate.bounds);
+  }
+
+  if (function.body is Some { value: body }) {
+    line(mut text, depth + 1, String.from("Body"));
+    blockText(mut text, depth + 2, body);
+  }
+}
+
+let parameterText(mut text: String, depth: usize, parameter: Parameter): unit {
+  line(mut text, depth, "Parameter {at(parameter.span)} id={u32.from(parameter.id)} name={quoted(parameter.name)} mode={modeText(parameter.mode)} mutable={parameter.mutable}");
+
+  if (parameter.ty is Some { value: ty }) {
+    typeExpressionText(mut text, depth + 1, ty);
+  }
+}
+
+let bindingText(mut text: String, depth: usize, binding: Binding): unit {
+  let mode = match (binding.mode) {
+    | Value         => { "Value" }
+    | SharedBorrow  => { "SharedBorrow" }
+    | MutableBorrow => { "MutableBorrow" }
+  };
+
+  line(mut text, depth, "Binding {at(binding.span)} id={u32.from(binding.id)} mutable={binding.mutable} mode={mode} name={quoted(binding.name)}");
+
+  if (binding.annotation is Some { value: annotation }) {
+    line(mut text, depth + 1, String.from("Annotation"));
+    typeExpressionText(mut text, depth + 2, annotation);
+  }
+
+  expressionText(mut text, depth + 1, binding.value);
+}
+
+let implText(mut text: String, depth: usize, declaration: ImplDeclaration): unit {
+  line(mut text, depth, "Impl {at(declaration.span)} unsafe={declaration.isUnsafe} section={declaration.section} onlySections={declaration.onlySections}");
+  typeParametersText(mut text, depth + 1, declaration.typeParameters);
+
+  if (declaration.traitRef is Some { value: traitRef }) {
+    line(mut text, depth + 1, String.from("Trait"));
+    typeExpressionText(mut text, depth + 2, traitRef);
+  }
+
+  line(mut text, depth + 1, String.from("Target"));
+  typeExpressionText(mut text, depth + 2, declaration.target);
+
+  for (let binding in declaration.associatedTypes) {
+    line(mut text, depth
+      + 1, "AssociatedBinding {at(binding.span)} id={u32.from(binding.id)} name={quoted(binding.name)}");
+
+    typeExpressionText(mut text, depth + 2, binding.ty);
+  }
+
+  for (let method in declaration.methods) {
+    functionText(mut text, depth + 1, method);
+  }
+}
+
+let traitText(mut text: String, depth: usize, declaration: TraitDeclaration): unit {
+  line(mut text, depth, "Trait {at(declaration.span)} id={u32.from(declaration.id)} name={quoted(declaration.name)}");
+  typeParametersText(mut text, depth + 1, declaration.typeParameters);
+
+  for (let item in declaration.associatedTypes) {
+    line(mut text, depth
+      + 1, "AssociatedType {at(item.span)} id={u32.from(item.id)} name={quoted(item.name)}");
+
+    boundsText(mut text, depth + 2, item.bounds);
+  }
+
+  for (let method in declaration.methods) {
+    functionText(mut text, depth + 1, method);
+  }
+}
+
+let externText(mut text: String, depth: usize, declaration: ExternDeclaration): unit {
+  line(mut text, depth, "Extern {at(declaration.span)} abi={quoted(declaration.abi)}");
+
+  for (let item in declaration.items) {
+    match (item) {
+      | Function { function } => {
+          let effects = effectsDeclared(function.effects.clone());
+
+          line(mut text, depth
+            + 1, "ExternFunction {at(function.span)} direction={directionText(function.direction)} name={quoted(function.name)} linkName={optional(function.linkName.clone())} linkNameSpan={range(function.linkNameSpan)} effects={effects}");
+
+          for (let parameter in function.parameters) {
+            parameterText(mut text, depth + 2, parameter);
+          }
+
+          line(mut text, depth + 2, String.from("Result"));
+          typeExpressionText(mut text, depth + 3, function.result);
+        }
+      | Data { data } => {
+          line(mut text, depth
+            + 1, "ExternData {at(data.span)} direction={directionText(data.direction)} mutable={data.mutable} name={quoted(data.name)} linkName={optional(data.linkName.clone())} linkNameSpan={range(data.linkNameSpan)}");
+
+          typeExpressionText(mut text, depth + 2, data.ty);
+        }
+    };
+  }
+}
+
+let blockText(mut text: String, depth: usize, block: Block): unit {
+  line(mut text, depth, "Block {at(block.span)}");
+
+  for (let statement in block.statements) {
+    statementText(mut text, depth + 1, statement);
+  }
+
+  if (block.tail is Some { value: tail }) {
+    line(mut text, depth + 1, String.from("Tail"));
+    expressionText(mut text, depth + 2, tail);
+  }
+}
+
+let statementText(mut text: String, depth: usize, statement: Statement): unit {
+  match (statement) {
+    | Binding { binding } => {
+        bindingText(mut text, depth, binding);
+      }
+    | Function { function } => {
+        functionText(mut text, depth, function);
+      }
+    | Return { value, span } => {
+        line(mut text, depth, "Return {at(span)}");
+
+        if (value is Some { value: written }) {
+          expressionText(mut text, depth + 1, written);
+        }
+      }
+    | Assignment { target, value, span } => {
+        line(mut text, depth, "Assignment {at(span)}");
+        expressionText(mut text, depth + 1, target);
+        expressionText(mut text, depth + 1, value);
+      }
+    | CompoundAssignment { operator, target, value, span } => {
+        line(mut text, depth, "CompoundAssignment {at(span)} operator={binaryText(operator)}");
+        expressionText(mut text, depth + 1, target);
+        expressionText(mut text, depth + 1, value);
+      }
+    | Expression { expression, discarded, span } => {
+        line(mut text, depth, "ExpressionStatement {at(span)} discarded={discarded}");
+        expressionText(mut text, depth + 1, expression);
+      }
+    | Unsafe { block, span } => {
+        line(mut text, depth, "Unsafe {at(span)}");
+        blockText(mut text, depth + 1, block);
+      }
+    | If { condition, thenBlock, elseBlock, span } => {
+        line(mut text, depth, "If {at(span)}");
+        expressionText(mut text, depth + 1, condition);
+        blockText(mut text, depth + 1, thenBlock);
+
+        if (elseBlock is Some { value: otherwise }) {
+          line(mut text, depth + 1, String.from("Else"));
+          blockText(mut text, depth + 2, otherwise);
+        }
+      }
+    | ForEach { bindingId, binding, bindingSpan, mutable, iterable, body, isParallel, span } => {
+        line(mut text, depth, "ForEach {at(span)} bindingId={u32.from(bindingId)} binding={quoted(binding)} bindingSpan={range(Option.Some { value: bindingSpan })} mutable={mutable} parallel={isParallel}");
+        expressionText(mut text, depth + 1, iterable);
+        blockText(mut text, depth + 1, body);
+      }
+    | ForC { statement: loop } => {
+        let operator = if (loop.updateOperator is .Some { value: updateOperator }) {
+          String.from(binaryText(updateOperator))
+        }
+        else {
+          String.from("-")
+        };
+
+        line(mut text, depth, "ForC {at(loop.span)} updateOperator={operator}");
+        bindingText(mut text, depth + 1, loop.binding);
+        expressionText(mut text, depth + 1, loop.condition);
+        expressionText(mut text, depth + 1, loop.updateTarget);
+        expressionText(mut text, depth + 1, loop.updateValue);
+        blockText(mut text, depth + 1, loop.body);
+      }
+    | Destructure { pattern, value, span } => {
+        line(mut text, depth, "Destructure {at(span)}");
+        patternText(mut text, depth + 1, pattern);
+        expressionText(mut text, depth + 1, value);
+      }
+    | While { condition, body, span } => {
+        line(mut text, depth, "While {at(span)}");
+        expressionText(mut text, depth + 1, condition);
+        blockText(mut text, depth + 1, body);
+      }
+    | FieldLoop { bindingId: _, binding, bindingSpan: _, ty: _, body, span } => {
+        line(mut text, depth, "FieldLoop {binding} {at(span)}");
+        blockText(mut text, depth + 1, body);
+      }
+  };
+}
+
+// The head of an expression's line: `<kind> <start> <end> id=<id>` and `rest`.
+let expressionHead(kind: str, expression: Expression, rest: String): String {
+  return "{kind} {at(expression.span)} id={u32.from(expression.id)}{rest}";
+}
+
+let expressionText(mut text: String, depth: usize, expression: Expression): unit {
+  let kind: View<ExpressionKind> = expression.kind;
+
+  match (kind) {
+    | Literal { literal } => {
+        line(mut text, depth, expressionHead("Literal", expression, " {literalText(literal)}"));
+      }
+    | ArrayLiteral { elements } => {
+        line(mut text, depth, expressionHead("ArrayLiteral", expression, String.new()));
+
+        for (let element in elements) {
+          expressionText(mut text, depth + 1, element);
+        }
+      }
+    | Name { name } => {
+        line(mut text, depth, expressionHead("Name", expression, " name={quoted(name)}"));
+      }
+    | Unary { operator, operand } => {
+        line(mut text, depth, expressionHead("Unary", expression, " operator={unaryText(operator)}"));
+        expressionText(mut text, depth + 1, operand);
+      }
+    | Binary { operator, left, right } => {
+        line(mut text, depth, expressionHead("Binary", expression, " operator={binaryText(operator)}"));
+        expressionText(mut text, depth + 1, left);
+        expressionText(mut text, depth + 1, right);
+      }
+    | Call { callee, arguments } => {
+        line(mut text, depth, expressionHead("Call", expression, String.new()));
+        expressionText(mut text, depth + 1, callee);
+
+        for (let argument in arguments) {
+          expressionText(mut text, depth + 1, argument);
+        }
+      }
+    | Field { value, name } => {
+        line(mut text, depth, expressionHead("Field", expression, " name={quoted(name)}"));
+        expressionText(mut text, depth + 1, value);
+      }
+    | Index { value, index } => {
+        line(mut text, depth, expressionHead("Index", expression, String.new()));
+        expressionText(mut text, depth + 1, value);
+        expressionText(mut text, depth + 1, index);
+      }
+    | Range { start, end } => {
+        line(mut text, depth, expressionHead("Range", expression, String.new()));
+        expressionText(mut text, depth + 1, start);
+        expressionText(mut text, depth + 1, end);
+      }
+    | Tuple { elements } => {
+        line(mut text, depth, expressionHead("Tuple", expression, String.new()));
+
+        for (let element in elements) {
+          expressionText(mut text, depth + 1, element);
+        }
+      }
+    | Record { typePath, fields } => {
+        let path = match (typePath) {
+          | Some { value } => { quoted(joinTexts(value.clone(), ".")) }
+          | None           => { String.from("-") }
+        };
+
+        line(mut text, depth, expressionHead("Record", expression, " typePath={path}"));
+        initializersText(mut text, depth + 1, fields);
+      }
+    | Lambda { isMove, parameters, body, parameterSpans } => {
+        line(mut text, depth, expressionHead("Lambda", expression, " move={isMove} parameterSpans={range(Option.Some { value: parameterSpans })}"));
+
+        for (let parameter in parameters) {
+          parameterText(mut text, depth + 1, parameter);
+        }
+
+        blockText(mut text, depth + 1, body);
+      }
+    | If { condition, thenBlock, elseBlock } => {
+        line(mut text, depth, expressionHead("If", expression, String.new()));
+        expressionText(mut text, depth + 1, condition);
+        blockText(mut text, depth + 1, thenBlock);
+        blockText(mut text, depth + 1, elseBlock);
+      }
+    | Match { scrutinee, arms } => {
+        line(mut text, depth, expressionHead("Match", expression, String.new()));
+        expressionText(mut text, depth + 1, scrutinee);
+
+        for (let arm in arms) {
+          line(mut text, depth + 1, "Arm {at(arm.span)} fromLetElse={arm.fromLetElse}");
+          patternText(mut text, depth + 2, arm.pattern);
+
+          if (arm.guard is Some { value: guard }) {
+            line(mut text, depth + 2, String.from("Guard"));
+            expressionText(mut text, depth + 3, guard);
+          }
+
+          blockText(mut text, depth + 2, arm.block);
+        }
+      }
+    | Placeholder => {
+        line(mut text, depth, expressionHead("Placeholder", expression, String.new()));
+      }
+    | Turbofish { value, arguments } => {
+        line(mut text, depth, expressionHead("Turbofish", expression, String.new()));
+        expressionText(mut text, depth + 1, value);
+
+        for (let argument in arguments) {
+          typeExpressionText(mut text, depth + 1, argument);
+        }
+      }
+    | Variant { name, payload } => {
+        let form = match (payload) {
+          | None                        => { "none" }
+          | Positional { arguments: _ } => { "positional" }
+          | Record { fields: _ }        => { "record" }
+        };
+
+        line(mut text, depth, expressionHead("Variant", expression, " name={quoted(name)} payload={form}"));
+
+        match (payload) {
+          | None => {}
+          | Positional { arguments } => {
+              for (let argument in arguments) {
+                expressionText(mut text, depth + 1, argument);
+              }
+            }
+          | Record { fields } => {
+              initializersText(mut text, depth + 1, fields);
+            }
+        };
+      }
+    | Is { value, pattern } => {
+        line(mut text, depth, expressionHead("Is", expression, String.new()));
+        expressionText(mut text, depth + 1, value);
+        patternText(mut text, depth + 1, pattern);
+      }
+  };
+}
+
+let initializersText(mut text: String, depth: usize, fields: Vec<RecordInitializer>): unit {
+  for (let field in fields) {
+    match (field) {
+      | Field { name, nameSpan, value } => {
+          line(mut text, depth, "FieldInitializer name={quoted(name)} nameSpan={range(Option.Some { value: nameSpan })}");
+          expressionText(mut text, depth + 1, value);
+        }
+      | Update { value } => {
+          line(mut text, depth, String.from("UpdateInitializer"));
+          expressionText(mut text, depth + 1, value);
+        }
+    };
+  }
+}
+
+let patternHead(kind: str, pattern: Pattern, rest: String): String {
+  return "{kind} {at(pattern.span)} id={u32.from(pattern.id)}{rest}";
+}
+
+let patternText(mut text: String, depth: usize, pattern: Pattern): unit {
+  let kind: View<PatternKind> = pattern.kind;
+
+  match (kind) {
+    | Variant { path, payload } => {
+        let form = match (payload) {
+          | None => {
+              String.from("none")
+            }
+          | Binding { name, id, span } => {
+              "binding name={quoted(name)} id={u32.from(id)} span={range(Option.Some { value: span })}"
+            }
+          | Record { fields: _ } => {
+              String.from("record")
+            }
+          | Positional { patterns: _ } => {
+              String.from("positional")
+            }
+        };
+
+        let joined = joinTexts(path.clone(), ".");
+        line(mut text, depth, patternHead("VariantPattern", pattern, " path={quoted(joined)} payload={form}"));
+
+        match (payload) {
+          | None => {}
+          | Binding { name: _, id: _, span: _ } => {}
+          | Record { fields } => {
+              fieldPatternsText(mut text, depth + 1, fields);
+            }
+          | Positional { patterns } => {
+              for (let element in patterns) {
+                patternText(mut text, depth + 1, element);
+              }
+            }
+        };
+      }
+    | Binding { name } => {
+        line(mut text, depth, patternHead("BindingPattern", pattern, " name={quoted(name)}"));
+      }
+    | Literal { literal } => {
+        line(mut text, depth, patternHead("LiteralPattern", pattern, " {literalText(literal)}"));
+      }
+    | Tuple { elements } => {
+        line(mut text, depth, patternHead("TuplePattern", pattern, String.new()));
+
+        for (let element in elements) {
+          patternText(mut text, depth + 1, element);
+        }
+      }
+    | Record { fields } => {
+        line(mut text, depth, patternHead("RecordPattern", pattern, String.new()));
+        fieldPatternsText(mut text, depth + 1, fields);
+      }
+    | Ignore => {
+        line(mut text, depth, patternHead("IgnorePattern", pattern, String.new()));
+      }
+    | Reference { mutable, name } => {
+        line(mut text, depth, patternHead("ReferencePattern", pattern, " mutable={mutable} name={quoted(name)}"));
+      }
+    | Move { pattern: inner } => {
+        line(mut text, depth, patternHead("MovePattern", pattern, String.new()));
+        patternText(mut text, depth + 1, inner);
+      }
+    | Copy { pattern: inner } => {
+        line(mut text, depth, patternHead("CopyPattern", pattern, String.new()));
+        patternText(mut text, depth + 1, inner);
+      }
+    | Or { patterns } => {
+        line(mut text, depth, patternHead("OrPattern", pattern, String.new()));
+
+        for (let element in patterns) {
+          patternText(mut text, depth + 1, element);
+        }
+      }
+  };
+}
+
+let fieldPatternsText(mut text: String, depth: usize, fields: Vec<FieldPattern>): unit {
+  for (let field in fields) {
+    line(mut text, depth, "FieldPattern {at(field.span)} id={u32.from(field.id)} name={quoted(field.name)}");
+
+    if (field.pattern is Some { value: pattern }) {
+      patternText(mut text, depth + 1, pattern);
+    }
+  }
+}

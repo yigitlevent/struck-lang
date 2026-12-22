@@ -1,0 +1,1673 @@
+import ast(joinTexts);
+import ir:layout(irLayout);
+import ir:print(typeText);
+import llvm:types(cExtension, cResult, cWord, intText, isMemory, isText, llvmType, paramType, quote, returnType, rvalueName);
+import project:prelude(preludeCodePath);
+import runtime(abortAssert, abortBoundary, abortBounds, abortDivideByZero, abortOverflow, abortPanic, abortUnreachable, entryAssertLeft, entryAssertRight, panicValue);
+
+
+// A function's body: places, operands, assignments, rvalues and
+// terminators (04 §11.02).
+
+// `first` when `condition` holds, else `second`.
+let choose(condition: bool, first: str, second: str): String {
+  if (condition) {
+    return String.from(first);
+  }
+
+  return String.from(second);
+}
+
+// Whether `ty` is a signed integer.
+let signedType(ty: IrType): bool {
+  if (ty is .Int { kind }) {
+    return kind.signed();
+  }
+
+  return false;
+}
+
+let rootAddress(root: Root): String {
+  return match (root) {
+    | Local { index }   => { "%l{index}" }
+    | Global { symbol } => { "@{quote(symbol)}" }
+  };
+}
+
+let localType(function: IrFunction, index: u32): Result<IrType, String> {
+  return Result.Ok { value: function.locals[usize.fromLossy(index)].ty.clone() };
+}
+
+let globalType(module: IrModule, symbol: String): Result<IrType, String> {
+  for (let global in module.globals) {
+    if (global.symbol == symbol) {
+      return Result.Ok { value: global.ty.clone() };
+    }
+  }
+
+  return Result.Err { error: "no global `{symbol}`" };
+}
+
+// An arena buffer's memory is its first word.
+let arenaMemory(ty: IrType, index: u32): Option<IrType> {
+  if (index == 0) {
+    if (ty is .ArenaBuffer { element }) {
+      return Option.Some { value: IrType.Buffer { element: Box.new(element.clone()) } };
+    }
+  }
+
+  return Option.None;
+}
+
+// The type a pointer or a box points to: a `&[T]`, `&str`, `&dyn` or box
+// of a `dyn` value holds its data's address first.
+let pointee(ty: IrType): Option<IrType> {
+  if (ty is .Ptr { mutable: _, target }) {
+    return Option.Some { value: target.clone() };
+  }
+
+  if (ty is .Box { value }) {
+    return Option.Some { value: value.clone() };
+  }
+
+  if (ty is .ArenaBox { value }) {
+    return Option.Some { value: value.clone() };
+  }
+
+  return Option.None;
+}
+
+let functionType(emitter: Emitter, symbol: String): Result<IrType, String> {
+  let found = UnorderedMap.get(emitter.signatures, symbol);
+
+  if (found is .Some(signature)) {
+    return Result.Ok { value: IrType.Fn { signature: Box.new(signature.clone()) } };
+  }
+
+  return Result.Err { error: "no function `{symbol}`" };
+}
+
+let constantType(emitter: Emitter, constant: Constant): Result<IrType, String> {
+  return match (constant) {
+    | Unit => {
+        Result.Ok { value: IrType.Unit }
+      }
+    | Bool { value: _ } => {
+        Result.Ok { value: IrType.Bool }
+      }
+    | Char { value: _ } => {
+        Result.Ok { value: IrType.Char }
+      }
+    | Int { value: _, kind } => {
+        Result.Ok { value: IrType.Int { kind: kind } }
+      }
+    | Float { value: _, kind } => {
+        Result.Ok { value: IrType.Float { kind: kind } }
+      }
+    | Str { value: _ } => {
+        Result.Ok { value: IrType.pointer(false, IrType.Str) }
+      }
+    | Bytes { value } => {
+        Result.Ok { value: bytesType(value) }
+      }
+    | Function { symbol } => {
+        functionType(emitter, symbol)
+      }
+    | Image { bytes: _, relocations: _ } => {
+        Result.Err { error: String.from("an image is only a global's value") }
+      }
+  };
+}
+
+let bytesType(bytes: Vec<u8>): IrType {
+  return IrType.Array {
+    element: Box.new(IrType.Int { kind: IntKind.U8 });
+    length: u64.fromLossy(Vec.len(bytes));
+  };
+}
+
+// The width and signedness of the integer a cast starts from.
+let intWidth(source: IrType): (u32, bool) {
+  if (source is .Int { kind }) {
+    return (kind.bits(), kind.signed());
+  }
+
+  if (source is .Char) {
+    return (32u32, false);
+  }
+
+  return (1u32, false);
+}
+
+let binaryInstruction(ty: IrType, op: BinOp): String {
+  let isFloat = ty is .Float { kind: _ };
+  let isSigned = signedType(ty);
+
+  return match (op) {
+    | Add => { choose(isFloat, "fadd", "add") }
+    | Sub => { choose(isFloat, "fsub", "sub") }
+    | Mul => { choose(isFloat, "fmul", "mul") }
+    | Div => { choose(isFloat, "fdiv", choose(isSigned, "sdiv", "udiv")) }
+    | Rem => { choose(isFloat, "frem", choose(isSigned, "srem", "urem")) }
+    | And => { String.from("and") }
+    | Or  => { String.from("or") }
+    | Xor => { String.from("xor") }
+    | Shl => { String.from("shl") }
+    | Shr => { choose(isSigned, "ashr", "lshr") }
+  };
+}
+
+// The name of a checked operation's intrinsic.
+let checkedName(op: BinOp): String {
+  if (op is .Add) {
+    return String.from("add");
+  }
+
+  if (op is .Sub) {
+    return String.from("sub");
+  }
+
+  return String.from("mul");
+}
+
+let roundName(op: UnOp): String {
+  return match (op) {
+    | Neg   => { String.from("trunc") }
+    | Not   => { String.from("trunc") }
+    | Floor => { String.from("floor") }
+    | Ceil  => { String.from("ceil") }
+    | Round => { String.from("round") }
+    | Trunc => { String.from("trunc") }
+  };
+}
+
+// `f32` for a `float`, else `f64`.
+let roundSuffix(ty: IrType): String {
+  if (ty is .Float { kind }) {
+    if (kind is .F32) {
+      return String.from("f32");
+    }
+  }
+
+  return String.from("f64");
+}
+
+let comparePredicate(ty: IrType, op: CmpOp): String {
+  if (ty is .Float { kind: _ }) {
+    // An ordered comparison is false on NaN; `!=` is true.
+    return match (op) {
+      | Eq => { String.from("fcmp oeq") }
+      | Ne => { String.from("fcmp une") }
+      | Lt => { String.from("fcmp olt") }
+      | Le => { String.from("fcmp ole") }
+      | Gt => { String.from("fcmp ogt") }
+      | Ge => { String.from("fcmp oge") }
+    };
+  }
+
+  let signed = signedType(ty);
+
+  return match (op) {
+    | Eq => { String.from("icmp eq") }
+    | Ne => { String.from("icmp ne") }
+    | Lt => { choose(signed, "icmp slt", "icmp ult") }
+    | Le => { choose(signed, "icmp sle", "icmp ule") }
+    | Gt => { choose(signed, "icmp sgt", "icmp ugt") }
+    | Ge => { choose(signed, "icmp sge", "icmp uge") }
+  };
+}
+
+let castName(kind: CastKind): String {
+  return match (kind) {
+    | IntToInt     => { String.from("IntToInt") }
+    | IntToFloat   => { String.from("IntToFloat") }
+    | FloatToInt   => { String.from("FloatToInt") }
+    | FloatToFloat => { String.from("FloatToFloat") }
+    | Bits         => { String.from("Bits") }
+    | ArrayToSlice => { String.from("ArrayToSlice") }
+    | Address      => { String.from("Address") }
+  };
+}
+
+let unsupportedRvalue(rvalue: Rvalue): Result<String, String> {
+  return Result.Err { error: "the rvalue `{rvalueName(rvalue)}` (not in the native backend yet)" };
+}
+
+// The text of a `switch` case of a value of type `ty`.
+let caseText(ty: IrType, caseValue: i128): String {
+  if (ty is .Int { kind }) {
+    return intText(caseValue, kind);
+  }
+
+  return "{caseValue}";
+}
+
+// Whether `callee` is a direct call of a function in `members`.
+let directIn(callee: Callee, members: UnorderedSet<String>): bool {
+  if (callee is .Direct { symbol }) {
+    return UnorderedSet.contains(members, symbol);
+  }
+
+  return false;
+}
+
+// Whether `loc` is in the program, not in a prelude function.
+let inProgram(module: IrModule, loc: Option<Loc>): bool {
+  if (loc is .Some(found)) {
+    let file = Vec.get(module.files, usize.fromLossy(found.file));
+
+    if (file is .Some(path)) {
+      return path != String.from(preludeCodePath());
+    }
+
+    return true;
+  }
+
+  return false;
+}
+
+let directTarget(emitter: Emitter, symbol: String): Result<(String, IrSignature, Option<String>), String> {
+  let found = UnorderedMap.get(emitter.signatures, symbol);
+  let receiver: Option<String> = Option.None;
+
+  if (found is .Some(signature)) {
+    return Result.Ok { value: ("@{quote(symbol)}", signature.clone(), receiver) };
+  }
+
+  return Result.Err { error: "no function `{symbol}`" };
+}
+
+// Method `slot` of `dyn` type `index`, without its receiver.
+let dynMethod(module: IrModule, index: u32, slot: u32): Option<IrSignature> {
+  let definition = Vec.get(module.dyns, usize.fromLossy(index));
+
+  if (definition is .Some(found)) {
+    let method = Vec.get(found.methods, usize.fromLossy(slot));
+
+    if (method is .Some(signature)) {
+      return Option.Some { value: signature.clone() };
+    }
+  }
+
+  return Option.None;
+}
+
+// The place a `Copy` or `Move` operand reads.
+let operandPlace(operand: Operand): Option<IrPlace> {
+  if (operand is .Copy { place }) {
+    return Option.Some { value: place.clone() };
+  }
+
+  if (operand is .Move { place }) {
+    return Option.Some { value: place.clone() };
+  }
+
+  return Option.None;
+}
+
+impl FnEmitter = {
+  // The source location an abort reports, as a C string constant.
+  let location(this, mut emitter: Emitter, function: IrFunction, loc: Option<Loc>): String {
+    let mut at: String = function.symbol.clone();
+
+    if (loc is .Some(found)) {
+      at = emitter.locator.place(found);
+    }
+
+    let mut bytes: Vec<u8> = Vec.new();
+
+    for (let byte in String.bytes(at)) {
+      Vec.push(mut bytes, byte);
+    }
+
+    Vec.push(mut bytes, 0u8);
+    return emitter.bytes(bytes);
+  }
+
+  // The place a failed allocation or an abort names: `loc`, or in a
+  // prelude function the call in the program that ran it. Code of the
+  // program inlined into a prelude function keeps its own place, and
+  // prelude code inlined into the program names the call it replaces.
+  let allocationSite(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, loc: Option<Loc>): String {
+    let program = inProgram(module, loc);
+    let site: Option<String> = this.site.clone();
+
+    if (!program) {
+      // A drop in the program stores no place: the destructor names its
+      // own.
+      if (site is .Some(held)) {
+        let own = this.location(mut emitter, function, loc);
+        let missing = this.value("icmp eq ptr {held}, null");
+
+        return this.value("select i1 {missing}, ptr {own}, ptr {held}");
+      }
+
+      if (Option.isSome(loc) && Option.isSome(this.inlinedAt)) {
+        return this.location(mut emitter, function, this.inlinedAt);
+      }
+    }
+
+    return this.location(mut emitter, function, loc);
+  }
+
+  // `eq` or `ne` of two `&str` by their bytes: the lengths are equal, and
+  // `memcmp` of that many bytes gives 0.
+  let textEquality(mut this, mut emitter: Emitter, op: CmpOp, a: str, b: str): Result<String, String> {
+    OrderedSet.insert(mut emitter.intrinsics, String.from("declare i32 @memcmp(ptr, ptr, i64)"));
+
+    let aData = this.value("extractvalue \{ ptr, i64 } {a}, 0");
+    let aLength = this.value("extractvalue \{ ptr, i64 } {a}, 1");
+    let bData = this.value("extractvalue \{ ptr, i64 } {b}, 0");
+    let bLength = this.value("extractvalue \{ ptr, i64 } {b}, 1");
+    let same = this.value("icmp eq i64 {aLength}, {bLength}");
+    let length = this.value("select i1 {same}, i64 {aLength}, i64 0");
+    let order = this.value("call i32 @memcmp(ptr {aData}, ptr {bData}, i64 {length})");
+    let bytes = this.value("icmp eq i32 {order}, 0");
+    let equal = this.value("and i1 {same}, {bytes}");
+
+    if (op is .Ne) {
+      return Result.Ok { value: this.value("xor i1 {equal}, true") };
+    }
+
+    return Result.Ok { value: equal };
+  }
+
+  let line(mut this, text: str): unit {
+    this.body.line(text);
+  }
+
+  // A fresh SSA name holding `instruction`.
+  let value(mut this, instruction: str): String { return this.body.value(instruction); }
+
+  let copyValue(mut this, mut emitter: Emitter, module: IrModule, to: str, source: str, ty: IrType): Result<unit, String> {
+    return emitter.copyValue(module, mut this.body, to, source, ty);
+  }
+
+  // Stores a register value of type `ty`.
+  let store(mut this, ty: IrType, value: str, address: str): Result<unit, String> {
+    if (!(ty is .Unit)) {
+      let llvm = llvmType(ty) |> try;
+
+      this.line("store {llvm} {value}, ptr {address}");
+    }
+
+    return Result.Ok { value: () };
+  }
+
+  let rootType(this, module: IrModule, function: IrFunction, root: Root): Result<IrType, String> {
+    return match (root) {
+      | Local { index }   => { localType(function, index) }
+      | Global { symbol } => { globalType(module, symbol) }
+    };
+  }
+
+  // A place's address and type.
+  let address(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, place: IrPlace): Result<(String, IrType), String> {
+    let root: View<Root> = place.root;
+    let mut address = rootAddress(root);
+    let mut ty = this.rootType(module, function, root) |> try;
+    let mut variant: Option<u32> = Option.None;
+
+    for (let projection in place.projections) {
+      match (projection) {
+        | Field { index } => {
+            let (next, nextType, nextVariant) = this.fieldStep(mut emitter, module, address, ty, variant, index) |> try;
+
+            address = next;
+            ty = nextType;
+            variant = nextVariant;
+          }
+        | Variant { index } => {
+            variant = Option.Some { value: index };
+          }
+        | Deref => {
+            let (next, nextType) = this.derefStep(module, address, ty) |> try;
+
+            address = next;
+            ty = nextType;
+          }
+        | Index { local } => {
+            let (next, nextType) = this.indexStep(mut emitter, module, address, ty, local) |> try;
+
+            address = next;
+            ty = nextType;
+          }
+      };
+    }
+
+    return Result.Ok { value: (address, ty) };
+  }
+
+  // The field `index` of `ty` at `address`, its type and the variant still
+  // chosen: an arena buffer's memory is its first word, and reading it
+  // keeps the variant.
+  let fieldStep(mut this, mut emitter: Emitter, module: IrModule, address: str, ty: IrType, variant: Option<u32>, index: u32): Result<(String, IrType, Option<u32>), String> {
+    let arena = arenaMemory(ty, index);
+
+    if (Option.isSome(arena)) {
+      return Result.Ok { value: (String.from(address), Option.unwrap(move arena), variant) };
+    }
+
+    let fields = emitter.fields(module, ty, variant) |> try;
+    let found = Vec.get(fields, usize.fromLossy(index));
+    let cleared: Option<u32> = Option.None;
+
+    if (found is .Some(entry)) {
+      if (entry is (field, offset)) {
+        let at = this.body.offset(address, offset);
+
+        return Result.Ok { value: (at, field.clone(), cleared) };
+      }
+    }
+
+    return Result.Err { error: "no field {index} of `{typeText(module, ty)}`" };
+  }
+
+  // The value a pointer or a box at `address` points to.
+  let derefStep(mut this, module: IrModule, address: str, ty: IrType): Result<(String, IrType), String> {
+    let target = pointee(ty);
+
+    if (target is .Some(found)) {
+      let loaded = this.value("load ptr, ptr {address}");
+
+      return Result.Ok { value: (loaded, found.clone()) };
+    }
+
+    return Result.Err {
+      error: "a dereference of `{typeText(module, ty)}` (not in the native backend yet)";
+    };
+  }
+
+  // The element of an array, slice, text or buffer at `address`, by the
+  // `usize` local.
+  let indexStep(mut this, mut emitter: Emitter, module: IrModule, address: str, ty: IrType, local: u32): Result<(String, IrType), String> {
+    if (ty is .Array { element: items, length: _ }) {
+      return this.indexInto(mut emitter, module, address, items, local);
+    }
+
+    if (ty is .Slice { element: items }) {
+      return this.indexInto(mut emitter, module, address, items, local);
+    }
+
+    if (ty is .Str) {
+      let byte = IrType.Int { kind: IntKind.U8 };
+
+      return this.indexInto(mut emitter, module, address, byte, local);
+    }
+
+    if (ty is .Buffer { element: items }) {
+      let loaded = this.value("load ptr, ptr {address}");
+
+      return this.indexInto(mut emitter, module, loaded, items, local);
+    }
+
+    if (ty is .ArenaBuffer { element: items }) {
+      let loaded = this.value("load ptr, ptr {address}");
+
+      return this.indexInto(mut emitter, module, loaded, items, local);
+    }
+
+    return Result.Err { error: "an index into `{typeText(module, ty)}`" };
+  }
+
+  let indexInto(mut this, mut emitter: Emitter, module: IrModule, address: str, element: IrType, local: u32): Result<(String, IrType), String> {
+    let layout = emitter.layout(module, element) |> try;
+    let size = layout.size;
+    let index = this.value("load i64, ptr %l{local}");
+    let at = this.value("getelementptr inbounds [{size} x i8], ptr {address}, i64 {index}");
+
+    return Result.Ok { value: (at, element.clone()) };
+  }
+
+  // A place's type, without writing the instructions that reach it.
+  let placeType(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, place: IrPlace): Result<IrType, String> {
+    let saved = Mem.replace(mut this.body.out, String.new());
+    let next = this.body.next;
+    let found = this.address(mut emitter, module, function, place);
+
+    this.body.out = saved;
+    this.body.next = next;
+
+    let (_, ty) = found |> try;
+
+    return Result.Ok { value: ty };
+  }
+
+  let operandType(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, operand: Operand): Result<IrType, String> {
+    return match (operand) {
+      | Copy { place }  => { this.placeType(mut emitter, module, function, place) }
+      | Move { place }  => { this.placeType(mut emitter, module, function, place) }
+      | Const { value } => { constantType(emitter, value) }
+    };
+  }
+
+  // A register operand's value and type.
+  let operand(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, operand: Operand): Result<(String, IrType), String> {
+    return match (operand) {
+      | Copy { place }  => { this.loadPlace(mut emitter, module, function, place) }
+      | Move { place }  => { this.loadPlace(mut emitter, module, function, place) }
+      | Const { value } => { this.constantOperand(mut emitter, module, function, operand, value) }
+    };
+  }
+
+  let loadPlace(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, place: IrPlace): Result<(String, IrType), String> {
+    let (address, ty) = this.address(mut emitter, module, function, place) |> try;
+
+    if (isMemory(ty)) {
+      return Result.Err { error: "a `{typeText(module, ty)}` value in a register" };
+    }
+
+    if (ty is .Unit) {
+      return Result.Ok { value: (String.from("zeroinitializer"), ty) };
+    }
+
+    let llvm = llvmType(ty) |> try;
+    let loaded = this.value("load {llvm}, ptr {address}");
+
+    return Result.Ok { value: (loaded, ty) };
+  }
+
+  let constantOperand(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, operand: Operand, constant: Constant): Result<(String, IrType), String> {
+    let ty = this.operandType(mut emitter, module, function, operand) |> try;
+    let text = emitter.constant(constant) |> try;
+
+    return Result.Ok { value: (text, ty) };
+  }
+
+  // An argument as passed: a register value, or the address of a value in
+  // memory, which the callee copies.
+  let argument(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, operand: Operand): Result<String, String> {
+    return match (operand) {
+      | Copy { place }     => { this.argumentOf(mut emitter, module, function, place) }
+      | Move { place }     => { this.argumentOf(mut emitter, module, function, place) }
+      | Const { value: _ } => { this.constantArgument(mut emitter, module, function, operand) }
+    };
+  }
+
+  let argumentOf(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, place: IrPlace): Result<String, String> {
+    let (address, ty) = this.address(mut emitter, module, function, place) |> try;
+
+    if (isMemory(ty)) {
+      return Result.Ok { value: address };
+    }
+
+    if (ty is .Unit) {
+      return Result.Ok { value: String.from("zeroinitializer") };
+    }
+
+    let llvm = llvmType(ty) |> try;
+
+    return Result.Ok { value: this.value("load {llvm}, ptr {address}") };
+  }
+
+  let constantArgument(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, operand: Operand): Result<String, String> {
+    let (value, _) = this.operand(mut emitter, module, function, operand) |> try;
+
+    return Result.Ok { value: value };
+  }
+
+  // Writes a false `assert`'s side as an entry of `kind`, rendered as the
+  // interpreter renders values (05 §13.08).
+  let assertSide(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, kind: u8, side: Operand): Result<unit, String> {
+    let ty = this.operandType(mut emitter, module, function, side) |> try;
+    let layout = emitter.layout(module, ty) |> try;
+    let slot = this.body.alloca(layout);
+
+    if (layout.size > 0) {
+      this.write(mut emitter, module, function, side, slot, ty) |> try;
+    }
+
+    let show = emitter.glueSymbol(Glue.Show, ty);
+
+    this.line("call void @struck_w_begin(i32 {kind})");
+    this.line("call void @{quote(show)}(ptr {slot})");
+    this.line("call void @struck_w_end()");
+    return Result.Ok { value: () };
+  }
+
+  // Writes an operand of type `ty` at `address`.
+  let write(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, operand: Operand, address: str, ty: IrType): Result<unit, String> {
+    if (isMemory(ty)) {
+      if (operand is .Copy { place }) {
+        return this.copyFromPlace(mut emitter, module, function, place, address, ty);
+      }
+
+      if (operand is .Move { place }) {
+        return this.copyFromPlace(mut emitter, module, function, place, address, ty);
+      }
+
+      return Result.Err { error: "a constant of type `{typeText(module, ty)}`" };
+    }
+
+    let (value, valueType) = this.operand(mut emitter, module, function, operand) |> try;
+
+    return this.store(valueType, value, address);
+  }
+
+  let copyFromPlace(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, place: IrPlace, address: str, ty: IrType): Result<unit, String> {
+    let (source, _) = this.address(mut emitter, module, function, place) |> try;
+
+    return this.copyValue(mut emitter, module, address, source, ty);
+  }
+
+  let assign(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, place: IrPlace, rvalue: Rvalue): Result<unit, String> {
+    if (rvalue is .Use { operand }) {
+      return this.assignUse(mut emitter, module, function, place, operand);
+    }
+
+    if (rvalue is .Aggregate { kind, operands }) {
+      return this.assignAggregate(mut emitter, module, function, place, kind, operands);
+    }
+
+    if (rvalue is .Repeat { operand: repeated, count }) {
+      return this.assignRepeat(mut emitter, module, function, place, repeated, count);
+    }
+
+    if (rvalue is .Checked { op: _, left: _, right: _ }) {
+      return this.assignChecked(mut emitter, module, function, place, rvalue);
+    }
+
+    if (rvalue is .CompareExchange { place: atomic, expected, new: replacement }) {
+      return this.assignCompareExchange(mut emitter, module, function, place, atomic, expected, replacement);
+    }
+
+    if (rvalue is .Discriminant { place: source }) {
+      return this.assignDiscriminant(mut emitter, module, function, place, source);
+    }
+
+    if (rvalue is .Ref { mutable: _, place: target }) {
+      return this.assignRef(mut emitter, module, function, place, target);
+    }
+
+    return this.assignValue(mut emitter, module, function, place, rvalue);
+  }
+
+  let assignUse(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, place: IrPlace, operand: Operand): Result<unit, String> {
+    let (address, ty) = this.address(mut emitter, module, function, place) |> try;
+
+    return this.write(mut emitter, module, function, operand, address, ty);
+  }
+
+  let assignAggregate(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, place: IrPlace, kind: AggregateKind, operands: Vec<Operand>): Result<unit, String> {
+    let (address, ty) = this.address(mut emitter, module, function, place) |> try;
+    let mut variant: Option<u32> = Option.None;
+
+    if (kind is .Variant { ty: _, variant: chosen }) {
+      variant = Option.Some { value: chosen };
+    }
+
+    if (kind is .Array { element }) {
+      return this.writeArray(mut emitter, module, function, address, element, operands);
+    }
+
+    if (kind is .Box) {
+      return Result.Err { error: String.from("a box built outside a statement") };
+    }
+
+    let fields = emitter.fields(module, ty, variant) |> try;
+
+    this.writeFields(mut emitter, module, function, address, operands, fields) |> try;
+
+    if (variant is .Some(picked)) {
+      emitter.setVariant(module, mut this.body, address, ty, picked) |> try;
+    }
+
+    return Result.Ok { value: () };
+  }
+
+  // Each operand at its field's offset.
+  let writeFields(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, address: str, operands: Vec<Operand>, fields: Vec<(IrType, u64)>): Result<unit, String> {
+    let mut count = Vec.len(operands);
+
+    if (Vec.len(fields) < count) {
+      count = Vec.len(fields);
+    }
+
+    for (let index in 0..count) {
+      let entry: View<(IrType, u64)> = fields[index];
+
+      if (entry is (field, offset)) {
+        let at = this.body.offset(address, offset);
+
+        this.write(mut emitter, module, function, operands[index], at, field) |> try;
+      }
+    }
+
+    return Result.Ok { value: () };
+  }
+
+  // An array's elements, one after another.
+  let writeArray(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, address: str, element: IrType, operands: Vec<Operand>): Result<unit, String> {
+    let layout = irLayout(module, element) |> try;
+    let size = layout.size;
+    let mut offset: u64 = 0;
+
+    for (let item in operands) {
+      let at = this.body.offset(address, offset);
+
+      this.write(mut emitter, module, function, item, at, element) |> try;
+      offset = offset + size;
+    }
+
+    return Result.Ok { value: () };
+  }
+
+  let assignRepeat(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, place: IrPlace, operand: Operand, count: u64): Result<unit, String> {
+    let (address, ty) = this.address(mut emitter, module, function, place) |> try;
+
+    if (ty is .Array { element, length: _ }) {
+      return this.repeatInto(mut emitter, module, function, address, element, operand, count);
+    }
+
+    return Result.Err { error: "a repeat into `{typeText(module, ty)}`, which isn't an array" };
+  }
+
+  // A loop that writes `count` copies of the operand.
+  let repeatInto(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, address: str, element: IrType, operand: Operand, count: u64): Result<unit, String> {
+    let elementLayout = irLayout(module, element) |> try;
+    let size = elementLayout.size;
+    let usizeLayout = irLayout(module, IrType.Int { kind: IntKind.Usize }) |> try;
+    let counter = this.body.alloca(usizeLayout);
+    let head = this.body.fresh("head");
+    let step = this.body.fresh("step");
+    let done = this.body.fresh("done");
+
+    this.line("store i64 0, ptr {counter}");
+    this.line("br label %{head}");
+    this.body.label(head);
+
+    let at = this.value("load i64, ptr {counter}");
+    let more = this.value("icmp ult i64 {at}, {count}");
+
+    this.line("br i1 {more}, label %{step}, label %{done}");
+    this.body.label(step);
+
+    let slot = this.value("getelementptr inbounds [{size} x i8], ptr {address}, i64 {at}");
+
+    this.write(mut emitter, module, function, operand, slot, element) |> try;
+
+    let following = this.value("add i64 {at}, 1");
+
+    this.line("store i64 {following}, ptr {counter}");
+    this.line("br label %{head}");
+    this.body.label(done);
+    return Result.Ok { value: () };
+  }
+
+  let assignChecked(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, place: IrPlace, rvalue: Rvalue): Result<unit, String> {
+    let pair = this.rvalue(mut emitter, module, function, rvalue) |> try;
+    let (address, ty) = this.address(mut emitter, module, function, place) |> try;
+    let fields = emitter.fields(module, ty, Option.None) |> try;
+    let head: View<(IrType, u64)> = fields[0];
+
+    if (head is (headType, _)) {
+      if (headType is .Int { kind }) {
+        let bits = kind.bits();
+        let value = this.value("extractvalue \{ i{bits}, i1 } {pair}, 0");
+        let flag = this.value("extractvalue \{ i{bits}, i1 } {pair}, 1");
+
+        this.storePair(address, fields, "i{bits}", value, flag);
+        return Result.Ok { value: () };
+      }
+    }
+
+    return Result.Err { error: String.from("a checked operation's result isn't an integer") };
+  }
+
+  // Stores a value and a flag at the first two fields of a pair.
+  let storePair(mut this, address: str, fields: Vec<(IrType, u64)>, valueType: str, first: str, flag: str): unit {
+    let head: View<(IrType, u64)> = fields[0];
+    let tail: View<(IrType, u64)> = fields[1];
+
+    if (head is (_, headOffset)) {
+      let at = this.body.offset(address, headOffset);
+
+      this.line("store {valueType} {first}, ptr {at}");
+    }
+
+    if (tail is (_, tailOffset)) {
+      let at = this.body.offset(address, tailOffset);
+
+      this.line("store i1 {flag}, ptr {at}");
+    }
+  }
+
+  let assignCompareExchange(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, place: IrPlace, atomic: IrPlace, expected: Operand, replacement: Operand): Result<unit, String> {
+    let (target, ty) = this.address(mut emitter, module, function, atomic) |> try;
+    let llvm = llvmType(ty) |> try;
+    let (expectedValue, _) = this.operand(mut emitter, module, function, expected) |> try;
+    let (replacementValue, _) = this.operand(mut emitter, module, function, replacement) |> try;
+    let pair = this.value("cmpxchg ptr {target}, {llvm} {expectedValue}, {llvm} {replacementValue} seq_cst seq_cst");
+    let old = this.value("extractvalue \{ {llvm}, i1 } {pair}, 0");
+    let flag = this.value("extractvalue \{ {llvm}, i1 } {pair}, 1");
+    let (address, result) = this.address(mut emitter, module, function, place) |> try;
+    let fields = emitter.fields(module, result, Option.None) |> try;
+
+    this.storePair(address, fields, llvm, old, flag);
+    return Result.Ok { value: () };
+  }
+
+  let assignDiscriminant(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, place: IrPlace, source: IrPlace): Result<unit, String> {
+    let (sourceAddress, ty) = this.address(mut emitter, module, function, source) |> try;
+    let index = emitter.discriminant(module, mut this.body, sourceAddress, ty) |> try;
+    let (address, _) = this.address(mut emitter, module, function, place) |> try;
+
+    this.line("store i32 {index}, ptr {address}");
+    return Result.Ok { value: () };
+  }
+
+  // A borrow of a `dyn` value, text or a slice is the fat pointer that
+  // reaches it, length or table included.
+  let assignRef(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, place: IrPlace, target: IrPlace): Result<unit, String> {
+    let count = Vec.len(target.projections);
+
+    if (count > 0) {
+      let last: View<IrProjection> = target.projections[count - 1];
+
+      if (last is .Deref) {
+        let (_, targetType) = this.address(mut emitter, module, function, target) |> try;
+
+        if (!targetType.isSized()) {
+          return this.assignFat(mut emitter, module, function, place, target);
+        }
+      }
+    }
+
+    let (pointer, _) = this.address(mut emitter, module, function, target) |> try;
+    let (address, _) = this.address(mut emitter, module, function, place) |> try;
+
+    this.line("store ptr {pointer}, ptr {address}");
+    return Result.Ok { value: () };
+  }
+
+  let assignFat(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, place: IrPlace, target: IrPlace): Result<unit, String> {
+    let mut holder = target.clone();
+
+    let lastIndex = Vec.len(holder.projections) - 1;
+
+    Vec.remove(mut holder.projections, lastIndex);
+
+    let (source, ty) = this.address(mut emitter, module, function, holder) |> try;
+    let fatType = llvmType(ty) |> try;
+    let fat = this.value("load {fatType}, ptr {source}");
+    let (address, _) = this.address(mut emitter, module, function, place) |> try;
+
+    this.line("store {fatType} {fat}, ptr {address}");
+    return Result.Ok { value: () };
+  }
+
+  let assignValue(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, place: IrPlace, rvalue: Rvalue): Result<unit, String> {
+    let computed = this.rvalue(mut emitter, module, function, rvalue) |> try;
+    let (address, ty) = this.address(mut emitter, module, function, place) |> try;
+
+    return this.store(ty, computed, address);
+  }
+
+  // A register rvalue's value.
+  let rvalue(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, rvalue: Rvalue): Result<String, String> {
+    return match (rvalue) {
+      | Use { operand } => {
+          this.rvalueUse(mut emitter, module, function, operand)
+        }
+      | AtomicLoad { place } => {
+          this.rvalueAtomicLoad(mut emitter, module, function, place)
+        }
+      | AtomicRmw { op, place, operand } => {
+          this.rvalueAtomicRmw(mut emitter, module, function, op, place, operand)
+        }
+      | Binary { op, left, right } => {
+          this.rvalueBinary(mut emitter, module, function, op, left, right)
+        }
+      | Checked { op, left, right } => {
+          this.rvalueChecked(mut emitter, module, function, op, left, right)
+        }
+      | Unary { op, operand } => {
+          this.rvalueUnary(mut emitter, module, function, op, operand)
+        }
+      | Compare { op, left, right } => {
+          this.rvalueCompare(mut emitter, module, function, op, left, right)
+        }
+      | Cast { kind, operand, target } => {
+          this.rvalueCast(mut emitter, module, function, kind, operand, target)
+        }
+      | MakeDyn { pointer, vtable } => {
+          this.rvalueMakeDyn(mut emitter, module, function, pointer, vtable)
+        }
+      | Length { operand } => {
+          this.rvalueLength(mut emitter, module, function, operand)
+        }
+      | EmptyBuffer { element, arena } => {
+          this.rvalueEmptyBuffer(mut emitter, module, function, element, arena)
+        }
+      | Reserve { ty, arena } => {
+          this.rvalueReserve(mut emitter, module, function, ty, arena)
+        }
+      | MakeSlice { kind: _, start, length } => {
+          this.rvalueMakeSlice(mut emitter, module, function, start, length)
+        }
+      | Column { row, column, columns, capacity } => {
+          this.rvalueColumn(mut emitter, module, function, row, column, columns, capacity)
+        }
+      | Ref { mutable: _, place: _ } => {
+          unsupportedRvalue(rvalue)
+        }
+      | Aggregate { kind: _, operands: _ } => {
+          unsupportedRvalue(rvalue)
+        }
+      | Repeat { operand: _, count: _ } => {
+          unsupportedRvalue(rvalue)
+        }
+      | Discriminant { place: _ } => {
+          unsupportedRvalue(rvalue)
+        }
+      | CompareExchange { place: _, expected: _, new: _ } => {
+          unsupportedRvalue(rvalue)
+        }
+    };
+  }
+
+  let rvalueUse(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, operand: Operand): Result<String, String> {
+    let (value, _) = this.operand(mut emitter, module, function, operand) |> try;
+
+    return Result.Ok { value: value };
+  }
+
+  let rvalueAtomicLoad(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, atomic: IrPlace): Result<String, String> {
+    let (address, ty) = this.address(mut emitter, module, function, atomic) |> try;
+    let layout = emitter.layout(module, ty) |> try;
+    let align = layout.align;
+    let llvm = llvmType(ty) |> try;
+
+    return Result.Ok {
+      value: this.value("load atomic {llvm}, ptr {address} seq_cst, align {align}");
+    };
+  }
+
+  let rvalueAtomicRmw(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, op: AtomicOp, atomic: IrPlace, operand: Operand): Result<String, String> {
+    let (address, ty) = this.address(mut emitter, module, function, atomic) |> try;
+    let (value, _) = this.operand(mut emitter, module, function, operand) |> try;
+    let name = String.from(op.name());
+    let llvm = llvmType(ty) |> try;
+
+    return Result.Ok {
+      value: this.value("atomicrmw {name} ptr {address}, {llvm} {value} seq_cst");
+    };
+  }
+
+  let rvalueBinary(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, op: BinOp, left: Operand, right: Operand): Result<String, String> {
+    let (a, ty) = this.operand(mut emitter, module, function, left) |> try;
+    let (b, _) = this.operand(mut emitter, module, function, right) |> try;
+    let instruction = binaryInstruction(ty, op);
+    let llvm = llvmType(ty) |> try;
+
+    return Result.Ok { value: this.value("{instruction} {llvm} {a}, {b}") };
+  }
+
+  let rvalueChecked(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, op: BinOp, left: Operand, right: Operand): Result<String, String> {
+    let (a, ty) = this.operand(mut emitter, module, function, left) |> try;
+    let (b, _) = this.operand(mut emitter, module, function, right) |> try;
+
+    if (ty is .Int { kind }) {
+      return Result.Ok { value: this.checkedValue(mut emitter, op, a, b, kind) };
+    }
+
+    return Result.Err {
+      error: String.from("a checked operation on a value that isn't an integer");
+    };
+  }
+
+  let checkedValue(mut this, mut emitter: Emitter, op: BinOp, a: str, b: str, kind: IntKind): String {
+    let sign = choose(kind.signed(), "s", "u");
+    let name = checkedName(op);
+    let bits = kind.bits();
+    let intrinsic = "@llvm.{sign}{name}.with.overflow.i{bits}";
+
+    OrderedSet.insert(mut emitter.intrinsics, "declare \{ i{bits}, i1 } {intrinsic}(i{bits}, i{bits})");
+    return this.value("call \{ i{bits}, i1 } {intrinsic}(i{bits} {a}, i{bits} {b})");
+  }
+
+  let rvalueUnary(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, op: UnOp, operand: Operand): Result<String, String> {
+    let (value, ty) = this.operand(mut emitter, module, function, operand) |> try;
+    let text = llvmType(ty) |> try;
+
+    if (op is .Neg) {
+      if (ty is .Float { kind: _ }) {
+        return Result.Ok { value: this.value("fneg {text} {value}") };
+      }
+
+      return Result.Ok { value: this.value("sub {text} 0, {value}") };
+    }
+
+    if (op is .Not) {
+      if (ty is .Bool) {
+        return Result.Ok { value: this.value("xor i1 {value}, true") };
+      }
+
+      return Result.Ok { value: this.value("xor {text} {value}, -1") };
+    }
+
+    let name = roundName(op);
+    let suffix = roundSuffix(ty);
+    let intrinsic = "@llvm.{name}.{suffix}";
+
+    OrderedSet.insert(mut emitter.intrinsics, "declare {text} {intrinsic}({text})");
+    return Result.Ok { value: this.value("call {text} {intrinsic}({text} {value})") };
+  }
+
+  let rvalueCompare(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, op: CmpOp, left: Operand, right: Operand): Result<String, String> {
+    let (a, ty) = this.operand(mut emitter, module, function, left) |> try;
+    let (b, _) = this.operand(mut emitter, module, function, right) |> try;
+
+    if (ty is .Ptr { mutable: _, target }) {
+      let targetType: View<IrType> = target;
+
+      if (targetType is .Str) {
+        return this.textEquality(mut emitter, op, a, b);
+      }
+    }
+
+    let predicate = comparePredicate(ty, op);
+    let llvm = llvmType(ty) |> try;
+
+    return Result.Ok { value: this.value("{predicate} {llvm} {a}, {b}") };
+  }
+
+  let rvalueCast(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, kind: CastKind, operand: Operand, target: IrType): Result<String, String> {
+    let (value, source) = this.operand(mut emitter, module, function, operand) |> try;
+    let fromText = llvmType(source) |> try;
+    let toText = llvmType(target) |> try;
+
+    if (kind is .IntToInt) {
+      if (target is .Int { kind: toKind }) {
+        return Result.Ok { value: this.widen(value, source, toKind, fromText, toText) };
+      }
+
+      // Both are `i32`; the code is a scalar value.
+      if (target is .Char) {
+        return Result.Ok { value: value };
+      }
+    }
+
+    if (kind is .IntToFloat) {
+      if (source is .Int { kind: fromKind }) {
+        let how = choose(fromKind.signed(), "sitofp", "uitofp");
+
+        return Result.Ok { value: this.value("{how} {fromText} {value} to {toText}") };
+      }
+    }
+
+    if (kind is .FloatToInt) {
+      if (target is .Int { kind: toKind }) {
+        return Result.Ok {
+          value: this.saturate(mut emitter, value, source, toKind, fromText, toText);
+        };
+      }
+    }
+
+    // Both are `ptr`.
+    if (kind is .Address) {
+      return Result.Ok { value: value };
+    }
+
+    if (kind is .Bits) {
+      return Result.Ok { value: this.value("bitcast {fromText} {value} to {toText}") };
+    }
+
+    if (kind is .FloatToFloat) {
+      return Result.Ok { value: this.floatResize(value, source, target, fromText, toText) };
+    }
+
+    return Result.Err { error: "the cast `{castName(kind)}` (not in the native backend yet)" };
+  }
+
+  // An integer cast: nothing for the same width, `trunc` to a narrower one,
+  // else `sext` or `zext` by the source's sign.
+  let widen(mut this, value: str, source: IrType, toKind: IntKind, fromText: str, toText: str): String {
+    let (bits, signed) = intWidth(source);
+    let toBits = toKind.bits();
+
+    if (bits == toBits) {
+      return String.from(value);
+    }
+
+    if (bits > toBits) {
+      return this.value("trunc {fromText} {value} to {toText}");
+    }
+
+    if (signed) {
+      return this.value("sext {fromText} {value} to {toText}");
+    }
+
+    return this.value("zext {fromText} {value} to {toText}");
+  }
+
+  // Truncates toward zero and saturates; NaN is zero.
+  let saturate(mut this, mut emitter: Emitter, value: str, source: IrType, toKind: IntKind, fromText: str, toText: str): String {
+    let how = choose(toKind.signed(), "fptosi", "fptoui");
+    let mut suffix = String.from("f64");
+
+    if (source is .Float { kind: fromKind }) {
+      suffix = String.from(fromKind.name());
+    }
+
+    let intrinsic = "@llvm.{how}.sat.{toText}.{suffix}";
+
+    OrderedSet.insert(mut emitter.intrinsics, "declare {toText} {intrinsic}({fromText})");
+    return this.value("call {toText} {intrinsic}({fromText} {value})");
+  }
+
+  // A float cast: the same type as it is, `fpext` to a wider one, else
+  // `fptrunc`.
+  let floatResize(mut this, value: str, source: IrType, target: IrType, fromText: str, toText: str): String {
+    if (source == target) {
+      return String.from(value);
+    }
+
+    if (source is .Float { kind: fromKind }) {
+      if (target is .Float { kind: toKind }) {
+        if (fromKind.bits() < toKind.bits()) {
+          return this.value("fpext {fromText} {value} to {toText}");
+        }
+      }
+    }
+
+    return this.value("fptrunc {fromText} {value} to {toText}");
+  }
+
+  // A `&dyn` is the address, then the vtable's.
+  let rvalueMakeDyn(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, pointer: Operand, vtable: u32): Result<String, String> {
+    let (address, _) = this.operand(mut emitter, module, function, pointer) |> try;
+    let half = this.value("insertvalue \{ ptr, ptr } undef, ptr {address}, 0");
+
+    return Result.Ok {
+      value: this.value("insertvalue \{ ptr, ptr } {half}, ptr @\"vtable.{vtable}\", 1");
+    };
+  }
+
+  let rvalueLength(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, operand: Operand): Result<String, String> {
+    let (value, _) = this.operand(mut emitter, module, function, operand) |> try;
+
+    return Result.Ok { value: this.value("extractvalue \{ ptr, i64 } {value}, 1") };
+  }
+
+  // No slots: the address is the alignment, never dereferenced.
+  let rvalueEmptyBuffer(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, element: IrType, arena: Option<Operand>): Result<String, String> {
+    let layout = emitter.layout(module, element) |> try;
+    let mut align = layout.align;
+
+    if (align < 1) {
+      align = 1u64;
+    }
+
+    let empty = this.value("inttoptr i64 {align} to ptr");
+
+    if (arena is .Some(held)) {
+      let (arenaValue, _) = this.operand(mut emitter, module, function, held) |> try;
+      let half = this.value("insertvalue \{ ptr, ptr } undef, ptr {empty}, 0");
+
+      return Result.Ok {
+        value: this.value("insertvalue \{ ptr, ptr } {half}, ptr {arenaValue}, 1");
+      };
+    }
+
+    return Result.Ok { value: empty };
+  }
+
+  let rvalueReserve(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, ty: IrType, arena: Option<Operand>): Result<String, String> {
+    let layout = emitter.layout(module, ty) |> try;
+    let mut done = String.new();
+
+    if (arena is .Some(held)) {
+      let (arenaValue, _) = this.operand(mut emitter, module, function, held) |> try;
+
+      done = this.value("call i8 @struck_arena_reserve(ptr {arenaValue}, i64 {layout.size}, i64 {layout.align})");
+    }
+    else {
+      done = this.value("call i8 @struck_reserve(i64 {layout.size}, i64 {layout.align})");
+    }
+
+    return Result.Ok { value: this.value("trunc i8 {done} to i1") };
+  }
+
+  let rvalueMakeSlice(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, start: IrPlace, length: Operand): Result<String, String> {
+    let (data, _) = this.address(mut emitter, module, function, start) |> try;
+    let (count, _) = this.operand(mut emitter, module, function, length) |> try;
+    let half = this.value("insertvalue \{ ptr, i64 } undef, ptr {data}, 0");
+
+    return Result.Ok { value: this.value("insertvalue \{ ptr, i64 } {half}, i64 {count}, 1") };
+  }
+
+  let rvalueColumn(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, row: u32, column: u32, columns: Operand, capacity: Operand): Result<String, String> {
+    let (memory, ty) = this.operand(mut emitter, module, function, columns) |> try;
+    let mut base = memory;
+
+    if (ty is .ArenaBuffer { element: _ }) {
+      base = this.value("extractvalue \{ ptr, ptr } {base}, 0");
+    }
+
+    let (capacityValue, _) = this.operand(mut emitter, module, function, capacity) |> try;
+
+    return emitter.columnAddress(module, mut this.body, row, column, base, capacityValue);
+  }
+
+  let terminator(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, kind: TerminatorKind, loc: Option<Loc>): Result<unit, String> {
+    return match (kind) {
+      | Goto { target } => {
+          this.terminateGoto(target)
+        }
+      | Branch { condition, then: onTrue, otherwise: onFalse } => {
+          this.terminateBranch(mut emitter, module, function, condition, onTrue, onFalse)
+        }
+      | Switch { value: scrutinee, cases, default: fallback } => {
+          this.terminateSwitch(mut emitter, module, function, scrutinee, cases, fallback)
+        }
+      | Call { callee, args, destination, next } => {
+          this.terminateCall(mut emitter, module, function, callee, args, destination, next, loc)
+        }
+      | Return { value: returned } => {
+          this.terminateReturn(mut emitter, module, function, returned)
+        }
+      | Abort { kind: abort } => {
+          this.terminateAbort(mut emitter, module, function, abort, loc)
+        }
+    };
+  }
+
+  let terminateGoto(mut this, target: u32): Result<unit, String> {
+    this.line("br label %bb{target}");
+    return Result.Ok { value: () };
+  }
+
+  let terminateBranch(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, condition: Operand, onTrue: u32, onFalse: u32): Result<unit, String> {
+    let (value, _) = this.operand(mut emitter, module, function, condition) |> try;
+
+    this.line("br i1 {value}, label %bb{onTrue}, label %bb{onFalse}");
+    return Result.Ok { value: () };
+  }
+
+  let terminateSwitch(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, scrutinee: Operand, cases: Vec<(i128, u32)>, fallback: u32): Result<unit, String> {
+    let (value, ty) = this.operand(mut emitter, module, function, scrutinee) |> try;
+    let text = llvmType(ty) |> try;
+    let mut written: Vec<String> = Vec.new();
+
+    for (let entry in cases) {
+      if (entry is (caseValue, caseTarget)) {
+        let label = caseText(ty, caseValue);
+
+        Vec.push(mut written, "{text} {label}, label %bb{caseTarget}");
+      }
+    }
+
+    let joined = joinTexts(written, " ");
+
+    this.line("switch {text} {value}, label %bb{fallback} [ {joined} ]");
+    return Result.Ok { value: () };
+  }
+
+  let terminateCall(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, callee: Callee, args: Vec<Operand>, destination: Option<IrPlace>, next: Option<u32>, loc: Option<Loc>): Result<unit, String> {
+    let c = directIn(callee, emitter.cAbi);
+
+    // A prelude function reads the place of this call on entry. One called
+    // from another is handed the outer call's place again: a function the
+    // outer one called in between may have set its own.
+    if (directIn(callee, emitter.library)) {
+      let at = this.allocationSite(mut emitter, module, function, loc);
+
+      this.line("store ptr {at}, ptr @struck_alloc_site");
+    }
+
+    let (target, signature, receiver) = this.callTarget(mut emitter, module, function, callee, args, loc) |> try;
+    let mut values: Vec<String> = Vec.new();
+    // C returns `Option` of a raw pointer as its address.
+    let inMemory = isMemory(signature.result) && !c;
+    let mut resultAt: Option<String> = Option.None;
+
+    if (inMemory) {
+      // The callee writes its result where the caller says.
+      let at = this.resultSlot(mut emitter, module, function, signature, destination) |> try;
+
+      Vec.push(mut values, "ptr {at}");
+      resultAt = Option.Some { value: at };
+    }
+
+    let mut count = Vec.len(args);
+
+    if (Vec.len(signature.params) < count) {
+      count = Vec.len(signature.params);
+    }
+
+    for (let index in 0..count) {
+      let value = this.callValue(mut emitter, module, function, args[index], receiver, index) |> try;
+
+      this.pushArgument(emitter, module, value, signature.params[index], c, mut values) |> try;
+    }
+
+    let mut resultText = String.new();
+
+    if (c) {
+      resultText = cResult(signature.result, module, emitter.extendsNarrow) |> try;
+    }
+    else {
+      resultText = returnType(signature.result) |> try;
+    }
+
+    let joined = joinTexts(values, ", ");
+    let call = "call {resultText} {target}({joined})";
+
+    this.finishCall(mut emitter, module, function, signature, destination, resultAt, call, c, inMemory) |> try;
+
+    if (next is .Some(following)) {
+      this.line("br label %bb{following}");
+    }
+    else {
+      this.line("unreachable");
+    }
+
+    return Result.Ok { value: () };
+  }
+
+  // The callee's address, its signature and, for a dynamic call, the
+  // receiver's address.
+  let callTarget(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, callee: Callee, args: Vec<Operand>, loc: Option<Loc>): Result<(String, IrSignature, Option<String>), String> {
+    return match (callee) {
+      | Direct { symbol }    => { directTarget(emitter, symbol) }
+      | Indirect { pointer } => { this.callIndirect(mut emitter, module, function, pointer, loc) }
+      | Dynamic { slot }     => { this.callDynamic(mut emitter, module, function, slot, args) }
+    };
+  }
+
+  // A function pointer's signature is its type's.
+  let callIndirect(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, pointer: Operand, loc: Option<Loc>): Result<(String, IrSignature, Option<String>), String> {
+    let ty = this.operandType(mut emitter, module, function, pointer) |> try;
+    let receiver: Option<String> = Option.None;
+
+    if (ty is .Fn { signature }) {
+      // The value may be `panic`, whose abort names this call's place.
+      if (UnorderedMap.contains(emitter.signatures, String.from(panicValue()))) {
+        let at = this.location(mut emitter, function, loc);
+
+        this.line("store ptr {at}, ptr @struck_call_site");
+      }
+
+      let target = this.argument(mut emitter, module, function, pointer) |> try;
+
+      return Result.Ok { value: (target, signature.clone(), receiver) };
+    }
+
+    return Result.Err { error: String.from("an indirect call of a value that isn't a function") };
+  }
+
+  // The slot's function, from the vtable next to the address; it takes the
+  // address alone.
+  let callDynamic(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, slot: u32, args: Vec<Operand>): Result<(String, IrSignature, Option<String>), String> {
+    let first = Vec.get(args, 0usize);
+
+    if (first is .Some(receiverOperand)) {
+      let ty = this.operandType(mut emitter, module, function, receiverOperand) |> try;
+
+      if (ty is .Ptr { mutable: _, target }) {
+        let targetType: View<IrType> = target;
+
+        if (targetType is .Dyn { index }) {
+          return this.dynamicSlot(mut emitter, module, function, slot, receiverOperand, index);
+        }
+      }
+
+      return Result.Err { error: String.from("a dynamic call through a value that isn't `&dyn`") };
+    }
+
+    return Result.Err { error: String.from("a dynamic call without a receiver") };
+  }
+
+  let dynamicSlot(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, slot: u32, first: Operand, index: u32): Result<(String, IrSignature, Option<String>), String> {
+    let found = dynMethod(module, index, slot);
+
+    if (Option.isNone(found)) {
+      return Result.Err { error: "no slot {slot} of dyn {index}" };
+    }
+
+    let method = Option.unwrap(move found);
+    let fat = this.argument(mut emitter, module, function, first) |> try;
+    let address = this.value("extractvalue \{ ptr, ptr } {fat}, 0");
+    let vtable = this.value("extractvalue \{ ptr, ptr } {fat}, 1");
+    let entry = this.value("getelementptr inbounds ptr, ptr {vtable}, i64 {slot}");
+    let routine = this.value("load ptr, ptr {entry}");
+    let mut params: Vec<IrType> = Vec.new();
+
+    Vec.push(mut params, IrType.pointer(false, IrType.Unit));
+
+    for (let param in method.params) {
+      Vec.push(mut params, param.clone());
+    }
+
+    let signature = IrSignature { params: params; result: method.result.clone() };
+
+    return Result.Ok { value: (routine, signature, Option.Some { value: address }) };
+  }
+
+  // Where a result in memory goes: the destination, or a stack slot.
+  let resultSlot(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, signature: IrSignature, destination: Option<IrPlace>): Result<String, String> {
+    if (destination is .Some(held)) {
+      if (Vec.len(held.projections) == 0) {
+        let (address, _) = this.address(mut emitter, module, function, held) |> try;
+
+        return Result.Ok { value: address };
+      }
+    }
+
+    let layout = emitter.layout(module, signature.result) |> try;
+
+    return Result.Ok { value: this.body.alloca(layout) };
+  }
+
+  // The `index`th argument's value: the receiver's address for a dynamic
+  // call's first.
+  let callValue(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, arg: Operand, receiver: Option<String>, index: usize): Result<String, String> {
+    if (index == 0) {
+      if (receiver is .Some(address)) {
+        return Result.Ok { value: address.clone() };
+      }
+    }
+
+    return this.argument(mut emitter, module, function, arg);
+  }
+
+  // Adds an argument of type `ty` to the call's values.
+  let pushArgument(mut this, emitter: Emitter, module: IrModule, value: str, ty: IrType, c: bool, mut values: Vec<String>): Result<unit, String> {
+    if (!c) {
+      let param = paramType(ty) |> try;
+
+      Vec.push(mut values, "{param} {value}");
+      return Result.Ok { value: () };
+    }
+
+    if (isText(ty)) {
+      // C takes `&str` as its address and length.
+      let address = this.value("extractvalue \{ ptr, i64 } {value}, 0");
+      let length = this.value("extractvalue \{ ptr, i64 } {value}, 1");
+
+      Vec.push(mut values, "ptr {address}");
+      Vec.push(mut values, "i64 {length}");
+      return Result.Ok { value: () };
+    }
+
+    if (isMemory(ty)) {
+      // One word: a raw pointer or a handle (04 §12.06).
+      let word = cWord(ty, module);
+      let loaded = this.value("load {word}, ptr {value}");
+
+      Vec.push(mut values, "{word} {loaded}");
+      return Result.Ok { value: () };
+    }
+
+    let extension = cExtension(ty, emitter.extendsNarrow);
+    let llvm = llvmType(ty) |> try;
+
+    Vec.push(mut values, "{llvm}{extension} {value}");
+    return Result.Ok { value: () };
+  }
+
+  // Writes the call and stores its result.
+  let finishCall(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, signature: IrSignature, destination: Option<IrPlace>, resultAt: Option<String>, call: str, c: bool, inMemory: bool): Result<unit, String> {
+    let isUnit = signature.result is .Unit;
+    let isNever = signature.result is .Never;
+    // A C function of `()` returns nothing to store.
+    let nothing = c && isUnit;
+
+    if (nothing || isNever) {
+      this.line(call);
+      return Result.Ok { value: () };
+    }
+
+    if (inMemory) {
+      this.line(call);
+      return this.copyResult(mut emitter, module, function, destination, resultAt);
+    }
+
+    if (destination is .Some(place)) {
+      if (c && isMemory(signature.result)) {
+        let word = cWord(signature.result, module);
+        let wordResult = this.value(call);
+        let (wordAddress, _) = this.address(mut emitter, module, function, place) |> try;
+
+        this.line("store {word} {wordResult}, ptr {wordAddress}");
+        return Result.Ok { value: () };
+      }
+
+      let plainResult = this.value(call);
+      let (plainAddress, plainType) = this.address(mut emitter, module, function, place) |> try;
+
+      return this.store(plainType, plainResult, plainAddress);
+    }
+
+    this.value(call);
+    return Result.Ok { value: () };
+  }
+
+  // Copies a result written in a stack slot to a destination that has
+  // projections.
+  let copyResult(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, destination: Option<IrPlace>, resultAt: Option<String>): Result<unit, String> {
+    if (destination is .Some(place)) {
+      if (resultAt is .Some(at)) {
+        if (Vec.len(place.projections) > 0) {
+          let (address, ty) = this.address(mut emitter, module, function, place) |> try;
+
+          this.copyValue(mut emitter, module, address, at, ty) |> try;
+        }
+      }
+    }
+
+    return Result.Ok { value: () };
+  }
+
+  let terminateReturn(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, returned: Operand): Result<unit, String> {
+    if (function.abi is .C) {
+      if (function.result is .Unit) {
+        this.line("ret void");
+        return Result.Ok { value: () };
+      }
+
+      let held = operandPlace(returned);
+
+      if (isMemory(function.result) && Option.isSome(held)) {
+        let place = Option.unwrap(move held);
+        let word = cWord(function.result, module);
+        let (address, _) = this.address(mut emitter, module, function, place) |> try;
+        let loaded = this.value("load {word}, ptr {address}");
+
+        this.line("ret {word} {loaded}");
+        return Result.Ok { value: () };
+      }
+    }
+
+    if (isMemory(function.result)) {
+      this.write(mut emitter, module, function, returned, "%ret", function.result) |> try;
+      this.line("ret void");
+      return Result.Ok { value: () };
+    }
+
+    let (value, ty) = this.operand(mut emitter, module, function, returned) |> try;
+    let llvm = llvmType(ty) |> try;
+
+    this.line("ret {llvm} {value}");
+    return Result.Ok { value: () };
+  }
+
+  let terminateAbort(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, abort: AbortKind, loc: Option<Loc>): Result<unit, String> {
+    // In a prelude function, the call in the program that ran it
+    // (03 §09.05).
+    let at = this.allocationSite(mut emitter, module, function, loc);
+    let none: Option<Operand> = Option.None;
+
+    if (abort is .Overflow) {
+      return this.abortWith(mut emitter, module, function, at, abortOverflow(), none, none, none);
+    }
+
+    if (abort is .DivideByZero) {
+      return this.abortWith(mut emitter, module, function, at, abortDivideByZero(), none, none, none);
+    }
+
+    if (abort is .Bounds { index, length }) {
+      let indexOperand = Option.Some { value: index.clone() };
+      let lengthOperand = Option.Some { value: length.clone() };
+
+      return this.abortWith(mut emitter, module, function, at, abortBounds(), none, indexOperand, lengthOperand);
+    }
+
+    if (abort is .Panic { message }) {
+      let held = Option.Some { value: message.clone() };
+
+      return this.abortWith(mut emitter, module, function, at, abortPanic(), held, none, none);
+    }
+
+    if (abort is .Boundary { offset }) {
+      let held = Option.Some { value: offset.clone() };
+
+      return this.abortWith(mut emitter, module, function, at, abortBoundary(), none, held, none);
+    }
+
+    if (abort is .Assert { sides }) {
+      if (sides is .Some(pair)) {
+        if (pair is (left, right)) {
+          this.assertSide(mut emitter, module, function, entryAssertLeft(), left) |> try;
+          this.assertSide(mut emitter, module, function, entryAssertRight(), right) |> try;
+        }
+      }
+
+      return this.abortWith(mut emitter, module, function, at, abortAssert(), none, none, none);
+    }
+
+    return this.abortWith(mut emitter, module, function, at, abortUnreachable(), none, none, none);
+  }
+
+  // The report hook's call: the code, where, the message's text and the
+  // index and length of a bounds failure.
+  let abortWith(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, at: str, code: u32, message: Option<Operand>, index: Option<Operand>, length: Option<Operand>): Result<unit, String> {
+    let mut pointer = String.from("null");
+    let mut size = String.from("0");
+
+    if (message is .Some(held)) {
+      let (value, _) = this.operand(mut emitter, module, function, held) |> try;
+
+      pointer = this.value("extractvalue \{ ptr, i64 } {value}, 0");
+      size = this.value("extractvalue \{ ptr, i64 } {value}, 1");
+    }
+
+    let indexText = this.abortWord(mut emitter, module, function, index) |> try;
+    let lengthText = this.abortWord(mut emitter, module, function, length) |> try;
+
+    this.line("call void @struck_abort(i32 {code}, ptr {at}, ptr {pointer}, i64 {size}, i64 {indexText}, i64 {lengthText})");
+    this.line("unreachable");
+    return Result.Ok { value: () };
+  }
+
+  let abortWord(mut this, mut emitter: Emitter, module: IrModule, function: IrFunction, operand: Option<Operand>): Result<String, String> {
+    if (operand is .Some(held)) {
+      let (value, _) = this.operand(mut emitter, module, function, held) |> try;
+
+      return Result.Ok { value: value };
+    }
+
+    return Result.Ok { value: String.from("0") };
+  }
+}

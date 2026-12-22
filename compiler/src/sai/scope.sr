@@ -1,0 +1,1260 @@
+import ast(joinTexts);
+import lexer(lex);
+import parser(parse);
+import project:path(normalizeSourcePath);
+import project:prelude(preludeModule);
+import sai:at(named, symbolAtKind, wordAt);
+import sai:handlers(applyOverlays);
+import sai:helpers(projectError);
+import sai:imports(jsonArray, jsonCheckObject, jsonInvalidType, jsonNumber, jsonObject, jsonOptional, jsonPut, jsonPutText, jsonReadItems, jsonReadOptionalText, jsonReadOverlays, jsonReadText, jsonReadU32, jsonRequired, jsonText);
+import sai:keywords(keywordsAt);
+import semantic(typeExprText);
+import semantic:info(typeExprFromType);
+
+
+impl ScopeNamesParams = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "path", jsonText(this.path));
+    jsonPut(mut fields, "offset", jsonNumber(u64.from(this.offset)));
+
+    if (this.sources is .Some(overlays)) {
+      let mut items: Vec<Json> = Vec.new();
+
+      for (let overlay in overlays) {
+        Vec.push(mut items, overlay.toJson());
+      }
+
+      jsonPut(mut fields, "sources", jsonArray(move items));
+    }
+    else {
+      jsonPut(mut fields, "sources", Json.Null);
+    }
+
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<ScopeNamesParams, String> {
+    jsonCheckObject(value, "ScopeNamesParams", "path offset sources") |> try;
+
+    return Result.Ok(ScopeNamesParams {
+      path: jsonReadText(value, "path") |> try;
+      offset: jsonReadU32(value, "offset") |> try;
+      sources: jsonReadOverlays(value, "sources") |> try;
+    });
+  }
+}
+
+impl ScopeNamesResult = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "context", this.context.toJson());
+    let mut items: Vec<Json> = Vec.new();
+
+    for (let name in this.names) {
+      Vec.push(mut items, name.toJson());
+    }
+
+    jsonPut(mut fields, "names", jsonArray(move items));
+    jsonPut(mut fields, "meta", this.meta.toJson());
+
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<ScopeNamesResult, String> {
+    jsonCheckObject(value, "ScopeNamesResult", "context names meta") |> try;
+    let contextJson = jsonRequired(value, "context") |> try;
+    let context = ScopeContext.fromJson(contextJson) |> try;
+    let mut names: Vec<ScopeName> = Vec.new();
+
+    let namesItems = jsonReadItems(value, "names") |> try;
+
+    for (let entry in namesItems) {
+      Vec.push(mut names, ScopeName.fromJson(entry) |> try);
+    }
+
+    let metaJson = jsonRequired(value, "meta") |> try;
+
+    return Result.Ok(ScopeNamesResult {
+      context: context;
+      names: names;
+      meta: ResultMeta.fromJson(metaJson) |> try;
+    });
+  }
+}
+
+impl ScopeContext = {
+  let toJson(this): Json {
+    return match (this) {
+      | Scope    => { jsonText("scope") }
+      | Member   => { jsonText("member") }
+      | MatchArm => { jsonText("match_arm") }
+    };
+  }
+
+  let fromJson(value: Json): Result<ScopeContext, String> {
+    let .Some(name) = value.asText() else {
+      return Result.Err(jsonInvalidType(value, "enum ScopeContext"));
+    };
+
+    if (name == "scope") {
+      return Result.Ok(ScopeContext.Scope);
+    }
+
+    if (name == "member") {
+      return Result.Ok(ScopeContext.Member);
+    }
+
+    if (name == "match_arm") {
+      return Result.Ok(ScopeContext.MatchArm);
+    }
+
+    return Result.Err("unknown variant `{name}`, expected one of `scope`, `member`, `match_arm`");
+  }
+}
+
+impl ScopeName = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "name", jsonText(this.name));
+    jsonPut(mut fields, "kind", this.kind.toJson());
+    jsonPutText(mut fields, "detail", this.detail);
+
+    if (this.symbol is .Some(symbol)) {
+      jsonPut(mut fields, "symbol", symbol.toJson());
+    }
+
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<ScopeName, String> {
+    jsonCheckObject(value, "ScopeName", "name kind detail symbol") |> try;
+    let name = jsonReadText(value, "name") |> try;
+    let kindJson = jsonRequired(value, "kind") |> try;
+    let kind = SymbolAtKind.fromJson(kindJson) |> try;
+    let detail = jsonReadOptionalText(value, "detail") |> try;
+    let mut symbol: Option<SymbolRef> = Option.None;
+
+    if (jsonOptional(value, "symbol") is .Some(found)) {
+      symbol = Option.Some(SymbolRef.fromJson(found) |> try);
+    }
+
+    return Result.Ok(ScopeName { name: name; kind: kind; detail: detail; symbol: symbol });
+  }
+}
+
+impl ScopeLookup = {
+  let module(this, checked: CheckedProject): Option<usize> {
+    let mut index: usize = 0;
+
+    for (let module in checked.resolved.modules) {
+      if (module.sourcePath == this.path) {
+        return Option.Some(index);
+      }
+
+      index = index + 1;
+    }
+
+    return Option.None;
+  }
+
+  let inScope(this, checked: CheckedProject, offset: usize): Vec<ScopeName> {
+    let at = u32.fromLossy(offset);
+    // The innermost declaration of a name hides the others: latest start
+    // first, in written order among equal starts.
+    let mut order: Vec<(u32, usize)> = Vec.new();
+    let mut position: usize = 0;
+
+    for (let local in checked.resolved.locals) {
+      let declaration: View<SourceRange> = local.declaration;
+      // `this` and a recursive function's own name are declared by the
+      // whole function: visible all through it.
+      let whole = declaration.endByte >= local.scopeEnd;
+
+      if (declaration.path == this.path && declaration.startByte <= at && at <= local.scopeEnd && (whole || declaration.endByte <= at)) {
+        Vec.push(mut order, (4294967295u32 - declaration.startByte, position));
+      }
+
+      position = position + 1;
+    }
+
+    Vec.sort(mut order);
+    let mut seen: UnorderedSet<String> = UnorderedSet.new();
+    let mut names: Vec<ScopeName> = Vec.new();
+
+    for (let entry in order) {
+      if (entry is (_, index)) {
+        let local: View<LocalBinding> = checked.resolved.locals[index];
+
+        if (UnorderedSet.insert(mut seen, local.name.clone())) {
+          Vec.push(mut names, ScopeName {
+            name: local.name.clone();
+            kind: SymbolAtKind.Local;
+            detail: localDetail(checked, local.node);
+            symbol: Option.None;
+          });
+        }
+      }
+    }
+
+    let here = hereOf(this, checked);
+    let imported = this.imports(checked);
+
+    for (let info in checked.model.symbols) {
+      let symbol: View<SymbolRef> = info.symbol;
+
+      let listed =
+        symbol.kind == SemanticSymbolKind.Type
+        || symbol.kind == SemanticSymbolKind.Function
+        || symbol.kind == SemanticSymbolKind.Value
+        || symbol.kind == SemanticSymbolKind.Trait;
+
+      if (listed && !symbol.name.contains(".") && !UnorderedSet.contains(seen, symbol.name)) {
+        if (this.visibleAs(checked, info, here, imported) is .Some(name)) {
+          Vec.push(mut names, this.global(checked, name.clone(), info));
+        }
+      }
+    }
+
+    return names;
+  }
+
+  // The name this file sees a global by: its own, an import's alias, or
+  // the prelude's and builtins' (every one of theirs is in scope).
+  let visibleAs(this, checked: CheckedProject, info: SymbolInfo, here: str, imports: OrderedMap<(String, String), String>): Option<String> {
+    let symbol: View<SymbolRef> = info.symbol;
+
+    if (symbol.module == here || symbol.module == preludeModule() || symbol.module == "builtin") {
+      return Option.Some(symbol.name.clone());
+    }
+
+    if (OrderedMap.get(imports, (symbol.module.clone(), symbol.name.clone())) is .Some(alias)) {
+      return Option.Some(alias.clone());
+    }
+
+    return Option.None;
+  }
+
+  // `import geometry:{ area as size }` names `area` as `size`.
+  let imports(this, checked: CheckedProject): OrderedMap<(String, String), String> {
+    let mut found: OrderedMap<(String, String), String> = OrderedMap.new();
+
+    let .Some(index) = this.module(checked) else { return found; };
+
+    let module: View<ResolvedModule> = checked.resolved.modules[index];
+
+    for (let declaration in module.ast.declarations) {
+      let kind: View<DeclarationKind> = declaration.kind;
+
+      if (kind is Import { declaration: imported }) {
+        addImports(mut found, imported);
+      }
+    }
+
+    return found;
+  }
+
+  // The type a name written just before `dot` names, as this file sees it:
+  // `Vec` in `Vec.`, even when `Vec.` alone doesn't resolve.
+  let typeNamedBefore(this, checked: CheckedProject, dot: usize): Option<(String, String)> {
+    let (start, end) = wordAt(this.text, dot) |> try;
+
+    if (end != dot || (start > 0 && String.byteAt(this.text, start - 1) == b'.')) {
+      return Option.None;
+    }
+
+    let word = String.from(this.text[start..end]);
+    let here = hereOf(this, checked);
+    let imported = this.imports(checked);
+
+    for (let info in checked.model.symbols) {
+      if (info.symbol.kind == SemanticSymbolKind.Type) {
+        let visible = this.visibleAs(checked, info, here, imported);
+
+        if (visible is .Some(name) && name == word) {
+          return Option.Some((info.symbol.module.clone(), info.symbol.name.clone()));
+        }
+      }
+    }
+
+    return Option.None;
+  }
+
+  // After the `.` at `dot`: a type's variants and functions, or a value's
+  // fields and methods.
+  let members(this, checked: CheckedProject, dot: usize): Vec<ScopeName> {
+    let at = u32.fromLossy(dot);
+    let associated = this.associatedTypes(checked, at);
+
+    if (Option.isSome(associated)) {
+      return Option.unwrap(move associated);
+    }
+
+    for (let reference in checked.resolved.references) {
+      let target: View<ReferenceTarget> = reference.target;
+
+      if (target is Global { key } && key.kind == SymbolKind.Type && reference.range.path == this.path && reference.range.endByte == at) {
+        let module = joinTexts(key.module, ":");
+        let none: Vec<String> = Vec.new();
+
+        return this.owned(checked, module, key.name, none);
+      }
+    }
+
+    let mut best: Option<usize> = Option.None;
+    let mut bestSize: u32 = 0;
+    let mut index: usize = 0;
+
+    for (let expression in FileVec.items(checked.model.expressions)) {
+      if (expression.range.path == this.path && expression.range.endByte == at && expression.range.startByte < at && Option.isSome(expression.typeName)) {
+        let size = at - expression.range.startByte;
+
+        if (Option.isNone(best) || size < bestSize) {
+          best = Option.Some(index);
+          bestSize = size;
+        }
+      }
+
+      index = index + 1;
+    }
+
+    let owner = expressionOwner(checked, best);
+
+    if (Option.isNone(owner)) {
+      let before = this.typeNamedBefore(checked, dot);
+
+      if (before is .Some(found) && found is (module, name)) {
+        let none: Vec<String> = Vec.new();
+
+        return this.owned(checked, module, name, none);
+      }
+
+      return Vec.new();
+    }
+
+    let (module, name) = Option.unwrap(move owner);
+
+    return this.valueMembers(checked, module, name);
+  }
+
+  // After `S.` with `S` a type parameter: the associated types its bounds'
+  // traits declare, each named with its trait (01 §05.06). `None` when the
+  // name before the dot is no type parameter.
+  let associatedTypes(this, checked: CheckedProject, dot: u32): Option<Vec<ScopeName>> {
+    let resolved: View<ResolvedProject> = checked.resolved;
+    let mut parameter: Option<NodeKey> = Option.None;
+
+    for (let reference in resolved.references) {
+      let target: View<ReferenceTarget> = reference.target;
+
+      if (Option.isNone(parameter) && target is Local { name: _, declaration: _, node } && reference.range.path == this.path && reference.range.endByte == dot && NodeMap.contains(resolved.typeParameters, node)) {
+        parameter = Option.Some(node);
+      }
+    }
+
+    let found = parameter |> try;
+    let mut moduleIndex: Option<usize> = Option.None;
+    let mut index: usize = 0;
+
+    for (let module in resolved.modules) {
+      if (Option.isNone(moduleIndex) && module.id == found.module) {
+        moduleIndex = Option.Some(index);
+      }
+
+      index = index + 1;
+    }
+
+    let at = moduleIndex |> try;
+    let module: View<ResolvedModule> = resolved.modules[at];
+    let mut names: Vec<ScopeName> = Vec.new();
+
+    if (NodeMap.get(resolved.traitBounds, found) is .Some(bounds)) {
+      for (let bound in bounds) {
+        addAssociated(checked, module, bound, mut names);
+      }
+    }
+
+    return Option.Some(names);
+  }
+
+  let namesAt(this, checked: CheckedProject, tree: Module, source: SourceFile, word: TypedWord): (ScopeContext, Vec<ScopeName>) {
+    let fromAt = wordFrom(word);
+
+    // Past the agreed text, the check's offsets hold only up to it, and
+    // only for the function being edited.
+    if (fromAt > this.agreed && !this.editedWithin(tree, fromAt)) {
+      return (ScopeContext.Scope, Vec.new());
+    }
+
+    if (word.dot is .Some(dotAt)) {
+      // A `.` with no receiver before it, between a `match`'s arms, starts
+      // a variant pattern (06 §15.05).
+      let ahead: str = this.text[0..dotAt];
+      let before = String.from(ahead.trimEnd());
+
+      let leading =
+        before.endsWith("\{")
+        || before.endsWith("}")
+        || before.endsWith(",")
+        || Option.isSome(word.bar);
+
+      let variants: Option<Vec<ScopeName>> = if (leading) {
+        this.missingVariants(checked, tree, source, dotAt)
+      }
+      else {
+        Option.None
+      };
+
+      if (Option.isSome(variants)) {
+        let mut listed = Option.unwrap(move variants);
+        let mut names: Vec<ScopeName> = Vec.new();
+
+        for (let variant in Vec.drain(mut listed)) {
+          let mut renamed = variant;
+          renamed.name = afterLastDot(renamed.name);
+          Vec.push(mut names, move renamed);
+        }
+
+        return (ScopeContext.MatchArm, names);
+      }
+
+      if (dotAt > this.agreed) {
+        return (ScopeContext.Member, this.membersOfName(checked, dotAt));
+      }
+
+      return (ScopeContext.Member, this.members(checked, dotAt));
+    }
+
+    let variants = this.missingVariants(checked, tree, source, fromAt);
+
+    if (Option.isSome(variants)) {
+      return (ScopeContext.MatchArm, Option.unwrap(move variants));
+    }
+
+    return (ScopeContext.Scope, this.inScope(checked, Math.min(fromAt, this.agreed)));
+  }
+
+  // At `offset` between the arms of a `match` on a union: its variants that
+  // no arm lists, as `Union.Variant`. `None` elsewhere.
+  let missingVariants(this, checked: CheckedProject, tree: Module, source: SourceFile, offset: usize): Option<Vec<ScopeName>> {
+    let mut finder = MatchAt { offset: u32.fromLossy(offset); found: Option.None };
+
+    for (let declaration in tree.declarations) {
+      let kind: View<DeclarationKind> = declaration.kind;
+
+      if (kind is Function { function }) {
+        finder.visitFunction(function);
+      }
+
+      if (kind is Impl { declaration: implementation }) {
+        for (let method in implementation.methods) {
+          finder.visitFunction(method);
+        }
+      }
+    }
+
+    let .Some(found) = finder.found else { return Option.None; };
+
+    let (scrutineeSpan, listed) = found;
+    let scrutinee = source.range(scrutineeSpan);
+    let (unionModule, owner) = this.scrutineeType(checked, scrutinee) |> try;
+    let short = afterLastDot(owner);
+    let mut owned = this.owned(checked, unionModule, owner, listed);
+    let mut names: Vec<ScopeName> = Vec.new();
+
+    for (let member in Vec.drain(mut owned)) {
+      if (member.kind == SymbolAtKind.Variant) {
+        let mut renamed = member;
+        renamed.name = "{short}.{renamed.name}";
+        Vec.push(mut names, move renamed);
+      }
+    }
+
+    return Option.Some(names);
+  }
+
+  let scrutineeType(this, checked: CheckedProject, scrutinee: SourceRange): Option<(String, String)> {
+    let mut best: Option<usize> = Option.None;
+    let mut bestSize: u32 = 0;
+    let mut at: usize = 0;
+
+    // The widest expression of the scrutinee: the last of the widest, when
+    // the check read it where it is now.
+    let checkedHere = usize.fromLossy(scrutinee.endByte) <= this.agreed;
+
+    for (let expression in FileVec.items(checked.model.expressions)) {
+      if (checkedHere && expression.range.path == this.path && scrutinee.startByte <= expression.range.startByte && expression.range.endByte <= scrutinee.endByte && Option.isSome(expression.typeName)) {
+        let size = expression.range.endByte - expression.range.startByte;
+
+        if (Option.isNone(best) || size >= bestSize) {
+          best = Option.Some(at);
+          bestSize = size;
+        }
+      }
+
+      at = at + 1;
+    }
+
+    if (Option.isSome(best)) {
+      return expressionOwner(checked, best);
+    }
+
+    // A `match` newer than the check: its scrutinee, when a name, is a
+    // local the check saw.
+    let start = usize.fromLossy(scrutinee.startByte);
+    let end = usize.fromLossy(scrutinee.endByte);
+    let slice = this.text.slice(start, end) |> try;
+
+    return this.localType(checked, slice, start);
+  }
+
+  let localType(this, checked: CheckedProject, name: str, at: usize): Option<(String, String)> {
+    // The innermost local of that name in scope where the texts last
+    // agree before `at`.
+    let visibleAt = u32.fromLossy(Math.min(at, this.agreed));
+    let mut found: Option<NodeKey> = Option.None;
+    let mut foundStart: u32 = 0;
+
+    for (let local in checked.resolved.locals) {
+      let declaration: View<SourceRange> = local.declaration;
+
+      if (local.name == name && declaration.path == this.path && declaration.endByte <= visibleAt && visibleAt <= local.scopeEnd) {
+        if (Option.isNone(found) || declaration.startByte >= foundStart) {
+          found = Option.Some(local.node);
+          foundStart = declaration.startByte;
+        }
+      }
+    }
+
+    let node = found |> try;
+    let ty = NodeMap.get(checked.analysis.types.localTypes, node) |> try;
+    let typed = typeExprFromType(checked.analysis.types, ty) |> try;
+
+    return named(move typed);
+  }
+
+  let membersOfName(this, checked: CheckedProject, dot: usize): Vec<ScopeName> {
+    let .Some(found) = wordAt(this.text, dot) else { return Vec.new(); };
+
+    let (start, end) = found;
+
+    // A plain name: `p.`, `this.`, `Vec.`; a longer receiver needs a check.
+    if (end != dot || (start > 0 && String.byteAt(this.text, start - 1) == b'.')) {
+      return Vec.new();
+    }
+
+    let name = String.from(this.text[start..end]);
+
+    if (this.localType(checked, name, start) is .Some(owner) && owner is (module, typeName)) {
+      return this.valueMembers(checked, module, typeName);
+    }
+
+    if (this.typeNamedBefore(checked, dot) is .Some(owner) && owner is (module, typeName)) {
+      let none: Vec<String> = Vec.new();
+
+      return this.owned(checked, module, typeName, none);
+    }
+
+    return Vec.new();
+  }
+
+  let valueMembers(this, checked: CheckedProject, module: str, name: str): Vec<ScopeName> {
+    let mut names = this.fields(checked, module, name);
+    let none: Vec<String> = Vec.new();
+    let mut owned = this.owned(checked, module, name, none);
+
+    for (let member in Vec.drain(mut owned)) {
+      if (member.kind == SymbolAtKind.Method) {
+        Vec.push(mut names, move member);
+      }
+    }
+
+    return names;
+  }
+
+  let editedWithin(this, tree: Module, offset: usize): bool {
+    let at = u32.fromLossy(offset);
+    let mut start: Option<u32> = Option.None;
+
+    for (let declaration in tree.declarations) {
+      let kind: View<DeclarationKind> = declaration.kind;
+
+      if (kind is Function { function } && function.span.start <= at && at <= function.span.end) {
+        start = Option.Some(function.span.start);
+      }
+
+      if (kind is Impl { declaration: implementation }) {
+        for (let method in implementation.methods) {
+          if (method.span.start <= at && at <= method.span.end) {
+            start = Option.Some(method.span.start);
+          }
+        }
+      }
+    }
+
+    return start is .Some(found) && usize.fromLossy(found) <= this.agreed;
+  }
+
+  // The variants and methods of `owner` in `module`, by their last segment,
+  // leaving out `except`.
+  let owned(this, checked: CheckedProject, module: str, owner: str, except: Vec<String>): Vec<ScopeName> {
+    let prefix = "{owner}.";
+    let mut names: Vec<ScopeName> = Vec.new();
+
+    for (let info in checked.model.symbols) {
+      let kind = info.symbol.kind;
+
+      let member =
+        kind == SemanticSymbolKind.Variant
+        || kind == SemanticSymbolKind.Method
+        || kind == SemanticSymbolKind.Function;
+
+      if (info.symbol.module == module && member && info.symbol.name.startsWith(prefix)) {
+        let rest = String.from(info.symbol.name[String.len(prefix)..String.len(info.symbol.name)]);
+
+        if (!rest.contains(".") && !containsText(except, rest)) {
+          Vec.push(mut names, this.global(checked, move rest, info));
+        }
+      }
+    }
+
+    return names;
+  }
+
+  // The fields of the record `owner` in `module`, typed as its schema
+  // writes them.
+  let fields(this, checked: CheckedProject, module: str, owner: str): Vec<ScopeName> {
+    let mut names: Vec<ScopeName> = Vec.new();
+
+    for (let candidate in checked.resolved.modules) {
+      if (joinTexts(candidate.modulePath, ":") == module) {
+        addFields(candidate, owner, mut names);
+      }
+    }
+
+    return names;
+  }
+
+  let global(this, checked: CheckedProject, move name: String, info: SymbolInfo): ScopeName {
+    let mut detail: Option<String> = Option.None;
+
+    if (info.symbol.kind != SemanticSymbolKind.Type && info.symbol.kind != SemanticSymbolKind.Trait) {
+      if (info.typeExpr is .Some(ty)) {
+        detail = Option.Some(typeExprText(ty));
+      }
+    }
+
+    return ScopeName {
+      name: name;
+      kind: symbolAtKind(info.symbol.kind);
+      detail: detail;
+      symbol: Option.Some(info.symbol.clone());
+    };
+  }
+}
+
+impl MatchAt = {
+  let visitFunction(mut this, function: Function): unit {
+    if (function.body is .Some(body)) {
+      this.visitBlock(body);
+    }
+  }
+
+  let visitBlock(mut this, block: Block): unit {
+    for (let statement in block.statements) {
+      this.visitStatement(statement);
+    }
+
+    if (block.tail is .Some(tail)) {
+      this.visitExpression(tail);
+    }
+  }
+
+  let visitStatement(mut this, statement: Statement): unit {
+    match (statement) {
+      | Binding { binding } => {
+          this.visitExpression(binding.value);
+        }
+      | Destructure { pattern: _, value, span: _ } => {
+          this.visitExpression(value);
+        }
+      | Function { function } => {
+          this.visitFunction(function);
+        }
+      | Return { value, span: _ } => {
+          if (value is .Some { value: inner }) {
+            this.visitExpression(inner);
+          }
+        }
+      | Assignment { target, value, span: _ } => {
+          this.visitExpression(target);
+          this.visitExpression(value);
+        }
+      | CompoundAssignment { operator: _, target, value, span: _ } => {
+          this.visitExpression(target);
+          this.visitExpression(value);
+        }
+      | Expression { expression, discarded: _, span: _ } => {
+          this.visitExpression(expression);
+        }
+      | Unsafe { block, span: _ } => {
+          this.visitBlock(block);
+        }
+      | If { condition, thenBlock, elseBlock, span: _ } => {
+          this.visitExpression(condition);
+          this.visitBlock(thenBlock);
+
+          if (elseBlock is .Some { value: otherwise }) {
+            this.visitBlock(otherwise);
+          }
+        }
+      | ForEach { bindingId: _, binding: _, bindingSpan: _, mutable: _, iterable, body, isParallel: _, span: _ } => {
+          this.visitExpression(iterable);
+          this.visitBlock(body);
+        }
+      | ForC { statement: step } => {
+          this.visitExpression(step.binding.value);
+          this.visitExpression(step.condition);
+          this.visitExpression(step.updateTarget);
+          this.visitExpression(step.updateValue);
+          this.visitBlock(step.body);
+        }
+      | While { condition, body, span: _ } => {
+          this.visitExpression(condition);
+          this.visitBlock(body);
+        }
+      | FieldLoop { bindingId: _, binding: _, bindingSpan: _, ty: _, body, span: _ } => {
+          this.visitBlock(body);
+        }
+    };
+  }
+
+  let visitExpression(mut this, expression: Expression): unit {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is Match { scrutinee, arms }) {
+      let found = matchHere(this.offset, expression.span, scrutinee.span, arms);
+
+      if (Option.isSome(found)) {
+        this.found = found;
+      }
+    }
+
+    match (kind) {
+      | Name { name: _ } => {}
+      | Literal { literal: _ } => {}
+      | Placeholder => {}
+      | Call { callee, arguments } => {
+          this.visitExpression(callee);
+
+          for (let argument in arguments) {
+            this.visitExpression(argument);
+          }
+        }
+      | Unary { operator: _, operand } => {
+          this.visitExpression(operand);
+        }
+      | Field { value, name: _ } => {
+          this.visitExpression(value);
+        }
+      | Turbofish { value, arguments: _ } => {
+          this.visitExpression(value);
+        }
+      | Index { value, index } => {
+          this.visitExpression(value);
+          this.visitExpression(index);
+        }
+      | Range { start, end } => {
+          this.visitExpression(start);
+          this.visitExpression(end);
+        }
+      | Binary { operator: _, left, right } => {
+          this.visitExpression(left);
+          this.visitExpression(right);
+        }
+      | Tuple { elements } => {
+          for (let element in elements) {
+            this.visitExpression(element);
+          }
+        }
+      | ArrayLiteral { elements } => {
+          for (let element in elements) {
+            this.visitExpression(element);
+          }
+        }
+      | Record { typePath: _, fields } => {
+          for (let field in fields) {
+            match (field) {
+              | Field { name: _, nameSpan: _, value } => { this.visitExpression(value); }
+              | Update { value }                      => { this.visitExpression(value); }
+            };
+          }
+        }
+      | If { condition, thenBlock, elseBlock } => {
+          this.visitExpression(condition);
+          this.visitBlock(thenBlock);
+          this.visitBlock(elseBlock);
+        }
+      | Match { scrutinee, arms } => {
+          this.visitExpression(scrutinee);
+
+          for (let arm in arms) {
+            if (arm.guard is .Some { value: guard }) {
+              this.visitExpression(guard);
+            }
+
+            this.visitBlock(arm.block);
+          }
+        }
+      | Variant { name: _, payload } => {
+          match (payload) {
+            | None => {}
+            | Positional { arguments } => {
+                for (let argument in arguments) {
+                  this.visitExpression(argument);
+                }
+              }
+            | Record { fields } => {
+                for (let field in fields) {
+                  match (field) {
+                    | Field { name: _, nameSpan: _, value } => { this.visitExpression(value); }
+                    | Update { value }                      => { this.visitExpression(value); }
+                  };
+                }
+              }
+          };
+        }
+      | Is { value, pattern: _ } => {
+          this.visitExpression(value);
+        }
+      | Lambda { isMove: _, parameters: _, body, parameterSpans: _ } => {
+          this.visitBlock(body);
+        }
+    };
+  }
+}
+
+export let scopeNames(session: SaiSession, move params: ScopeNamesParams): Result<ScopeNamesResult, SaiCallError> {
+  let mut project = session.loadProject() |> try;
+
+  if (params.sources is .Some(overlays)) {
+    applyOverlays(mut project, overlays.clone()) |> try;
+  }
+
+  let path = normalizeSourcePath(params.path) |> Result.unwrapOr(params.path.clone());
+  let mut sourceIndex: Option<usize> = Option.None;
+  let mut index: usize = 0;
+
+  for (let module in project.modules) {
+    if (Option.isNone(sourceIndex) && module.sourcePath == path) {
+      sourceIndex = Option.Some(index);
+    }
+
+    index = index + 1;
+  }
+
+  let .Some(found) = sourceIndex else {
+    return Result.Err(SaiCallError.Operation {
+      error: SaiError.notFound("file.not_found", "path", jsonText(params.path));
+    });
+  };
+
+  let text = String.from(project.modules[found].source.text());
+  let word = typedWordAt(text, usize.fromLossy(params.offset));
+  let fromAt = wordFrom(word);
+
+  // After a `.`, a `0` would join the receiver's name (`p0`).
+  let stops: Vec<String> = if (Option.isSome(word.dot)) {
+    Vec.from([String.from(" "), String.from(";")])
+  }
+  else {
+    Vec.from([String.from(" "), String.from("0"), String.from("0;"), String.from(";")])
+  };
+
+  // Each edit is only parsed; the one with the fewest syntax errors (the
+  // first with none) is checked. The rest of the file's own errors are the
+  // same for every edit.
+  let mut best: Option<ModuleSource> = Option.None;
+  let mut fewest: usize = 0;
+  let mut done = false;
+
+  for (let stop in stops) {
+    if (!done) {
+      let module = ModuleSource.new(path, blanked(text, word, stop))
+        |> Result.mapErr((error) => SaiCallError.Operation { error: projectError(error) }) |> try;
+
+      let errors = errorCount(module);
+
+      if (Option.isNone(best) || errors < fewest) {
+        fewest = errors;
+        best = Option.Some(module);
+      }
+
+      done = errors == 0;
+    }
+  }
+
+  let module = Option.unwrap(move best);
+  let mut attempt = project;
+  Vec.retain(mut attempt.modules, (candidate) => candidate.sourcePath != path);
+  Vec.push(mut attempt.modules, move module);
+  Vec.sortBy(mut attempt.modules, (candidate) => candidate.sourcePath.clone());
+  let (checked, snapshot) = session.checkAside(move attempt) |> try;
+  // The checked text is `text` with the word blanked, as long.
+  let lookup = ScopeLookup { path: path.clone(); text: text.clone(); agreed: String.len(text) };
+
+  let .Some(checkedIndex) = lookup.module(checked) else {
+    return Result.Err(SaiCallError.Operation {
+      error: SaiError.notFound("file.not_found", "path", jsonText(params.path));
+    });
+  };
+
+  let checkedModule: View<ResolvedModule> = checked.resolved.modules[checkedIndex];
+  let (context, answered) = lookup.namesAt(checked, checkedModule.ast, checkedModule.source, word);
+  let mut names = answered;
+
+  if (context == ScopeContext.Scope && session.atLeast("1.50.0")) {
+    Vec.extend(mut names, keywordNamesAt(path, text, usize.fromLossy(params.offset)));
+  }
+
+  return Result.Ok(ScopeNamesResult {
+    context: context;
+    names: sortedUnique(move names);
+    meta: ResultMeta {
+      truncated: false;
+      continuation: Option.None;
+      snapshot: session.metaSnapshot(snapshot);
+    };
+  });
+}
+
+// What the cursor at `offset` in `text`, a file of the project `checked`
+// read, can complete, from that check alone: the language server's answer
+// without a check of the newest text (05 §14.01.06 "Completion"). `None`
+// when the check can't tell, as when the edits since it reach outside the
+// function being edited, or it gives no names.
+export let quickScopeNames(checked: CheckedProject, path: str, text: str, offset: usize): Option<(ScopeContext, Vec<ScopeName>)> {
+  let normal = normalizeSourcePath(path) |> Result.unwrapOr(String.from(path));
+  let mut lookup = ScopeLookup { path: normal.clone(); text: String.from(text); agreed: 0 };
+  let index = lookup.module(checked) |> try;
+  lookup.agreed = commonPrefix(checked.resolved.modules[index].source.text(), text);
+  let word = typedWordAt(text, offset);
+
+  // The file as it is now, parsed alone, finds a `match` the check didn't
+  // read; its names come from the check.
+  let module = ModuleSource.new(normal, blanked(text, word, " ")) |> Result.ok() |> try;
+  let parsed = parse(module.source, lex(module.source));
+  let (context, found) = lookup.namesAt(checked, parsed.tree, module.source, word);
+
+  if (Vec.len(found) == 0) {
+    return Option.None;
+  }
+
+  let mut names = found;
+
+  if (context == ScopeContext.Scope) {
+    Vec.extend(mut names, keywordNamesAt(normal, text, offset));
+  }
+
+  return Option.Some((context, sortedUnique(move names)));
+}
+
+// The keywords the word being typed at `offset` of `text`, the file at
+// `path`, can be: none after a `.` or an arm's `|` (04 §11.03.11).
+export let keywordNamesAt(path: str, text: str, offset: usize): Vec<ScopeName> {
+  let word = typedWordAt(text, offset);
+
+  if (Option.isSome(word.dot) || Option.isSome(word.bar)) {
+    return Vec.new();
+  }
+
+  return keywordsAt(path, text, word.start, word.end);
+}
+
+// Whether the word being typed at `offset` of `text` follows a `.` or an
+// arm's `|`.
+export let typedAfterDotOrBar(text: str, offset: usize): bool {
+  let word = typedWordAt(text, offset);
+  return Option.isSome(word.dot) || Option.isSome(word.bar);
+}
+
+// The word being typed at `offset` (a character's start), the `.` before
+// it, and an arm's `|` before that. A word that starts at the cursor isn't
+// being typed.
+let typedWordAt(text: str, at: usize): TypedWord {
+  let length = String.len(text);
+  let mut offset = Math.min(at, length);
+
+  // An offset inside a character means the character's start.
+  while (Option.isNone(text.slice(0, offset))) {
+    offset = offset - 1;
+  }
+
+  let mut start = offset;
+  let mut end = offset;
+
+  if (wordAt(text, offset) is .Some(found) && found is (wordStart, wordEnd) && wordStart < offset) {
+    start = wordStart;
+    end = wordEnd;
+  }
+
+  let mut dot: Option<usize> = Option.None;
+
+  if (start > 0 && String.byteAt(text, start - 1) == b'.') {
+    dot = Option.Some(start - 1);
+  }
+
+  // A `|` before it starts a match arm (06 §15.05): the edit blanks it too,
+  // so the `match` parses with the cursor between its arms.
+  let bar = armBarBefore(text, Option.unwrapOr(dot, start));
+
+  return TypedWord { start: start; end: end; dot: dot; bar: bar };
+}
+
+// Where the edit that blanks the word starts: its `|`, its `.` or itself.
+let wordFrom(word: TypedWord): usize {
+  return Option.unwrapOr(word.bar, Option.unwrapOr(word.dot, word.start));
+}
+
+// `text` with the word being typed, its `.` and its `|` replaced by `stop`.
+let blanked(text: str, word: TypedWord, stop: str): String {
+  let fromAt = wordFrom(word);
+  let mut edited = String.from(text[0..fromAt]);
+  String.push(mut edited, blankFor(word.end > fromAt, stop, word.end - fromAt));
+  String.push(mut edited, text[word.end..String.len(text)]);
+
+  return edited;
+}
+
+// How many bytes the two texts begin with in common.
+let commonPrefix(left: str, right: str): usize {
+  let limit = Math.min(String.len(left), String.len(right));
+  let mut at: usize = 0;
+
+  while (at < limit && String.byteAt(left, at) == String.byteAt(right, at)) {
+    at = at + 1;
+  }
+
+  return at;
+}
+
+// Sorted by name, each name of one kind once.
+let sortedUnique(move names: Vec<ScopeName>): Vec<ScopeName> {
+  let mut sorted = names;
+  Vec.sortBy(mut sorted, (name) => name.name.clone());
+  let mut unique: Vec<ScopeName> = Vec.new();
+
+  for (let name in Vec.drain(mut sorted)) {
+    let count = Vec.len(unique);
+
+    if (count == 0 || unique[count - 1].name != name.name || unique[count - 1].kind != name.kind) {
+      Vec.push(mut unique, move name);
+    }
+  }
+
+  return unique;
+}
+
+// What replaces the word being typed and its `.`: the stop, padded with
+// spaces to the word's length, when something was typed.
+let blankFor(typed: bool, stop: str, length: usize): String {
+  if (typed) {
+    let mut blank = String.from(stop);
+    String.push(mut blank, " ".repeat(length.saturatingSub(String.len(stop))));
+
+    return blank;
+  }
+
+  if (stop == " ") {
+    return String.new();
+  }
+
+  // Nothing typed yet: `let x = ` still needs a value.
+  return String.from(stop);
+}
+
+// The `|` that ends the text before `at`, spaces aside, when it is no `||`.
+let armBarBefore(text: str, at: usize): Option<usize> {
+  let mut index = at;
+
+  while (index > 0 && (String.byteAt(text, index - 1) == b' ' || String.byteAt(text, index - 1) == b'\t')) {
+    index = index - 1;
+  }
+
+  if (index == 0 || String.byteAt(text, index - 1) != b'|') {
+    return Option.None;
+  }
+
+  if (index > 1 && String.byteAt(text, index - 2) == b'|') {
+    return Option.None;
+  }
+
+  return Option.Some(index - 1);
+}
+
+// The syntax errors of a module's text.
+let errorCount(module: ModuleSource): usize {
+  let parsed = parse(module.source, lex(module.source));
+  let mut count: usize = 0;
+
+  for (let diagnostic in parsed.diagnostics) {
+    if (diagnostic.severity == Severity.Error) {
+      count = count + 1;
+    }
+  }
+
+  return count;
+}
+
+let localDetail(checked: CheckedProject, node: NodeKey): Option<String> {
+  let ty = NodeMap.get(checked.analysis.types.localTypes, node) |> try;
+  let written = typeExprFromType(checked.analysis.types, ty) |> try;
+
+  return Option.Some(typeExprText(written));
+}
+
+// The module path of the file at hand, or the empty text.
+let hereOf(lookup: ScopeLookup, checked: CheckedProject): String {
+  if (lookup.module(checked) is .Some(index)) {
+    return joinTexts(checked.resolved.modules[index].modulePath, ":");
+  }
+
+  return String.new();
+}
+
+let addImports(mut found: OrderedMap<(String, String), String>, imported: ImportDeclaration) {
+  let module = joinTexts(imported.module, ":");
+
+  for (let item in imported.items) {
+    let mut alias = item.name.clone();
+
+    if (item.alias is .Some(written)) {
+      alias = written.clone();
+    }
+
+    let _ = OrderedMap.insert(mut found, (module.clone(), item.name.clone()), move alias);
+  }
+}
+
+// The type an expression of the model names, as its module and name.
+let expressionOwner(checked: CheckedProject, index: Option<usize>): Option<(String, String)> {
+  let at = index |> try;
+  let expression: View<ExpressionInfo> = FileVec.get(checked.model.expressions, at) |> try;
+
+  if (expression.typeName is .Some(written)) {
+    return named(written.clone());
+  }
+
+  return Option.None;
+}
+
+// The associated types of the trait a bound names.
+let addAssociated(checked: CheckedProject, module: ResolvedModule, bound: TypeExpression, mut names: Vec<ScopeName>) {
+  if (NodeMap.get(checked.resolved.referenceIndex, module.key(bound.id)) is .Some(target)) {
+    if (target is Global { key }) {
+      addTraitTypes(checked, key, mut names);
+    }
+  }
+}
+
+let addTraitTypes(checked: CheckedProject, key: SymbolKey, mut names: Vec<ScopeName>) {
+  let traitModule = joinTexts(key.module, ":");
+  let mut done = false;
+
+  for (let info in checked.model.types) {
+    if (!done && info.typeName.module == traitModule && info.typeName.name == key.name) {
+      done = true;
+
+      for (let name in info.associatedTypes) {
+        Vec.push(mut names, ScopeName {
+          name: name.clone();
+          kind: SymbolAtKind.Type;
+          detail: Option.Some(key.name.clone());
+          symbol: Option.None;
+        });
+      }
+    }
+  }
+}
+
+// The fields of each record `owner` the module declares.
+let addFields(candidate: ResolvedModule, owner: str, mut names: Vec<ScopeName>) {
+  for (let declaration in candidate.ast.declarations) {
+    let kind: View<DeclarationKind> = declaration.kind;
+
+    if (kind is Type { declaration: declared }) {
+      let definition: View<TypeDefinition> = declared.definition;
+
+      if (declared.name == owner && definition is Record { fields }) {
+        addFieldsOf(candidate, fields, mut names);
+      }
+    }
+  }
+}
+
+let addFieldsOf(candidate: ResolvedModule, fields: Vec<FieldDeclaration>, mut names: Vec<ScopeName>) {
+  for (let field in fields) {
+    let mut detail: Option<String> = Option.None;
+
+    if (candidate.source.text().slice(usize.fromLossy(field.ty.span.start), usize.fromLossy(field.ty.span.end)) is .Some(written)) {
+      detail = Option.Some(String.from(written));
+    }
+
+    Vec.push(mut names, ScopeName {
+      name: field.name.clone();
+      kind: SymbolAtKind.Field;
+      detail: detail;
+      symbol: Option.None;
+    });
+  }
+}
+
+let afterLastDot(name: str): String {
+  let length = String.len(name);
+  let mut start = length;
+
+  while (start > 0 && String.byteAt(name, start - 1) != b'.') {
+    start = start - 1;
+  }
+
+  return String.from(name[start..length]);
+}
+
+let containsText(texts: Vec<String>, text: str): bool {
+  for (let listed in texts) {
+    if (listed == text) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// A `match` whose arms hold `offset` outside any one arm: its scrutinee and
+// the variants its arms list.
+let matchHere(offset: u32, whole: Span, scrutinee: Span, arms: Vec<MatchArm>): Option<(Span, Vec<String>)> {
+  let inside = scrutinee.end < offset && offset < whole.end;
+  let mut inArm = false;
+
+  for (let arm in arms) {
+    if (arm.span.start <= offset && offset <= arm.span.end) {
+      inArm = true;
+    }
+  }
+
+  if (!inside || inArm) {
+    return Option.None;
+  }
+
+  let mut listed: Vec<String> = Vec.new();
+
+  for (let arm in arms) {
+    let pattern: View<PatternKind> = arm.pattern.kind;
+
+    if (pattern is Variant { path, payload: _ } && Vec.len(path) > 0) {
+      Vec.push(mut listed, path[Vec.len(path) - 1].clone());
+    }
+  }
+
+  return Option.Some((scrutinee, listed));
+}

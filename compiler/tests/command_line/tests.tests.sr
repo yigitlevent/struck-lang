@@ -1,0 +1,114 @@
+import command_line:test_helpers(defaultOptions, squareSource, testProject);
+import driver:test_helpers(writeFile);
+import native(clangAvailable);
+
+
+// `struck test` (05 §14.01.03).
+
+let reportOf(root: str): TestReport {
+  return Result.expect(collect(root, Option.None, defaultOptions()), "the project checks");
+}
+
+test "acceptsStruckTestWithAllTestsPassing" {
+  let root = testProject("command-line-test-pass", squareSource(), "test \"one\" \{\n    assert(square(1) == 1);\n}\n\ntest \"two\" \{\n    assert(square(2) == 4);\n}\n\n@effects(io)\ntest \"printed\" \{\n    print(\"hello\");\n    assert(square(3) == 9);\n}\n");
+
+  let report = reportOf(root);
+  let shown = human(report);
+  assert(shown.endsWith("ran 3 · failed 0 · not run 0\n"));
+  assert(!shown.contains("hello"));
+  assert(report.exitCode() == 0);
+}
+
+test "rejectsStruckTestWithAFailingEffectfulTest" {
+  let root = testProject("command-line-test-fail", squareSource(), "test \"one\" \{\n    assert(square(1) == 1);\n}\n\n@effects(io)\ntest \"noisy\" \{\n    print(\"hello\");\n    assert(square(3) == 10);\n}\n");
+
+  let report = reportOf(root);
+  let shown = human(report);
+  let expected = "FAIL tests/main.tests.sr:6 \"noisy\"\n  assert(square(3) == 10)\n         left:  9\n         right: 10\n  printed:\n    hello\n";
+  assert(shown.contains(expected));
+  assert(shown.endsWith("ran 2 · failed 1 · not run 0\n"));
+  assert(report.exitCode() == 1);
+}
+
+// The failure block `struck test` prints is the one 05 §13.08 shows.
+test "acceptsTheFailedAssertBlockTheDesignPageShows" {
+  let page = Result.expect(File.readText("../docs/design/05-tooling/13.08-verification-contracts.md"), "the page reads");
+  let marker = "```text\nFAIL ";
+  let found = Option.expect(page.find(marker), "the page shows the block");
+  let start = found + String.len("```text\n");
+  let rest = Option.unwrap(page.slice(start, String.len(page)));
+  let length = Option.expect(rest.find("```"), "the block ends");
+  let block = Option.unwrap(rest.slice(0, length));
+  let root = testProject("command-line-test-page-block", squareSource(), "test \"square of three\" \{\n  assert(square(3) == 10);\n}\n");
+
+  let shown = human(reportOf(root));
+  assert(shown.startsWith(block));
+}
+
+test "acceptsATestReachingFfiThroughHelpersAsNeedingANativeRun" {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  // Nothing states `unsafe`: the test's computed set has it (03 §09.03),
+  // so it runs natively, linking the C file that defines `add`.
+  let root = testProject("command-line-test-native-computed", "extern \"C\" \{\n    @effects() import let add(a: i32, b: i32): i32;\n}\n\nlet caller(): i32 \{\n    unsafe \{\n        return add(1, 2);\n    }\n    return 0;\n}\n\nlet outer(): i32 \{\n    return caller();\n}\n", "test \"through helpers\" \{\n    assert(outer() == 3);\n}\n");
+
+  writeFile(root, "c/add.c", "int add(int a, int b) \{ return a + b; }\n");
+  let mut link: Vec<String> = Vec.new();
+  Vec.push(mut link, Path.of(root).join("c/add.c").text.clone());
+  let options = TestOptions { native: false; link: link; libraries: Vec.new(); skip: Vec.new() };
+  let report = Result.expect(collect(root, Option.None, options), "the project checks");
+  assert(human(report).endsWith("ran 1 · failed 0 · not run 0\n"));
+}
+
+// 05 §14.01.08 "Linking C code": a native test links the manifest's C files
+// and libraries with no flag.
+test "acceptsANativeTestLinkingTheManifestsCFileAndLibrary" {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  let root = testProject("command-line-test-manifest-link", "extern \"C\" \{\n    @effects() import let cRoot(x: f64): i32;\n}\n\nlet root(x: f64): i32 \{\n    unsafe \{\n        return cRoot(x);\n    }\n    return 0;\n}\n", "test \"through the manifest\" \{\n    assert(root(49.0) == 7);\n}\n");
+
+  writeFile(root, "struck.json", "\{ \"name\": \"demo\", \"version\": \"0.1.0\", \"kind\": \"library\", \"links\": [\"m\"], \"c_sources\": [\"c/root.c\"] }\n");
+  writeFile(root, "c/root.c", "#include <math.h>\n#include <stdint.h>\nint32_t cRoot(double x) \{ return (int32_t)sqrt(x); }\n");
+  let shown = human(reportOf(root));
+  assert(shown.endsWith("ran 1 · failed 0 · not run 0\n"));
+}
+
+test "rejectsANativeTestWhoseCSymbolIsNotLinked" {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  let root = testProject("command-line-test-native", "extern \"C\" \{\n    @effects() import let add(a: i32, b: i32): i32;\n}\n\nlet caller(): i32 \{\n    unsafe \{\n        return add(1, 2);\n    }\n    return 0;\n}\n", "@effects(unsafe)\ntest \"through C\" \{\n    assert(caller() == 3);\n}\n");
+
+  let shown = human(reportOf(root));
+
+  assert(shown.contains("FAIL tests/main.tests.sr:2 \"through C\"")
+    && shown.contains("no linked object defines `add`"));
+
+  assert(shown.endsWith("ran 1 · failed 1 · not run 0\n"));
+}
+
+test "acceptsTheSameStruckTestJsonWithNative" {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  let root = testProject("command-line-test-native-json", squareSource(), "test \"one\" \{\n    print(\"one\");\n    assert(square(1) == 1);\n}\n\ntest \"two\" \{\n    assert(square(2) == 5);\n}\n");
+
+  let interpreted = Result.expect(throughSai(root, Option.None, defaultOptions()), "the project checks");
+
+  let native = Result.expect(throughSai(root, Option.None, TestOptions {
+    native: true;
+    link: Vec.new();
+    libraries: Vec.new();
+    skip: Vec.new();
+  }), "the project checks");
+
+  let first: Result<String, JsonError> = reportJson(interpreted).write();
+  let second: Result<String, JsonError> = reportJson(native).write();
+  assert(Result.expect(move first, "no float") == Result.expect(move second, "no float"));
+}

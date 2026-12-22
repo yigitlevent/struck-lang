@@ -1,0 +1,157 @@
+import format(format);
+import lsp:test_helpers(ask, canonical, changeText, compilerCrate, documentParams, ensure, failureOf, itemsOf, layerUri, merged, openText, published, resultOf);
+import sai:test_helpers(jsonAt, parsed, textAt);
+
+
+// The compiler's own prelude, edited in its layer files: checked,
+// navigated and formatted as the prelude (05 §14.01.06).
+
+// The lines of `text`, as Rust's `str::lines` counts them: a last line
+// without a `\n` counts, an empty one after the last `\n` doesn't.
+let lineCount(text: str): u32 {
+  let mut count: u32 = 0;
+  let mut index: usize = 0;
+
+  while (index < String.len(text)) {
+    if (String.byteAt(text, index) == 10u8) {
+      count = count + 1;
+    }
+
+    index = index + 1;
+  }
+
+  if (String.len(text) > 0 && !text.endsWith("\n")) {
+    count = count + 1;
+  }
+
+  return count;
+}
+
+// The codes and messages of `diagnostics`, for a failure's text.
+let codesOf(diagnostics: Vec<Json>): String {
+  let mut text = String.new();
+
+  for (let diagnostic in diagnostics) {
+    let code = textAt(diagnostic, "code");
+    let message = textAt(diagnostic, "message");
+    String.push(mut text, "{code} {message}; ");
+  }
+
+  return text;
+}
+
+// The compiler's own prelude is checked as the prelude, from the editor's
+// text and the other files on disk (05 §14.01.06).
+test "acceptsTheCompilersPreludeCheckedAsThePrelude" {
+  let (folder, schemaText, code) = compilerCrate("lsp-prelude", "let extraOperation(): i32;", "let extraOperation() \{ return 1; }");
+  let uri = layerUri(folder, "src/core/alloc.sr");
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, code);
+  let sent = server.flush();
+  let diagnostics = Option.expect(published(sent, uri), "a check of the prelude");
+  ensure(Vec.len(diagnostics) == 0, "no diagnostics: {codesOf(diagnostics)}");
+  let others: Array<str, 2> = ["src/core/core.sr", "types/core/concurrent.srd"];
+
+  for (let file in others) {
+    let other = published(sent, layerUri(folder, file));
+
+    ensure(Option.isSome(other)
+      && Vec.len(Option.unwrap(move other)) == 0, "{file} is checked with it");
+  }
+
+  let broken = "{code}\nlet extraOperation() \{ return true; }";
+  changeText(mut server, uri, 2, broken);
+  let editSent = server.flush();
+  let editDiagnostics = Option.expect(published(editSent, uri), "a check of the edit");
+  let lastLine = lineCount(broken) - 1;
+  let mut onLast = false;
+
+  for (let error in editDiagnostics) {
+    if (jsonAt(error, "range.start.line") == "{lastLine}") {
+      onLast = true;
+    }
+  }
+
+  ensure(onLast, "an error on the added line of its own file");
+}
+
+// A position in a layer file is a position in the prelude text the file is
+// part of, and an answer names the layer file and the line in it
+// (05 §14.01.06).
+test "acceptsNavigationBetweenThePreludesLayerFiles" {
+  let (folder, schemaFile, code) = compilerCrate("lsp-prelude-navigation", "impl Arena = \{ let extraOperation(): i32; }\n", "impl Arena = \{ let extraOperation() \{ return 1; } }\n");
+  let uri = layerUri(folder, "src/core/alloc.sr");
+  let schemaUri = layerUri(folder, "types/core/alloc.srd");
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, code);
+  let line = lineCount(code) - 1;
+  let params = merged(documentParams(uri), parsed("\{\"position\": \{\"line\": {line}, \"character\": 21}}"));
+  let locations = resultOf(ask(mut server, 20, "textDocument/definition", move params));
+  let schemaLine = lineCount(schemaFile) - 1;
+
+  ensure(textAt(locations, "0.uri") == schemaUri
+    && jsonAt(locations, "0.range.start.line") == "{schemaLine}"
+    && textAt(locations, "1.uri") == uri
+    && jsonAt(locations, "1.range.start.line")
+      == "{line}", "the signature and the body, each in its layer file {canonical(locations)}");
+
+  let symbols = itemsOf(resultOf(ask(mut server, 21, "textDocument/documentSymbol", documentParams(uri))));
+  let mut extra = false;
+  let mut panics = false;
+
+  for (let symbol in symbols) {
+    if (textAt(symbol, "name") == "extraOperation" && jsonAt(symbol, "range.start.line") == "{line}") {
+      extra = true;
+    }
+
+    if (textAt(symbol, "name") == "panic") {
+      panics = true;
+    }
+  }
+
+  ensure(extra && !panics, "this file's declarations alone, at their lines");
+}
+
+// Format Document on a layer file lays out the file's own text
+// (05 §14.01.06).
+test "acceptsFormattingALayerFileOfThePrelude" {
+  let (folder, schemaText, code) = compilerCrate("lsp-prelude-format", "", "");
+  let uri = layerUri(folder, "src/core/alloc.sr");
+  let messy = "{code}let   extraOperation(): i32 \{ return 1 ; }\n";
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, messy);
+  let params = merged(documentParams(uri), parsed("\{\"options\": \{\"tabSize\": 4, \"insertSpaces\": true}}"));
+  let response = ask(mut server, 22, "textDocument/formatting", move params);
+  let source = Result.expect(SourceFile.new(String.from("stl/src/core/alloc.sr"), messy.clone()), "a layer file fits a source file");
+  let expected = Result.expect(format(source), "the layer file formats");
+  let edits = resultOf(response);
+
+  ensure((edits is .Array { items: _ })
+    && Vec.len(itemsOf(edits)) == 1
+    && textAt(edits, "0.newText") == expected
+    && expected.endsWith("let extraOperation(): i32 \{ return 1; }\n"), "one edit with the file's own text laid out: {failureOf(response)}");
+}
+
+test "rejectsAPreludeBodyWithoutItsSignatureInTheOpenSchema" {
+  let (folder, schemaFile, codeText) = compilerCrate("lsp-prelude-schema", "", "impl Arena = \{ let extra() \{ return 1; } }");
+  let schemaUri = layerUri(folder, "types/core/alloc.srd");
+  let codeUri = layerUri(folder, "src/core/alloc.sr");
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, schemaUri, schemaFile);
+  let sent = server.flush();
+  // The body is in the file on disk, which isn't open.
+  let diagnostics = Option.expect(published(sent, codeUri), "the code file's diagnostics");
+  let mut unmatched = false;
+
+  for (let error in diagnostics) {
+    if (textAt(error, "code") == "R0014") {
+      unmatched = true;
+    }
+  }
+
+  ensure(unmatched, "R0014: {codesOf(diagnostics)}");
+  changeText(mut server, schemaUri, 2, "{schemaFile}impl Arena = \{ let extra(): i32; }");
+  let fixedSent = server.flush();
+  let fixedDiagnostics = Option.expect(published(fixedSent, codeUri), "the code file's diagnostics");
+  ensure(Vec.len(fixedDiagnostics) == 0, "no diagnostics: {codesOf(fixedDiagnostics)}");
+}

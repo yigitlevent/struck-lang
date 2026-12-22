@@ -1,0 +1,160 @@
+// `struck init`: a new project directory.
+
+import command_line(usageError, writeLine);
+import project:manifest(parseManifest);
+import project:packages(compilerLine, compilerVersion);
+import target(hostTargetFor);
+
+
+// The bytes of `text`.
+let bytesOf(text: str): Vec<u8> {
+  let mut bytes: Vec<u8> = Vec.new();
+
+  for (let byte in String.bytes(text)) {
+    Vec.push(mut bytes, byte);
+  }
+
+  return bytes;
+}
+
+// The generated `AGENTS.md`, a short guide for agents writing Struck.
+export let agentsGuide(name: str): String {
+  let template = String.fromUtf8Lossy(Asset.bytes("templates/AGENTS.md"));
+  return template.replace("\{\{name}}", name);
+}
+
+// The release workflow `-g` writes (05 §14.01.01).
+let releaseWorkflow(): String {
+  let template = String.fromUtf8Lossy(Asset.bytes("templates/release.yml"));
+  return template.replace("\{\{version}}", compilerVersion());
+}
+
+export let runInit(name: str, kind: InitKind, workflow: bool): i32 {
+  if (workflow && !(kind is .Library)) {
+    Console.error("struck init: only a library is released by tag; add `--kind library` to write the workflow");
+    return usageError();
+  }
+
+  let all = filesOf(name, kind, workflow);
+
+  // The manifest's own check judges the name.
+  if (all[0] is (path, bytes)) {
+    let manifest = String.fromUtf8Lossy(bytes);
+
+    if (parseManifest(manifest) is .Err(diagnostics)) {
+      for (let diagnostic in diagnostics) {
+        Console.error("struck init: {diagnostic.message}");
+      }
+
+      return usageError();
+    }
+  }
+
+  if (File.exists(name) || Directory.exists(name)) {
+    Console.error("struck init: `{name}` already exists; choose another name or remove it");
+    return usageError();
+  }
+
+  if (write(name, all) is .Err(error)) {
+    Console.error("struck init: can't write `{name}`: {error}");
+    return 1;
+  }
+
+  writeLine("created {name}: run `cd {name} && struck check`");
+  return 0;
+}
+
+// Writes `files` into the new directory `root`.
+export let write(root: str, entries: Vec<(String, Vec<u8>)>): Result<unit, IoError> {
+  if (File.exists(root) || Directory.exists(root)) {
+    return Result.Err { error: IoError.AlreadyExists };
+  }
+
+  Directory.create(root) |> try;
+
+  for (let entry in entries) {
+    if (entry is (path, bytes)) {
+      let place = Path.of(root).join(path);
+
+      if (place.parent() is .Some(parent)) {
+        Directory.create(parent.text) |> try;
+      }
+
+      File.writeBytes(place.text, bytes) |> try;
+    }
+  }
+
+  return Result.Ok { value: () };
+}
+
+// The files of a new program, by path; the manifest first.
+export let files(name: str): Vec<(String, Vec<u8>)> {
+  return filesOf(name, InitKind.Binary, false);
+}
+
+let textFile(mut all: Vec<(String, Vec<u8>)>, path: str, text: str): unit {
+  Vec.push(mut all, (String.from(path), bytesOf(text)));
+}
+
+// The files of a new project, by path; the manifest first. The Struck icon
+// goes in `assets/` (05 §14.01.01), named by no `assets` entry.
+export let filesOf(name: str, kind: InitKind, workflow: bool): Vec<(String, Vec<u8>)> {
+  let target = hostTargetFor(Env.architecture(), Env.os()).triple.clone();
+  let quoted = name.replace("\\", "\\\\").replace("\"", "\\\"");
+  let library = kind is .Library;
+
+  let kindName = if (library) {
+    "library"
+  }
+  else {
+    "binary"
+  };
+
+  let scripts = if (library) {
+    String.from("    \"check\": \"struck check\",\n    \"test\": \"struck test\"")
+  }
+  else {
+    "    \"check\": \"struck check\",\n    \"start\": \"struck build && ./.out/{target}/debug/{quoted}\""
+  };
+
+  let line = compilerLine();
+  let manifest = "\{\n  \"name\": \"{quoted}\",\n  \"version\": \"0.1.0\",\n  \"kind\": \"{kindName}\",\n  \"struck\": \"{line}\",\n  \"target\": \"{target}\",\n  \"stl\": \"default\",\n  \"assets\": \{},\n  \"dependencies\": \{},\n  \"dev_dependencies\": \{},\n  \"scripts\": \{\n{scripts}\n  }\n}\n";
+
+  let mut all: Vec<(String, Vec<u8>)> = Vec.new();
+  textFile(mut all, "struck.json", manifest);
+  textFile(mut all, "struck-lock.json", "\{}\n");
+  textFile(mut all, "AGENTS.md", agentsGuide(name));
+  textFile(mut all, ".gitignore", "/.out/\n");
+
+  if (library) {
+    textFile(mut all, "src/lib.sr", "// A project that depends on this package imports what `export` marks:\n// `import <name>:lib(double);`.\nexport let double(n: i32): i32 \{\n  return n * 2;\n}\n");
+    textFile(mut all, "tests/lib.tests.sr", "// The tests of `src/lib.sr`, which they see without an import.\ntest \"double\" \{\n  assert(double(2) == 4);\n}\n");
+    textFile(mut all, "types/lib.srd", "// The types of module `lib`; `src/lib.sr` holds its code.\n");
+  }
+  else {
+    textFile(mut all, "src/main.sr", "let main() \{}\n");
+    textFile(mut all, "tests/main.tests.sr", "// The tests of `src/main.sr`, which they see without an import.\n// `struck test` runs them all; `struck check` runs those with no effects.\ntest \"arithmetic\" \{\n  assert(2 + 2 == 4);\n}\n");
+    textFile(mut all, "types/main.srd", "// The types of module `main`; `src/main.sr` holds its code.\n");
+  }
+
+  if (workflow) {
+    textFile(mut all, ".github/workflows/release.yml", releaseWorkflow());
+  }
+
+  Vec.push(mut all, (String.from("assets/struck.svg"), asBytes(Asset.bytes("branding/struck.svg"))));
+  Vec.push(mut all, (String.from("assets/struck.png"), asBytes(Asset.bytes("branding/struck.png"))));
+  return all;
+}
+
+// A copy of `bytes` in a `Vec`.
+let asBytes(bytes: Slice<u8>): Vec<u8> {
+  let mut duplicate: Vec<u8> = Vec.new();
+
+  for (let index in 0..Slice.len(bytes)) {
+    if (Slice.get(bytes, index) is .Some(byte)) {
+      Vec.push(mut duplicate, byte);
+    }
+  }
+
+  return duplicate;
+}

@@ -1,0 +1,132 @@
+// Lowering the values of a function body: names, operators, calls,
+// pipelines and number conversions (04 §11.02).
+
+impl FnLowerer = {
+  let expression(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression): Lowered<LowerValue>;
+  // `expression`'s value as its own type, before a `dyn` coercion.
+  let uncoerced(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression): Lowered<LowerValue>;
+  // A name read by value: a local or a global, copied or moved into a
+  // temporary, or a union's unit variant.
+  let name(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, loc: Loc): Lowered<LowerValue>;
+  let unary(mut this, checked: CheckedProject, mut cx: Lowerer, operator: UnaryOperator, operand: Expression, expression: Expression, loc: Loc): Lowered<LowerValue>;
+  let binary(mut this, checked: CheckedProject, mut cx: Lowerer, operator: BinaryOperator, left: Expression, right: Expression, expression: Expression, loc: Loc): Lowered<LowerValue>;
+  // `a op b` on numbers of type `ty`: integers abort on overflow and on
+  // division by zero, which is checked first; floats don't abort.
+  let arithmetic(mut this, cx: Lowerer, operator: BinaryOperator, move ty: IrType, move a: Operand, move b: Operand, loc: Loc): Operand;
+  // A checked integer operation: aborts with `overflow` when the flag is
+  // set, and otherwise is the wrapped result.
+  let checked(mut this, op: BinOp, move ty: IrType, move a: Operand, move b: Operand, loc: Loc): Operand;
+  // `if (c) { a } else { b }`: one arm runs.
+  let choice(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, condition: Expression, thenArm: Block, elseArm: Block, loc: Loc): Lowered<LowerValue>;
+  let call(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, callee: Expression, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue>;
+  // The checked type of the call `call`, or in an operation value's
+  // function, the type its operation gives.
+  let callType(this, checked: CheckedProject, cx: Lowerer, call: Expression): Option<Type>;
+  // Calls `symbol` with `args` and then the arguments, evaluated left
+  // to right; the result is owned until the statement ends.
+  let callWith(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, move symbol: String, move args: Vec<Operand>, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue>;
+  // The arguments of a call the compiler lowers itself, evaluated left
+  // to right with their types: a value piped into it goes first, or
+  // into its `$`. Then the call's type, which for a pipeline stage is
+  // the pipeline's. `None` when the code diverged.
+  let callValues(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, arguments: Vec<Expression>): Lowered<Option<PipedArguments>>;
+  // Calls `callee` with `args` and then the arguments, evaluated left
+  // to right; the result is owned until the statement ends.
+  let callCallee(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, move callee: Callee, move args: Vec<Operand>, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue>;
+  // Calls `callee` with `args`, its result of type `ty` owned until the
+  // statement ends.
+  let finishCall(mut this, cx: Lowerer, move callee: Callee, move args: Vec<Operand>, move ty: IrType, loc: Loc): LowerValue;
+  // The arguments of an indirect call matched to its signature: a
+  // pointer to the value a parameter takes is read through, and a value
+  // where a parameter views it is lent (03 §09.01 rule 2). The places of
+  // moved values that were lent come second, to drop after the call.
+  let loadedCopyReads(mut this, cx: Lowerer, callee: Callee, move args: Vec<Operand>, loc: Loc): (Vec<Operand>, Vec<IrPlace>);
+  // `panic(message)`: an abort that reports the message, at the call.
+  // `value |> stage`: a call stage gets the value first, or in its `$`;
+  // any other stage is a function, closure or `dyn Fn` called with it.
+  let pipeline(mut this, checked: CheckedProject, mut cx: Lowerer, left: Expression, right: Expression, expression: Expression, loc: Loc): Lowered<LowerValue>;
+  // `value |> f` where `f` isn't a call: a named function, or a value
+  // that can be called.
+  let callStage(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, move value: Operand, move ty: IrType, loc: Loc): Lowered<LowerValue>;
+  let panic(mut this, checked: CheckedProject, mut cx: Lowerer, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue>;
+  // `T.from(x)` and the other conversions between number types (06
+  // §15.09).
+  // The conversion `name` when `callee` is `T.name` for a number type
+  // `T`, written or, in a body generic over `T: Integer`, a number type
+  // in this instantiation (01 §05.04.09).
+  let numberConversion(this, checked: CheckedProject, cx: Lowerer, callee: Expression): Option<str>;
+  let conversion(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, name: str, argument: Expression, loc: Loc): Lowered<LowerValue>;
+  // `value`, of type `source`, converted by the number conversion
+  // `name` to `result` (06 §15.09).
+  let convert(mut this, checked: CheckedProject, mut cx: Lowerer, span: Span, name: str, move value: Operand, move source: IrType, result: Type, loc: Loc): Lowered<LowerValue>;
+  // `id::<i32>` as a value: the name, with the turbofish's arguments, which
+  // the checker keys by the name.
+  let turbofishValue(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, value: Expression, loc: Loc): Lowered<LowerValue>;
+  // A literal's constant, typed as the checker typed it.
+  let literalConstant(this, checked: CheckedProject, cx: Lowerer, literal: Literal, node: NodeKey, span: Span): Lowered<Constant>;
+  // What a name that refers to a variant, a nested function or a global
+  // function lowers to, when it is one of those.
+  let nameReference(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, loc: Loc): Lowered<Option<LowerValue>>;
+  // A nested function named as a value.
+  let nestedName(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, declared: NodeKey): Lowered<Option<LowerValue>>;
+  // A global function named as a value.
+  let functionName(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, key: SymbolKey): Lowered<Option<LowerValue>>;
+  // `!x` and `-x` on a user type: its `not` or `neg`.
+  let userUnary(mut this, checked: CheckedProject, mut cx: Lowerer, operator: UnaryOperator, operand: Expression, expression: Expression, loc: Loc): Lowered<LowerValue>;
+  let notValue(mut this, checked: CheckedProject, mut cx: Lowerer, operand: Expression, expression: Expression, loc: Loc): Lowered<LowerValue>;
+  let negation(mut this, checked: CheckedProject, mut cx: Lowerer, operand: Expression, expression: Expression, loc: Loc): Lowered<LowerValue>;
+  // `a && b` and `a || b`: the right side runs only when the left doesn't
+  // decide.
+  let shortCircuit(mut this, checked: CheckedProject, mut cx: Lowerer, operator: BinaryOperator, left: Expression, right: Expression, loc: Loc): Lowered<LowerValue>;
+  // `==`, `!=`, `<`, `<=`, `>` and `>=`.
+  let comparison(mut this, checked: CheckedProject, mut cx: Lowerer, operator: BinaryOperator, left: Expression, right: Expression, expression: Expression, loc: Loc): Lowered<LowerValue>;
+  // An arithmetic or bit operator: on a record its method, on numbers the
+  // operation.
+  let operation(mut this, checked: CheckedProject, mut cx: Lowerer, operator: BinaryOperator, left: Expression, right: Expression, expression: Expression, loc: Loc): Lowered<LowerValue>;
+  // An operator on a record: the method of its trait.
+  let userBinary(mut this, checked: CheckedProject, mut cx: Lowerer, operator: BinaryOperator, left: Expression, right: Expression, expression: Expression, ty: IrType, loc: Loc): Lowered<LowerValue>;
+  // A division or a remainder of integers: `b` is checked against zero and,
+  // for signed integers, `MIN / -1` against overflow.
+  let division(mut this, cx: Lowerer, op: BinOp, ty: IrType, kind: IntKind, a: Operand, b: Operand, loc: Loc): Operand;
+  // One arm of a choice: its value goes to the result and the block joins.
+  let choiceArm(mut this, checked: CheckedProject, mut cx: Lowerer, block: u32, arm: Block, result: Option<u32>, join: Option<u32>, loc: Loc): Lowered<Option<u32>>;
+  // A call of `base.name(…)`: a number conversion, a function of a type
+  // parameter's type, a function of a type, or a method; none when the field
+  // holds a function value (`(job.run)()`). `facts` is the node the checker
+  // keys the call's facts by.
+  let fieldCall(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, facts: Expression, named: Expression, base: Expression, name: str, arguments: Vec<Expression>, loc: Loc): Lowered<Option<LowerValue>>;
+  // A call of `Type.name(…)`: what the compiler lowers itself, else the
+  // function of the type's impl.
+  let qualifiedCall(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, facts: Expression, ty: SymbolKey, name: str, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue>;
+  // A call of a function of the type's impl.
+  let implementedCall(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, facts: Expression, ty: SymbolKey, name: str, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue>;
+  // A call of one of the runtime's primitive operations.
+  let primitiveCall(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, found: Primitive, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue>;
+  // A call of a name: a global function, a nested function, or a value
+  // called through its type.
+  let plainCall(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, callee: Expression, named: Expression, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue>;
+  // A call of a global function: the prelude's `panic`, `print` and
+  // `assert` are lowered here, the others call their symbol.
+  let globalCall(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, key: SymbolKey, typeArguments: Vec<Type>, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue>;
+  // A call of a nested function.
+  let nestedCall(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, node: NodeKey, typeArguments: Vec<Type>, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue>;
+  // A closure calls its lambda; anything else is a function value, called
+  // through its pointer.
+  let valueCall(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, callee: Expression, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue>;
+  // A function value read through its reference is loaded.
+  let loadedFunction(mut this, cx: Lowerer, move value: Operand): Operand;
+  // The value waiting for the stage `key`, with the pipeline's type and its
+  // own: taken when it is that stage's, left where it is otherwise.
+  let takePiped(mut this, key: NodeKey): Option<(Operand, IrType, IrType)>;
+  // Whether `callee` is a function value that never returns.
+  let neverReturns(this, cx: Lowerer, callee: Callee): bool;
+  // A scalar constant where a parameter views one, lent from a temporary.
+  let lendConstant(mut this, cx: Lowerer, wanted: Option<IrType>, move arg: Operand, loc: Loc): Operand;
+  // An argument matched to the parameter it is passed to. The place of a
+  // moved value that was lent comes second.
+  let adaptArgument(mut this, cx: Lowerer, wanted: Option<IrType>, move arg: Operand, loc: Loc): (Operand, Option<IrPlace>);
+  // The callee of a pipeline into a value, with its arguments.
+  let stageCallee(mut this, checked: CheckedProject, mut cx: Lowerer, stage: Expression, value: Operand, loc: Loc): Lowered<Option<(Callee, Vec<Operand>)>>;
+  // `value` cast to the type `ty`.
+  let castTo(mut this, cx: Lowerer, kind: CastKind, move value: Operand, ty: IrType, loc: Loc): Operand;
+}

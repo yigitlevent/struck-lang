@@ -1,0 +1,69 @@
+// The messages of these tests are their text.
+let message(text: str): String { return String.from(text); }
+
+test "a builder gives its kind, no key and the default layout" {
+  let made: Element<String> = Element.spacer();
+  assert(made.kind is .Spacer);
+  assert(Option.isNone(made.key));
+  assert(made.layout == Layout.default());
+  assert(Option.isNone(made.handlers.click));
+  assert(Option.isNone(made.handlers.text));
+}
+
+test "the containers hold their children in order" {
+  let children: Vec<Element<String>> = Vec.from([Element.text("a"), Element.text("b")]);
+  let column = Element.column(move children);
+  let .Column { children: held } = column.kind else { panic("not a column"); };
+  assert(Vec.len(held) == 2);
+  let second: View<ElementKind<String>> = held[1].kind;
+  assert(second is .Text { text } && text == String.from("b"));
+  let row: Element<String> = Element.row(Vec.from([Element.spacer()]));
+  assert(row.kind is .Row { children: _ });
+  let layers: Element<String> = Element.layers(Vec.new());
+  assert(layers.kind is .Layers { children: _ });
+  let scroll: Element<String> = Element.scroll(Element.text("long"));
+  let .Scroll { child } = scroll.kind else { panic("not a scroll"); };
+  assert(child.kind is .Text { text: _ });
+}
+
+test "the modifiers set the key and the layout" {
+  let made: Element<String> = Element.text("x").key("first").width(Length.fill(2.0)).height(Length.fixed(3.0)).minWidth(1.0).maxWidth(9.0).minHeight(2.0).maxHeight(4.0).padding(1.0).gap(2.0).align(MainAlign.Center, CrossAlign.End);
+  assert(Option.unwrap(move made.key) == String.from("first"));
+
+  assert(made.layout.width
+    == SizeRule { length: Length.fill(2.0); min: Option.Some(1.0); max: Option.Some(9.0) });
+
+  assert(made.layout.height
+    == SizeRule { length: Length.fixed(3.0); min: Option.Some(2.0); max: Option.Some(4.0) });
+
+  assert(made.layout.padding == Edges.all(1.0));
+  assert(made.layout.gap == 2.0);
+  assert(made.layout.main == MainAlign.Center);
+  assert(made.layout.cross == CrossAlign.End);
+  let edged: Element<String> = Element.spacer().paddingEdges(Edges.symmetric(1.0, 2.0));
+  assert(edged.layout.padding == Edges { top: 1.0; right: 2.0; bottom: 1.0; left: 2.0 });
+}
+
+test "a click gives the message the element keeps" {
+  let made: Element<String> = Element.text("add").onClick(message("add"));
+  assert(Option.unwrap(move made.handlers.click) == String.from("add"));
+}
+
+test "a text handler kept in the tree gives its message when called later" {
+  let typed: Box<dyn Fn(String) -> Option<String> @effects(alloc)> = Box.new((text: String) => Option.Some(text.clone()));
+  let field = Element.text("name").onText(move typed);
+  let tree = Element.column(Vec.from([Element.text("label"), field]));
+  let .Column { children } = tree.kind else { panic("not a column"); };
+  let handlers: View<Handlers<String>> = children[1].handlers;
+
+  assert(handlers.text is .Some { value: handler }
+    && Option.unwrap(handler(String.from("ada"))) == String.from("ada"));
+}
+
+test "a text handler that returns nothing gives no message" {
+  let ignore: Box<dyn Fn(String) -> Option<String> @effects(alloc)> = Box.new((text: String) => Option.None);
+  let field: Element<String> = Element.text("name").onText(move ignore);
+
+  assert(field.handlers.text is .Some { value: handler }
+    && Option.isNone(handler(String.from("ada"))));
+}

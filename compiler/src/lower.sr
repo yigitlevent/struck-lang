@@ -1,1 +1,1150 @@
-export let lower(tree: Module, typing: Typing): Ir { return Ir {}; }
+// Lowering: a checked project's syntax tree to the typed IR (04 §11.02).
+//
+// Lowering starts at the entry function and lowers each function it reaches,
+// once. It reads the checker's types and the resolver's references; it
+// decides nothing the checker didn't. Evaluation is left to right: every read
+// of a local is copied into a fresh temporary before the next operand runs,
+// so a later operand can't change an earlier one.
+//
+// A construct lowering doesn't handle is a `LowerError` naming it, never a
+// guess.
+//
+// Destruction: lowering keeps a stack of the locals that own a value with a
+// destructor. A statement's temporaries are dropped when it ends, a scope's
+// locals when it closes, and everything on `return`, last first, as the
+// interpreter releases them. Drop elaboration then removes the drops of what
+// was moved and guards with a flag the drops of what was moved on some paths
+// only.
+
+import ast(joinTexts);
+import integer(literalValue);
+import layout(typeTable);
+import lower:common(floatKind, functionOf, intKind, isPrelude, mangle, roundTo);
+import project:known(knownTable, primitives);
+import project:prelude(preludeModule);
+import semantic:info(functionAt);
+import typecheck:nominals(nominalLayers);
+
+
+impl LowerError = {
+  let text(this): String {
+    let held: View<Option<SourceRange>> = this.range;
+
+    if (held is .Some(range)) {
+      return "{range.path}:{range.startByte}..{range.endByte}: {this.message}";
+    }
+
+    return this.message.clone();
+  }
+}
+
+// An error with no place of its own.
+let plainError(move message: String): LowerError {
+  return LowerError { range: Option.None; message: message };
+}
+
+// A text error as a `LowerError`.
+let lifted<T>(move result: Result<T, String>): Result<T, LowerError> {
+  return Result.mapErr(move result, (message) => plainError(move message));
+}
+
+// Lowers the code-module function `entry`, which takes no arguments, and
+// every function it reaches. The project must have checked without errors.
+export let lower(checked: CheckedProject, entry: str): Lowered<Program> {
+  return lowerFrom(checked, Option.Some { value: String.from(entry) });
+}
+
+// `lower`, or without an entry the exported items alone (an object file that
+// C code calls into).
+export let lowerFrom(checked: CheckedProject, entry: Option<String>): Lowered<Program> {
+  return lowerRoots(checked, entry, Vec.new(), Vec.new());
+}
+
+// The program of `tests` (05 §13.08), which runs the one it is asked for.
+export let lowerTests(checked: CheckedProject, tests: Vec<SymbolKey>): Lowered<Program> {
+  return lowerRoots(checked, Option.None, tests, Vec.new());
+}
+
+// The program of the globals `keys`, each with its value's global and its
+// `init` when its value isn't a constant: what computing them during
+// compilation runs (01 §04.01 "Globals").
+export let lowerGlobals(checked: CheckedProject, keys: Vec<SymbolKey>): Lowered<Program> {
+  return lowerRoots(checked, Option.None, Vec.new(), keys);
+}
+
+// The module a declaration site is in.
+let moduleOf(site: DeclarationSite): ModuleId {
+  return ModuleId.from(u32.fromLossy(site.moduleIndex));
+}
+
+// The site `key` has in `sites`.
+let siteIn(sites: OrderedMap<SymbolKey, DeclarationSite>, key: SymbolKey): Option<DeclarationSite> {
+  if (OrderedMap.get(sites, key) is .Some(found)) {
+    return Option.Some { value: found.clone() };
+  }
+
+  return Option.None;
+}
+
+// The extern item at `site` (an imported C function or value).
+let externItemAt(checked: CheckedProject, site: DeclarationSite): Option<View<ExternItem>> {
+  let kind: View<DeclarationKind> = checked.resolved.modules[site.moduleIndex].ast.declarations[site.declarationIndex].kind;
+
+  if (kind is .Extern { declaration: block }) {
+    let at: usize = Option.unwrapOr(site.itemIndex, 0usize);
+
+    if (at < Vec.len(block.items)) {
+      return Option.Some { value: block.items[at] };
+    }
+  }
+
+  return Option.None;
+}
+
+let externFunctionAt(checked: CheckedProject, site: DeclarationSite): Option<View<ExternFunction>> {
+  let item = externItemAt(checked, site) |> try;
+
+  if (item is .Function { function }) {
+    return Option.Some { value: function };
+  }
+
+  return Option.None;
+}
+
+let externDataAt(checked: CheckedProject, site: DeclarationSite): Option<View<ExternData>> {
+  let item = externItemAt(checked, site) |> try;
+
+  if (item is .Data { data }) {
+    return Option.Some { value: data };
+  }
+
+  return Option.None;
+}
+
+// The global `let` at `site`.
+let globalBindingAt(checked: CheckedProject, site: DeclarationSite): Option<View<Binding>> {
+  let kind: View<DeclarationKind> = checked.resolved.modules[site.moduleIndex].ast.declarations[site.declarationIndex].kind;
+
+  if (kind is .Binding { binding }) {
+    return Option.Some { value: binding };
+  }
+
+  return Option.None;
+}
+
+// The C name of an import or export: its `@link_name`, else its own.
+let linkedName(linkName: Option<String>, name: String): String {
+  if (linkName is .Some(written)) {
+    return written.clone();
+  }
+
+  return name.clone();
+}
+
+// Which kind of body a queued function has, and where a declared function is.
+let bodyKind(body: LowerBody): (u8, Option<SyntaxSite>) {
+  if (body is .Function { site }) {
+    return (0u8, Option.Some { value: site.clone() });
+  }
+
+  if (body is .Lambda { lambda: _ }) {
+    return (1u8, Option.None);
+  }
+
+  return (2u8, Option.None);
+}
+
+// Whether a nested function is already named `symbol`.
+let symbolTaken(nested: UnorderedMap<NodeKey, Vec<Nested>>, symbol: str): bool {
+  for (let declared in UnorderedMap.values(nested)) {
+    for (let entry in declared) {
+      if (entry.symbol == symbol) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+// `text` without any trailing `suffix`.
+let withoutSuffix(text: String, suffix: str): String {
+  let mut rest: String = text.clone();
+  let mut more = true;
+
+  while (more) {
+    more = false;
+
+    if (str.endsWith(rest, suffix)) {
+      let head = str.slice(rest, 0usize, String.len(rest) - String.len(suffix));
+
+      if (Option.isSome(head)) {
+        rest = String.from(Option.unwrap(move head));
+        more = true;
+      }
+    }
+  }
+
+  return rest.clone();
+}
+
+let lowerRoots(checked: CheckedProject, entry: Option<String>, tests: Vec<SymbolKey>, globals: Vec<SymbolKey>): Lowered<Program> {
+  let mut cx = Lowerer.new(checked);
+  let mut testSymbols: Vec<String> = Vec.new();
+
+  for (let key in tests) {
+    let symbol = cx.functionSymbol(checked, key.clone(), Vec.new()) |> try;
+    Vec.push(mut testSymbols, move symbol);
+  }
+
+  let mut globalRefs: Vec<(SymbolKey, GlobalRef)> = Vec.new();
+
+  for (let key in globals) {
+    let reference = cx.globalSymbol(checked, key.clone()) |> try;
+    Vec.push(mut globalRefs, (key.clone(), reference));
+  }
+
+  let mut entrySymbol: Option<String> = Option.None;
+
+  if (entry is .Some(name)) {
+    let found = cx.entry(name);
+
+    let .Some(key) = found else {
+      return Result.Err { error: plainError("no function `{name}` to run") };
+    };
+
+    let .Some(site) = siteIn(cx.index.functions, key.clone()) else {
+      panic("an entry function with no site");
+    };
+
+    let .Some(function) = functionAt(checked.resolved, site) else {
+      panic("an entry function with no declaration");
+    };
+
+    if (Vec.len(function.parameters) > 0) {
+      let message = "the entry function `{name}` takes parameters";
+
+      return Result.Err {
+        error: LowerError {
+          range: Option.Some { value: cx.range(checked, moduleOf(site), function.span) };
+          message: message;
+        };
+      };
+    }
+
+    let symbol = cx.functionSymbol(checked, key.clone(), Vec.new()) |> try;
+    entrySymbol = Option.Some { value: symbol };
+  }
+
+  // What an `extern` block exports is lowered whether or not the entry
+  // reaches it: C code may.
+  let exports = cx.index.exports.clone();
+
+  for (let item in OrderedMap.entries(exports)) {
+    if (item.key.kind == SymbolKind.Function) {
+      cx.exportFunction(checked, item.key.clone(), item.value) |> try;
+    }
+    else {
+      let exportedGlobal = cx.globalSymbol(checked, item.key.clone()) |> try;
+    }
+  }
+
+  let mut handleRow = false;
+  let mut running = true;
+
+  while (running) {
+    let taken = Deque.popFront(mut cx.queue);
+
+    if (Option.isSome(taken)) {
+      let queued = Option.unwrap(move taken);
+      let mut instance: Option<Instance> = Option.None;
+
+      if (queued.instance is .Some(held)) {
+        let (generic, arguments) = held.clone();
+        let mut lowered: Vec<InstanceArgument> = Vec.new();
+
+        for (let argument in arguments) {
+          // A constant parameter's number (01 §05.06.06).
+          if (argument is .Length { value }) {
+            Vec.push(mut lowered, InstanceArgument.Constant { value: value });
+          }
+          else {
+            let ty = lifted(cx.irType(checked, argument)) |> try;
+            Vec.push(mut lowered, InstanceArgument.Type { ty: ty });
+          }
+        }
+
+        instance = Option.Some { value: Instance { generic: generic; arguments: lowered } };
+      }
+
+      let (kind, site) = bodyKind(queued.body);
+      let built = lowerQueued(checked, mut cx, move queued, kind, site) |> try;
+      let mut function = built;
+      function.instance = instance;
+      Vec.push(mut cx.module.functions, move function);
+    }
+    else {
+      let nextGlobal = Deque.popFront(mut cx.globalQueue);
+
+      if (Option.isSome(nextGlobal)) {
+        let (symbol, module, binding, global, flag) = Option.unwrap(move nextGlobal);
+        let initializer = FnLowerer.forInitializer(checked, mut cx, move symbol, module, binding, move global, move flag);
+        let function = FnLowerer.lower(move initializer, checked, mut cx) |> try;
+        Vec.push(mut cx.module.functions, move function);
+      }
+      else if (Option.isSome(cx.handleBook) && !handleRow) {
+        // C code that reads a `@handles` table finds a handle's row with
+        // `struck_handle_row` (04 §12.06).
+        handleRow = true;
+
+        let key = SymbolKey {
+          module: Vec.from([String.from(preludeModule())]);
+          name: String.from("handlesRowForC");
+          kind: SymbolKind.Function;
+        };
+
+        cx.exportFunction(checked, key, "struck_handle_row") |> try;
+      }
+      else {
+        running = false;
+      }
+    }
+  }
+
+  return Result.Ok {
+    value: Program {
+      module: Mem.replace(mut cx.module, IrModule.empty());
+      entry: entrySymbol;
+      tests: testSymbols;
+      globals: globalRefs;
+      imports: Mem.replace(mut cx.imports, OrderedMap.new());
+      localDrops: Mem.replace(mut cx.localDrops, Vec.new());
+    };
+  };
+}
+
+// Lowers one queued body to its function.
+let lowerQueued(checked: CheckedProject, mut cx: Lowerer, move queued: Queued, kind: u8, site: Option<SyntaxSite>): Lowered<IrFunction> {
+  if (kind == 1u8) {
+    let made = FnLowerer.forLambda(checked, mut cx, move queued) |> try;
+
+    return FnLowerer.lower(move made, checked, mut cx);
+  }
+
+  if (kind == 2u8) {
+    let made = FnLowerer.forDerived(checked, mut cx, move queued) |> try;
+
+    return FnLowerer.lower(move made, checked, mut cx);
+  }
+
+  let .Some(at) = site else { panic("a declared function with no site"); };
+
+  let made = FnLowerer.forFunction(checked, mut cx, move queued, at) |> try;
+
+  return FnLowerer.lower(move made, checked, mut cx);
+}
+
+// The place in `queue` of the body named `symbol`.
+let queuedAt(queue: Deque<Queued>, symbol: str): Option<usize> {
+  for (let index in 0..Deque.len(queue)) {
+    if (Deque.get(queue, index) is .Some(queued)) {
+      if (queued.symbol == symbol) {
+        return Option.Some { value: index };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// The global a name of a constant stands for, up to 32 names deep.
+let foldedGlobal(cx: Lowerer, checked: CheckedProject, key: NodeKey, depth: u32): Option<DeclarationSite> {
+  if (depth >= 32u32) {
+    return Option.None;
+  }
+
+  let target = NodeMap.get(checked.resolved.referenceIndex, key) |> try;
+
+  if (target is .Global { key: symbol }) {
+    if (symbol.kind == SymbolKind.Value) {
+      return siteIn(cx.index.globals, symbol.clone());
+    }
+  }
+
+  return Option.None;
+}
+
+// `constant` with its sign changed, when its type holds that.
+let negatedConstant(constant: Option<Constant>): Option<Constant> {
+  let held = constant.clone() |> try;
+
+  if (held is .Float { value, kind }) {
+    return Option.Some { value: Constant.Float { value: -value; kind: kind } };
+  }
+
+  if (held is .Int { value, kind }) {
+    // Every `i128` but the lowest has a negative.
+    let lowest = 0i128 - 170141183460469231731687303715884105727i128 - 1i128;
+
+    if (value != lowest && kind.holds(0i128 - value)) {
+      return Option.Some { value: Constant.Int { value: 0i128 - value; kind: kind } };
+    }
+  }
+
+  return Option.None;
+}
+
+impl Lowerer = {
+  let new(checked: CheckedProject): Lowerer {
+    let types: View<TypeCheckOutput> = checked.analysis.types;
+    let mut coercions: UnorderedMap<NodeKey, (Type, Type)> = UnorderedMap.new();
+
+    for (let coercion in types.dynamicCoercions) {
+      UnorderedMap.insert(mut coercions, coercion.node.clone(), (coercion.source.clone(), coercion.target.clone()));
+    }
+
+    return Lowerer {
+      index: ProgramIndex.new(checked);
+      imports: OrderedMap.new();
+      localDrops: Vec.new();
+      calledOnce: UnorderedSet.new();
+      nested: UnorderedMap.new();
+      queued: UnorderedSet.new();
+      globalSymbols: OrderedMap.new();
+      assetGlobals: OrderedMap.new();
+      descriptors: OrderedMap.new();
+      hasEmptyDescriptorBlock: false;
+      instances: UnorderedMap.new();
+      queue: Deque.new();
+      globalQueue: Deque.new();
+      module: IrModule.empty();
+      files: UnorderedMap.new();
+      typeIds: OrderedMap.new();
+      copyTypes: UnorderedSet.new();
+      typesInProgress: 0usize;
+      pendingLayouts: Vec.new();
+      layoutTable: typeTable(checked.resolved, types);
+      receivers: UnorderedMap.new();
+      closures: OrderedMap.new();
+      dyns: OrderedMap.new();
+      sequenceDyns: OrderedMap.new();
+      vtables: OrderedMap.new();
+      coercions: coercions;
+      rowViews: UnorderedMap.new();
+      foreignTables: UnorderedMap.new();
+      foreignNominals: UnorderedMap.new();
+      variantRowIds: OrderedMap.new();
+      variantRows: UnorderedMap.new();
+      handleBook: Option.None;
+      known: knownTable();
+      primitives: primitives();
+    };
+  }
+
+  let entry(this, name: str): Option<SymbolKey> {
+    for (let key in OrderedMap.keys(this.index.functions)) {
+      if (key.name == name && !isPrelude(key)) {
+        return Option.Some { value: key.clone() };
+      }
+    }
+
+    return Option.None;
+  }
+
+  let range(this, checked: CheckedProject, module: ModuleId, span: Span): SourceRange {
+    let resolved: View<ResolvedModule> = checked.resolved.modules[usize.fromLossy(u32.from(module))];
+
+    return resolved.source.range(span);
+  }
+
+  let loc(mut this, checked: CheckedProject, module: ModuleId, span: Span): Loc {
+    let path = this.range(checked, module, span).path.clone();
+    let mut file = 0u32;
+
+    if (UnorderedMap.get(this.files, path.clone()) is .Some(known)) {
+      file = known;
+    }
+    else {
+      file = u32.fromLossy(Vec.len(this.module.files));
+      Vec.push(mut this.module.files, path.clone());
+      UnorderedMap.insert(mut this.files, move path, file);
+    }
+
+    return Loc { file: file; start: span.start; end: span.end };
+  }
+
+  let functionSymbol(mut this, checked: CheckedProject, key: SymbolKey, arguments: Vec<Type>): Lowered<String> {
+    if (siteIn(this.index.foreign, key.clone()) is .Some(foreignSite)) {
+      return this.importedFunction(checked, key, foreignSite);
+    }
+
+    let .Some(site) = siteIn(this.index.functions, key.clone()) else {
+      return Result.Err { error: plainError("function `{key.name}` has no body to lower") };
+    };
+
+    let .Some(function) = functionAt(checked.resolved, site) else {
+      return Result.Err { error: plainError("function `{key.name}` has no body to lower") };
+    };
+
+    let modulePath = joinTexts(key.module, ".");
+    let generic = "{modulePath}.{key.name}";
+    let base = mangle(key.module, key.name);
+
+    return this.queueFunction(checked, move base, move generic, moduleOf(site), function, UnorderedMap.new(), arguments.clone(), arguments);
+  }
+
+  // An imported C function at `site`, declared the first time and recorded
+  // with where it is declared, for a link that can't find it.
+  let importedFunction(mut this, checked: CheckedProject, key: SymbolKey, site: DeclarationSite): Lowered<String> {
+    let .Some(function) = externFunctionAt(checked, site) else {
+      return Result.Err { error: plainError("function `{key.name}` has no body to lower") };
+    };
+
+    let range = this.range(checked, moduleOf(site), function.span);
+    let symbol = this.foreignFunction(checked, key, function) |> try;
+    OrderedMap.insert(mut this.imports, symbol.clone(), move range);
+
+    return Result.Ok { value: symbol };
+  }
+
+  let queueFunction(mut this, checked: CheckedProject, move base: String, move generic: String, module: ModuleId, function: Function, move outer: UnorderedMap<NodeKey, Type>, arguments: Vec<Type>, named: Vec<Type>): Lowered<String> {
+    let symbol = this.instanceSymbol(checked, base, named.clone());
+
+    if (UnorderedSet.contains(this.queued, symbol.clone())) {
+      return Result.Ok { value: symbol };
+    }
+
+    let declaring: View<ResolvedModule> = checked.resolved.modules[usize.fromLossy(u32.from(module))];
+    let mut parameters: Vec<NodeKey> = Vec.new();
+
+    for (let parameter in function.typeParameters) {
+      Vec.push(mut parameters, declaring.key(parameter.id));
+    }
+
+    if (Vec.len(parameters) != Vec.len(arguments)) {
+      let wanted = Vec.len(parameters);
+      let given = Vec.len(arguments);
+      let message = "`{function.name}` takes {wanted} type arguments, but lowering has {given}";
+
+      return Result.Err {
+        error: LowerError {
+          range: Option.Some { value: this.range(checked, module, function.span) };
+          message: message;
+        };
+      };
+    }
+
+    let mut subst = outer;
+
+    for (let at in 0..Vec.len(parameters)) {
+      UnorderedMap.insert(mut subst, parameters[at].clone(), arguments[at].clone());
+    }
+
+    let mut instance: Option<(String, Vec<Type>)> = Option.None;
+
+    if (Vec.len(named) > 0) {
+      instance = Option.Some { value: (generic, named.clone()) };
+    }
+
+    if (instance is .Some(held)) {
+      UnorderedMap.insert(mut this.instances, symbol.clone(), held.clone());
+    }
+
+    UnorderedSet.insert(mut this.queued, symbol.clone());
+
+    let site = SyntaxSite { module: module; node: function.id; span: function.span };
+
+    Deque.pushBack(mut this.queue, Queued {
+      symbol: symbol.clone();
+      module: module;
+      body: LowerBody.Function { site: site };
+      subst: subst;
+      instance: instance;
+    });
+
+    return Result.Ok { value: symbol };
+  }
+
+  // The nested function declared under `node` whose instantiation `current`
+  // fits: the one that fixes the most parameters.
+  let findNested(this, node: NodeKey, current: Subst): Option<Nested> {
+    let .Some(declared) = UnorderedMap.get(this.nested, node) else { return Option.None; };
+
+    let mut best: Option<Nested> = Option.None;
+    let mut bestSize = 0usize;
+
+    for (let candidate in declared) {
+      let mut fits = true;
+
+      for (let entry in UnorderedMap.entries(candidate.subst)) {
+        if (UnorderedMap.get(current, entry.key.clone()) is .Some(held)) {
+          if (held != entry.value) {
+            fits = false;
+          }
+        }
+        else {
+          fits = false;
+        }
+      }
+
+      // `max_by_key` keeps the last of equal keys.
+      if (fits && (Option.isNone(best) || UnorderedMap.len(candidate.subst) >= bestSize)) {
+        bestSize = UnorderedMap.len(candidate.subst);
+        best = Option.Some { value: candidate.clone() };
+      }
+    }
+
+    return best;
+  }
+
+  let nestedSymbol(mut this, checked: CheckedProject, node: NodeKey, current: Subst, arguments: Vec<Type>): Lowered<Option<String>> {
+    let found = this.findNested(node, current);
+
+    let .Some(nested) = found else { return Result.Ok { value: Option.None }; };
+
+    let outer = nested.subst.clone();
+
+    let .Some(function) = functionOf(checked, nested.function) else {
+      panic("a nested function with no syntax");
+    };
+
+    let symbol = this.queueFunction(checked, nested.symbol.clone(), nested.symbol.clone(), nested.module, function, move outer, arguments.clone(), arguments.clone()) |> try;
+
+    // Declared in an instantiation, it instantiates its parent's generic's
+    // nested function with the parent's arguments.
+    if (nested.instance is .Some(held)) {
+      let (generic, parentArguments) = held.clone();
+      let mut combined = parentArguments;
+
+      for (let argument in arguments) {
+        Vec.push(mut combined, argument.clone());
+      }
+
+      if (queuedAt(this.queue, symbol) is .Some(position)) {
+        this.queue[position].instance = Option.Some { value: (generic.clone(), combined.clone()) };
+      }
+
+      UnorderedMap.insert(mut this.instances, symbol.clone(), (generic, combined));
+    }
+
+    return Result.Ok { value: Option.Some { value: symbol } };
+  }
+
+  let declareNested(mut this, checked: CheckedProject, module: ModuleId, function: Function, parent: str, subst: Subst): unit {
+    let declaring: View<ResolvedModule> = checked.resolved.modules[usize.fromLossy(u32.from(module))];
+    let node = declaring.key(function.id);
+    let base = "{parent}.{function.name}";
+
+    if (UnorderedMap.get(this.nested, node.clone()) is .Some(declared)) {
+      for (let entry in declared) {
+        if (entry.parent == parent) {
+          return;
+        }
+      }
+    }
+
+    let mut symbol = base.clone();
+    let mut counter = 1;
+
+    while (symbolTaken(this.nested, symbol)) {
+      symbol = "{base}.{counter}";
+      counter += 1;
+    }
+
+    let mut instance: Option<(String, Vec<Type>)> = Option.None;
+
+    if (UnorderedMap.get(this.instances, String.from(parent)) is .Some(held)) {
+      let (generic, arguments) = held.clone();
+      instance = Option.Some { value: ("{generic}.{function.name}", arguments.clone()) };
+    }
+
+    let entry = Nested {
+      module: module;
+      function: SyntaxSite { module: module; node: function.id; span: function.span };
+      symbol: symbol;
+      parent: String.from(parent);
+      subst: subst.clone();
+      instance: instance;
+    };
+
+    if (!UnorderedMap.contains(this.nested, node.clone())) {
+      UnorderedMap.insert(mut this.nested, node.clone(), Vec.new());
+    }
+
+    match (UnorderedMap.getMut(mut this.nested, node)) {
+      | Some { value: declared } => { Vec.push(mut declared, move entry); }
+      | None                     => {}
+    };
+  }
+
+  let nominalCrossing(mut this, checked: CheckedProject, ty: Type): Result<(Vec<u32>, Type), String> {
+    let (layers, base) = nominalLayers(ty, checked.analysis.types.copyTypes);
+    let mut records: Vec<u32> = Vec.new();
+
+    for (let layer in layers) {
+      let lowered = this.irType(checked, layer) |> try;
+
+      if (lowered is .Named { index }) {
+        Vec.push(mut records, index);
+      }
+      else {
+        return Result.Err { error: String.from("a nominal type that isn't a record") };
+      }
+    }
+
+    return Result.Ok { value: (records, base) };
+  }
+
+  let foreignFunction(mut this, checked: CheckedProject, key: SymbolKey, function: ExternFunction): Lowered<String> {
+    let symbol = linkedName(function.linkName.clone(), function.name.clone());
+    let types: View<TypeCheckOutput> = checked.analysis.types;
+
+    let .Some(declared) = OrderedMap.get(types.symbolTypes, key.clone()) else {
+      return Result.Err { error: plainError("foreign function `{key.name}` has no type") };
+    };
+
+    let .Function { parameters, result } = declared.clone() else {
+      return Result.Err { error: plainError("foreign function `{key.name}` has no type") };
+    };
+
+    let mut irParams: Vec<IrType> = Vec.new();
+    let mut tables: Vec<Option<TableArgument>> = Vec.new();
+    let mut unwrapped: Vec<Vec<u32>> = Vec.new();
+    let mut anyTable = false;
+
+    for (let ty in parameters) {
+      let (layers, base) = lifted(this.nominalCrossing(checked, ty)) |> try;
+      let (lowered, columns) = lifted(this.foreignParameter(checked, base)) |> try;
+
+      if (Option.isSome(columns)) {
+        anyTable = true;
+      }
+
+      Vec.push(mut irParams, move lowered);
+      Vec.push(mut tables, move columns);
+      Vec.push(mut unwrapped, move layers);
+    }
+
+    if (anyTable) {
+      UnorderedMap.insert(mut this.foreignTables, symbol.clone(), move tables);
+    }
+
+    let (wrapped, resultBase) = lifted(this.nominalCrossing(checked, result)) |> try;
+    let resultType = lifted(this.irType(checked, resultBase)) |> try;
+    let mut anyLayers = Vec.len(wrapped) > 0;
+
+    for (let layers in unwrapped) {
+      if (Vec.len(layers) > 0) {
+        anyLayers = true;
+      }
+    }
+
+    if (anyLayers) {
+      UnorderedMap.insert(mut this.foreignNominals, symbol.clone(), NominalCrossing {
+        parameters: unwrapped;
+        result: wrapped;
+        base: resultType.clone();
+      });
+    }
+
+    this.runtimeExtern(symbol, move irParams, move resultType);
+
+    return Result.Ok { value: symbol };
+  }
+
+  let exportFunction(mut this, checked: CheckedProject, key: SymbolKey, name: str): Lowered<unit> {
+    let internal = this.functionSymbol(checked, key.clone(), Vec.new()) |> try;
+    let types: View<TypeCheckOutput> = checked.analysis.types;
+
+    let .Some(declared) = OrderedMap.get(types.symbolTypes, key.clone()) else {
+      return Result.Err { error: plainError("exported function `{key.name}` has no type") };
+    };
+
+    let .Function { parameters, result } = declared.clone() else {
+      return Result.Err { error: plainError("exported function `{key.name}` has no type") };
+    };
+
+    let mut locals: Vec<Local> = Vec.new();
+    let mut unwrapped: Vec<Vec<u32>> = Vec.new();
+
+    for (let parameter in parameters) {
+      let (layers, base) = lifted(this.nominalCrossing(checked, parameter)) |> try;
+      let lowered = lifted(this.irType(checked, base)) |> try;
+      Vec.push(mut locals, Local { ty: lowered; name: Option.None });
+      Vec.push(mut unwrapped, move layers);
+    }
+
+    let (wrapped, baseResult) = lifted(this.nominalCrossing(checked, result)) |> try;
+    let innerResult = lifted(this.irType(checked, result)) |> try;
+    let resultType = lifted(this.irType(checked, baseResult)) |> try;
+    let count = u32.fromLossy(Vec.len(locals));
+    Vec.push(mut locals, Local { ty: innerResult; name: Option.None });
+
+    // A nominal parameter arrives as its base and is wrapped, layer by layer,
+    // before the call; a nominal result leaves as its base (04 §12.05).
+    let mut statements: Vec<IrStatement> = Vec.new();
+    let mut args: Vec<Operand> = Vec.new();
+
+    for (let index in 0..Vec.len(unwrapped)) {
+      let mut value: Operand = Operand.Copy { place: IrPlace.ofLocal(u32.fromLossy(index)) };
+      let layers: View<Vec<u32>> = unwrapped[index];
+      let mut remaining = Vec.len(layers);
+
+      while (remaining > 0) {
+        remaining -= 1;
+        let layer = layers[remaining];
+        let local = u32.fromLossy(Vec.len(locals));
+        Vec.push(mut locals, Local { ty: IrType.Named { index: layer }; name: Option.None });
+
+        Vec.push(mut statements, IrStatement {
+          kind: StatementKind.Assign {
+            place: IrPlace.ofLocal(local);
+            value: Rvalue.Aggregate {
+              kind: AggregateKind.Record { ty: layer };
+              operands: Vec.from([value.clone()]);
+            };
+          };
+          loc: Option.None;
+        });
+
+        value = Operand.Move { place: IrPlace.ofLocal(local) };
+      }
+
+      Vec.push(mut args, move value);
+    }
+
+    let mut returned = IrPlace.ofLocal(count);
+
+    for (let layer in wrapped) {
+      Vec.push(mut returned.projections, IrProjection.Field { index: 0u32 });
+    }
+
+    let first = IrBlock {
+      statements: statements;
+      terminator: IrTerminator {
+        kind: TerminatorKind.Call {
+          callee: Callee.Direct { symbol: internal };
+          args: args;
+          destination: Option.Some { value: IrPlace.ofLocal(count) };
+          next: Option.Some { value: 1u32 };
+        };
+        loc: Option.None;
+      };
+      inlinedAt: Option.None;
+    };
+
+    let second = IrBlock {
+      statements: Vec.new();
+      terminator: IrTerminator {
+        kind: TerminatorKind.Return { value: Operand.Move { place: returned } };
+        loc: Option.None;
+      };
+      inlinedAt: Option.None;
+    };
+
+    Vec.push(mut this.module.functions, IrFunction {
+      symbol: String.from(name);
+      linkage: Linkage.Export;
+      abi: Abi.C;
+      params: count;
+      locals: locals;
+      result: resultType;
+      blocks: Vec.from([first, second]);
+      loc: Option.None;
+      instance: Option.None;
+    });
+
+    return Result.Ok { value: () };
+  }
+
+  let globalSymbol(mut this, checked: CheckedProject, key: SymbolKey): Lowered<GlobalRef> {
+    if (OrderedMap.get(this.globalSymbols, key.clone()) is .Some(known)) {
+      return Result.Ok { value: known.clone() };
+    }
+
+    if (siteIn(this.index.foreignData, key.clone()) is .Some(dataSite)) {
+      return this.importedData(checked, key, dataSite);
+    }
+
+    let .Some(site) = siteIn(this.index.globals, key.clone()) else {
+      return Result.Err { error: plainError("no global `{key.name}`") };
+    };
+
+    let .Some(binding) = globalBindingAt(checked, site) else {
+      return Result.Err { error: plainError("no global `{key.name}`") };
+    };
+
+    let module = moduleOf(site);
+    let range = this.range(checked, module, binding.span);
+    let types: View<TypeCheckOutput> = checked.analysis.types;
+
+    let .Some(declared) = OrderedMap.get(types.symbolTypes, key.clone()) else {
+      return Result.Err {
+        error: LowerError {
+          range: Option.Some { value: range };
+          message: "global `{key.name}` has no type";
+        };
+      };
+    };
+
+    let converted = this.irType(checked, declared.clone());
+
+    if (converted is .Err { error }) {
+      return Result.Err {
+        error: LowerError { range: Option.Some { value: range.clone() }; message: error.clone() };
+      };
+    }
+
+    let ty = Result.unwrap(move converted);
+    let mut exported: Option<String> = Option.None;
+
+    if (OrderedMap.get(this.index.exports, key.clone()) is .Some(named)) {
+      exported = Option.Some { value: named.clone() };
+    }
+
+    let mut symbol = mangle(key.module, key.name);
+
+    if (exported is .Some(named)) {
+      symbol = named.clone();
+    }
+
+    let folded = this.fold(checked, module, binding.value, 0u32) |> try;
+
+    if (Option.isSome(exported) && Option.isNone(folded)) {
+      // C may read it before any Struck code runs.
+      return Result.Err {
+        error: LowerError {
+          range: Option.Some { value: range };
+          message: "the exported value `{key.name}` needs a constant initializer";
+        };
+      };
+    }
+
+    // Computed during compilation (01 §04.01 "Globals"): its image, after
+    // the blocks the image points into.
+    if (Option.isNone(folded) && Option.isNone(exported)) {
+      if (OrderedMap.get(checked.globals, key.clone()) is .Some(outcome)) {
+        if (outcome is .Computed { image, value: _, blocks, size: _, steps: _ }) {
+          let global = GlobalRef { symbol: symbol.clone(); init: Option.None };
+          OrderedMap.insert(mut this.globalSymbols, key.clone(), global.clone());
+
+          for (let block in blocks) {
+            Vec.push(mut this.module.globals, block.clone());
+          }
+
+          Vec.push(mut this.module.globals, IrGlobal {
+            symbol: symbol.clone();
+            ty: ty;
+            mutable: false;
+            linkage: Linkage.Internal;
+            init: Option.Some { value: image.clone() };
+          });
+
+          return Result.Ok { value: global };
+        }
+      }
+    }
+
+    let .Some(init) = folded else {
+      let function = "{symbol}.init";
+      let flag = "{symbol}.ready";
+
+      let global = GlobalRef {
+        symbol: symbol.clone();
+        init: Option.Some { value: function.clone() };
+      };
+
+      OrderedMap.insert(mut this.globalSymbols, key.clone(), global.clone());
+
+      Vec.push(mut this.module.globals, IrGlobal {
+        symbol: symbol.clone();
+        ty: ty;
+        mutable: true;
+        linkage: Linkage.Internal;
+        init: Option.None;
+      });
+
+      Vec.push(mut this.module.globals, IrGlobal {
+        symbol: flag.clone();
+        ty: IrType.Bool;
+        mutable: true;
+        linkage: Linkage.Internal;
+        init: Option.Some { value: Constant.Bool { value: false } };
+      });
+
+      let siteOf = SyntaxSite { module: module; node: binding.id; span: binding.span };
+      Deque.pushBack(mut this.globalQueue, (function, module, siteOf, symbol, flag));
+
+      return Result.Ok { value: global };
+    };
+
+    let global = GlobalRef { symbol: symbol.clone(); init: Option.None };
+    OrderedMap.insert(mut this.globalSymbols, key.clone(), global.clone());
+
+    let mut linkage: Linkage = Linkage.Internal;
+
+    if (Option.isSome(exported)) {
+      linkage = Linkage.Export;
+    }
+
+    Vec.push(mut this.module.globals, IrGlobal {
+      symbol: symbol;
+      ty: ty;
+      mutable: binding.mutable;
+      linkage: linkage;
+      init: Option.Some { value: init };
+    });
+
+    return Result.Ok { value: global };
+  }
+
+  // Imported C data: another object defines it (04 §12.05).
+  let importedData(mut this, checked: CheckedProject, key: SymbolKey, site: DeclarationSite): Lowered<GlobalRef> {
+    let .Some(data) = externDataAt(checked, site) else {
+      return Result.Err { error: plainError("no global `{key.name}`") };
+    };
+
+    let symbol = linkedName(data.linkName.clone(), data.name.clone());
+    let range = this.range(checked, moduleOf(site), data.span);
+    OrderedMap.insert(mut this.imports, symbol.clone(), move range);
+    let types: View<TypeCheckOutput> = checked.analysis.types;
+
+    let .Some(declared) = OrderedMap.get(types.symbolTypes, key.clone()) else {
+      return Result.Err { error: plainError("foreign value `{key.name}` has no type") };
+    };
+
+    let ty = lifted(this.irType(checked, declared.clone())) |> try;
+    let global = GlobalRef { symbol: symbol.clone(); init: Option.None };
+    OrderedMap.insert(mut this.globalSymbols, key.clone(), global.clone());
+
+    Vec.push(mut this.module.globals, IrGlobal {
+      symbol: symbol;
+      ty: ty;
+      mutable: data.mutable;
+      linkage: Linkage.Import;
+      init: Option.None;
+    });
+
+    return Result.Ok { value: global };
+  }
+
+  let fold(this, checked: CheckedProject, module: ModuleId, expression: Expression, depth: u32): Lowered<Option<Constant>> {
+    let declaring: View<ResolvedModule> = checked.resolved.modules[usize.fromLossy(u32.from(module))];
+    let key = declaring.key(expression.id);
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is .Literal { literal }) {
+      let typed = UnorderedMap.get(this.index.types, key);
+      let constant = this.literal(checked, literal, typed, module, expression.span) |> try;
+
+      return Result.Ok { value: Option.Some { value: constant } };
+    }
+
+    if (kind is .Unary { operator, operand }) {
+      if (operator == UnaryOperator.Positive) {
+        return this.fold(checked, module, operand, depth);
+      }
+
+      if (operator == UnaryOperator.Negative) {
+        let inner = this.fold(checked, module, operand, depth) |> try;
+
+        return Result.Ok { value: negatedConstant(inner) };
+      }
+    }
+
+    if (kind is .Name { name: _ }) {
+      if (foldedGlobal(this, checked, key, depth) is .Some(site)) {
+        if (globalBindingAt(checked, site) is .Some(binding)) {
+          if (!binding.mutable) {
+            return this.fold(checked, moduleOf(site), binding.value, depth + 1u32);
+          }
+        }
+      }
+    }
+
+    return Result.Ok { value: Option.None };
+  }
+
+  // The error for a literal's text that doesn't parse as `what`.
+  let badLiteral(this, checked: CheckedProject, module: ModuleId, span: Span, what: str): LowerError {
+    return LowerError {
+      range: Option.Some { value: this.range(checked, module, span) };
+      message: "{what} literal that doesn't parse";
+    };
+  }
+
+  let literal(this, checked: CheckedProject, literal: Literal, ty: Option<View<Type>>, module: ModuleId, span: Span): Lowered<Constant> {
+    if (literal is .Integer { text }) {
+      let parsed = literalValue(text);
+
+      if (Option.isNone(parsed)) {
+        return Result.Err { error: this.badLiteral(checked, module, span, "an integer") };
+      }
+
+      // A `u128` from 2^127 is held as its bits (04 §11.02.06).
+      let value = Option.unwrap(move parsed);
+
+      if (ty is .Some(held)) {
+        if (held is .Float { bits }) {
+          return Result.Ok {
+            value: Constant.Float {
+              value: roundTo(f64.fromLossy(value), bits);
+              kind: floatKind(bits);
+            };
+          };
+        }
+
+        let kind = Option.unwrapOr(intKind(held.clone()), IntKind.I32);
+
+        return Result.Ok { value: Constant.Int { value: i128.fromLossy(value); kind: kind } };
+      }
+
+      return Result.Ok { value: Constant.Int { value: i128.fromLossy(value); kind: IntKind.I32 } };
+    }
+
+    if (literal is .Float { text }) {
+      let mut bits = 64u8;
+
+      if (ty is .Some(held)) {
+        if (held is .Float { bits: declared }) {
+          bits = declared;
+        }
+      }
+
+      let digits = withoutSuffix(withoutSuffix(str.replace(text, "_", ""), "f32"), "f64");
+      let parsed = f64.parse(digits);
+
+      if (parsed is .Err { error: _ }) {
+        return Result.Err { error: this.badLiteral(checked, module, span, "a float") };
+      }
+
+      let value = Result.unwrap(move parsed);
+
+      return Result.Ok {
+        value: Constant.Float { value: roundTo(value, bits); kind: floatKind(bits) };
+      };
+    }
+
+    if (literal is .String { text }) {
+      return Result.Ok { value: Constant.Str { value: text.clone() } };
+    }
+
+    // The lexer decoded the literal's one character (06 §15.16).
+    if (literal is .Character { text }) {
+      let characters = String.chars(text);
+      let first = Sequence.first(move characters);
+
+      if (Option.isNone(first)) {
+        return Result.Err { error: this.badLiteral(checked, module, span, "a character") };
+      }
+
+      return Result.Ok { value: Constant.Char { value: Option.unwrap(move first) } };
+    }
+
+    if (literal is .Boolean { value }) {
+      return Result.Ok { value: Constant.Bool { value: value } };
+    }
+
+    return Result.Ok { value: Constant.Unit };
+  }
+}

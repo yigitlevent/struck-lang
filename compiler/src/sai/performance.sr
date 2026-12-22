@@ -1,0 +1,227 @@
+import native:performance(performance as nativePerformance);
+import sai(jsonBudget, jsonCheck, jsonDiagnostics, jsonInvalidType, jsonObject, jsonOptional, jsonOverlays, jsonPut, jsonPutOptText, jsonReadBudget, jsonReadDiagnostics, jsonReadItems, jsonReadMeta, jsonReadOptText, jsonReadOverlays, jsonReadText, jsonReadTexts, jsonText, jsonTexts, jsonUnknownVariant);
+import sai:handlers(applyOverlays, decodeResult);
+import sai:helpers(outputOptions);
+
+
+impl OptimizationLevel = {
+  let flag(this): str {
+    return match (this) {
+      | O0 => { "-O0" }
+      | O2 => { "-O2" }
+    };
+  }
+
+  let toJson(this): Json { return jsonText(this.flag()); }
+
+  let fromJson(value: Json): Result<OptimizationLevel, String> {
+    if (value.asText() is .Some(text)) {
+      if (text == "-O0") {
+        return Result.Ok { value: OptimizationLevel.O0 };
+      }
+
+      if (text == "-O2") {
+        return Result.Ok { value: OptimizationLevel.O2 };
+      }
+
+      return Result.Err { error: jsonUnknownVariant(text, "-O0 -O2") };
+    }
+
+    return Result.Err { error: jsonInvalidType(value, "string or map") };
+  }
+}
+
+impl PerformanceInspectParams = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPutOptText(mut fields, "entry", this.entry.clone());
+
+    if (this.level is .Some(level)) {
+      jsonPut(mut fields, "level", level.toJson());
+    }
+
+    jsonPutOptText(mut fields, "function", this.function.clone());
+
+    if (Option.isSome(this.sources)) {
+      jsonPut(mut fields, "sources", jsonOverlays(this.sources.clone()));
+    }
+
+    if (Option.isSome(this.outputBudget)) {
+      jsonPut(mut fields, "output_budget", jsonBudget(this.outputBudget.clone()));
+    }
+
+    jsonPutOptText(mut fields, "continuation", this.continuation.clone());
+    jsonPutOptText(mut fields, "expected_snapshot", this.expectedSnapshot.clone());
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<PerformanceInspectParams, String> {
+    jsonCheck(value, "struct PerformanceInspectParams", "entry level function sources output_budget continuation expected_snapshot") |> try;
+    let mut level: Option<OptimizationLevel> = Option.None;
+
+    if (jsonOptional(value, "level") is .Some(found)) {
+      level = Option.Some { value: OptimizationLevel.fromJson(found) |> try };
+    }
+
+    return Result.Ok {
+      value: PerformanceInspectParams {
+        entry: jsonReadOptText(value, "entry") |> try;
+        level: level;
+        function: jsonReadOptText(value, "function") |> try;
+        sources: jsonReadOverlays(value) |> try;
+        outputBudget: jsonReadBudget(value) |> try;
+        continuation: jsonReadOptText(value, "continuation") |> try;
+        expectedSnapshot: jsonReadOptText(value, "expected_snapshot") |> try;
+      };
+    };
+  }
+}
+
+// The facts as a JSON array.
+let factsJson(facts: Vec<Fact>): Json {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let fact in facts) {
+    Vec.push(mut items, fact.toJson());
+  }
+
+  return Json.Array { items: items };
+}
+
+let readFacts(value: Json, key: str): Result<Vec<Fact>, String> {
+  let items = jsonReadItems(value, key, true) |> try;
+  let mut facts: Vec<Fact> = Vec.new();
+
+  for (let item in items) {
+    Vec.push(mut facts, Fact.fromJson(item) |> try);
+  }
+
+  return Result.Ok { value: facts };
+}
+
+impl PerformanceInspectResult = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "entry", jsonText(this.entry));
+    jsonPut(mut fields, "level", jsonText(this.level));
+    jsonPut(mut fields, "diagnostics", jsonDiagnostics(this.diagnostics));
+    jsonPut(mut fields, "guaranteed", factsJson(this.guaranteed));
+    jsonPut(mut fields, "estimates", factsJson(this.estimates));
+    jsonPut(mut fields, "optimizer", factsJson(this.optimizer));
+    jsonPut(mut fields, "unavailable", jsonTexts(this.unavailable));
+    jsonPut(mut fields, "meta", this.meta.toJson());
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<PerformanceInspectResult, String> {
+    jsonCheck(value, "struct PerformanceInspectResult", "entry level diagnostics guaranteed estimates optimizer unavailable meta") |> try;
+
+    return Result.Ok {
+      value: PerformanceInspectResult {
+        entry: jsonReadText(value, "entry") |> try;
+        level: jsonReadText(value, "level") |> try;
+        diagnostics: jsonReadDiagnostics(value, "diagnostics", true) |> try;
+        guaranteed: readFacts(value, "guaranteed") |> try;
+        estimates: readFacts(value, "estimates") |> try;
+        optimizer: readFacts(value, "optimizer") |> try;
+        unavailable: jsonReadTexts(value, "unavailable", true) |> try;
+        meta: jsonReadMeta(value) |> try;
+      };
+    };
+  }
+}
+
+export let performanceInspect(session: SaiSession, move params: PerformanceInspectParams): Result<PerformanceInspectResult, SaiCallError> {
+  let original = params.toJson();
+  let mut project = session.loadProject() |> try;
+
+  if (params.sources is .Some(overlays)) {
+    applyOverlays(mut project, overlays.clone()) |> try;
+  }
+
+  let (checked, snapshot) = session.checkUnrecorded(move project, params.expectedSnapshot.clone()) |> try;
+  let entry = Option.unwrapOr(params.entry.clone(), String.from("main"));
+  let mut level = OptimizationLevel.O0;
+
+  if (params.level is .Some(stated)) {
+    level = stated;
+  }
+
+  let mut errors: Vec<Diagnostic> = Vec.new();
+
+  for (let diagnostic in checked.analysis.diagnostics) {
+    if (diagnostic.severity == Severity.Error) {
+      Vec.push(mut errors, diagnostic.clone());
+    }
+  }
+
+  let mut report = PerformanceReport {
+    entry: entry.clone();
+    level: String.from(level.flag());
+    guaranteed: Vec.new();
+    estimates: Vec.new();
+    optimizer: Vec.new();
+    unavailable: Vec.new();
+  };
+
+  if (Vec.len(errors) == 0) {
+    report = match (nativePerformance(checked, entry, level.flag())) {
+      | Ok { value } => {
+          value
+        }
+      | Err { error } => {
+          let mut details: Vec<JsonField> = Vec.new();
+          jsonPut(mut details, "message", jsonText(error.located(session.root())));
+
+          return Result.Err {
+            error: SaiCallError.Operation {
+              error: SaiError.new("build.failed", jsonObject(move details));
+            };
+          };
+        }
+    };
+  }
+
+  if (params.function is .Some(function)) {
+    Vec.retain(mut report.guaranteed, (fact) => names(fact.function, function));
+    Vec.retain(mut report.estimates, (fact) => names(fact.function, function));
+    Vec.retain(mut report.optimizer, (fact) => names(fact.function, function));
+  }
+
+  let mut data: Vec<JsonField> = Vec.new();
+  jsonPut(mut data, "entry", jsonText(report.entry));
+  jsonPut(mut data, "level", jsonText(report.level));
+  jsonPut(mut data, "diagnostics", jsonDiagnostics(errors));
+  jsonPut(mut data, "guaranteed", factsJson(report.guaranteed));
+  jsonPut(mut data, "estimates", factsJson(report.estimates));
+  jsonPut(mut data, "optimizer", factsJson(report.optimizer));
+  jsonPut(mut data, "unavailable", jsonTexts(report.unavailable));
+
+  let options = session.query(params.outputBudget.clone(), params.continuation.clone(), Option.Some {
+    value: snapshot.clone();
+  });
+
+  let page = outputOptions("performance.inspect", original, options, jsonObject(move data)) |> try;
+  return decodeResult(PerformanceInspectResult.fromJson(page));
+}
+
+// Whether the function `symbol` is the one `filter` names: the symbol
+// itself, or its path without `_S.`, whole or as its last segments.
+let names(symbol: str, filter: str): bool {
+  let mut path = String.from(symbol);
+
+  if (symbol.startsWith("_S.")) {
+    path = String.from(Option.unwrapOr(symbol.slice(3, String.len(symbol)), ""));
+  }
+
+  if (symbol == filter || path == filter) {
+    return true;
+  }
+
+  if (!path.endsWith(filter)) {
+    return false;
+  }
+
+  let start = String.len(path) - String.len(filter);
+  return start > 0 && String.byteAt(path, start - 1) == 46u8;
+}

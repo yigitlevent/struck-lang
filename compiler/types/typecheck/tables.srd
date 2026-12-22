@@ -51,3 +51,88 @@ type TableView =
 impl TableView = {
   when Copy;
 }
+
+impl TypeChecker = {
+  // Runs `run` with `node` marked as used as `using`.
+  let withPlaceUse<T>(mut this, node: NodeKey, using: PlaceUse, run: dyn Fn(mut TypeChecker) -> T @effects(alloc)): T;
+  let usedAs(this, node: NodeKey, using: PlaceUse): bool;
+  // The declared field `name` of the row type `row`, with whether it is
+  // flattened.
+  let rowField(mut this, project: ResolvedProject, row: Type, name: str): Option<(Type, bool)>;
+  // The type of `receiver.name` when the receiver is a table (a column,
+  // `Slice<F>`) or a row view (the field's type), or none for any other
+  // receiver. `Type.Error` when the row has no such field.
+  let tableFieldType(mut this, project: ResolvedProject, receiver: Type, name: str): Option<Type>;
+  // `shapes.Circle` on a `Table<Shape>` of a union: the sub-table of the
+  // variant, a `Table<Shape.Circle>` with the same allocator (02 §07.01).
+  let subTableType(this, receiver: Type, row: Type, name: str): Option<Type>;
+  // Checks `expression`, a field access `value.name` already typed: a
+  // column is used only as a place, and a flattened field only in the ways
+  // a gathered element allows.
+  let checkTableField(mut this, project: ResolvedProject, moduleIndex: usize, expression: Expression, receiver: Type, name: str): unit;
+  // `t.f.x`: a subfield column of the flattened field `t.f`.
+  let flattenedSubcolumn(mut this, project: ResolvedProject, moduleIndex: usize, expression: Expression, receiver: Type, name: str): Type;
+  // T0061 for a column used whole.
+  let checkColumnUse(mut this, node: NodeKey, range: SourceRange, text: str): unit;
+  // `t.f[i]` or `row.f` of a flattened field `f`: read whole only when
+  // `Copy`, written whole, or reached through a subfield, and never
+  // borrowed (02 §07.02).
+  let checkFlattenedElement(mut this, project: ResolvedProject, node: NodeKey, element: Type, range: SourceRange, text: str): unit;
+  let reportFlattened(mut this, range: SourceRange, move message: String): unit;
+  // T0067: `t[i]` on a table (02 §07.02).
+  let reportTableIndex(mut this, move range: SourceRange): unit;
+  // Records a written `Table<X>`, `Row<X>`, `RowMut<X>` or `Handle<X>` for
+  // the row-type check.
+  let noteRowType(mut this, module: ResolvedModule, key: SymbolKey, ty: Type, expression: TypeExpression): unit;
+  // Records a call `Table.name(…)` for the checks once its types are
+  // known.
+  let noteTableCall(mut this, project: ResolvedProject, moduleIndex: usize, call: Expression, callee: Expression, arguments: Vec<Expression>): unit;
+  // T0090 when `target`, a place a write changes, is reached through a key
+  // column of a sorted table (02 §07.02.06). Whether it reported.
+  let reportKeyColumnWrite(mut this, project: ResolvedProject, moduleIndex: usize, target: Expression): bool;
+  let keyColumnWriteAt(mut this, project: ResolvedProject, moduleIndex: usize, target: Expression, place: Expression): bool;
+  // Whether `value` is the name `Table`, the prelude's table type.
+  let namesTable(this, project: ResolvedProject, module: ResolvedModule, value: Expression): bool;
+  // After the arguments of `Table.find(t, key)` or `Table.range(t,
+  // prefix)`: the key takes its type from the table's key columns
+  // (02 §07.02.06).
+  let unifyLookupKey(mut this, project: ResolvedProject, moduleIndex: usize, callee: Expression, arguments: Vec<Expression>): unit;
+  let unifyKeyWithRow(mut this, project: ResolvedProject, module: ResolvedModule, row: Type, given: Type, exact: bool, argument: Expression): unit;
+  // The type recorded for `argument`, references followed.
+  let argumentType(mut this, project: ResolvedProject, module: ResolvedModule, argument: Expression): Option<Type>;
+  // Whether `callee` with `arguments` is `Table.find(t, key)` or
+  // `Table.range(t, prefix)`.
+  let isTableLookup(this, project: ResolvedProject, moduleIndex: usize, callee: Expression, arguments: Vec<Expression>): bool;
+  // The type a lookup's key is checked against before it is inferred.
+  let lookupKeyExpected(mut this, project: ResolvedProject, moduleIndex: usize, tableExpression: Expression, written: Expression): Option<Type>;
+  // The key, or the prefix of it, that `given` is written as.
+  let lookupPrefix(this, project: ResolvedProject, key: Vec<(String, Type)>, given: Type, whole: bool): Option<Type>;
+  // T0089 and T0091 for a call on a sorted table (02 §07.02.06).
+  let checkSortedCall(mut this, project: ResolvedProject, call: TableCall, row: Type): unit;
+  // `Table.removeHandle` named as a value (03 §09.01).
+  let noteTableValue(mut this, project: ResolvedProject, moduleIndex: usize, expression: Expression): unit;
+  // The union and its variant names when `row` is a union a table keeps one
+  // sub-table per variant of (02 §07.01).
+  let unionTableVariants(this, row: Type): Option<(String, Vec<String>)>;
+  // T0078: `what` on `table`, a whole table of a union.
+  let reportUnionTableOperation(mut this, row: Type, what: str, tableName: Option<String>, move range: SourceRange): unit;
+  // The checks that wait for every type (T0063, T0064, T0065, T0068).
+  let checkTables(mut this, project: ResolvedProject): unit;
+  let checkTableCall(mut this, project: ResolvedProject, call: TableCall, found: Type, mut checks: Vec<RowCheck>): unit;
+  // Why `row` can't be a table's row type, or none if it can.
+  let validRow(this, row: Type, prelude: bool): Option<(String, String)>;
+  let checkTableDeclarations(mut this, project: ResolvedProject): unit;
+  let checkTableDeclaration(mut this, project: ResolvedProject, key: SymbolKey): unit;
+  // The key columns of each `@sorted` table of a record (02 §07.02.06).
+  let sortKeys(this): OrderedMap<SymbolKey, Vec<String>>;
+  // The key columns of `row`, with their types, when it is a `@sorted`
+  // table's row type (02 §07.02.06).
+  let sortKey(mut this, project: ResolvedProject, row: Type): Option<Vec<(String, Type)>>;
+  let sortKeyColumns(mut this, project: ResolvedProject, row: Type, fields: Vec<FieldDeclaration>, options: TableOptions): Option<Vec<(String, Type)>>;
+  // T0088 for a `@sorted` key (02 §07.02.06).
+  let checkSortKey(mut this, project: ResolvedProject, moduleIndex: usize, key: SymbolKey, declaration: TypeDeclaration): unit;
+  let checkSortColumn(mut this, project: ResolvedProject, key: SymbolKey, row: Type, fields: Vec<FieldDeclaration>, columnName: String, range: SourceRange): unit;
+  // T0065 and T0064 for the `@flatten` fields of a table's row record or of
+  // a variant of its union (02 §07.01).
+  let checkFlattenedFields(mut this, project: ResolvedProject, moduleIndex: usize, row: Type, fields: Vec<FieldDeclaration>): unit;
+}

@@ -1,0 +1,214 @@
+// Capture facts for `symbol.inspect` (03 §09.01).
+//
+// Every capture copy is reported; a closure that copies at least
+// `captureCopyThreshold` bytes also gets the W0002 warning (07 §16.04).
+
+import ast(joinTexts);
+import layout:layouter(fieldsLayout, typeLayout);
+import semantic:calls(containsRange);
+import semantic:info(typeExprFromType, unknownEffects);
+
+
+// The capture-copy warning threshold, in bytes (07 §16.04): from 256 bytes,
+// copying a value costs at least as much as one allocation and its free, the
+// cost of borrowing or boxing it instead.
+export let captureCopyThreshold(): u64 { return 256; }
+
+export let threadSafetyInfo(safety: ThreadSafety): ThreadSafetyInfo {
+  return ThreadSafetyInfo { send: safety.send; sync: safety.sync; reasons: safety.reasons.clone() };
+}
+
+// The lambdas whose source lies inside `within`, in source order.
+export let closureFacts(types: TypeCheckOutput, declared: TypeTable, effects: OrderedMap<NodeKey, EffectSet>, within: SourceRange): Vec<ClosureInfo> {
+  let mut closures: Vec<ClosureInfo> = Vec.new();
+
+  for (let entry in NodeMap.entries(types.captures)) {
+    if (types.expressionOf(entry.key) is .Some(lambda)) {
+      if (containsRange(within, lambda.range)) {
+        let mut info = closureInfo(types, declared, lambda.range, entry.value);
+
+        if (OrderedMap.get(effects, entry.key) is .Some(found)) {
+          info.effects = EffectInfo {
+            status: EffectStatus.Known;
+            names: found.names();
+            causes: Vec.new();
+          };
+        }
+
+        if (NodeMap.get(types.closureThreadSafety, entry.key) is .Some(safety)) {
+          info.threadSafety = Option.Some { value: threadSafetyInfo(safety) };
+        }
+
+        Vec.push(mut closures, move info);
+      }
+    }
+  }
+
+  Vec.sortBy(mut closures, (closure) => closure.range.startByte);
+
+  return closures;
+}
+
+let captureKindInfo(kind: CaptureKind): CaptureKindInfo {
+  if (kind == CaptureKind.Copy) {
+    return CaptureKindInfo.Copy;
+  }
+
+  if (kind == CaptureKind.Move) {
+    return CaptureKindInfo.Move;
+  }
+
+  if (kind == CaptureKind.Borrow) {
+    return CaptureKindInfo.Borrow;
+  }
+
+  return CaptureKindInfo.BorrowMutable;
+}
+
+let holdsValue(kind: CaptureKindInfo): bool {
+  return kind == CaptureKindInfo.Copy || kind == CaptureKindInfo.Move;
+}
+
+let closureInfo(types: TypeCheckOutput, declared: TypeTable, range: SourceRange, captured: Vec<Capture>): ClosureInfo {
+  let mut heldFields: Vec<(String, Type)> = Vec.new();
+  let mut isWhole = true;
+  let mut captures: Vec<CaptureInfo> = Vec.new();
+  let mut copySites: Vec<SourceRange> = Vec.new();
+  let mut total: u64 = 0;
+  let mut isSized = true;
+
+  for (let capture in captured) {
+    let mut info = CaptureInfo {
+      name: capture.name.clone();
+      kind: captureKindInfo(capture.kind);
+      range: capture.range.clone();
+      typeName: Option.None;
+      estimatedSize: Option.None;
+    };
+
+    if (NodeMap.get(types.localTypes, capture.declaration) is .Some(ty)) {
+      let mut held = ty.clone();
+
+      // `&mut T` is laid out as `&T`: same size.
+      if (!holdsValue(info.kind)) {
+        held = Type.Reference { mutable: false; target: Box.new(ty.clone()) };
+      }
+
+      info.typeName = typeExprFromType(types, ty);
+
+      if (typeLayout(held, declared) is .Ok(facts)) {
+        info.estimatedSize = Option.Some { value: facts.size };
+      }
+
+      Vec.push(mut heldFields, (capture.name.clone(), held));
+    }
+    else {
+      isWhole = false;
+    }
+
+    if (info.estimatedSize is .Some(size)) {
+      total = total + size;
+    }
+    else {
+      isSized = false;
+    }
+
+    if (holdsValue(info.kind)) {
+      Vec.push(mut copySites, info.range.clone());
+    }
+
+    Vec.push(mut captures, move info);
+  }
+
+  let mut estimatedSize: Option<u64> = Option.None;
+  let mut environment: Option<EnvironmentLayout> = Option.None;
+
+  if (isSized) {
+    estimatedSize = Option.Some { value: total };
+  }
+
+  if (isWhole) {
+    if (fieldsLayout(heldFields, declared) is .Ok(facts)) {
+      environment = Option.Some { value: environmentLayout(facts) };
+    }
+  }
+
+  return ClosureInfo {
+    range: range.clone();
+    captures: captures;
+    copySites: copySites;
+    estimatedSize: estimatedSize;
+    environment: environment;
+    effects: unknownEffects();
+    threadSafety: Option.None;
+  };
+}
+
+let environmentLayout(facts: LayoutFacts): EnvironmentLayout {
+  let mut fields: Vec<EnvironmentField> = Vec.new();
+
+  for (let field in facts.fields) {
+    Vec.push(mut fields, EnvironmentField {
+      name: field.name.clone();
+      offset: field.offset;
+      size: field.size;
+      padding: field.padding;
+      alignment: field.alignment;
+      typeName: LayoutFieldType.Name { name: field.typeName.clone() };
+      fieldType: field.fieldType.clone();
+    });
+  }
+
+  return EnvironmentLayout {
+    size: facts.size;
+    alignment: facts.alignment;
+    padding: facts.padding;
+    fields: fields;
+  };
+}
+
+// W0002 for each lambda whose copy and move captures hold at least
+// `captureCopyThreshold` bytes, copied where the lambda is made.
+export let captureCopyWarnings(types: TypeCheckOutput, declared: TypeTable): Vec<Diagnostic> {
+  let mut warnings: Vec<Diagnostic> = Vec.new();
+
+  for (let entry in NodeMap.entries(types.captures)) {
+    if (types.expressionOf(entry.key) is .Some(lambda)) {
+      if (!lambda.range.path.startsWith("<")) {
+        let info = closureInfo(types, declared, lambda.range, entry.value);
+
+        if (copyWarning(info) is .Some(warning)) {
+          Vec.push(mut warnings, warning.clone());
+        }
+      }
+    }
+  }
+
+  return warnings;
+}
+
+let copyWarning(info: ClosureInfo): Option<Diagnostic> {
+  let mut total: u64 = 0;
+  let mut listed: Vec<String> = Vec.new();
+
+  for (let capture in info.captures) {
+    if (holdsValue(capture.kind)) {
+      if (capture.estimatedSize is .Some(size)) {
+        total = total + size;
+        Vec.push(mut listed, "`{capture.name}` {size} bytes");
+      }
+    }
+  }
+
+  let threshold = captureCopyThreshold();
+
+  if (total < threshold) {
+    return Option.None;
+  }
+
+  let sizes = joinTexts(listed, ", ");
+  let mut warning = Diagnostic.error("W0002", "this closure copies {total} bytes of captures where it is made ({sizes}); from {threshold} bytes a copy costs more than an allocation, so borrow the value or keep it in a `Box`", info.range.clone());
+  warning.severity = Severity.Warning;
+
+  return Option.Some { value: warning };
+}

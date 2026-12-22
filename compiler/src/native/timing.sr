@@ -1,0 +1,303 @@
+import driver(checkProject, onLargeStack);
+import driver:test_helpers(freshRoot, writeFile);
+import native(buildFor, runGiven);
+import project:scan(loadProject);
+
+
+// The Struck-versus-Rust timing harness (07 §16.01). Each benchmark folder
+// holds a Struck program and its Rust twin (`rust/main.rs`), and may hold C
+// files (`c/*.c`) that both link. The harness raises their sizes to the
+// timed ones, builds the Struck program at `-O2` and the Rust one with
+// `rustc -C opt-level=3`, checks that both give the same checksum, and
+// times whole-process runs.
+
+// How many times each program runs; the median is the result and the
+// fastest and slowest runs give the spread.
+export let runs(): usize { return 10; }
+
+export let benchmarkRoot(): String { return String.from("../tests/fixtures/benchmarks"); }
+
+// `source` with each `let name(): usize { return N; }` (Struck) or
+// `fn name() -> usize { N }` (Rust) returning the size given for it.
+export let withSizes(source: str, sizes: Vec<(String, usize)>, rust: bool): String {
+  let mut out = String.from(source);
+
+  for (let size in sizes) {
+    if (size is (name, value)) {
+      let mut head = String.new();
+      let mut open = String.new();
+      let mut close = String.from(" }");
+
+      if (rust) {
+        head = "fn {name}() -> usize \{ ";
+      }
+      else {
+        head = "let {name}(): usize \{ ";
+        open = String.from("return ");
+        close = String.from("; }");
+      }
+
+      let start = Option.expect(out.find(head), "no size function to resize");
+      let total = String.len(out);
+      let rest = Option.expect(out.slice(start, total), "the tail slices");
+      let found = Option.expect(rest.find(close), "the size function ends");
+      let end = start + found + String.len(close);
+      let before = Option.expect(out.slice(0, start), "the head slices");
+      let after = Option.expect(out.slice(end, total), "the tail slices");
+      let rebuilt = "{before}{head}{open}{value}{close}{after}";
+      out = rebuilt;
+    }
+  }
+
+  return out;
+}
+
+// The C files a benchmark links, if it has a `c` folder.
+let cFiles(dir: str): Vec<String> {
+  let mut files: Vec<String> = Vec.new();
+
+  let cFolder = Path.of(dir).join("c").text;
+
+  if (Directory.list(cFolder) is .Ok(entries)) {
+    for (let entry in entries) {
+      let extension = entry.path.extension();
+
+      if (extension is .Some(found)) {
+        if (found == "c") {
+          Vec.push(mut files, entry.path.text.clone());
+        }
+      }
+    }
+  }
+
+  Vec.sort(mut files);
+  return files;
+}
+
+// A scratch folder for the builds.
+export let scratch(): Scratch {
+  return Result.expect(Scratch.create(), "the scratch folder is made");
+}
+
+// The first line a tool prints for `--version`.
+export let toolVersion(tool: str): String {
+  let out = Command.new(tool).arg("--version").output();
+
+  if (out is .Ok(output)) {
+    let text = String.fromUtf8Lossy(output.stdout);
+
+    let lines = text.lines();
+
+    for (let line in lines) {
+      return String.from(line);
+    }
+  }
+
+  return String.from("unavailable");
+}
+
+// The CPU model, from `/proc/cpuinfo`.
+export let cpuModel(): String {
+  if (File.readText("/proc/cpuinfo") is .Ok(text)) {
+    let lines = text.lines();
+
+    for (let line in lines) {
+      if (line.startsWith("model name")) {
+        if (line.find(":") is .Some(at)) {
+          let model = Option.expect(line.slice(at + 1, String.len(line)), "the model slices");
+          return String.from(model.trim());
+        }
+      }
+    }
+  }
+
+  return String.from("unknown");
+}
+
+// Today's date in UTC, `YYYY-MM-DD`.
+export let today(): String {
+  let iso = DateTime.now().toIso();
+  return String.from(Option.expect(iso.slice(0, 10), "the date slices"));
+}
+
+// The program built at `root` in `mode` into `exe`, linking `link`.
+let builtAt(root: String, link: Link, mode: NativeMode, exe: String): Result<unit, String> {
+  let loaded = loadProject(root);
+
+  if (loaded is .Err(error)) {
+    return Result.Err { error: "the project loads: {error.message()}" };
+  }
+
+  let checked = checkProject(Result.unwrap(move loaded));
+  let mut errors = String.new();
+  let mut errorCount: usize = 0;
+
+  for (let diagnostic in checked.analysis.diagnostics) {
+    if (diagnostic.severity is .Error) {
+      String.push(mut errors, "{diagnostic.code} {diagnostic.message}; ");
+      errorCount = errorCount + 1;
+    }
+  }
+
+  if (errorCount > 0) {
+    return Result.Err { error: "the program must check: {errors}" };
+  }
+
+  let mut options = BuildOptions.forMode(mode);
+  options.link = link.clone();
+  let built = buildFor(checked, Option.Some { value: String.from("main") }, options, exe);
+
+  if (built is .Err(error)) {
+    return Result.Err { error: error.text() };
+  }
+
+  return Result.Ok { value: () };
+}
+
+// Builds a Struck program (and its types) in `mode` into `exe`, linking
+// the C files `files`.
+export let buildStruck(source: str, types: Option<String>, files: Vec<String>, mode: NativeMode, exe: str): Result<unit, String> {
+  let root = freshRoot("benchmark");
+  writeFile(root, "src/main.sr", source);
+
+  if (types is .Some(text)) {
+    writeFile(root, "types/main.srd", text);
+  }
+
+  let path = String.from(root);
+  let link = Link { files: files.clone(); libraries: Vec.new(); sources: Vec.new() };
+  let out = String.from(exe);
+  return onLargeStack(move () => builtAt(path.clone(), link.clone(), mode, out.clone()));
+}
+
+// The Rust twin, resized, built with `rustc -C opt-level=3`, linking the
+// same C files compiled by `clang -O2`.
+let buildRust(benchmark: Benchmark, dir: str, files: Vec<String>, folder: str): String {
+  let twin = Path.of(dir).join("rust/main.rs").text;
+  let rustSource = Result.expect(File.readText(twin), "the Rust twin reads");
+  let rustFile = Path.of(folder).join("{benchmark.name}.rs").text;
+  let written = Result.expect(File.writeText(rustFile, withSizes(rustSource, benchmark.sizes, true)), "the Rust twin is written");
+  let rustExe = Path.of(folder).join("{benchmark.name}-rust").text;
+  let mut rustc = Command.new("rustc").arg("-C").arg("opt-level=3").arg("--edition").arg("2021").arg("-o").arg(rustExe).arg(rustFile);
+  let mut index: usize = 0;
+
+  for (let file in files) {
+    let object = Path.of(folder).join("{benchmark.name}-{index}.o").text;
+    let compiled = Command.new("clang").arg("-O2").arg("-c").arg("-o").arg(object).arg(file).output();
+    let mut compiledOk = false;
+
+    if (compiled is .Ok(made)) {
+      compiledOk = made.status.success();
+    }
+
+    if (!compiledOk) {
+      panic("{benchmark.name}: clang {file}");
+    }
+
+    rustc = rustc.arg("-C").arg("link-arg={object}");
+    index = index + 1;
+  }
+
+  let output = Result.expect(rustc.output(), "rustc starts");
+
+  if (!output.status.success()) {
+    panic("{benchmark.name}: rustc failed:\n{String.fromUtf8Lossy(output.stderr)}");
+  }
+
+  return rustExe;
+}
+
+// Builds one benchmark on both sides at its sizes, runs each once and
+// checks that they agree: the two executables and the checksum.
+export let buildBoth(benchmark: Benchmark, folder: str): (String, String, String) {
+  let root = benchmarkRoot();
+  let dir = Path.of(root).join(benchmark.name).text;
+  let files = cFiles(dir);
+  let sourcePath = Path.of(dir).join("src/main.sr").text;
+  let typesPath = Path.of(dir).join("types/main.srd").text;
+  let source = Result.expect(File.readText(sourcePath), "the program reads");
+  let mut types: Option<String> = Option.None;
+
+  if (File.readText(typesPath) is .Ok(text)) {
+    types = Option.Some { value: text.clone() };
+  }
+
+  let struckExe = Path.of(folder).join("{benchmark.name}-struck").text;
+  let built = buildStruck(withSizes(source, benchmark.sizes, false), types, files, NativeMode.Release, struckExe);
+
+  if (built is .Err(error)) {
+    panic("{benchmark.name}: {error}");
+  }
+
+  let native = Result.expect(runGiven(struckExe, Option.None, Option.None, ProcessInputs.empty()), "the Struck program runs");
+  let returned = native.returned();
+
+  if (returned is .None) {
+    panic("{benchmark.name}: the Struck program didn't return: {native.stdout}{native.stderr}");
+  }
+
+  let checksum = Option.unwrap(move returned);
+  let rustExe = buildRust(benchmark, dir, files, folder);
+  let output = Result.expect(Command.new(rustExe).output(), "the Rust program runs");
+  let rustChecksum = String.fromUtf8Lossy(output.stdout);
+
+  if (checksum != String.from(rustChecksum.trim())) {
+    panic("{benchmark.name}: Struck and Rust checksums differ");
+  }
+
+  return (struckExe, rustExe, checksum);
+}
+
+// Runs `exe` `runs()` times, after one run to warm the caches.
+let time(exe: str): Timing {
+  let warmed = Command.new(exe).output();
+  let count = runs();
+  let mut times: Vec<f64> = Vec.new();
+
+  for (let round in 0..count) {
+    let started = Instant.now();
+    let output = Result.expect(Command.new(exe).output(), "the program runs");
+    let elapsed = f64.fromLossy(started.elapsed().asNanos()) / 1000000.0;
+
+    if (!output.status.success()) {
+      panic("{exe} failed");
+    }
+
+    Vec.push(mut times, elapsed);
+  }
+
+  // Insertion sort: `f64` has no total order of its own.
+  let mut i: usize = 1;
+
+  while (i < count) {
+    let mut j = i;
+
+    while (j > 0 && times[j - 1] > times[j]) {
+      let held = times[j];
+      times[j] = times[j - 1];
+      times[j - 1] = held;
+      j = j - 1;
+    }
+
+    i = i + 1;
+  }
+
+  return Timing {
+    median: (times[count / 2 - 1] + times[count / 2]) / 2.0;
+    fastest: times[0];
+    slowest: times[count - 1];
+  };
+}
+
+// Builds and times one benchmark on both sides.
+export let measure(benchmark: Benchmark, folder: str): Measured {
+  let (struckExe, rustExe, checksum) = buildBoth(benchmark, folder);
+
+  return Measured {
+    name: benchmark.name.clone();
+    sizes: benchmark.sizes.clone();
+    checksum: checksum;
+    struck: time(struckExe);
+    rust: time(rustExe);
+  };
+}

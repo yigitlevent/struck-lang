@@ -1,0 +1,121 @@
+// The reference interpreter (04 §11.01.06): runs the typed IR lowering
+// makes from a checked project, to say what a program does.
+
+// What running a function did.
+type Run = {
+  pub outcome: InterpOutcome;
+  // What the report hook recorded when the program aborted (03 §09.05):
+  // `overflow at src/main.sr:3:12`, `panic at src/main.sr:5:9: stop`.
+  pub report: Option<String>;
+  // Each value with a destructor, rendered when it was destroyed, in order.
+  // An abort destroys nothing more. Only the conformance runs read it.
+  pub destroyed: Vec<String>;
+  // Each `print` message, in call order. An abort keeps what was printed
+  // before it.
+  pub printed: Vec<String>;
+  // The bytes written to standard output, as text (02 §07.06.09). Only the
+  // conformance and native runs read it.
+  pub output: String;
+  // Each line written to standard error, in order (02 §07.06.09).
+  pub errors: Vec<String>;
+  // How much was printed and destroyed when an allocation first found the
+  // budget full, a `try` form's included: from there an optimized build,
+  // which may allocate less (02 §06.03), may go another way. Only the
+  // conformance runs read it.
+  pub shortOfMemory: Option<(usize, usize)>;
+  // The steps the run had left of `Limits.steps` when it ended.
+  pub stepsLeft: Option<u64>;
+  // Each file the run wrote, with its text, by path (04 §11.01.06 "Run
+  // inputs").
+  pub changedFiles: Vec<(String, String)>;
+}
+
+// How a run ended. `Outcome` names another type.
+type InterpOutcome =
+  // The function returned this value, rendered (`Point { x: 1, y: 2 }`).
+  | Returned { value: String }
+  // The program aborted. There is no unwinding: nothing more runs.
+  | Aborted { abort: Abort }
+  // The program called `Process.exit` with this code (02 §07.06.10).
+  | Exited { code: i32 }
+  // The program uses something the interpreter can't run yet.
+  | Unsupported { what: String }
+  // The interpreter found a state the checker should have ruled out, such
+  // as a read of a moved value.
+  | Fault { what: String }
+  // The run went past one of its limits (04 §11.01).
+  | Limit { limit: Limit }
+
+// Which limit a run went past.
+type Limit =
+  // More steps than `Limits.steps`.
+  | Steps
+  // Calls nested deeper than `Limits.depth`.
+  | Depth
+  // A host run stopped from outside, or past its time (05 §14.01.04
+  // "Watching").
+  | Stopped;
+
+impl Limit = {
+  when Copy;
+}
+
+// Why a program aborted (03 §09.05).
+type Abort =
+  | Overflow { range: SourceRange }
+  | DivisionByZero { range: SourceRange }
+  | Panic { message: String; range: SourceRange }
+  // An allocation past the budget.
+  | OutOfMemory { range: SourceRange }
+  // A false `assert` (05 §13.08): the two sides of its comparison,
+  // rendered, or `None` for a plain condition.
+  | Assert { left: Option<String>; right: Option<String>; range: SourceRange }
+  // An index or sub-slice past a `Vec`, `Array` or `Slice`'s length
+  // (02 §07.04).
+  | OutOfBounds { index: usize; length: usize; range: SourceRange }
+  // An `unreachable` reached, or a match that matched nothing.
+  | Unreachable { range: SourceRange }
+
+impl Abort = {
+  // What aborted, without its place: `panic: stop`, `overflow`.
+  let describe(this): String;
+  // Where it aborted.
+  let range(this): SourceRange;
+  // What aborted, where, and what it says.
+  let parts(this): (String, SourceRange, Option<String>);
+}
+
+// What a run may use. Only tests and a fixture's `run` set a budget.
+type Limits = {
+  // The most allocations live at once; one more is out of memory.
+  pub budget: Option<usize>;
+  // Runs each `parallel for`'s iterations last to first: a rule that let a
+  // dependence between iterations through shows as a different result
+  // (03 §10.02).
+  pub reverseParallel: bool;
+  // The most steps the run may take: one for each statement, block and call
+  // (04 §11.01).
+  pub steps: Option<u64>;
+  // The most calls nested at once.
+  pub depth: Option<u32>;
+}
+
+impl Limits = {
+  when Copy;
+  // No budget and no limit: Rust's `Limits::default()`.
+  let none(): Limits;
+}
+
+// Runs the tests of one checked project, one after another (05 §13.08),
+// from their program, lowered once. Rust borrows the checked project and
+// the program; here the runner owns the program and `run` takes the
+// checked project as a parameter.
+type Runner = {
+  pub tests: InterpTestProgram;
+}
+
+impl Runner = {
+  let new(move tests: InterpTestProgram): Runner;
+  // Runs the test `symbol` within `limits`.
+  let run(mut this, checked: CheckedProject, symbol: SymbolKey, limits: Limits): Run;
+}

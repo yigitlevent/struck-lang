@@ -1,0 +1,116 @@
+import lower:common(usizeConstant, usizeType);
+import lower:memory(lowerValue);
+import project:manifest(assetsFolder);
+import project:packages:strings(joinPath);
+
+
+// `Asset.bytes("logo")` (02 §08.02.03): an asset's bytes are a constant
+// global of the build, one for each asset a call names, viewed as a
+// `&[u8]`.
+
+// The name a call of `Asset.bytes` gives as a string literal.
+let assetName(arguments: Vec<Expression>): Option<String> {
+  if (Vec.len(arguments) == 0) {
+    return Option.None;
+  }
+
+  let kind: View<ExpressionKind> = arguments[0].kind;
+
+  if (kind is .Literal { literal }) {
+    if (literal is .String { text }) {
+      return Option.Some { value: text.clone() };
+    }
+  }
+
+  return Option.None;
+}
+
+impl FnLowerer = {
+  let assetBytes(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue> {
+    let named = assetName(arguments);
+
+    let .Some { value: name } = named else {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, String.from("an asset named by anything but a literal"));
+      };
+    };
+
+    let found = cx.assetGlobal(checked, name);
+
+    if (found is .Err { error: message }) {
+      return Result.Err { error: this.error(checked, cx, call.span, message.clone()) };
+    }
+
+    let (symbol, length) = Result.unwrap(move found);
+    let zero = this.local(usizeType(), Option.None);
+    this.assign(IrPlace.ofLocal(zero), Rvalue.Use { operand: usizeConstant(0i128) }, loc);
+
+    let start = IrPlace {
+      root: Root.Global { symbol: symbol.clone() };
+      projections: Vec.from([IrProjection.Index { local: zero }]);
+    };
+
+    let bytes = IrType.Slice { element: Box.new(IrType.Int { kind: IntKind.U8 }) };
+
+    let view = this.temp(cx, IrType.pointer(false, move bytes), Rvalue.MakeSlice {
+      kind: SliceKind.Shared;
+      start: start.clone();
+      length: usizeConstant(i128.from(length));
+    }, loc);
+
+    return lowerValue(view);
+  }
+}
+
+impl Lowerer = {
+  // The global that holds the asset `name`'s bytes, and their count:
+  // made at the first call that names it, from the file in the
+  // project's `assets/` folder.
+  let assetGlobal(mut this, checked: CheckedProject, name: str): Result<(String, u64), String> {
+    if (OrderedMap.get(this.assetGlobals, String.from(name)) is .Some(found)) {
+      return Result.Ok { value: found.clone() };
+    }
+
+    let manifest: View<Option<Manifest>> = checked.resolved.manifest;
+    let mut index: Option<usize> = Option.None;
+    let mut assetPath = String.new();
+
+    if (manifest is .Some { value: declared }) {
+      for (let candidate in 0..Vec.len(declared.assets)) {
+        if (Option.isNone(index) && declared.assets[candidate].name == name) {
+          index = Option.Some { value: candidate };
+          assetPath = declared.assets[candidate].path.clone();
+        }
+      }
+    }
+
+    if (Option.isNone(index)) {
+      return Result.Err { error: "no asset `{name}` in the manifest" };
+    }
+
+    let position = Option.unwrap(move index);
+    let folder = joinPath(checked.project.root, assetsFolder());
+    let path = joinPath(folder, assetPath);
+    let read = File.readBytes(path);
+
+    if (read is .Err { error }) {
+      return Result.Err { error: "can't read `{path}`: {error}" };
+    }
+
+    let bytes = Result.unwrap(move read);
+    let symbol = "_S.asset.{position}";
+    let length = u64.fromLossy(Vec.len(bytes));
+
+    Vec.push(mut this.module.globals, IrGlobal {
+      symbol: symbol.clone();
+      ty: IrType.Array { element: Box.new(IrType.Int { kind: IntKind.U8 }); length: length };
+      mutable: false;
+      linkage: Linkage.Internal;
+      init: Option.Some { value: Constant.Bytes { value: bytes } };
+    });
+
+    let _ = OrderedMap.insert(mut this.assetGlobals, String.from(name), (symbol.clone(), length));
+
+    return Result.Ok { value: (symbol, length) };
+  }
+}

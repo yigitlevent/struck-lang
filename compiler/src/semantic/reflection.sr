@@ -1,0 +1,171 @@
+import semantic:calls(containsRange);
+import typecheck(displayType);
+import typecheck:field_loops(recordFieldsIn);
+import typecheck:fingerprint(shapeOf);
+import typecheck:generics(namesParameter);
+import typecheck:nominals(zipArguments);
+
+
+// What `symbol.inspect` shows of descriptors and field loops (04 §11.03.08,
+// 01 §05.09 and §05.10).
+
+// The descriptor of the type `key`, when it is a record or a union with no
+// type parameters.
+export let descriptorFact(resolved: ResolvedProject, types: TypeCheckOutput, key: SymbolKey): Option<DescriptorInfo> {
+  let .Some(shape) = OrderedMap.get(types.declaredShapes, key.clone()) else { return Option.None; };
+
+  if (Vec.len(shape.parameters) > 0) {
+    return Option.None;
+  }
+
+  let ty = Type.Named { key: key.clone(); arguments: Vec.new() };
+  let mut fields: Vec<String> = Vec.new();
+  let mut privateFields: Vec<String> = Vec.new();
+  let mut variants: Vec<String> = Vec.new();
+  let body: View<ShapeBody> = shape.body;
+
+  if (body is .Record { fields: declared }) {
+    for (let field in declared) {
+      if (isPublic(resolved, key, field.name)) {
+        Vec.push(mut fields, field.name.clone());
+      }
+      else {
+        Vec.push(mut privateFields, field.name.clone());
+      }
+    }
+  }
+
+  if (body is .Union { variants: declared }) {
+    for (let variant in declared) {
+      let (name, _) = variant.clone();
+      Vec.push(mut variants, move name);
+    }
+  }
+
+  return Option.Some {
+    value: DescriptorInfo {
+      shape: "{shapeOf(types, ty)}";
+      fields: fields;
+      privateFields: privateFields;
+      variants: variants;
+    };
+  };
+}
+
+// Whether the field `name` of the record `key` is `pub`.
+let isPublic(resolved: ResolvedProject, key: SymbolKey, name: str): bool {
+  for (let module in resolved.modules) {
+    if (module.modulePath == key.module) {
+      for (let declaration in module.ast.declarations) {
+        if (fieldOf(declaration, key.name, name) is .Some(public)) {
+          return public;
+        }
+      }
+    }
+  }
+
+  return true;
+}
+
+// Whether the field `name` of `declaration`, when it declares the record
+// `record`, is `pub`.
+let fieldOf(declaration: Declaration, record: str, name: str): Option<bool> {
+  let kind: View<DeclarationKind> = declaration.kind;
+  let .Type { declaration: typeDeclaration } = kind else { return Option.None; };
+
+  if (typeDeclaration.name != record) {
+    return Option.None;
+  }
+
+  let definition: View<TypeDefinition> = typeDeclaration.definition;
+  let .Record { fields } = definition else { return Option.None; };
+
+  for (let field in fields) {
+    if (field.name == name) {
+      return Option.Some(field.isPub);
+    }
+  }
+
+  return Option.None;
+}
+
+// The field loops inside `within`, in source order, each with the fields
+// it unrolls for every instantiation the program states.
+export let fieldLoopFacts(types: TypeCheckOutput, within: SourceRange): Vec<FieldLoopInfo> {
+  let mut found: Vec<FieldLoopInfo> = Vec.new();
+
+  for (let fact in NodeMap.values(types.fieldLoops)) {
+    if (containsRange(within, fact.range)) {
+      Vec.push(mut found, FieldLoopInfo {
+        range: fact.range.clone();
+        typeName: displayType(fact.owner.clone());
+        unrolled: unrolledFor(types, fact);
+      });
+    }
+  }
+
+  Vec.sortBy(mut found, (loop) => loop.range.startByte);
+
+  return found;
+}
+
+// The fields `fact`'s loop unrolls: for its own record type, or for each
+// instantiation of its generic with no type parameter left.
+let unrolledFor(types: TypeCheckOutput, fact: FieldLoopFact): Vec<UnrolledFields> {
+  let mut unrolled: Vec<UnrolledFields> = Vec.new();
+
+  if (!namesParameter(fact.owner.clone())) {
+    Vec.push(mut unrolled, unrolledOf(types, fact.owner.clone()));
+    return unrolled;
+  }
+
+  let .Some(generic) = fact.generic.clone() else { return unrolled; };
+  let mut seen: Vec<Type> = Vec.new();
+
+  for (let instantiation in OrderedSet.items(types.instantiations)) {
+    if (instantiation.generic == generic && !anyNamesParameter(instantiation.arguments)) {
+      let owner = types.instantiate(fact.owner.clone(), zipArguments(fact.parameters, instantiation.arguments));
+
+      if (!containsType(seen, owner)) {
+        Vec.push(mut seen, owner.clone());
+        Vec.push(mut unrolled, unrolledOf(types, owner));
+      }
+    }
+  }
+
+  Vec.sortBy(mut unrolled, (item) => item.typeName.clone());
+  return unrolled;
+}
+
+let containsType(seen: Vec<Type>, ty: Type): bool {
+  for (let held in seen) {
+    if (held.clone() == ty) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+let anyNamesParameter(types: Vec<Type>): bool {
+  for (let ty in types) {
+    if (namesParameter(ty.clone())) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+let unrolledOf(types: TypeCheckOutput, owner: Type): UnrolledFields {
+  let mut fields: Vec<String> = Vec.new();
+
+  let listed = recordFieldsIn(types, owner.clone());
+
+  for (let field in listed) {
+    let (name, _) = field.clone();
+    Vec.push(mut fields, move name);
+  }
+
+  return UnrolledFields { typeName: displayType(owner); fields: fields };
+}

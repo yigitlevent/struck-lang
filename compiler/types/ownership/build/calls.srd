@@ -1,11 +1,85 @@
 // What a call holds while its arguments are lowered.
 type CallLoans = {
   // The call's own loans, ended after it.
-  loans: Vec<LoanId>;
+  pub loans: Vec<LoanId>;
   // Its mutable loans, activated at the call.
-  twoPhase: Vec<LoanId>;
+  pub twoPhase: Vec<LoanId>;
   // The references the call reborrows through: used at the call.
-  lent: Vec<NodeKey>;
+  pub lent: Vec<NodeKey>;
   // The arguments' loans, issued together after every operand is read.
-  pending: Vec<(Place, bool, SourceRange, Option<NodeKey>)>;
+  pub pending: Vec<(Place, bool, SourceRange, Option<NodeKey>)>;
+}
+
+// A method takes the context, the project and the checker's output, in that
+// order, as far as it reads them: Rust reads them from the builder.
+impl CfgBuilder = {
+  // Lowers a call. Every `&mut` argument and a `&mut` receiver is a
+  // two-phase borrow (02 §06.01, rule 8): reserved while the arguments are
+  // evaluated, activated at the call. A `&mut` reference passed as an
+  // argument or receiver is reborrowed for the call, not moved.
+  let call(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, call: Expression, callee: Expression, arguments: Vec<View<Expression>>, sides: Sides): unit;
+  // The type and member names the compiler's table of prelude operations
+  // lists the operation `callee` names under (`Thread`, `spawn`), when it
+  // names one.
+  let knownCalleeName(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, callee: Expression): Option<(String, String)>;
+  // What the compiler's table of prelude operations lists of the operation
+  // `callee` names (`Thread.spawn`), if it names one.
+  let knownCallee(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, callee: Expression): Option<ProjectKnown>;
+  // Boxing allocates and a `dyn Fn` call dispatches at run time: two
+  // facts, never implied by each other (03 §09.01).
+  let callFact(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, call: Expression, callee: Expression): unit;
+  // Lowers the callee: a method's receiver, a closure or a function.
+  let callee(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, callee: Expression, sides: Sides, mut held: CallLoans): unit;
+  // Lowers a method call's receiver `value` as the method takes it:
+  // moved, or borrowed for the call.
+  let receiver(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, callee: Expression, value: Expression, name: str, sides: Sides, mut held: CallLoans): unit;
+  // The fields of the receiver `value` a call of its method `name` lends,
+  // each with whether it is lent `mut`; none when the call lends the whole
+  // receiver (02 §06.01.08).
+  let receiverField(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, shown: String, entry: (String, bool, Reach), place: Place, through: Option<NodeKey>, valueRange: SourceRange, mut held: CallLoans): unit;
+  let receiverFields(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, value: Expression, name: str): Option<Vec<(String, bool, Reach)>>;
+  // Reserves a loan of `place` for the call: issued now, and a mutable
+  // one activated at the call (02 §06.01, rule 8).
+  let reserve(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, mut held: CallLoans, move place: Place, mutable: bool, move range: SourceRange, through: Option<NodeKey>): unit;
+  // Lowers the arguments the call borrows or is lent, and leaves their
+  // loans pending. Gives which arguments it lowered.
+  let borrowedArguments(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, arguments: Vec<View<Expression>>, sides: Sides, mut held: CallLoans): Vec<bool>;
+  // Lowers `argument` if the call borrows it or is lent it; whether it did.
+  let borrowedArgument(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, argument: Expression, sides: Sides, mut held: CallLoans): bool;
+  // Lowers the arguments passed by value, after the call's loans are
+  // issued.
+  let ownedArguments(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, callee: Expression, arguments: Vec<View<Expression>>, lowered: Vec<bool>, sides: Sides): unit;
+  // Lowers the argument at `index` of the `count` the call has, passed by
+  // value.
+  let ownedArgument(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, callee: Expression, count: usize, index: usize, argument: Expression, sides: Sides): unit;
+  // A `$` can't stand for a view parameter: the partial application would
+  // hold the view it is called with. A lambda borrows it for each call
+  // instead (06 §15.04).
+  let placeholderReference(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, callee: Expression, count: usize, index: usize, placeholder: Expression): unit;
+  // The name of parameter `index` of the function or method `callee`
+  // names, when it is called with all `count` of its parameters.
+  let parameterName(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, callee: Expression, count: usize, index: usize): Option<String>;
+  // A generic body may call an `Fn`-bounded value again and again, so a
+  // closure that can be called once can't be passed for one, unless the
+  // operation calls it once (`Thread.spawn`).
+  let fnBoundClosures(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, callee: Expression, arguments: Vec<View<Expression>>): unit;
+  // The call itself: it uses its reference arguments and the references it
+  // reborrows through, so their loans live until here; then its two-phase
+  // loans become mutable and its own loans end.
+  let endCall(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, call: Expression, arguments: Vec<View<Expression>>, move held: CallLoans): unit;
+  // The receiver of the method call `call` and how the method takes it,
+  // when it borrows it (`this: &Self` or `this: &mut Self`).
+  let borrowedReceiver(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, call: Expression): Option<(View<Expression>, ReceiverMode)>;
+  // Whether `value` is neither `Copy` nor a reference.
+  let isOwned(this, context: OwnershipContext, types: TypeCheckOutput, value: Expression): bool;
+  // Whether the call is a partial application that holds an owned value: an
+  // argument, or a consuming receiver, that is neither `Copy` nor a
+  // reference. Its call passes that value on, so it is called once and the
+  // call moves it (03 §09.01).
+  let partialIsCalledOnce(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, callee: Expression, arguments: Vec<View<Expression>>): bool;
+  // Whether calling `callee` goes through a `dyn Fn`, a `&dyn Fn` or a
+  // `Box<dyn Fn>`, or is a method of a `dyn Trait`.
+  let isDynamicCallee(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, callee: Expression): bool;
+  // The borrowed parameter `expression` names, if any.
+  let borrowedParameter(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, expression: Expression): Option<NodeKey>;
 }

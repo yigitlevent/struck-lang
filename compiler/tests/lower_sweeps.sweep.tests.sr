@@ -1,0 +1,534 @@
+import driver(checkProject);
+import driver:test_helpers(eachInParallel, mainRoot, writeFile);
+import ir:parse(parseModule);
+import ir:print(printModule);
+import ir:verify(verifyModule);
+import lower(lowerTests);
+import lower:crosscheck(projectDropDisagreements);
+import lower:test_helpers(goldenDir, lowerMain);
+import project(testModule);
+import project:scan(loadProject);
+import verify:globals(checkProgram);
+
+
+// Whether `file` of the module is a prelude file.
+let isPreludeFile(module: IrModule, file: u32): bool {
+  return module.files[usize.fromLossy(file)].startsWith("<core>/");
+}
+
+// A location in a prelude file is left out of `loc`.
+let withoutPrelude(module: IrModule, loc: Option<Loc>): Option<Loc> {
+  if (loc is .Some { value }) {
+    if (isPreludeFile(module, value.file)) {
+      return Option.None;
+    }
+  }
+
+  return loc;
+}
+
+// `module` as its golden prints it: a location in a prelude file is left
+// out, so an edit to the standard library moves no golden.
+let goldenPrint(move module: IrModule): String {
+  let mut kept = module;
+  let mut f: usize = 0;
+
+  while (f < Vec.len(kept.functions)) {
+    let functionLoc = withoutPrelude(kept, kept.functions[f].loc);
+    kept.functions[f].loc = functionLoc;
+    let mut b: usize = 0;
+
+    while (b < Vec.len(kept.functions[f].blocks)) {
+      let mut s: usize = 0;
+
+      while (s < Vec.len(kept.functions[f].blocks[b].statements)) {
+        let statementLoc = withoutPrelude(kept, kept.functions[f].blocks[b].statements[s].loc);
+        kept.functions[f].blocks[b].statements[s].loc = statementLoc;
+        s = s + 1;
+      }
+
+      let terminatorLoc = withoutPrelude(kept, kept.functions[f].blocks[b].terminator.loc);
+      kept.functions[f].blocks[b].terminator.loc = terminatorLoc;
+      b = b + 1;
+    }
+
+    f = f + 1;
+  }
+
+  return printModule(kept);
+}
+
+// The program of `root` lowered from `main`, or why it isn't.
+let lowerRoot(root: str): Result<Program, String> {
+  let .Ok { value: project } = loadProject(root) else {
+    return Result.Err { error: String.from("the project doesn't load") };
+  };
+
+  let checked = checkProgram(move project);
+
+  for (let diagnostic in checked.analysis.diagnostics) {
+    if (diagnostic.severity == Severity.Error) {
+      return Result.Err { error: "the program must check: {diagnostic.code} {diagnostic.message}" };
+    }
+  }
+
+  return match (lowerMain(checked)) {
+    | Ok { value }  => { Result.Ok { value: value } }
+    | Err { error } => { Result.Err { error: error.text() } }
+  };
+}
+
+let blessing(): bool {
+  if (Env.get("STRUCK_BLESS") is .Some(value)) {
+    return value == "1";
+  }
+
+  return false;
+}
+
+// The golden of `source` is rewritten when blessing, and read otherwise.
+let compareGolden(source: String, base: str, golden: String, bless: bool, mut failures: Vec<String>): unit {
+  let path = "{base}.ir";
+
+  if (bless) {
+    let _ = File.writeText(path, golden);
+    return;
+  }
+
+  match (File.readText(path)) {
+    | Err { error: _ } => {
+        Vec.push(mut failures, "{source} has no golden; bless it");
+      }
+    | Ok { value: expected } => {
+        if (golden != expected) {
+          Vec.push(mut failures, "{source}: the IR changed");
+        }
+      }
+  };
+}
+
+// The lowered IR of `source` verifies, round-trips and matches its golden.
+let checkLowered(source: String, base: str, move module: IrModule, bless: bool, mut failures: Vec<String>): unit {
+  if (verifyModule(module) is .Err { error }) {
+    Vec.push(mut failures, "{source}: the lowered IR doesn't verify: {Vec.len(error)} errors");
+    return;
+  }
+
+  let printed = printModule(module);
+
+  match (parseModule(printed)) {
+    | Err { error } => {
+        Vec.push(mut failures, "{source}: the IR must round-trip: {error.text()}");
+      }
+    | Ok { value: reparsed } => {
+        if (printModule(reparsed) != printed) {
+          Vec.push(mut failures, "{source}: the IR must round-trip");
+        }
+      }
+  };
+
+  let golden = goldenPrint(move module);
+  compareGolden(source, base, golden, bless, mut failures);
+}
+
+// Each `name.sr`, with the schema in `name.srd` if there is one, lowers to
+// the IR in `name.ir`, which verifies and round-trips. `STRUCK_BLESS=1`
+// rewrites the goldens.
+test "acceptsSourceProgramsThatLowerToTheirIrGoldens" {
+  let bless = blessing();
+  let mut sources: Vec<String> = Vec.new();
+  let entries = Result.unwrap(Directory.list(goldenDir()));
+
+  for (let entry in entries) {
+    if (entry.name.endsWith(".sr")) {
+      Vec.push(mut sources, entry.path.text.clone());
+    }
+  }
+
+  assert(Vec.len(sources) >= 4);
+  let mut failures: Vec<String> = Vec.new();
+
+  for (let source in sources) {
+    let base = Option.unwrap(source.slice(0, String.len(source) - 3));
+    let text = Result.unwrap(File.readText(source));
+    let declared = File.readText("{base}.srd");
+
+    let root = match (declared) {
+      | Ok { value }     => { mainRoot(value, text) }
+      | Err { error: _ } => { mainRoot("", text) }
+    };
+
+    match (lowerRoot(root)) {
+      | Err { error } => {
+          Vec.push(mut failures, "{source}: {error}");
+        }
+      | Ok { value: program } => {
+          checkLowered(source, base, move program.module, bless, mut failures);
+        }
+    };
+
+    let _ = Directory.remove(root);
+  }
+
+  for (let failure in failures) {
+    print(failure);
+  }
+
+  assert(Vec.len(failures) == 0);
+}
+
+// One call of each operation the compiler implements itself, as statements
+// of a `main` that has `v` and `w` (`Vec<i64>`, two elements and one), `b`
+// (`Vec<u8>`) and `t` (`Table<Item>`, one row).
+let placeholderSamples(): Vec<(str, str, str)> {
+  let mut samples: Vec<(str, str, str)> = Vec.new();
+  Vec.push(mut samples, ("Vec", "drain", "let m = Vec.drain(mut v) |> Sequence.count();"));
+  Vec.push(mut samples, ("Array", "filled", "let a: Array<i64, 3> = Array.filled(2);"));
+  Vec.push(mut samples, ("Array", "len", "let a: Array<i64, 3> = Array.filled(2); let m = Array.len(a);"));
+  Vec.push(mut samples, ("Slice", "len", "let m = Slice.len(v);"));
+  Vec.push(mut samples, ("Asset", "bytes", "let a = Asset.bytes(\"logo\"); let m = Slice.len(a);"));
+  Vec.push(mut samples, ("Vec", "from", "let m = Vec.from([1i64, 2]);"));
+  Vec.push(mut samples, ("Slice", "splitAt", "let (lo, hi) = Slice.splitAt(v, 1);"));
+  Vec.push(mut samples, ("Slice", "splitAtMut", "let (lo, hi) = Slice.splitAtMut(mut v, 1);"));
+  Vec.push(mut samples, ("Slice", "swap", "Slice.swap(mut v, 0, 1);"));
+  Vec.push(mut samples, ("Slice", "zipMut", "for (let (x, y) in Slice.zipMut(mut v, w)) \{ x = x + y; }"));
+  Vec.push(mut samples, ("Slice", "sequence", "let m = Slice.sequence(v) |> Sequence.count();"));
+  Vec.push(mut samples, ("Slice", "sequenceMut", "for (let x in Slice.sequenceMut(mut v)) \{ x = x + 1; }"));
+  Vec.push(mut samples, ("Slice", "chunks", "for (let c in Slice.chunks(v, 2)) \{ let m = c[0]; }"));
+  Vec.push(mut samples, ("Slice", "windows", "for (let c in Slice.windows(v, 2)) \{ let m = c[0]; }"));
+  Vec.push(mut samples, ("Slice", "groupBy", "let m = Slice.groupBy(v, (x: i64) => \{ return x / 2; }) |> Sequence.count();"));
+  Vec.push(mut samples, ("Slice", "chunksMut", "for (let c in Slice.chunksMut(mut v, 2)) \{ c[0] = 0; }"));
+  Vec.push(mut samples, ("String", "len", "let m = String.len(\"abc\");"));
+  Vec.push(mut samples, ("String", "byteAt", "let m = String.byteAt(\"abc\", 1);"));
+  Vec.push(mut samples, ("String", "fromUtf8Lossy", "let m = String.fromUtf8Lossy(b);"));
+  Vec.push(mut samples, ("String", "bytes", "let m = String.bytes(\"ab\") |> Sequence.count();"));
+  Vec.push(mut samples, ("String", "chars", "let m = String.chars(\"ab\") |> Sequence.count();"));
+  Vec.push(mut samples, ("String", "split", "let m = String.split(\"a,b\", \",\") |> Sequence.count();"));
+  Vec.push(mut samples, ("String", "lines", "let m = String.lines(\"a\\nb\") |> Sequence.count();"));
+  Vec.push(mut samples, ("str", "split", "let m = \"a,b\".split(\",\") |> Sequence.count();"));
+  Vec.push(mut samples, ("str", "lines", "let m = \"a\\nb\".lines() |> Sequence.count();"));
+  Vec.push(mut samples, ("String", "fromUtf8", "let m = String.fromUtf8(move b);"));
+  Vec.push(mut samples, ("Table", "row", "let m = Table.row(t, 0).n;"));
+  Vec.push(mut samples, ("Table", "rowMut", "let m = Table.rowMut(mut t, 0);"));
+  Vec.push(mut samples, ("Table", "rows", "let m = Table.rows(t) |> Sequence.count();"));
+  Vec.push(mut samples, ("Table", "rowsMut", "let m = Table.rowsMut(mut t) |> Sequence.count();"));
+  Vec.push(mut samples, ("Row", "toOwned", "let m: Item = Row.toOwned(Table.row(t, 0));"));
+  Vec.push(mut samples, ("Sequence", "unfold", "let m = Sequence.unfold(v, 0usize, (s, at) => \{ if (at >= Vec.len(s)) \{ return Option.None; } let here: usize = at; at = at + 1; return Option.Some \{ value: s[here] }; }) |> Sequence.count();"));
+  Vec.push(mut samples, ("Sequence", "map", "let m = Vec.drain(mut v) |> Sequence.map((x: i64) => \{ return x + 1; }) |> Sequence.sum();"));
+  Vec.push(mut samples, ("Sequence", "filter", "let m = Vec.drain(mut v) |> Sequence.filter((x: i64) => \{ return x > 1; }) |> Sequence.count();"));
+  Vec.push(mut samples, ("Sequence", "zip", "let m = Vec.drain(mut v) |> Sequence.zip(Vec.drain(mut w)) |> Sequence.count();"));
+  Vec.push(mut samples, ("Sequence", "enumerate", "let m = Vec.drain(mut v) |> Sequence.enumerate() |> Sequence.count();"));
+  Vec.push(mut samples, ("Sequence", "takeWhile", "let m = Vec.drain(mut v) |> Sequence.takeWhile((x: i64) => \{ return x < 3; }) |> Sequence.count();"));
+  Vec.push(mut samples, ("Sequence", "fold", "let m = Vec.drain(mut v) |> Sequence.fold(0i64, (a: i64, x: i64) => \{ return a + x; });"));
+  Vec.push(mut samples, ("Slice", "tryForEach", "let m: Result<unit, i64> = Slice.tryForEach(v, (x: i64) => \{ if (x > 2) \{ return .Err(x); } return .Ok(print(\"x\")); });"));
+  Vec.push(mut samples, ("Sequence", "tryFold", "let m: Result<i64, i64> = Vec.drain(mut v) |> Sequence.tryFold(0i64, (a: i64, x: i64) => \{ if (x > 2) \{ return .Err(x); } return .Ok(a + x); });"));
+  Vec.push(mut samples, ("Sequence", "tryForEach", "let m: Result<unit, i64> = Vec.drain(mut v) |> Sequence.tryForEach((x: i64) => \{ if (x > 2) \{ return .Err(x); } return .Ok(print(\"x\")); });"));
+  Vec.push(mut samples, ("Sequence", "forEach", "let m = Vec.drain(mut v) |> Sequence.forEach((x: i64) => \{ print(\"x\"); });"));
+  Vec.push(mut samples, ("Sequence", "find", "let m = Vec.drain(mut v) |> Sequence.find((x: i64) => \{ return x > 1; });"));
+  Vec.push(mut samples, ("Sequence", "any", "let m = Vec.drain(mut v) |> Sequence.any((x: i64) => \{ return x > 1; });"));
+  Vec.push(mut samples, ("Sequence", "all", "let m = Vec.drain(mut v) |> Sequence.all((x: i64) => \{ return x > 1; });"));
+  Vec.push(mut samples, ("Sequence", "count", "let m = Vec.drain(mut v) |> Sequence.count();"));
+  Vec.push(mut samples, ("Sequence", "collect", "let m: Vec<i64> = Vec.drain(mut v) |> Sequence.collect();"));
+  Vec.push(mut samples, ("Sequence", "sum", "let m = Vec.drain(mut v) |> Sequence.sum();"));
+  Vec.push(mut samples, ("Pointer", "of", "let m = Pointer.of(w[0]);"));
+  Vec.push(mut samples, ("Pointer", "read", "let p = Pointer.of(w[0]); let mut m = 0i64; unsafe \{ m = Pointer.read(p); }"));
+  Vec.push(mut samples, ("Pointer", "offset", "let p = Pointer.of(v[0]); let mut m = 0i64; unsafe \{ m = Pointer.read(Pointer.offset(p, 1)); }"));
+  Vec.push(mut samples, ("Pointer", "cast", "let p = Pointer.of(w[0]); let mut m = 0u8; unsafe \{ m = Pointer.read(Pointer.cast::<u8>(p)); }"));
+  Vec.push(mut samples, ("PointerMut", "of", "let m = PointerMut.of(mut w[0]);"));
+  Vec.push(mut samples, ("PointerMut", "read", "let p = PointerMut.of(mut w[0]); let mut m = 0i64; unsafe \{ m = PointerMut.read(p); }"));
+  Vec.push(mut samples, ("PointerMut", "write", "let p = PointerMut.of(mut w[0]); unsafe \{ PointerMut.write(p, 5); }"));
+  Vec.push(mut samples, ("PointerMut", "offset", "let p = PointerMut.of(mut v[0]); unsafe \{ PointerMut.write(PointerMut.offset(p, 1), 5); }"));
+  Vec.push(mut samples, ("PointerMut", "cast", "let p = PointerMut.of(mut w[0]); unsafe \{ PointerMut.write(PointerMut.cast::<u8>(p), 5); }"));
+  Vec.push(mut samples, ("Mem", "replace", "let mut m = 1; let old = Mem.replace(mut m, 2);"));
+  Vec.push(mut samples, ("Math", "sqrt", "let m: f64 = Math.sqrt(0.5);"));
+  Vec.push(mut samples, ("Math", "floor", "let m: f64 = Math.floor(0.5);"));
+  Vec.push(mut samples, ("Math", "ceil", "let m: f64 = Math.ceil(0.5);"));
+  Vec.push(mut samples, ("Math", "round", "let m: f64 = Math.round(0.5);"));
+  Vec.push(mut samples, ("Math", "trunc", "let m: f64 = Math.trunc(0.5);"));
+  Vec.push(mut samples, ("Math", "exp", "let m: f64 = Math.exp(0.5);"));
+  Vec.push(mut samples, ("Math", "log", "let m: f64 = Math.log(0.5);"));
+  Vec.push(mut samples, ("Math", "log2", "let m: f64 = Math.log2(0.5);"));
+  Vec.push(mut samples, ("Math", "log10", "let m: f64 = Math.log10(0.5);"));
+  Vec.push(mut samples, ("Math", "sin", "let m: f64 = Math.sin(0.5);"));
+  Vec.push(mut samples, ("Math", "cos", "let m: f64 = Math.cos(0.5);"));
+  Vec.push(mut samples, ("Math", "tan", "let m: f64 = Math.tan(0.5);"));
+  Vec.push(mut samples, ("Math", "asin", "let m: f64 = Math.asin(0.5);"));
+  Vec.push(mut samples, ("Math", "acos", "let m: f64 = Math.acos(0.5);"));
+  Vec.push(mut samples, ("Math", "atan", "let m: f64 = Math.atan(0.5);"));
+  Vec.push(mut samples, ("Math", "pow", "let m: f32 = Math.pow(0.5, 2.0);"));
+  Vec.push(mut samples, ("Math", "atan2", "let m: f32 = Math.atan2(0.5, 2.0);"));
+  Vec.push(mut samples, ("Math", "hypot", "let m: f32 = Math.hypot(0.5, 2.0);"));
+  Vec.push(mut samples, ("Math", "pi", "let m: f64 = Math.pi();"));
+  Vec.push(mut samples, ("Math", "e", "let m: f64 = Math.e();"));
+  Vec.push(mut samples, ("Math", "tau", "let m: f64 = Math.tau();"));
+  Vec.push(mut samples, ("Math", "abs", "let m = Math.abs(-3i64); let n = Math.abs(-0.5f64);"));
+  return samples;
+}
+
+// The project of one sample: its statements in `main`, and an asset for
+// `Asset.bytes` to read (02 §08.02.03).
+let sampleRoot(sample: str): String {
+  let types = "type Item = \{ n: i64; } impl Item = \{ when Clone; }";
+
+  let source = "impl Item = \{ when Clone \{ let clone(this) \{ return Item \{ n: this.n; }; } } }let main(): i64 \{let mut v: Vec<i64> = Vec.new(); Vec.push(mut v, 1); Vec.push(mut v, 2);let mut w: Vec<i64> = Vec.new(); Vec.push(mut w, 3);let mut b: Vec<u8> = Vec.new(); Vec.push(mut b, 65);let mut t: Table<Item> = Table.new(); Table.push(mut t, Item \{ n: 1; });{sample}return 0;}";
+
+  let root = mainRoot(types, source);
+  writeFile(root, "struck.json", "\{ \"name\": \"placeholder\", \"version\": \"0.1.0\", \"assets\": \{ \"logo\": \"logo.bin\" } }");
+  let bytes: Vec<u8> = Vec.from([1u8, 2u8, 3u8]);
+  let assetsPath = Path.of(root).join("assets");
+  let logoPath = Path.of(root).join("assets/logo.bin");
+  let _ = Directory.create(assetsPath.text);
+  let _ = File.writeBytes(logoPath.text, bytes);
+  return root;
+}
+
+test "acceptsEveryPlaceholderSampleLowered" {
+  let mut failed: Vec<String> = Vec.new();
+  let samples = placeholderSamples();
+
+  let mut found = eachInParallel(Vec.len(samples), (index: usize) => {
+    let (ty, name, sample) = samples[index].clone();
+    let root = sampleRoot(sample);
+    let lowered = lowerRoot(root);
+    let mut failure: Option<String> = Option.None;
+
+    if (lowered is .Err { error }) {
+      failure = Option.Some { value: "{ty}.{name}: {error}" };
+    }
+
+    let _ = Directory.remove(root);
+    return failure;
+  });
+
+  for (let one in Vec.drain(mut found)) {
+    if (one is .Some(failure)) {
+      Vec.push(mut failed, failure.clone());
+    }
+  }
+
+  for (let failure in failed) {
+    print(failure);
+  }
+
+  assert(Vec.len(failed) == 0);
+}
+
+// The `src/main.sr` of each project under `folder`, outside an `invalid`
+// folder.
+let mainSources(folder: str, mut out: Vec<String>): unit {
+  let .Ok { value: entries } = Directory.list(folder) else { return; };
+
+  for (let entry in entries) {
+    if (entry.kind is .Folder) {
+      mainSources(entry.path.text, mut out);
+    }
+    else if (entry.path.text.endsWith("src/main.sr") && !entry.path.text.contains("/invalid/")) {
+      Vec.push(mut out, entry.path.text.clone());
+    }
+  }
+}
+
+test "acceptsMoveAnalysesThatAgreeOnEveryValidFixture" {
+  let mut sources: Vec<String> = Vec.new();
+  mainSources("../tests/fixtures/conformance", mut sources);
+  mainSources("../tests/fixtures/benchmarks", mut sources);
+  let mut compared: usize = 0;
+  let mut failures: Vec<String> = Vec.new();
+
+  let mut results = eachInParallel(Vec.len(sources), (index: usize) => {
+    let source = sources[index].clone();
+    // The project is the parent of the parent of `src/main.sr`.
+    let root = Option.unwrap(source.slice(0, String.len(source) - 12));
+    let found = projectDropDisagreements(root);
+    let mut one: usize = 0;
+    let mut failure: Option<String> = Option.None;
+
+    if (found is .Some { value: differences }) {
+      one = 1;
+
+      if (Vec.len(differences) > 0) {
+        failure = Option.Some { value: "{source}: {Vec.len(differences)} disagreements" };
+      }
+    }
+
+    return (one, failure);
+  });
+
+  for (let result in Vec.drain(mut results)) {
+    let (one, failure) = result;
+    compared = compared + one;
+
+    if (failure is .Some(text)) {
+      Vec.push(mut failures, text.clone());
+    }
+  }
+
+  for (let failure in failures) {
+    print(failure);
+  }
+
+  assert(Vec.len(failures) == 0);
+  assert(compared > 20);
+}
+
+// What lowering refuses of the checked project's `main` and of its tests, or
+// `None` when both lower. The project checked without errors.
+let refusal(checked: CheckedProject): Option<String> {
+  let mut hasMain = false;
+  let mut tests: Vec<SymbolKey> = Vec.new();
+
+  for (let module in checked.resolved.modules) {
+    let own = !module.sourcePath.startsWith("<core>/");
+    let tested = Vec.len(module.modulePath) > 0 && module.modulePath[0] == testModule();
+
+    for (let declaration in module.ast.declarations) {
+      if (declaration.kind is .Function { function }) {
+        // A `main` with parameters is no program the interpreter runs.
+        if (own && function.name == "main" && Vec.len(function.parameters) == 0) {
+          hasMain = true;
+        }
+
+        if (tested && Option.isSome(function.testName)) {
+          let key = SymbolKey {
+            module: module.modulePath.clone();
+            name: function.name.clone();
+            kind: SymbolKind.Function;
+          };
+
+          Vec.push(mut tests, move key);
+        }
+      }
+    }
+  }
+
+  if (hasMain) {
+    let lowered = lowerMain(checked);
+
+    if (lowered is .Err { error }) {
+      return Option.Some { value: "main: {error.text()}" };
+    }
+  }
+
+  if (Vec.len(tests) == 0) {
+    return Option.None;
+  }
+
+  let lowered = lowerTests(checked, tests);
+
+  if (lowered is .Err { error }) {
+    return Option.Some { value: "tests: {error.text()}" };
+  }
+
+  return Option.None;
+}
+
+// Whether the diagnostic pinned by `diagnostic` is a failed test or a warning.
+let isRunOrWarning(diagnostic: Json): bool {
+  if (diagnostic.get("code") is .Some(code)) {
+    if (code.asText() is .Some(codeText)) {
+      return codeText.startsWith("V") || codeText.startsWith("W");
+    }
+  }
+
+  return true;
+}
+
+// Whether every diagnostic a fixture pins is a failed test or a warning.
+let pinsOnlyRunsAndWarnings(fixture: Json): bool {
+  let mut only = true;
+  let mut at: usize = 0;
+
+  if (fixture.get("diagnostics") is .Some(diagnostics)) {
+    while (Option.isSome(diagnostics.at(at))) {
+      if (diagnostics.at(at) is .Some(diagnostic)) {
+        only = only && isRunOrWarning(diagnostic);
+      }
+
+      at = at + 1;
+    }
+  }
+
+  return only;
+}
+
+// Lowering the fixture's tests and `main` refuses nothing.
+let checkRefusals(fixture: Json, mut wrong: Vec<String>): unit {
+  let mut name = String.from("?");
+  let mut source = String.new();
+
+  if (fixture.get("id") is .Some(id)) {
+    name = String.from(Option.unwrapOr(id.asText(), "?"));
+  }
+
+  if (fixture.get("source") is .Some(path)) {
+    source = String.from(Option.unwrapOr(path.asText(), ""));
+  }
+
+  // The project folder is the source's folder above `src/main.sr`.
+  let root = "../{Option.unwrap(source.slice(0, String.len(source) - 12))}";
+
+  match (loadProject(root)) {
+    | Ok { value: loaded } => {
+        let checked = checkProject(move loaded);
+        let found = refusal(checked);
+
+        if (found is .Some { value: reason }) {
+          Vec.push(mut wrong, "{name}: {reason}");
+        }
+      }
+    | Err { error: _ } => {
+        Vec.push(mut wrong, "{name}: the project doesn't load");
+      }
+  };
+}
+
+// Lowering refuses of each conformance fixture that checks without errors,
+// whose pure tests and `main` the interpreter runs, nothing (04 §11.01.06
+// "What it runs").
+test "acceptsTheListedRefusalsOfEveryConformanceProgram" {
+  let text = Result.unwrap(File.readText("../tests/fixtures/conformance/manifest.json"));
+  let manifest = Result.unwrap(Json.parse(text));
+  let mut checkedCount: usize = 0;
+  let mut wrong: Vec<String> = Vec.new();
+  let mut count: usize = 0;
+
+  if (manifest.get("projects") is .Some(projects)) {
+    while (Option.isSome(projects.at(count))) {
+      count = count + 1;
+    }
+  }
+
+  let mut results = eachInParallel(count, (index: usize) => {
+    let mut one: usize = 0;
+    let mut found: Vec<String> = Vec.new();
+
+    if (manifest.get("projects") is .Some(projects)) {
+      if (projects.at(index) is .Some(fixture)) {
+        if (pinsOnlyRunsAndWarnings(fixture)) {
+          one = 1;
+          checkRefusals(fixture, mut found);
+        }
+      }
+    }
+
+    return (one, found);
+  });
+
+  for (let result in Vec.drain(mut results)) {
+    let (one, found) = result;
+    checkedCount = checkedCount + one;
+
+    for (let line in found) {
+      Vec.push(mut wrong, line.clone());
+    }
+  }
+
+  for (let line in wrong) {
+    print(line);
+  }
+
+  assert(checkedCount > 300);
+  assert(Vec.len(wrong) == 0);
+}
+
+// acceptsASampleForEveryPlaceholderBodyOfThePrelude: not ported, the samples are the Rust compiler's.

@@ -1,0 +1,91 @@
+import sai:test_helpers(at, call, jsonText, saiAt, saiProject);
+
+
+// `piece` written `count` times.
+let repeated(piece: str, count: usize): String {
+  let mut out = String.new();
+
+  for (let n in 0..count) {
+    String.push(mut out, piece);
+  }
+
+  return out;
+}
+
+let addDeep(mut out: Vec<(String, String)>, shape: str, move source: String): unit {
+  Vec.push(mut out, (String.from(shape), source));
+}
+
+// One source per nesting shape, `n` deep.
+let deepSources(n: usize): Vec<(String, String)> {
+  let mut out: Vec<(String, String)> = Vec.new();
+  let parensOpen = repeated("(", n);
+  let parensClose = repeated(")", n);
+  let minuses = repeated("-", n);
+  let bangs = repeated("!", n);
+  let tries = repeated("try ", n);
+  let plusses = repeated(" + 1", n);
+  let pipes = repeated(" |> g", n);
+  let whiles = repeated("while (b) \{ ", n);
+  let ifs = repeated("if (b) \{ ", n);
+  let closers = repeated("}", n);
+  let refs = repeated("&", n);
+  let fieldSteps = repeated(".a", n);
+  let callSteps = repeated("()", n);
+  let indexSteps = repeated("[0]", n);
+  let lambdaOpens = repeated("(x: i32) => \{ ", n);
+  let spacedClosers = repeated(" }", n);
+  let matchOpens = repeated("match (b) \{ true => \{ ", n);
+  let matchCloses = repeated(" }; false => \{ 0 }; }", n);
+  let recordOpens = repeated("Box \{ v: ", n);
+  let recordCloses = repeated("; }", n);
+  let patternOpens = repeated("W.W \{ inner: ", n);
+
+  addDeep(mut out, "parens", "let f(): i32 \{ return {parensOpen}1{parensClose}; }");
+  addDeep(mut out, "negation", "let f(): i32 \{ return {minuses}1; }");
+  addDeep(mut out, "not", "let f(): bool \{ return {bangs}true; }");
+  addDeep(mut out, "tries", "let f(x: i32) \{ let r = {tries}x; }");
+  addDeep(mut out, "sum", "let f(): i32 \{ return 1{plusses}; }");
+  addDeep(mut out, "pipeline", "let f(x: i32): i32 \{ return x{pipes}; }");
+  addDeep(mut out, "loops", "let f(b: bool) \{ {whiles}{closers} }");
+  addDeep(mut out, "ifs", "let f(b: bool) \{ {ifs}{closers} }");
+  addDeep(mut out, "reference_type", "let f(x: {refs}i32) \{ }");
+  addDeep(mut out, "fields", "let f(x: i32): i32 \{ return x{fieldSteps}; }");
+  addDeep(mut out, "calls", "let f(): i32 \{ return g{callSteps}; }");
+  addDeep(mut out, "indexes", "let f(x: i32): i32 \{ return x{indexSteps}; }");
+  addDeep(mut out, "lambdas", "let f() \{ let g = {lambdaOpens}1{spacedClosers}; }");
+  addDeep(mut out, "matches", "let f(b: bool): i32 \{ return {matchOpens}1{matchCloses}; }");
+  addDeep(mut out, "records", "let f() \{ let b = {recordOpens}1{recordCloses}; }");
+  addDeep(mut out, "patterns", "let f(w: W): i32 \{ return match (w) \{ W \{ inner: {patternOpens}x{spacedClosers} => \{ 1 } }; }");
+  addDeep(mut out, "unclosed", "let f() \{ {parensOpen}");
+  return out;
+}
+
+// Code nested up to the parser's limit checks without overflowing the stack.
+test "acceptsCodeNestedUpToTheLimitWithoutOverflowing" {
+  let mut sources = deepSources(250);
+
+  let deep = deepSources(10000);
+
+  for (let pair in deep) {
+    Vec.push(mut sources, pair.clone());
+  }
+
+  let mut failures: Vec<String> = Vec.new();
+
+  for (let pair in sources) {
+    let (shape, source) = pair.clone();
+    let root = saiProject("type Bin = \{ v: i32; } type W = | W \{ inner: W; }", source);
+    let checked = call(saiAt(root), "code.check", "\{\"project_root\": {jsonText(root)}}");
+
+    if (!(at(checked, "diagnostics") is .Array { items: _ })) {
+      Vec.push(mut failures, shape.clone());
+    }
+  }
+
+  for (let failure in failures) {
+    print(failure);
+  }
+
+  assert(Vec.len(failures) == 0);
+}

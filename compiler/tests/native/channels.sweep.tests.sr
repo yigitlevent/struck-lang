@@ -1,0 +1,97 @@
+import driver(checkProject);
+import driver:test_helpers(eachInParallel, mainRoot);
+import native(buildFor, clangAvailable);
+import project:scan(loadProject);
+
+
+// Channels (03 §10.01.07), each program built once and run 200 times
+// natively: a run with real threads gives the same result every time.
+
+// The conformance fixtures of channels that run, and two programs whose
+// threads wait for each other, which only a native run runs: a worker
+// that waits for `main`'s batch, and a sender that waits for a slow
+// receiver of a channel of one value. Each with what `main` returns.
+let channelPrograms(): Vec<(String, String, i32)> {
+  let fixtures = "../tests/fixtures/conformance/channels/valid";
+  let mut all: Vec<(String, String, i32)> = Vec.new();
+  Vec.push(mut all, fixture("{fixtures}/four-senders-one-receiver", 6180));
+  Vec.push(mut all, fixture("{fixtures}/send-after-the-receiver-is-gone", 711));
+  Vec.push(mut all, fixture("{fixtures}/values-left-are-destroyed-once", 1));
+  Vec.push(mut all, (String.new(), String.from("let main(): i32 \{\n  let (sender, receiver) = Channel.bounded::<Vec<i32>>(4);\n\n  let worker = Thread.spawn(move () => \{\n    let mut total: i32 = 0;\n\n    for (let batch in Receiver.sequence(receiver)) \{\n      total = total + Vec.sum(move batch);\n    }\n\n    return total;\n  });\n\n  let mut batch: Vec<i32> = Vec.new();\n  Vec.push(mut batch, 3);\n  Vec.push(mut batch, 4);\n  let _ = sender.send(move batch);\n  Sender.close(move sender);\n  return JoinHandle.join(move worker);\n}\n"), 7));
+  Vec.push(mut all, (String.new(), String.from("let main(): i64 \{\n  let (sender, receiver) = Channel.bounded::<i64>(1);\n\n  let slow = Thread.spawn(move () => \{\n    let mut total: i64 = 0;\n\n    for (let value in Receiver.sequence(receiver)) \{\n      Thread.sleep(Duration.fromMillis(1));\n      total = total + value;\n    }\n\n    return total;\n  });\n\n  for (let i in 0..20) \{\n    let _ = sender.send(i64.fromLossy(i));\n  }\n\n  Sender.close(move sender);\n  return JoinHandle.join(move slow);\n}\n"), 190));
+  return all;
+}
+
+// A fixture's types and source, with what its `main` returns.
+let fixture(folder: str, code: i32): (String, String, i32) {
+  let types = Result.unwrapOr(File.readText("{folder}/types/main.srd"), String.new());
+  let source = Result.expect(File.readText("{folder}/src/main.sr"), "the fixture's source");
+  return (types, source, code);
+}
+
+// What is wrong with 200 runs of the program `(types, source, code)`.
+let runMany(program: (String, String, i32)): Option<String> {
+  let (types, source, code) = program.clone();
+  let root = mainRoot(types, source);
+  let project = Result.expect(loadProject(root), "the project loads");
+  let checked = checkProject(move project);
+  let exe = Path.of(root).join("program").text;
+
+  if (buildFor(checked, Option.Some {
+    value: String.from("main");
+  }, BuildOptions.standard(), exe) is .Err(error)) {
+    return Option.Some { value: "{root}: does not build: {error.text()}" };
+  }
+
+  let mut first = String.new();
+
+  for (let attempt in 0..200) {
+    let finished = Result.expect(Command.new(exe).output(), "the program runs");
+    let printed = String.fromUtf8Lossy(finished.stdout);
+
+    if (!finished.status.success()) {
+      return Option.Some { value: "{root}: run {attempt} failed: {printed}" };
+    }
+
+    if (attempt == 0) {
+      if (!printed.contains("{code}")) {
+        return Option.Some { value: "{root}: the run gives `{printed}`, not {code}" };
+      }
+
+      first = printed.clone();
+    }
+    else if (printed != first) {
+      return Option.Some { value: "{root}: run {attempt} gives `{printed}`, not `{first}`" };
+    }
+  }
+
+  let _ = Directory.remove(root);
+  return Option.None;
+}
+
+test "acceptsEachChannelProgramTheSameEveryRun" {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  let programs = channelPrograms();
+  let found = eachInParallel(Vec.len(programs), (index) => runMany(programs[index].clone()));
+  let mut failures: Vec<String> = Vec.new();
+
+  for (let problem in found) {
+    if (problem is .Some(text)) {
+      Vec.push(mut failures, text.clone());
+    }
+  }
+
+  if (Vec.len(failures) > 0) {
+    let mut joined = String.new();
+
+    for (let failure in failures) {
+      String.push(mut joined, failure);
+      String.push(mut joined, "\n");
+    }
+
+    panic(joined);
+  }
+}

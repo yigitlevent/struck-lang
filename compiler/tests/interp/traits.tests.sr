@@ -1,0 +1,124 @@
+import interp:test_helpers(drops, outcomeText, returns, runMain);
+
+
+// Methods, operator traits, `Index` impls, boxed closures and calls through
+// a bound, run in the interpreter (04 §11.01.06).
+
+// The lines of `log`, joined by ` | `.
+let joined(log: Vec<String>): String {
+  let mut text = String.new();
+
+  for (let line in log) {
+    if (String.len(text) > 0) {
+      String.push(mut text, " | ");
+    }
+
+    String.push(mut text, line);
+  }
+
+  return text;
+}
+
+// The value `outcome` returned, or `(no return)`.
+let returnedValue(outcome: InterpOutcome): String {
+  if (outcome is .Returned(value)) {
+    return value.clone();
+  }
+
+  return String.from("(no return)");
+}
+
+test "acceptsMethodsAndOperatorTraits" {
+  let got = returns("type Vec2 = \{ x: i32; y: i32; }impl Vec2 = \{ let dot(this, other: Vec2): i32; let scale(mut this, by: i32): unit; }impl Vec2 = \{ when Copy; }impl Vec2 = \{ when Add \{ type Output = Vec2; let add(this: Self, other: Self): Vec2; } }", "impl Vec2 = \{let dot(this, other) \{ return this.x * other.x + this.y * other.y; }let scale(this, by) \{ this.x = this.x * by; this.y *= by; }}impl Vec2 = \{ when Add \{ let add(this, other) \{ return Vec2 \{ x: this.x + other.x; y: this.y + other.y; }; } } }let main(): i32 \{let mut a = Vec2 \{ x: 1; y: 2; };a.scale(2);let b = a + Vec2 \{ x: 1; y: 1; };return a.dot(b);}");
+  // (2,4)·(3,5)
+  assert(got == "26");
+}
+
+// `g[i]` on a user type reads through its `Index` impl and writes through
+// its `IndexMut` impl.
+test "acceptsIndexingAUserTypeThroughItsImpls" {
+  let got = returns("type Grid = \{ a: i32; b: i32; c: i32; }impl Grid = \{ when Index<usize> \{ type Output = i32; let index(this, at: usize): View<i32>; } }impl Grid = \{ when IndexMut<usize> \{ type Output = i32; let indexMut(mut this, at: usize): ViewMut<i32>; } }", "impl Grid = \{ when Index<usize> \{ let index(this, at) \{return if (at == 0) \{ this.a } else if (at == 1) \{ this.b } else \{ this.c };} } }impl Grid = \{ when IndexMut<usize> \{ let indexMut(this, at) \{return if (at == 0) \{ this.a } else if (at == 1) \{ this.b } else \{ this.c };} } }let main(): i32 \{let mut g = Grid \{ a: 10; b: 20; c: 30; };g[2] = 7;return g[1] + g[2];}");
+  // g[1] is 20, g[2] was set to 7.
+  assert(got == "27");
+}
+
+// `print` logs each message in call order; an abort keeps what was printed
+// before it, and its report.
+test "acceptsPrintLoggingEachMessageInCallOrder" {
+  let run = runMain("", "let main(): i32 \{ print(\"one\"); let s = String.from(\"two\"); print(s); return 3; }");
+  assert(outcomeText(run) == "returned 3");
+  assert(joined(run.printed) == "one | two");
+
+  let aborted = runMain("", "let bump(x: u8): u8 \{ return x + 1; }let main(): u8 \{ print(\"before\"); let y = bump(255); print(\"after\"); return y; }");
+  assert(joined(aborted.printed) == "before");
+  let report = Option.unwrapOr(aborted.report.clone(), String.new());
+  assert(report.startsWith("overflow at src/main.sr:"));
+}
+
+// A `Box<dyn Fn>` is called through its value, as a `&dyn Fn` is, and
+// stays usable.
+test "acceptsACallThroughABoxOfDynFn" {
+  let got = returns("", "let make(n: i32): Box<dyn Fn(i32) -> i32> \{ return Box.new(move (k: i32) => \{ return n * k; }); }let main(): i32 \{ let f = make(3); return f(2) * 10 + f(1); }");
+  assert(got == "63");
+}
+
+// 02 §06.01.07: and through a view of the box.
+test "acceptsACallThroughAViewOfABoxOfDynFn" {
+  let got = returns("type Holder = \{ pub f: Box<dyn Fn(i32) -> i32>; } type Node = | Input \{ changed: Box<dyn Fn(i32) -> i32>; } | Empty;", "let call(f: Box<dyn Fn(i32) -> i32>): i32 \{ return f(1); }let viaField(holder: Holder): i32 \{ let g = holder.f; return g(2); }let viaPattern(node: Node): i32 \{ if (node is .Input \{ changed }) \{ return changed(3); } return 0; }let main(): i32 \{ let double: Box<dyn Fn(i32) -> i32> = Box.new((x: i32) => \{ return x * 2; }); let holder = Holder \{ f: Box.new((x: i32) => \{ return x * 10; }); }; let node = Node.Input \{ changed: Box.new((x: i32) => \{ return x + 100; }); }; return call(double) + viaField(holder) + viaPattern(node); }");
+  assert(got == "125");
+}
+
+test "acceptsANestedFunctionCallingASibling" {
+  let got = returns("", "let main(): i64 \{let twice(x: i64): i64 \{ return x * 2; }let thrice(x: i64): i64 \{ return twice(x) + x; }return thrice(7);}");
+  // twice(7) + 7
+  assert(got == "21");
+}
+
+test "acceptsACopyFieldReadFromATemporaryLeftInPlace" {
+  let (outcome, log) = drops("", "let mk(id: i32): Guard \{ return Guard \{ id: id; }; }let main(): i32 \{ if (mk(1).id > 0) \{ return 1; } return 0; }");
+  assert(returnedValue(outcome) == "1");
+  // The field stays in place.
+  assert(joined(log) == "Guard \{ id: 1 }");
+}
+
+let measureSchema(): str {
+  return "trait Measure = \{ let size(this): i32; let unit(): Self; }type Square = \{ side: i32; }type Token = | Word \{ length: i32 } | Blank;type Twice<T> = \{ inner: T; }impl Square = \{ when Measure; }impl Token = \{ when Measure; }impl<T: Measure> Twice<T> = \{ when Measure; }";
+}
+
+let measureSource(): str {
+  return "impl Square = \{ when Measure \{let size(this) \{ return this.side * this.side; }let unit() \{ return Square \{ side: 1; }; }} }impl Token = \{ when Measure \{let size(this) \{ return match (this) \{ Word \{ length } => \{ length } Blank => \{ 0 } }; }let unit() \{ return Token.Blank; }} }impl<T: Measure> Twice<T> = \{ when Measure \{let size(this) \{ return 2 * this.inner.size(); }let unit() \{ return Twice \{ inner: T.unit(); }; }} }";
+}
+
+test "acceptsStaticCallsThroughATypeParameter" {
+  let got = returns(measureSchema(), "{measureSource()}let fresh<M: Measure>(): i32 \{ let m = M.unit(); return m.size(); }let twice<M: Measure>(): i32 \{ return fresh::<M>() + fresh::<Twice<M>>(); }let main(): i32 \{ return fresh::<Square>() * 100 + fresh::<Twice<Square>>() * 10 + fresh::<Token>() + twice::<Square>() * 1000; }");
+  // 1 * 100 + 2 * 10 + 0 + (1 + 2) * 1000
+  assert(got == "3120");
+}
+
+test "acceptsSameNamedMethodsOfTwoPartlyFixedImpls" {
+  let got = returns("trait Echo = \{ let echo(this): i64; } type Tagged<T, U> = \{ value: T; tag: U; } impl<T> Tagged<T, i32> = \{ when Echo; } impl<T> Tagged<T, bool> = \{ when Echo; }", "impl<T> Tagged<T, i32> = \{ when Echo \{ let echo(this) \{ return i64.from(this.tag) * 10; } } } impl<T> Tagged<T, bool> = \{ when Echo \{ let echo(this) \{ return if (this.tag) \{ 1 } else \{ 2 }; } } } let through<S: Echo>(s: S): i64 \{ return s.echo(); } let main(): i64 \{ let a = Tagged \{ value: 5; tag: 7; }; let b = Tagged \{ value: 5; tag: true; }; return a.echo() * 1000 + b.echo() * 100 + through(a) + through(b); }");
+  // Each impl runs its own body.
+  assert(got == "70171");
+}
+
+// Of a type's impls of one generic trait, each call runs the one the
+// checker picked: written or inherited, on a value or through a bound.
+let twoGrowTypes(): str {
+  return "type Meters = \{ value: i32; }trait Grow<T> = \{let grow(this, move by: T): i32;let growTwice(this, move by: T): i32 \{ return this.grow(move by) * 2; }}impl Meters = \{ when Grow<i32> \{ let grow(this, by: i32): i32; } }impl Meters = \{ when Grow<bool> \{ let grow(this, by: bool): i32; } }";
+}
+
+let twoGrowImpls(): str {
+  return "impl Meters = \{ when Grow<i32> \{ let grow(this, by) \{ return this.value + by; } } }impl Meters = \{ when Grow<bool> \{ let grow(this, by) \{ return this.value; } } }";
+}
+
+test "acceptsRunningTheImplEachCallPicks" {
+  let got = returns(twoGrowTypes(), "{twoGrowImpls()}let main(): i32 \{let m: Meters = \{ value: 1; }; let n: Meters = \{ value: 1; };return m.grow(3) * 100 + n.grow(true) * 10 + m.growTwice(3) + n.growTwice(true);}");
+  // 4 * 100 + 1 * 10 + 8 + 2
+  assert(got == "420");
+}
+
+test "acceptsRunningTheImplABoundPicks" {
+  let got = returns(twoGrowTypes(), "{twoGrowImpls()}let flag<M: Grow<bool>>(move item: M): i32 \{ return item.grow(true); }let main(): i32 \{ let m: Meters = \{ value: 5; }; return flag(move m); }");
+  // The bool impl.
+  assert(got == "5");
+}

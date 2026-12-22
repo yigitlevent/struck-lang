@@ -1,0 +1,175 @@
+import driver:test_helpers(checkCodes, checkRoot);
+import project:scan(loadProject);
+import resolver(resolveProject);
+
+
+// A fresh, empty project folder for the test `name`.
+let fresh(name: str): String {
+  let root = Directory.temporary().join("struck-resolver-sections-{name}").text;
+  let _ = Directory.remove(root);
+  let _ = Directory.create(root);
+  return root;
+}
+
+// Writes `text` to `path` below `root`, making the folders on the way.
+let write(root: str, path: str, text: str): unit {
+  let full = Path.of(root).join(path);
+  let parent = Option.unwrap(full.parent());
+  let _ = Directory.create(parent.text);
+  let _ = File.writeText(full.text, text);
+}
+
+// The resolver's diagnostics for the project at `root`.
+let resolveRoot(root: str): Vec<Diagnostic> {
+  let project = Result.expect(loadProject(root), "the project loads");
+  let result = resolveProject(project);
+  return result.diagnostics;
+}
+
+// The diagnostics of a project of `types/main.srd` and `src/main.sr`.
+let mainProject(name: str, types: str, code: str): Vec<Diagnostic> {
+  let root = fresh(name);
+  write(root, "types/main.srd", types);
+  write(root, "src/main.sr", code);
+  return resolveRoot(root);
+}
+
+let codesOf(diagnostics: Vec<Diagnostic>): String {
+  let mut joined = String.new();
+
+  for (let diagnostic in diagnostics) {
+    if (String.len(joined) > 0) {
+      String.push(mut joined, ",");
+    }
+
+    String.push(mut joined, diagnostic.code);
+  }
+
+  return joined;
+}
+
+// The resolver's and the type checker's diagnostics for a project of
+// `types/main.srd` and `src/main.sr`.
+let checkedProject(name: str, types: str, code: str): Vec<Diagnostic> {
+  let root = fresh(name);
+  write(root, "types/main.srd", types);
+  write(root, "src/main.sr", code);
+  let (_, output) = checkRoot(root);
+  return output.diagnostics;
+}
+
+// The byte offset of the last `needle` in `text`.
+let lastOffset(text: str, needle: str): u32 {
+  let mut at = String.len(text) - String.len(needle);
+  let mut found = false;
+
+  while (!found) {
+    if (text.slice(at, at + String.len(needle)) is .Some { value: part }) {
+      found = part == needle;
+    }
+
+    if (!found) {
+      at = at - 1;
+    }
+  }
+
+  return u32.fromLossy(at);
+}
+
+// The byte offset of the first `needle` in `text`.
+let firstOffset(text: str, needle: str): u32 {
+  let mut at: usize = 0;
+  let mut found = false;
+
+  while (!found) {
+    if (text.slice(at, at + String.len(needle)) is .Some { value: part }) {
+      found = part == needle;
+    }
+
+    if (!found) {
+      at = at + 1;
+    }
+  }
+
+  return u32.fromLossy(at);
+}
+
+let size(): String {
+  return String.from("type Point = \{ x: i64; } trait Size = \{ let size(this): i64; }");
+}
+
+test "acceptsASectionWhoseSignaturesComeFromTheTrait" {
+  let diagnostics = mainProject("acceptsASectionWhoseSignaturesComeFromTheTrait", "{size()} impl Point = \{ when Size; }", "impl Point = \{ when Size \{ let size(this) \{ return this.x; } } }");
+  assert(codesOf(diagnostics) == "");
+}
+
+test "acceptsASectionBodyThatRenamesAndWritesWhatTheTraitGives" {
+  let diagnostics = checkedProject("acceptsASectionBodyThatRenamesAndWritesWhatTheTraitGives", "trait Scale = \{ let scale(this, move by: Self): Self; } impl i64 = \{ when Scale; }", "impl i64 = \{ when Scale \{ let scale(this, factor: i64): i64 \{ return this * factor; } } }");
+  // The written types are W0009; nothing is R0015.
+  assert(codesOf(diagnostics) == "W0009,W0009");
+}
+
+test "acceptsASectionBodyThatRenamesAndWritesWhatTheTraitGivesWithoutR0015" {
+  let diagnostics = mainProject("acceptsASectionBodyThatRenamesAndWritesWhatTheTraitGivesWithoutR0015", "trait Scale = \{ let scale(this, move by: Self): Self; } impl i64 = \{ when Scale; }", "impl i64 = \{ when Scale \{ let scale(this, factor: i64): i64 \{ return this * factor; } } }");
+  assert(codesOf(diagnostics) == "");
+}
+
+test "acceptsASectionOfATraitAnotherModuleDeclares" {
+  let root = fresh("acceptsASectionOfATraitAnotherModuleDeclares");
+  write(root, "types/main.srd", size());
+  write(root, "types/geo.srd", "type Tile = \{ n: i64; } impl Tile = \{ when Size; }");
+  write(root, "src/geo.sr", "impl Tile = \{ when Size \{ let size(this) \{ return this.n; } } }");
+  assert(codesOf(resolveRoot(root)) == "");
+}
+
+test "rejectsASectionWithoutARequiredBody" {
+  let types = "{size()} impl Point = \{ when Size; }";
+
+  assert(checkCodes(types, "impl Point = \{ when Size; } let main(): i32 \{ return 0; }")
+    == "T0040");
+}
+
+test "rejectsACodeSectionTheSchemaDoesNotDeclareWithARepairThatAddsIt" {
+  let diagnostics = mainProject("rejectsACodeSectionTheSchemaDoesNotDeclareWithARepairThatAddsIt", "{size()} impl Point = \{ }", "impl Point = \{ when Size \{ let size(this) \{ return this.x; } } }");
+  assert(codesOf(diagnostics) == "R0027");
+  assert(diagnostics[0].repairs[0].certainty is .Proven);
+  assert(diagnostics[0].repairs[0].edits[0].range.path == "types/main.srd");
+  assert(diagnostics[0].repairs[0].edits[0].replacement == "  when Size;\n");
+}
+
+test "acceptsASchemaSectionAloneWhenTheTraitNeedsNoBody" {
+  let diagnostics = mainProject("acceptsASchemaSectionAloneWhenTheTraitNeedsNoBody", "type Point = \{ x: i64; } trait Marked = \{ let mark(this): i64 \{ return 0; } } impl Point = \{ when Copy; when Marked; }", "");
+  assert(codesOf(diagnostics) == "");
+}
+
+test "rejectsASignatureTheTraitGivesWithARepairThatRemovesIt" {
+  let declared = "{size()} impl Point = \{ when Size \{ let size(this): i64; } }";
+  let diagnostics = checkedProject("rejectsASignatureTheTraitGivesWithARepairThatRemovesIt", declared, "impl Point = \{ when Size \{ let size(this) \{ return this.x; } } }");
+  assert(codesOf(diagnostics) == "W0007");
+  assert(diagnostics[0].primary.startByte == lastOffset(declared, "let size"));
+  // The section's one member: the repair leaves `when Size;`.
+  assert(diagnostics[0].repairs[0].edits[0].replacement == "when Size;");
+  assert(diagnostics[0].repairs[0].edits[0].range.startByte == lastOffset(declared, "when Size"));
+}
+
+test "rejectsASignatureTheTraitGivesInOtherWords" {
+  let declared = "type Point = \{ x: i64; } trait Pair = \{ let first(this, move other: Self): i64; let second(this, other: Self): i64; } impl Point = \{ when Copy; when Pair \{ let first(this, other: Self): i64; @effects() let second(this, other: Point): i64; } }";
+  let diagnostics = checkedProject("rejectsASignatureTheTraitGivesInOtherWords", declared, "impl Point = \{ when Pair \{ let first(this, other) \{ return this.x; } let second(this, other) \{ return other.x; } } }");
+  let mut restated: Vec<Diagnostic> = Vec.new();
+
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.code == "W0007") {
+      Vec.push(mut restated, diagnostic.clone());
+    }
+  }
+
+  assert(Vec.len(restated) == 2);
+  // Two members: each repair removes its signature, attributes and all.
+  assert(restated[1].repairs[0].edits[0].replacement == "");
+  assert(restated[1].repairs[0].edits[0].range.startByte == firstOffset(declared, "@effects()"));
+}
+
+test "acceptsAGenericTraitWithTheSectionArguments" {
+  let diagnostics = mainProject("acceptsAGenericTraitWithTheSectionArguments", "type Point = \{ x: i64; } trait Grow<By> = \{ let grow(this, by: By): i64; } impl Point = \{ when Grow<i64>; }", "impl Point = \{ when Grow<i64> \{ let grow(this, by) \{ return this.x + by; } } }");
+  assert(codesOf(diagnostics) == "");
+}

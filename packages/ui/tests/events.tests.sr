@@ -1,0 +1,153 @@
+// Each message is the text of what gave it.
+let record(mut log: String, step: String): Action<String> {
+  String.push(mut log, step);
+  String.push(mut log, ";");
+  return Action.none();
+}
+
+let named(name: str): String { return String.from(name); }
+
+// A field inside a box, both keyed: the field takes text and the keys Enter
+// and Tab; the box takes any key and pastes.
+let fields(log: String): Element<String> {
+  let fieldKeys: Box<dyn Fn(KeyPress) -> Option<String> @effects(alloc)> = Box.new((press: KeyPress) => {
+    let mut out: Option<String> = Option.None;
+
+    if (press.key == Key.Enter) {
+      out = Option.Some(named("field enter"));
+    }
+    else if (press.key == Key.Tab && press.modifiers.shift) {
+      out = Option.Some(named("field shift-tab"));
+    }
+
+    return out;
+  });
+
+  let fieldText: Box<dyn Fn(String) -> Option<String> @effects(alloc)> = Box.new((text: String) => Option.Some("field text {text}"));
+  let boxKeys: Box<dyn Fn(KeyPress) -> Option<String> @effects(alloc)> = Box.new((press: KeyPress) => Option.Some(named("box key")));
+  let boxPaste: Box<dyn Fn(String) -> Option<String> @effects(alloc)> = Box.new((text: String) => Option.Some("box paste {text}"));
+  let field = Element.text("field").key("field").onKey(move fieldKeys).onText(move fieldText);
+
+  let inner = Element.column(Vec.from([
+    field,
+  ])).key("box").onKey(move boxKeys).onPaste(move boxPaste);
+
+  let rootKeys: Box<dyn Fn(KeyPress) -> Option<String> @effects(alloc)> = Box.new((press: KeyPress) => Option.Some(named("root key")));
+  return Element.column(Vec.from([Element.text(log).key("log"), inner])).onKey(move rootKeys);
+}
+
+let app(): Driver<String, String> {
+  return Driver.new(String.new(), Program.of(Box.new(record), Box.new(fields)), Size.of(30.0, 4.0));
+}
+
+test "a key goes to the focused element first" {
+  let mut driver = app();
+  assert(driver.focusKey("field"));
+  driver.press(Key.Enter);
+  assert(driver.model() == String.from("field enter;"));
+}
+
+test "a key the focused element gives nothing for reaches its parent" {
+  let mut driver = app();
+  assert(driver.focusKey("field"));
+  driver.press(Key.Escape);
+  driver.press(Key.Tab);
+  driver.pressWith(Key.Tab, Modifiers { shift: true; control: false; alt: false; meta: false });
+  assert(driver.model() == String.from("box key;box key;field shift-tab;"));
+}
+
+test "a key with no element focused goes to the root" {
+  let mut driver = app();
+  driver.press(Key.Char { value: 'q' });
+  assert(driver.model() == String.from("root key;"));
+}
+
+test "text with no element focused gives nothing" {
+  let mut driver = app();
+  driver.typeText("hi");
+  driver.paste("hi");
+  assert(driver.model() == String.new());
+}
+
+test "text and a paste go to the focused element's handlers" {
+  let mut driver = app();
+  assert(driver.focusKey("box"));
+  driver.paste("there");
+  assert(driver.focusKey("field"));
+  driver.typeText("hi");
+  assert(driver.model() == String.from("box paste there;field text hi;"));
+}
+
+test "a paste with no paste handler reaches the element's text handler" {
+  let mut single = Driver.new(String.new(), Program.of(Box.new(record), Box.new(onlyText)), Size.of(9.0, 1.0));
+  assert(single.focusKey("only"));
+  single.paste("p");
+  assert(single.model() == String.from("text p;"));
+  let mut driver = app();
+  assert(driver.focusKey("field"));
+  driver.paste("there");
+  assert(driver.model() == String.from("field text there;"));
+}
+
+let onlyText(log: String): Element<String> {
+  let typed: Box<dyn Fn(String) -> Option<String> @effects(alloc)> = Box.new((text: String) => Option.Some("text {text}"));
+  return Element.text("only").key("only").onText(move typed);
+}
+
+test "the focus stays on its element when the tree is built again" {
+  let mut driver = app();
+  assert(driver.focusKey("field"));
+  driver.press(Key.Enter);
+  assert(driver.focusedKey() == Option.Some(named("field")));
+}
+
+test "the window's focus leaves the element's" {
+  let mut driver = app();
+  assert(driver.focusKey("field"));
+  driver.event(Event.Focus { gained: false; at: Duration.zero() });
+  assert(!driver.windowFocused());
+  driver.event(Event.Focus { gained: true; at: Duration.zero() });
+  assert(driver.windowFocused());
+  assert(driver.focusedKey() == Option.Some(named("field")));
+}
+
+test "a resize lays the tree out again" {
+  let mut driver = app();
+  driver.resize(Size.of(10.0, 2.0));
+  let laid: View<Laid> = driver.laid();
+  assert(laid.rect == Rect.of(0.0, 0.0, 10.0, 2.0));
+}
+
+test "focus on a key no element has is refused" {
+  let mut driver = app();
+  assert(!driver.focusKey("nothing"));
+  assert(Option.isNone(driver.focusPath()));
+}
+
+let replace(mut order: String, step: String): Action<String> {
+  order = step.clone();
+  return Action.none();
+}
+
+// A keyed row of one element a `char` of `order`, each key its `char`.
+let ordered(order: String): Element<String> {
+  let mut children: Vec<Element<String>> = Vec.new();
+
+  for (let c in String.chars(order)) {
+    Vec.push(mut children, Element.text("{c}").key("{c}"));
+  }
+
+  return Element.column(Vec.from([Element.text("list"), Element.row(move children)]));
+}
+
+test "the focus follows its element when a keyed list is reordered, and goes with it" {
+  let mut driver = Driver.new(String.from("abcd"), Program.of(Box.new(replace), Box.new(ordered)), Size.of(9.0, 2.0));
+  assert(driver.focusKey("b"));
+  driver.send(String.from("dcba"));
+  assert(driver.focusedKey() == Option.Some(named("b")));
+  assert(driver.focusPath() == Option.Some(Vec.from([1, 2])));
+  driver.send(String.from("xbz"));
+  assert(driver.focusedKey() == Option.Some(named("b")));
+  driver.send(String.from("acd"));
+  assert(Option.isNone(driver.focusPath()));
+}

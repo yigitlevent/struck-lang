@@ -1,0 +1,534 @@
+import ast(joinTexts);
+import driver(checkProject);
+import driver:test_helpers(freshRoot, mainRoot, writeFile);
+import native(clangAvailable);
+import native:test_helpers(benchmarks, listHas, rustcAvailable);
+import native:timing(Measured, benchmarkRoot, cpuModel, measure, runs, scratch, today, toolVersion, withSizes);
+import project:packages(compilerVersion);
+import project:scan(loadProject);
+import target(defaultTarget);
+
+
+// Performance facts (04 §11.04) and the Struck-versus-Rust timing harness
+// (07 §16.01).
+
+// A program with an allocation, copies and moves of a record, a call
+// through a function value and a `dyn` value, an index whose bounds check
+// stays, and a fused chain.
+let performanceSchema(): str {
+  return "type Pair = \{ a: i64; b: i64; c: i64; } @dyn trait Shape = \{ let area(this): i32; } type Square = \{ side: i32; } impl Square = \{ when Shape; }";
+}
+
+let performanceSource(): str {
+  return "impl Square = \{ when Shape \{ let area(this) \{ return this.side * this.side; } } }\nlet twice(x: i32): i32 \{ return x * 2; }\nlet swap(move p: Pair): Pair \{ return Pair \{ a: p.b; b: p.a; c: p.c; }; }\n@effects(alloc) let main(): i32 \{\n  let b = Box.new(5);\n  let p = Pair \{ a: 1; b: 2; c: 3; };\n  let q = swap(move p);\n  let f = twice;\n  let square = Square \{ side: 3; };\n  let shape: View<dyn Shape> = square;\n  let mut v: Vec<i32> = Vec.new();\n  Vec.push(mut v, 4);\n  let i: usize = Vec.len(v) - 1;\n  let at = v[i];\n  let total: i32 = v |> Vec.map(move $, (x: i32) => \{ return x + 1; }) |> Vec.sum();\n  return b + f(at) + shape.area() + i32.fromLossy(q.c) + total;\n}";
+}
+
+let performanceProject(): String { return mainRoot(performanceSchema(), performanceSource()); }
+
+// The performance report of the project at `root`, built at `level`; the
+// program must check.
+let performanceOf(root: str, level: str): PerformanceReport {
+  let project = Result.expect(loadProject(root), "the project loads");
+  let checked = checkProject(move project);
+
+  for (let diagnostic in checked.analysis.diagnostics) {
+    if (diagnostic.severity is .Error) {
+      panic("the program must check: {diagnostic.code} {diagnostic.message}");
+    }
+  }
+
+  return Result.expect(performance(checked, "main", level), "the report builds");
+}
+
+// Whether a guaranteed fact of `kind` has `detail` inside its own.
+let has(report: PerformanceReport, kind: str, detail: str): bool {
+  for (let fact in report.guaranteed) {
+    if (fact.kind == kind && fact.detail.contains(detail)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Whether `fact` stands at `place`.
+let standsAt(fact: Fact, place: str): bool {
+  let at: View<Option<String>> = fact.at;
+
+  if (at is .Some(found)) {
+    return found == place;
+  }
+
+  return false;
+}
+
+// Whether `fact` stands on a line of `src/main.sr`, as `line` says.
+let standsOnLine(fact: Fact, line: u32): bool {
+  let at: View<Option<String>> = fact.at;
+
+  if (at is .Some(found)) {
+    return found.startsWith("src/main.sr:{line}:");
+  }
+
+  return false;
+}
+
+let hasPlace(fact: Fact): bool {
+  let at: View<Option<String>> = fact.at;
+  return Option.isSome(at);
+}
+
+// Each fact of `facts` as one line, to compare two lists.
+let factsText(facts: Vec<Fact>): String {
+  let mut lines: Vec<String> = Vec.new();
+
+  for (let fact in facts) {
+    let at: View<Option<String>> = fact.at;
+    let mut place = String.from("-");
+
+    if (at is .Some(found)) {
+      place = found.clone();
+    }
+
+    Vec.push(mut lines, "{fact.kind}|{fact.function}|{place}|{fact.detail}");
+  }
+
+  return joinTexts(lines, "\n");
+}
+
+test "acceptsAPerformanceReportWithEachKindOfFact" {
+  let report = performanceOf(performanceProject(), "-O0");
+  assert(has(report, "allocation", "a box"));
+  assert(has(report, "allocation", "buffer"));
+  assert(has(report, "move", "Pair"));
+  assert(has(report, "static call", "`main.swap`"));
+  assert(has(report, "dynamic call", "function value"));
+  assert(has(report, "dynamic call", "`dyn`"));
+  assert(has(report, "bounds check", "run time"));
+  assert(has(report, "fusion", "`Vec.sum`"));
+
+  for (let fact in report.guaranteed) {
+    if (fact.kind == "bounds check") {
+      assert(hasPlace(fact));
+    }
+  }
+
+  let mut measured = false;
+
+  for (let item in report.unavailable) {
+    if (item.contains("measured")) {
+      measured = true;
+    }
+  }
+
+  assert(measured);
+  let text = report.text();
+  assert(text.contains("Guaranteed"));
+  assert(text.contains("Estimates"));
+  assert(text.contains("Optimizer remarks"));
+  assert(text.contains("Unavailable"));
+}
+
+test "acceptsThePassesRemarksAndCodeSizesInTheReport" {
+  let root = mainRoot("", "let id<T>(move x: T): T \{ return x; }\nlet main(): i32 \{ return id(2) * 3 + 1; }");
+  let report = performanceOf(root, "-O2");
+  assert(has(report, "pass", ""));
+  let mut sized = false;
+
+  for (let fact in report.estimates) {
+    if (fact.kind == "code size" && fact.detail.contains("main.id<i32>")) {
+      sized = true;
+    }
+  }
+
+  assert(sized);
+
+  if (clangAvailable()) {
+    for (let item in report.unavailable) {
+      assert(!item.contains("LLVM"));
+    }
+  }
+}
+
+test "acceptsTheSameSemanticReportFromTwoBuilds" {
+  let root = performanceProject();
+  let levels: Array<str, 2> = ["-O0", "-O2"];
+
+  for (let level in levels) {
+    let first = performanceOf(root, level);
+    let second = performanceOf(root, level);
+    assert(factsText(first.guaranteed) == factsText(second.guaranteed));
+    assert(factsText(first.estimates) == factsText(second.estimates));
+    assert(joinTexts(first.unavailable, "\n") == joinTexts(second.unavailable, "\n"));
+  }
+}
+
+test "acceptsSizeRewritesOfStruckAndRustPrograms" {
+  let mut sizes: Vec<(String, usize)> = Vec.new();
+  Vec.push(mut sizes, (String.from("size"), 9000usize));
+  Vec.push(mut sizes, (String.from("steps"), 3usize));
+  let struck = withSizes("let size(): usize \{ return 64; }\nlet steps(): usize \{ return 16; }", sizes, false);
+  assert(struck == "let size(): usize \{ return 9000; }\nlet steps(): usize \{ return 3; }");
+  let mut rustSizes: Vec<(String, usize)> = Vec.new();
+  Vec.push(mut rustSizes, (String.from("size"), 7usize));
+  let rust = withSizes("fn size() -> usize \{ 64 }\nfn main() \{}", rustSizes, true);
+  assert(rust == "fn size() -> usize \{ 7 }\nfn main() \{}");
+}
+
+// `value` to `decimals` digits.
+let fixed(value: f64, decimals: usize): String { return value.toFixed(decimals); }
+
+// The baseline run (07): builds every benchmark at its timed sizes on both
+// sides, checks the checksums agree, times them and writes the results to
+// `docs/perf/baselines/`. It times the benchmarks for minutes, so it runs
+// only with `STRUCK_BASELINES=1`, on a quiet machine.
+test "acceptsRecordingTheBenchmarkBaselines" {
+  if (Option.unwrapOr(Env.get("STRUCK_BASELINES"), String.new()) != "1") {
+    return;
+  }
+
+  assert(clangAvailable() && rustcAvailable());
+  let folder = scratch();
+  let all = benchmarks();
+  let mut results: Vec<Measured> = Vec.new();
+
+  for (let one in all) {
+    Vec.push(mut results, measure(one, folder.path));
+  }
+
+  let date = today();
+  let triple = defaultTarget().triple.clone();
+  let cpu = cpuModel();
+  let clang = toolVersion("clang");
+  let rustc = toolVersion("rustc");
+  let count = runs();
+  let mut entries: Vec<String> = Vec.new();
+
+  for (let m in results) {
+    let mut inputs: Vec<String> = Vec.new();
+
+    for (let size in m.sizes) {
+      if (size is (sizeName, sizeValue)) {
+        Vec.push(mut inputs, "\"{sizeName}\": {sizeValue}");
+      }
+    }
+
+    let inputsText = joinTexts(inputs, ", ");
+    let ratio = m.struck.median / m.rust.median;
+
+    Vec.push(mut entries, "    \{ \"name\": \"{m.name}\", \"inputs\": \{ {inputsText} }, \"checksum\": \"{m.checksum}\", \"struck_ms\": \{ \"median\": {m.struck.median}, \"fastest\": {m.struck.fastest}, \"slowest\": {m.struck.slowest} }, \"rust_ms\": \{ \"median\": {m.rust.median}, \"fastest\": {m.rust.fastest}, \"slowest\": {m.rust.slowest} }, \"ratio\": {ratio} }");
+  }
+
+  let entriesText = joinTexts(entries, ",\n");
+  let version = compilerVersion();
+
+  let json = "\{\n  \"date\": \"{date}\",\n  \"compiler\": \"struck {version}\",\n  \"target\": \"{triple}\",\n  \"cpu\": \"{cpu}\",\n  \"toolchain\": \{ \"clang\": \"{clang}\", \"rustc\": \"{rustc}\" },\n  \"settings\": \{\n    \"struck\": \"-O2 (the IR passes, then clang -O2)\",\n    \"rust\": \"rustc -C opt-level=3 --edition 2021\",\n    \"runs\": {count},\n    \"measure\": \"whole-process wall time after one warm-up run; median, fastest and slowest of the runs\"\n  },\n  \"benchmarks\": [\n{entriesText}\n  ]\n}\n";
+
+  let dir = "../docs/perf/baselines";
+  let _ = Directory.create(dir);
+
+  // A record is never overwritten: a second run on one date is `-2`.
+  let mut run: usize = 1;
+  let mut path = "{dir}/{date}-x86_64-linux.json";
+
+  while (File.exists(path)) {
+    run = run + 1;
+    path = "{dir}/{date}-{run}-x86_64-linux.json";
+  }
+
+  assert(Result.isOk(File.writeText(path, json)));
+
+  // A short summary beside it, for reading.
+  let mut summary = "# Struck-versus-Rust baseline, {date}\n\n`{triple}` on {cpu}; {clang}, {rustc}. Struck at `-O2` (the IR passes, then clang -O2), Rust with `rustc -C opt-level=3`. Whole-process wall time, median of {count} runs after one warm-up, with the fastest and slowest; the full record is the JSON file beside this one.\n\n| Benchmark | Inputs | Struck ms | Rust ms | Struck / Rust |\n| --- | --- | --- | --- | --- |\n";
+
+  for (let m in results) {
+    let mut inputs: Vec<String> = Vec.new();
+
+    for (let size in m.sizes) {
+      if (size is (sizeName, sizeValue)) {
+        Vec.push(mut inputs, "{sizeName} {sizeValue}");
+      }
+    }
+
+    let inputsText = joinTexts(inputs, ", ");
+    let ratio = m.struck.median / m.rust.median;
+    String.push(mut summary, "| {m.name} | {inputsText} | {fixed(m.struck.median, 1)} ({fixed(m.struck.fastest, 1)}–{fixed(m.struck.slowest, 1)}) | {fixed(m.rust.median, 1)} ({fixed(m.rust.fastest, 1)}–{fixed(m.rust.slowest, 1)}) | {fixed(ratio, 2)} |\n");
+  }
+
+  let summaryPath = "{Option.unwrap(path.slice(0, String.len(path) - 5))}.md";
+  assert(Result.isOk(File.writeText(summaryPath, summary)));
+}
+
+// The vectorizer's remarks of `report`: each says a loop was vectorized or
+// not.
+let remarksReport(report: PerformanceReport): bool {
+  for (let fact in report.optimizer) {
+    if (fact.kind.contains("vector") && hasPlace(fact)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Whether LLVM's vectorizer vectorized the loop on `line` of `src/main.sr`.
+let vectorized(report: PerformanceReport, line: u32): bool {
+  for (let fact in report.optimizer) {
+    if (fact.kind.contains("vector") && standsOnLine(fact, line) && fact.detail.startsWith("vectorized loop")) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The project of benchmark `name`, its code and schema written to a fresh
+// folder: its root.
+let benchmarkProject(name: str): String {
+  let root = freshRoot(name);
+  let origin = Path.of(benchmarkRoot()).join(name);
+  let entries: Array<str, 2> = ["src/main.sr", "types/main.srd"];
+
+  for (let entry in entries) {
+    let entryPath = origin.join(entry).text;
+
+    if (File.readText(entryPath) is .Ok(text)) {
+      writeFile(root, entry, text);
+    }
+  }
+
+  return root;
+}
+
+// Which loops of the SIMD benchmark LLVM vectorizes (07 "Struck-versus-Rust
+// suite"). Line 13 fills the vectors and calls `Vec.push`. Line 21,
+// `y = 3x + y`, has two overflow checks, and line 27, the dot product, a
+// running sum's: their loops' copies keep them (04 §11.04, 07 §16.01 "Not
+// vectorized").
+test "acceptsTheVectorizerRemarksOfTheSimdBenchmark" {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  let report = performanceOf(benchmarkProject("simd-vectorization"), "-O2");
+  assert(remarksReport(report));
+  assert(!vectorized(report, 13));
+  assert(!vectorized(report, 21));
+  assert(!vectorized(report, 27));
+}
+
+// A loop with one overflow check vectorizes: its copy records whether the
+// check failed and aborts after it (04 §11.04).
+test "acceptsAVectorizedLoopWithOneOverflowCheck" {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  let root = mainRoot("", "@effects(alloc) let main(): i32 \{\nlet mut x: Vec<i32> = Vec.new();\nlet mut y: Vec<i32> = Vec.new();\nfor (let k in 0..64) \{ Vec.push(mut x, 1); Vec.push(mut y, 2); }\nfor (let i in 0..Vec.len(y)) \{ y[i] = x[i] + y[i]; }\nreturn y[0];\n}\n");
+  let report = performanceOf(root, "-O2");
+  assert(remarksReport(report));
+  assert(vectorized(report, 5));
+}
+
+// The table benchmark's update loops vectorize: their column addresses are
+// read once, before them (04 §11.04). Line 20 is the `rowsMut` loop, 25 the
+// column loop; 34 and 40 sum in `f64`, which LLVM keeps in order, as it does
+// for Rust's twin.
+test "acceptsTheVectorizerRemarksOfTheTableBenchmark" {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  let report = performanceOf(benchmarkProject("table-iteration"), "-O2");
+  assert(remarksReport(report));
+  assert(vectorized(report, 20));
+  assert(vectorized(report, 25));
+  assert(!vectorized(report, 34));
+  assert(!vectorized(report, 40));
+}
+
+test "acceptsAPushOnATableOfAUnionAsOneAllocationSitePerSubTable" {
+  let root = mainRoot("table Shape | Circle \{ radius: i32; } | Square \{ side: i32; } | Dot;", "@effects(alloc) let main(): i32 \{ let mut shapes: Table<Shape> = Table.new(); Table.push(mut shapes, Shape.Square \{ side: 4; }); return i32.fromLossy(Table.len(shapes)); }");
+  let report = performanceOf(root, "-O0");
+  let mut sites: Vec<String> = Vec.new();
+
+  for (let fact in report.guaranteed) {
+    if (fact.kind == "allocation" && fact.detail.contains("columns resized")) {
+      if (!listHas(sites, fact.function)) {
+        Vec.push(mut sites, fact.function.clone());
+      }
+    }
+  }
+
+  assert(Vec.len(sites) == 3);
+  let variants: Array<str, 3> = ["Circle", "Square", "Dot"];
+
+  for (let variant in variants) {
+    let mut found = false;
+
+    for (let site in sites) {
+      if (site.contains(variant)) {
+        found = true;
+      }
+    }
+
+    assert(found);
+  }
+}
+
+// How many boxes the report counts as allocations.
+let boxCount(report: PerformanceReport): usize {
+  let mut count: usize = 0;
+
+  for (let fact in report.guaranteed) {
+    if (fact.kind == "allocation" && fact.detail == "a box") {
+      count = count + 1;
+    }
+  }
+
+  return count;
+}
+
+// Whether the report says the pass `applied` (`applied` or `missed`) on
+// an elision, for the reason `why`, at a place.
+let elided(report: PerformanceReport, applied: str, why: str): bool {
+  for (let fact in report.guaranteed) {
+    if (fact.kind == "pass" && fact.detail.startsWith("elide {applied}") && fact.detail.contains(why) && hasPlace(fact)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+test "acceptsThePerformanceReportOfARemovedAllocation" {
+  let root = mainRoot("type Guard = \{ id: i32; } @dyn trait Shape = \{ let area(this): i32; } impl Guard = \{ when Shape; }", "impl Guard = \{ when Shape \{ let area(this) \{ return this.id; } } } let total(s: dyn Shape): i32 \{ return s.area(); } @effects(alloc) let main(): i32 \{ let shape: Box<dyn Shape> = Box.new(Guard \{ id: 5; }); let plain = Box.new(Guard \{ id: 6; }); return total(shape) * 10 + plain.id; }");
+  let unoptimized = performanceOf(root, "-O0");
+  let optimized = performanceOf(root, "-O2");
+  assert(boxCount(optimized) + 1 == boxCount(unoptimized));
+  assert(elided(optimized, "applied", "became a local"));
+  assert(elided(optimized, "missed", "`dyn` value"));
+
+  for (let fact in unoptimized.guaranteed) {
+    assert(!fact.detail.startsWith("elide"));
+  }
+}
+
+test "acceptsRcNewAndArcNewAsAllocationsInTheReport" {
+  let root = mainRoot("", "@effects(alloc) let main(): usize \{ let r = Rc.new(1); let a = Arc.new(2); return Rc.strongCount(r) + Arc.strongCount(a); }");
+  let report = performanceOf(root, "-O0");
+  let names: Array<str, 2> = ["`Rc.new`", "`Arc.new`"];
+
+  for (let name in names) {
+    let mut found = false;
+
+    for (let fact in report.guaranteed) {
+      if (fact.kind == "allocation" && fact.detail.contains(name) && fact.function == "_S.main.main") {
+        found = true;
+      }
+    }
+
+    assert(found);
+  }
+}
+
+// The details of the bounds checks of the facts on `line` of
+// `src/main.sr`.
+let boundsChecksOn(report: PerformanceReport, line: u32): Vec<String> {
+  let mut details: Vec<String> = Vec.new();
+
+  for (let fact in report.guaranteed) {
+    if (fact.kind == "bounds check" && standsOnLine(fact, line)) {
+      Vec.push(mut details, fact.detail.clone());
+    }
+  }
+
+  return details;
+}
+
+// The column loop of the table benchmark tests its six bounds checks once,
+// before it (04 §11.04 "Performance report"). Lines 26 and 27 are the
+// column loop's body.
+test "acceptsTheColumnLoopBoundsChecksAsTestedOnce" {
+  let report = performanceOf(benchmarkProject("table-iteration"), "-O2");
+  let mut checks = boundsChecksOn(report, 26);
+
+  let further = boundsChecksOn(report, 27);
+
+  for (let detail in further) {
+    Vec.push(mut checks, detail.clone());
+  }
+
+  assert(Vec.len(checks) == 6);
+
+  for (let detail in checks) {
+    assert(detail == "tested once before the loop");
+  }
+}
+
+test "acceptsABoundsCheckWithAnIndexKnownOnlyAtRunTimeAsKept" {
+  let root = mainRoot("", "@effects(alloc) let main(): i32 \{\n  let mut y: Vec<i32> = Vec.new();\n  Vec.push(mut y, 1);\n  Vec.push(mut y, 2);\n  let mut total: i32 = 0;\n  for (let i in 0..Vec.len(y)) \{\n    total = total + y[Vec.len(y) - 1 - i];\n  }\n  return total;\n}");
+  let report = performanceOf(root, "-O2");
+  let checks = boundsChecksOn(report, 7);
+  assert(Vec.len(checks) == 1);
+  assert(checks[0].startsWith("kept:"));
+}
+
+// Facts name types and functions as the source writes them (04 §11.04).
+test "acceptsSourceNamesInThePerformanceFacts" {
+  let report = performanceOf(performanceProject(), "-O0");
+  let mut swap = false;
+  let mut pair = false;
+
+  for (let fact in report.guaranteed) {
+    assert(!fact.detail.contains("%\"") && !fact.detail.contains("_S."));
+    assert(!fact.detail.contains("Global"));
+
+    if (fact.detail == "`main.swap`") {
+      swap = true;
+    }
+
+    if (fact.detail == "a `main.Pair`") {
+      pair = true;
+    }
+  }
+
+  assert(swap);
+  assert(pair);
+}
+
+// A site that inlining copied stands at the call that copied it, and says
+// where the code came from (04 §11.04).
+test "acceptsAnInlinedSiteAtTheCallThatInlinedIt" {
+  let root = mainRoot("type Pair = \{ a: i64; b: i64; c: i64; }", "let make(n: i64): Pair \{\nlet p = Pair \{ a: n; b: n; c: n; };\nreturn p;\n}\nlet main(): i32 \{\nlet q = make(3);\nreturn i32.fromLossy(q.c);\n}");
+  let report = performanceOf(root, "-O2");
+  let mut found = false;
+
+  for (let fact in report.guaranteed) {
+    if (fact.function == "_S.main.main" && standsAt(fact, "src/main.sr:6:9") && fact.detail.contains("inlined from src/main.sr:")) {
+      found = true;
+    }
+
+    assert(!standsAt(fact, "<core>/prelude.sr"));
+  }
+
+  assert(found);
+}
+
+// The text opens each section with its totals by kind, then lists the facts
+// by function (04 §11.04).
+test "acceptsAPerformanceTextGroupedByFunctionWithTotals" {
+  let report = performanceOf(performanceProject(), "-O0");
+  let text = report.text();
+  let mut calls: usize = 0;
+
+  for (let fact in report.guaranteed) {
+    if (fact.kind == "static call") {
+      calls = calls + 1;
+    }
+  }
+
+  assert(text.contains("static call {calls}"));
+  assert(text.contains("\n  main.main ("));
+  assert(text.contains("\n    static call: `main.swap` (src/main.sr:"));
+}

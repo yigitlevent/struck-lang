@@ -1,0 +1,462 @@
+import project:known(known);
+
+
+// `parallel for` (03 §10.02): what it may iterate over, the control flow
+// its body may not have, and what its iterations share across threads. Its
+// source and binding are typed as a `for`'s are.
+
+impl TypeChecker = {
+  let checkParallelFor(mut this, project: ResolvedProject, moduleIndex: usize, statement: Statement, iterable: Expression, body: Block): unit {
+    this.checkParallelCaptures(project, moduleIndex, statement, iterable, body);
+    let module = project.modules[moduleIndex];
+
+    if (!isParallelSource(this.declarations.catalog, iterable)) {
+      this.error("T0081", String.from("a `parallel for` iterates over a range `a..b`, `Table.rows` or `Table.rowsMut`, or `Slice.sequence`, `sequenceMut`, `chunks` or `chunksMut`, whose length is known before the loop; split other work with `Slice.chunks`"), module.source.range(iterable.span));
+    }
+
+    let mut walk = ParallelWalk {
+      exitsOnly: true;
+      uses: emptyUses();
+      exits: Exits { exits: Vec.new() };
+    };
+
+    walkBlock(mut walk, project.referenceIndex, module, body);
+
+    for (let exit in walk.exits.exits) {
+      let (exitSpan, what) = exit.clone();
+      let message = "{what} can't leave a `parallel for`: its iterations run in no order, so none is the one to stop at";
+      this.error("T0082", move message, module.source.range(exitSpan));
+    }
+  }
+
+  let checkParallelCaptures(mut this, project: ResolvedProject, moduleIndex: usize, statement: Statement, iterable: Expression, body: Block): unit {
+    let .ForEach { bindingId: bindingId, binding: binding, bindingSpan: bindingSpan, mutable: _, iterable: _, body: _, isParallel: _, span: span } = statement else {
+      return;
+    };
+
+    let module = project.modules[moduleIndex];
+    let range = module.source.range(Span { start: span.start; end: span.start + 8 });
+
+    let mut walk = ParallelWalk {
+      exitsOnly: false;
+      uses: ParallelUses {
+        outer: span;
+        binding: bindingSpan;
+        read: Vec.new();
+        written: Vec.new();
+        elements: Vec.new();
+      };
+      exits: Exits { exits: Vec.new() };
+    };
+
+    walkBlock(mut walk, project.referenceIndex, module, body);
+    let mut checks: Vec<(Type, Capability, String)> = Vec.new();
+    let iterableKind: View<ExpressionKind> = iterable.kind;
+
+    if (!(iterableKind is Range { start: _, end: _ })) {
+      if (OrderedMap.get(this.state.localTypes, module.key(bindingId)) is Some { value: ty }) {
+        Vec.push(mut checks, (ty.clone(), Capability.Send, "a `parallel for` handing out `{binding}`"));
+      }
+    }
+
+    for (let item in walk.uses.read) {
+      let (itemKey, itemName) = item.clone();
+
+      if (!Slice.contains(walk.uses.written, itemKey)) {
+        if (OrderedMap.get(this.state.localTypes, itemKey) is Some { value: ty }) {
+          let name = itemName;
+          Vec.push(mut checks, (ty.clone(), Capability.Sync, "a `parallel for` reading `{name}`"));
+        }
+      }
+    }
+
+    for (let element in walk.uses.elements) {
+      let (elementId, elementText) = element.clone();
+
+      if (UnorderedMap.get(this.output.expressionTypes, elementId) is Some { value: ty }) {
+        let text = elementText;
+        Vec.push(mut checks, (ty.clone(), Capability.Send, "a `parallel for` writing `{text}`"));
+      }
+    }
+
+    for (let check in Vec.drain(mut checks)) {
+      let (checkType, checkCapability, checkNeededBy) = check;
+
+      Vec.push(mut this.deferred.pendingCapabilityChecks, PendingCapabilityCheck {
+        ty: checkType;
+        capability: checkCapability;
+        neededBy: checkNeededBy;
+        range: range.clone();
+      });
+    }
+  }
+}
+
+let emptyUses(): ParallelUses {
+  let nothing = Span { start: 0; end: 0 };
+
+  return ParallelUses {
+    outer: nothing;
+    binding: nothing;
+    read: Vec.new();
+    written: Vec.new();
+    elements: Vec.new();
+  };
+}
+
+// The outer local a name expression stands for: its node, name and where
+// it is declared.
+let localOf(references: NodeMap<ReferenceTarget>, module: ResolvedModule, expression: Expression): Option<(NodeKey, String, SourceRange)> {
+  let kind: View<ExpressionKind> = expression.kind;
+
+  if (!(kind is Name { name: _ })) {
+    return Option.None;
+  }
+
+  if (NodeMap.get(references, module.key(expression.id)) is Some { value: target }) {
+    if (target is Local { name: name, declaration: declaration, node: node }) {
+      return Option.Some((node, name.clone(), declaration.clone()));
+    }
+  }
+
+  return Option.None;
+}
+
+// Whether `declaration` is in the file of `module` and starts inside
+// `span`.
+let inside(module: ResolvedModule, declaration: SourceRange, span: Span): bool {
+  return
+    declaration.path == module.sourcePath
+    && span.start <= declaration.startByte
+    && declaration.startByte < span.end;
+}
+
+// Records a written place: its root local, and the element when its first
+// index is the loop binding. `element` is the innermost index met so far,
+// when it is at the binding.
+let writeRoot(mut walk: ParallelWalk, references: NodeMap<ReferenceTarget>, module: ResolvedModule, root: Expression, move element: Option<(NodeKey, String)>): unit {
+  let kind: View<ExpressionKind> = root.kind;
+
+  if (kind is Field { value: value, name: _ }) {
+    writeRoot(mut walk, references, module, value, move element);
+    return;
+  }
+
+  if (kind is Index { value: value, index: index }) {
+    let mut atBinding = false;
+
+    if (localOf(references, module, index) is Some { value: found }) {
+      let (foundKey, foundName, foundSpan) = found.clone();
+      atBinding = inside(module, foundSpan, walk.uses.binding);
+    }
+
+    let mut next: Option<(NodeKey, String)> = Option.None;
+
+    if (atBinding) {
+      let mut text = String.new();
+
+      if (module.source.slice(root.span) is Some { value: slice }) {
+        text = String.from(slice);
+      }
+
+      next = Option.Some((module.key(root.id), text));
+    }
+
+    writeRoot(mut walk, references, module, value, move next);
+    return;
+  }
+
+  if (kind is Unary { operator: operator, operand: operand }) {
+    if (operator == UnaryOperator.Dereference) {
+      writeRoot(mut walk, references, module, operand, move element);
+      return;
+    }
+  }
+
+  if (localOf(references, module, root) is Some { value: found }) {
+    let (foundKey, foundName, foundSpan) = found.clone();
+
+    if (!inside(module, foundSpan, walk.uses.outer)) {
+      Vec.push(mut walk.uses.written, foundKey);
+
+      if (element is Some { value: recorded }) {
+        Vec.push(mut walk.uses.elements, recorded.clone());
+      }
+    }
+  }
+}
+
+let writePlace(mut walk: ParallelWalk, references: NodeMap<ReferenceTarget>, module: ResolvedModule, target: Expression): unit {
+  writeRoot(mut walk, references, module, target, Option.None);
+  visitExpression(mut walk, references, module, target);
+}
+
+let walkBlock(mut walk: ParallelWalk, references: NodeMap<ReferenceTarget>, module: ResolvedModule, block: Block): unit {
+  for (let statement in block.statements) {
+    visitStatement(mut walk, references, module, statement);
+  }
+
+  if (block.tail is Some { value: tail }) {
+    visitExpression(mut walk, references, module, tail);
+  }
+}
+
+// `visit_statement` of the two walks: the exits walk notes each `return`;
+// the uses walk notes each assignment's target as a written place.
+let visitStatement(mut walk: ParallelWalk, references: NodeMap<ReferenceTarget>, module: ResolvedModule, statement: Statement): unit {
+  if (walk.exitsOnly) {
+    if (statement is Return { value: _, span: span }) {
+      Vec.push(mut walk.exits.exits, (span, String.from("`return`")));
+    }
+
+    walkStatement(mut walk, references, module, statement);
+    return;
+  }
+
+  if (statement is Assignment { target: target, value: value, span: _ }) {
+    writePlace(mut walk, references, module, target);
+    visitExpression(mut walk, references, module, value);
+    return;
+  }
+
+  if (statement is CompoundAssignment { operator: _, target: target, value: value, span: _ }) {
+    writePlace(mut walk, references, module, target);
+    visitExpression(mut walk, references, module, value);
+    return;
+  }
+
+  walkStatement(mut walk, references, module, statement);
+}
+
+// `walk_statement`. A function declared in the body is not walked.
+let walkStatement(mut walk: ParallelWalk, references: NodeMap<ReferenceTarget>, module: ResolvedModule, statement: Statement): unit {
+  match (statement) {
+    | Binding { binding } => {
+        visitExpression(mut walk, references, module, binding.value);
+      }
+    | Destructure { pattern: _, value, span: _ } => {
+        visitExpression(mut walk, references, module, value);
+      }
+    | Function { function: _ } => {}
+    | Return { value, span: _ } => {
+        if (value is Some { value: inner }) {
+          visitExpression(mut walk, references, module, inner);
+        }
+      }
+    | Assignment { target, value, span: _ } => {
+        visitExpression(mut walk, references, module, target);
+        visitExpression(mut walk, references, module, value);
+      }
+    | CompoundAssignment { operator: _, target, value, span: _ } => {
+        visitExpression(mut walk, references, module, target);
+        visitExpression(mut walk, references, module, value);
+      }
+    | Expression { expression, discarded: _, span: _ } => {
+        visitExpression(mut walk, references, module, expression);
+      }
+    | Unsafe { block, span: _ } => {
+        walkBlock(mut walk, references, module, block);
+      }
+    | If { condition, thenBlock, elseBlock, span: _ } => {
+        visitExpression(mut walk, references, module, condition);
+        walkBlock(mut walk, references, module, thenBlock);
+
+        if (elseBlock is Some { value: otherwise }) {
+          walkBlock(mut walk, references, module, otherwise);
+        }
+      }
+    | ForEach { bindingId: _, binding: _, bindingSpan: _, mutable: _, iterable, body, isParallel: _, span: _ } => {
+        visitExpression(mut walk, references, module, iterable);
+        walkBlock(mut walk, references, module, body);
+      }
+    | ForC { statement: forC } => {
+        visitExpression(mut walk, references, module, forC.binding.value);
+        visitExpression(mut walk, references, module, forC.condition);
+        visitExpression(mut walk, references, module, forC.updateTarget);
+        visitExpression(mut walk, references, module, forC.updateValue);
+        walkBlock(mut walk, references, module, forC.body);
+      }
+    | While { condition, body, span: _ } => {
+        visitExpression(mut walk, references, module, condition);
+        walkBlock(mut walk, references, module, body);
+      }
+    | FieldLoop { bindingId: _, binding: _, bindingSpan: _, ty: _, body, span: _ } => {
+        walkBlock(mut walk, references, module, body);
+      }
+  };
+}
+
+// `visit_expression` of the two walks. The exits walk skips a lambda and
+// notes each `try`; the uses walk notes each `&mut place` as a written
+// place and each outer local it names as read.
+let visitExpression(mut walk: ParallelWalk, references: NodeMap<ReferenceTarget>, module: ResolvedModule, expression: Expression): unit {
+  let kind: View<ExpressionKind> = expression.kind;
+
+  if (walk.exitsOnly) {
+    if (kind is Lambda { isMove: _, parameters: _, body: _, parameterSpans: _ }) {
+      return;
+    }
+
+    if (kind is Unary { operator: operator, operand: _ }) {
+      if (operator == UnaryOperator.Try) {
+        Vec.push(mut walk.exits.exits, (expression.span, String.from("`try`")));
+      }
+    }
+
+    walkExpression(mut walk, references, module, expression);
+    return;
+  }
+
+  if (kind is Unary { operator: operator, operand: operand }) {
+    if (operator == UnaryOperator.BorrowMutable) {
+      writePlace(mut walk, references, module, operand);
+      return;
+    }
+  }
+
+  if (localOf(references, module, expression) is Some { value: found }) {
+    let (foundKey, foundName, foundSpan) = found.clone();
+
+    if (!inside(module, foundSpan, walk.uses.outer)) {
+      let mut seen = false;
+
+      for (let item in walk.uses.read) {
+        let (itemKey, itemName) = item.clone();
+
+        if (itemKey == foundKey) {
+          seen = true;
+        }
+      }
+
+      if (!seen) {
+        Vec.push(mut walk.uses.read, (foundKey, foundName));
+      }
+    }
+  }
+
+  walkExpression(mut walk, references, module, expression);
+}
+
+let walkInitializers(mut walk: ParallelWalk, references: NodeMap<ReferenceTarget>, module: ResolvedModule, fields: Vec<RecordInitializer>): unit {
+  for (let field in fields) {
+    match (field) {
+      | Field { name: _, nameSpan: _, value } => {
+          visitExpression(mut walk, references, module, value);
+        }
+      | Update { value } => {
+          visitExpression(mut walk, references, module, value);
+        }
+    };
+  }
+}
+
+let walkExpression(mut walk: ParallelWalk, references: NodeMap<ReferenceTarget>, module: ResolvedModule, expression: Expression): unit {
+  let kind: View<ExpressionKind> = expression.kind;
+
+  match (kind) {
+    | Name { name: _ } => {}
+    | Literal { literal: _ } => {}
+    | Placeholder => {}
+    | Call { callee, arguments } => {
+        visitExpression(mut walk, references, module, callee);
+
+        for (let argument in arguments) {
+          visitExpression(mut walk, references, module, argument);
+        }
+      }
+    | Unary { operator: _, operand } => {
+        visitExpression(mut walk, references, module, operand);
+      }
+    | Field { value, name: _ } => {
+        visitExpression(mut walk, references, module, value);
+      }
+    | Turbofish { value, arguments: _ } => {
+        visitExpression(mut walk, references, module, value);
+      }
+    | Index { value, index } => {
+        visitExpression(mut walk, references, module, value);
+        visitExpression(mut walk, references, module, index);
+      }
+    | Range { start, end } => {
+        visitExpression(mut walk, references, module, start);
+        visitExpression(mut walk, references, module, end);
+      }
+    | Binary { operator: _, left, right } => {
+        visitExpression(mut walk, references, module, left);
+        visitExpression(mut walk, references, module, right);
+      }
+    | Tuple { elements } => {
+        for (let element in elements) {
+          visitExpression(mut walk, references, module, element);
+        }
+      }
+    | ArrayLiteral { elements } => {
+        for (let element in elements) {
+          visitExpression(mut walk, references, module, element);
+        }
+      }
+    | Record { typePath: _, fields } => {
+        walkInitializers(mut walk, references, module, fields);
+      }
+    | If { condition, thenBlock, elseBlock } => {
+        visitExpression(mut walk, references, module, condition);
+        walkBlock(mut walk, references, module, thenBlock);
+        walkBlock(mut walk, references, module, elseBlock);
+      }
+    | Match { scrutinee, arms } => {
+        visitExpression(mut walk, references, module, scrutinee);
+
+        for (let arm in arms) {
+          if (arm.guard is Some { value: guard }) {
+            visitExpression(mut walk, references, module, guard);
+          }
+
+          walkBlock(mut walk, references, module, arm.block);
+        }
+      }
+    | Variant { name: _, payload } => {
+        if (payload is Positional { arguments: arguments }) {
+          for (let argument in arguments) {
+            visitExpression(mut walk, references, module, argument);
+          }
+        }
+
+        if (payload is Record { fields: fields }) {
+          walkInitializers(mut walk, references, module, fields);
+        }
+      }
+    | Is { value, pattern: _ } => {
+        visitExpression(mut walk, references, module, value);
+      }
+    | Lambda { isMove: _, parameters: _, body, parameterSpans: _ } => {
+        walkBlock(mut walk, references, module, body);
+      }
+  };
+}
+
+// A range, or a call of a prelude operation whose result a `parallel for`
+// may iterate over. A prelude name can't be redeclared (R0017), so the
+// written name is the prelude's.
+let isParallelSource(catalog: Vec<ProjectKnown>, iterable: Expression): bool {
+  let kind: View<ExpressionKind> = iterable.kind;
+
+  if (kind is Range { start: _, end: _ }) {
+    return true;
+  }
+
+  if (kind is Call { callee: callee, arguments: _ }) {
+    let calleeKind: View<ExpressionKind> = callee.kind;
+
+    if (calleeKind is Field { value: value, name: name }) {
+      let valueKind: View<ExpressionKind> = value.kind;
+
+      if (valueKind is Name { name: owner }) {
+        if (known(catalog, owner, name) is Some { value: found }) {
+          return found.parallelSource;
+        }
+      }
+    }
+  }
+
+  return false;
+}

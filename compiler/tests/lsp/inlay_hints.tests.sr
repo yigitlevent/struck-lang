@@ -1,0 +1,98 @@
+import lsp:test_helpers(ask, canonical, documentJson, ensure, initializeReply, itemsOf, lspProject, mainUri, noteMessage, notify, openText, resultOf, sameJson, serveMessages, startMessages);
+import sai:test_helpers(at, jsonAt, parsed, textAt);
+
+
+// `textDocument/inlayHint` over SAI `hints.list` (04 §11.03.17), and the
+// settings that turn each kind on or off.
+
+let hintedCode(): str {
+  return "let main(): i64 \{\n  let total = 1 + 2;\n  let xs: Vec<i64> = Vec.new();\n  let doubled = xs |> map(move $, (v) => v * 2) |> sum;\n  return doubled + total;\n}\n";
+}
+
+// The hints of lines 0 to 6 of `uri`; none when the request fails.
+let hintsOf(mut server: Server, uri: str, id: i32): Vec<Json> {
+  let mut fields: Vec<JsonField> = Vec.new();
+  Vec.push(mut fields, JsonField { key: String.from("textDocument"); value: documentJson(uri) });
+
+  Vec.push(mut fields, JsonField {
+    key: String.from("range");
+    value: parsed("\{\"start\": \{\"line\": 0, \"character\": 0}, \"end\": \{\"line\": 6, \"character\": 0}}");
+  });
+
+  return itemsOf(resultOf(ask(mut server, id, "textDocument/inlayHint", Json.Object {
+    fields: fields;
+  })));
+}
+
+// `workspace/didChangeConfiguration` with `settings` (JSON text) as the
+// `struck.inlayHints` section.
+let configure(mut server: Server, settings: str): unit {
+  notify(mut server, "workspace/didChangeConfiguration", parsed("\{\"settings\": \{\"struck\": \{\"inlayHints\": {settings}}}}"));
+}
+
+test "acceptsTheInlayHintCapability" {
+  let reply = initializeReply("\{}");
+  ensure(jsonAt(reply, "result.capabilities.inlayHintProvider") == "true", "{canonical(reply)}");
+}
+
+// 04 §11.03.17: a type hint after each name with no written type, at the
+// end of the name; chain hints are off by default.
+test "acceptsTypeHintsAfterEachUnannotatedLet" {
+  let root = lspProject("lsp-inlay-types", "", hintedCode());
+  let uri = mainUri(root);
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, hintedCode());
+  let hints = hintsOf(mut server, uri, 50);
+  let mut placed: Vec<Json> = Vec.new();
+
+  for (let hint in hints) {
+    let mut fields: Vec<JsonField> = Vec.new();
+    Vec.push(mut fields, JsonField { key: String.from("position"); value: at(hint, "position") });
+    Vec.push(mut fields, JsonField { key: String.from("label"); value: at(hint, "label") });
+    Vec.push(mut fields, JsonField { key: String.from("kind"); value: at(hint, "kind") });
+    Vec.push(mut placed, Json.Object { fields: fields });
+  }
+
+  let all = Json.Array { items: placed };
+  ensure(sameJson(all, "[\{\"position\": \{\"line\": 1, \"character\": 11}, \"label\": \": i64\", \"kind\": 1}, \{\"position\": \{\"line\": 3, \"character\": 13}, \"label\": \": i64\", \"kind\": 1}, \{\"position\": \{\"line\": 3, \"character\": 36}, \"label\": \": i64\", \"kind\": 1}]"), "the hints {canonical(all)}");
+}
+
+test "acceptsTypesOffAndChainsOnWithoutARestart" {
+  let root = lspProject("lsp-inlay-settings", "", hintedCode());
+  let uri = mainUri(root);
+  let mut server = Server.new(Encoding.Utf16);
+  openText(mut server, uri, hintedCode());
+  configure(mut server, "\{\"types\": false}");
+  ensure(server.hintsChanged, "a change asks for a refresh");
+  let hintsNow = hintsOf(mut server, uri, 51);
+  ensure(Vec.len(hintsNow) == 0, "no type hints");
+  configure(mut server, "\{\"chains\": true}");
+  let chains = hintsOf(mut server, uri, 52);
+  ensure(Vec.len(chains) == 1, "one chain hint");
+  let chain: View<Json> = chains[0];
+
+  ensure(textAt(chain, "label") == "fused"
+    && jsonAt(chain, "paddingLeft") == "true"
+    && String.len(textAt(chain, "tooltip")) > 0, "the chain hint {canonical(chain)}");
+}
+
+// The settings the client sends at start, and a refresh asked of a
+// client that supports it when they change.
+test "acceptsInitialSettingsAndARefreshAfterAChange" {
+  let mut messages = startMessages(parsed("\{\"capabilities\": \{\"workspace\": \{\"inlayHint\": \{\"refreshSupport\": true}}}, \"initializationOptions\": \{\"inlayHints\": \{\"types\": false}}}"));
+  Vec.push(mut messages, noteMessage("workspace/didChangeConfiguration", parsed("\{\"settings\": \{\"struck\": \{\"inlayHints\": \{\"types\": true}}}}")));
+  let sent = serveMessages(move messages);
+  let mut method = String.new();
+  let mut found = false;
+
+  // The first request the server sends.
+  for (let message in sent) {
+    if (!found && Option.isSome(message.get("id")) && Option.isSome(message.get("method"))) {
+      method = textAt(message, "method");
+      found = true;
+    }
+  }
+
+  ensure(found, "no refresh");
+  ensure(method == "workspace/inlayHint/refresh", "the refresh {method}");
+}

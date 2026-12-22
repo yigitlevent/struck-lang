@@ -1,0 +1,863 @@
+// Calls: arguments, receivers and callees. A method takes the context, the
+// project and the checker's output, in that order, as far as it reads them:
+// Rust reads them from the builder.
+import ownership:borrow_ops(borrowOperand);
+import ownership:build(borrowSide, callParts, isPreludeModule, ownershipSide, withoutTurbofish);
+import ownership:method_fields(lentFields);
+import project:known(known);
+import typecheck(isBox, sourceType, unwrapReferenceType);
+
+
+// Whether `expression` is a `$` argument.
+let isPlaceholder(expression: Expression): bool {
+  let kind: View<ExpressionKind> = expression.kind;
+  return kind is .Placeholder;
+}
+
+// `ty` as source writes it, or nothing when source has no name for it.
+let sourceText(ty: Type): String {
+  if (sourceType(ty) is .Some { value: text }) {
+    return text.clone();
+  }
+
+  return String.new();
+}
+
+impl CfgBuilder = {
+  // Lowers a call. Every `&mut` argument and a `&mut` receiver is a
+  // two-phase borrow (02 §06.01, rule 8): reserved while the arguments are
+  // evaluated, activated at the call. A `&mut` reference passed as an
+  // argument or receiver is reborrowed for the call, not moved.
+  let call(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, call: Expression, callee: Expression, arguments: Vec<View<Expression>>, sides: Sides): unit {
+    // `f::<T>(x)` calls what `f(x)` calls.
+    let target = withoutTurbofish(callee);
+
+    if (this.partialIsCalledOnce(context, project, types, target, arguments)) {
+      let _ = OrderedSet.insert(mut this.consuming, this.key(call.id));
+    }
+
+    if (sides.ownership) {
+      this.callFact(context, project, types, call, target);
+    }
+
+    let mut held = CallLoans {
+      loans: Vec.new();
+      twoPhase: Vec.new();
+      lent: Vec.new();
+      pending: Vec.new();
+    };
+
+    this.callee(context, project, types, target, sides, mut held);
+    // Borrowed arguments, and `&mut` references lent to the call: their
+    // operands are read against the loans from before the call, then all
+    // of the call's loans are issued together.
+    let lowered = this.borrowedArguments(context, project, types, arguments, sides, mut held);
+    let mut pending = Mem.replace(mut held.pending, Vec.new());
+
+    for (let entry in Vec.drain(mut pending)) {
+      let (place, mutable, range, through) = entry;
+      this.reserve(context, project, types, mut held, move place, mutable, move range, through);
+    }
+
+    this.ownedArguments(context, project, types, target, arguments, lowered, sides);
+
+    if (sides.ownership) {
+      this.fnBoundClosures(context, project, types, target, arguments);
+    }
+
+    this.endCall(context, project, types, call, arguments, move held);
+
+    if (sides.borrow) {
+      this.storeIntoContainer(context, project, types, target, arguments);
+      this.storeIntoReceiver(context, project, types, target, arguments);
+
+      // An argument that runs on another thread (03 §09.02 "Closures that
+      // leave their scope").
+      let mut cursor1: usize = 0;
+
+      while (cursor1 < Vec.len(arguments)) {
+        let argument = argumentAt(arguments, cursor1);
+        cursor1 = cursor1 + 1;
+
+        if (NodeSet.contains(types.threadArguments, this.key(argument.id))) {
+          this.closureForAThread(context, project, types, argument);
+        }
+      }
+    }
+  }
+
+  // The type and member names `project::KNOWN` lists the prelude operation
+  // `callee` names under (`Thread`, `spawn`), when it names one.
+  let knownCalleeName(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, callee: Expression): Option<(String, String)> {
+    let kind: View<ExpressionKind> = callee.kind;
+    let .Field { value: value, name: name } = kind else { return Option.None; };
+
+    if (NodeMap.get(project.referenceIndex, this.key(value.id)) is .Some { value: target }) {
+      if (target is .Global { key: key }) {
+        if (isPreludeModule(key.module.clone())) {
+          return Option.Some { value: (key.name.clone(), name.clone()) };
+        }
+
+        return Option.None;
+      }
+    }
+
+    // `s.spawn(f)`: the method of the receiver's type.
+    if (this.ty(context, value) is .Some { value: found }) {
+      let unwrapped = unwrapReferenceType(found);
+
+      if (unwrapped is .Named { key: key, arguments: _ }) {
+        if (isPreludeModule(key.module.clone())) {
+          return Option.Some { value: (key.name.clone(), name.clone()) };
+        }
+      }
+    }
+
+    return Option.None;
+  }
+
+  // What the compiler's table of prelude operations lists of the operation
+  // `callee` names (`Thread.spawn`), if it names one.
+  let knownCallee(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, callee: Expression): Option<ProjectKnown> {
+    if (this.knownCalleeName(context, project, types, callee) is .Some { value: names }) {
+      let (typeName, member) = names.clone();
+
+      if (known(context.catalog, typeName, member) is .Some { value: entry }) {
+        return Option.Some { value: entry.clone() };
+      }
+    }
+
+    return Option.None;
+  }
+
+  // Boxing allocates and a `dyn Fn` call dispatches at run time: two
+  // facts, never implied by each other (03 §09.01).
+  let callFact(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, call: Expression, callee: Expression): unit {
+    let mut operation: Option<SafetyOperation> = Option.None;
+
+    if (Option.isSome(this.boxConstructor(context, project, types, call))) {
+      operation = Option.Some { value: SafetyOperation.Allocate };
+    }
+    else if (this.isDynamicCallee(context, project, types, callee)) {
+      operation = Option.Some { value: SafetyOperation.DynamicCall };
+    }
+
+    if (operation is .Some { value: found }) {
+      let range = this.range(project, call);
+      this.fact(range, Option.None, found, Option.None, Vec.new());
+    }
+  }
+
+  // Lowers the callee: a method's receiver, a closure or a function.
+  let callee(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, callee: Expression, sides: Sides, mut held: CallLoans): unit {
+    let kind: View<ExpressionKind> = callee.kind;
+
+    if (kind is .Field { value: value, name: name }) {
+      this.receiver(context, project, types, callee, value, name, sides, mut held);
+    }
+    else if (kind is .Name { name: _ }) {
+      // Calling a closure that moves a capture moves the closure.
+      if (this.isConsumingClosure(context, callee)) {
+        this.expression(context, project, types, this.currentModule(project), callee, true, sides);
+      }
+      else {
+        this.expression(context, project, types, this.currentModule(project), callee, false, Sides {
+          ownership: false;
+          borrow: sides.borrow;
+        });
+      }
+    }
+    else {
+      this.expression(context, project, types, this.currentModule(project), callee, false, sides);
+    }
+  }
+
+  // Lowers a method call's receiver `value` as the method takes it:
+  // moved, or borrowed for the call.
+  let receiver(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, callee: Expression, value: Expression, name: str, sides: Sides, mut held: CallLoans): unit {
+    let mut mode = this.receiverMode(context, project, types, value, name);
+    let mut consumes = false;
+    let mut mutableMode = false;
+
+    if (mode is .Some { value: found }) {
+      consumes = found is .Consume;
+      mutableMode = found is .Mutable;
+    }
+
+    // A view of a `Copy` value given to a method that takes `this` by
+    // value gives a copy of the value, as an operator does (02 §06.01.06).
+    if (consumes && this.viewsCopy(context, types, value)) {
+      consumes = false;
+      mutableMode = false;
+    }
+
+    if (sides.ownership) {
+      this.expression(context, project, types, this.currentModule(project), value, consumes, ownershipSide());
+
+      if (!consumes) {
+        this.temporary(context, project, types, value);
+      }
+    }
+
+    if (sides.borrow) {
+      this.expression(context, project, types, this.currentModule(project), callee, false, borrowSide());
+
+      match (this.targetPlace(context, project, types, value)) {
+        | Some { value: reached } => {
+            let (place, through) = reached;
+            let valueRange = this.range(project, value);
+
+            if (consumes) {
+              // The ownership side moves the receiver; the move must not
+              // conflict with a live loan.
+              this.push(Op.Access {
+                place: place;
+                range: valueRange;
+                access: BorrowAccess.Move;
+                through: through.clone();
+              });
+            }
+            else if (this.receiverFields(context, project, types, value, name) is .Some { value: fields }) {
+              // Only the fields the method uses (02 §06.01.08).
+              let mut shown = String.from(name);
+
+              if (this.currentModule(project).source.slice(callee.span) is .Some { value: written }) {
+                shown = String.from(written);
+              }
+
+              for (let entry in fields) {
+                this.receiverField(context, project, types, shown.clone(), entry, place.clone(), through.clone(), valueRange.clone(), mut held);
+              }
+            }
+            else {
+              if (Option.isSome(through)) {
+                this.reborrowFact(context, valueRange.clone(), place, mutableMode, through.clone());
+              }
+
+              this.reserve(context, project, types, mut held, move place, mutableMode, move valueRange, through.clone());
+            }
+
+            if (through is .Some { value: reference }) {
+              Vec.push(mut held.lent, reference);
+            }
+          }
+        | None => {
+            // `pass(mut b).take(b)`: the receiver's result keeps its loans
+            // until the call, as an argument's.
+            if (Option.isSome(callParts(value)) && this.isReference(context, value)) {
+              let temporary = this.key(value.id);
+              this.push(Op.Bind { local: temporary });
+              this.borrowFromCallResult(context, project, types, value, temporary);
+              Vec.push(mut held.lent, temporary);
+            }
+          }
+      };
+    }
+  }
+
+  // Reserves the loan of one field of a receiver (02 §06.01.08), noting why
+  // it is borrowed.
+  let receiverField(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, shown: String, entry: (String, bool, Reach), place: Place, through: Option<NodeKey>, valueRange: SourceRange, mut held: CallLoans): unit {
+    let (field, fieldMutable, reach) = entry.clone();
+    let mut verb = String.from("reads");
+    let mut action = String.from("read");
+
+    if (fieldMutable) {
+      verb = String.from("writes");
+      action = String.from("written");
+    }
+
+    let mut throughNote = String.new();
+
+    if (reach.through is .Some { value: method }) {
+      throughNote = " (through `{method}`)";
+    }
+
+    let message = "`{shown}` {verb} `{field}`{throughNote}, which is borrowed here";
+
+    let related = RelatedLocation {
+      message: "`{field}` is {action} here";
+      range: reach.range.clone();
+    };
+
+    let mut part = place.clone();
+    Vec.push(mut part.projections, Projection.Field { name: field.clone() });
+
+    if (Option.isSome(through)) {
+      this.reborrowFact(context, valueRange.clone(), part.clone(), fieldMutable, through.clone());
+    }
+
+    this.reserve(context, project, types, mut held, move part, fieldMutable, valueRange.clone(), through.clone());
+    let count = Vec.len(held.loans);
+
+    if (count > 0) {
+      let loan = held.loans[count - 1];
+      this.graph.loans[loan].note = Option.Some { value: (message, related) };
+    }
+  }
+
+  // The fields of the receiver `value` a call of its method `name` lends,
+  // each with whether it is lent `mut`; `None` when the call lends the
+  // whole receiver: a method called through a bound or a `dyn` value,
+  // one of another package, one whose list says so, or one whose result
+  // views `this` (02 §06.01.08).
+  let receiverFields(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, value: Expression, name: str): Option<Vec<(String, bool, Reach)>> {
+    if (NodeMap.contains(types.boundReceivers, this.key(value.id))) {
+      return Option.None;
+    }
+
+    let .Some { value: owner } = this.typeKey(context, value) else { return Option.None; };
+
+    let .Some { value: uses } = OrderedMap.get(context.methodFields, owner.member(name, SymbolKind.Method)) else {
+      return Option.None;
+    };
+
+    return lentFields(uses);
+  }
+
+  // Reserves a loan of `place` for the call: issued now, and a mutable
+  // one activated at the call (02 §06.01, rule 8).
+  let reserve(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, mut held: CallLoans, move place: Place, mutable: bool, move range: SourceRange, through: Option<NodeKey>): unit {
+    let loan = this.newLoan(move place, mutable, move range, through);
+    this.graph.loans[loan].twoPhase = mutable;
+    this.push(Op.Borrow { loan: loan });
+    Vec.push(mut held.loans, loan);
+
+    if (mutable) {
+      Vec.push(mut held.twoPhase, loan);
+    }
+  }
+
+  // Lowers the arguments the call borrows or is lent, and leaves their
+  // loans pending. Gives which arguments it lowered.
+  let borrowedArguments(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, arguments: Vec<View<Expression>>, sides: Sides, mut held: CallLoans): Vec<bool> {
+    let mut lowered: Vec<bool> = Vec.new();
+
+    let mut cursor2: usize = 0;
+
+    while (cursor2 < Vec.len(arguments)) {
+      let argument = argumentAt(arguments, cursor2);
+      cursor2 = cursor2 + 1;
+
+      let done = this.borrowedArgument(context, project, types, argument, sides, mut held);
+      Vec.push(mut lowered, done);
+    }
+
+    return lowered;
+  }
+
+  // Lowers `argument` if the call borrows it or is lent it; whether it did.
+  let borrowedArgument(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, argument: Expression, sides: Sides, mut held: CallLoans): bool {
+    if (sides.ownership) {
+      this.escapingBox(context, project, types, this.currentModule(project), argument, "passed by value");
+    }
+
+    let borrowed = borrowOperand(argument);
+
+    // `&(x) => { … }`: the lambda is made for the call, and the call holds
+    // what it borrows, like a borrowed argument.
+    if (borrowed is .Some { value: (lambda, _) }) {
+      let lambdaKind: View<ExpressionKind> = lambda.kind;
+
+      if (lambdaKind is .Lambda { isMove: _, parameters: _, body: _, parameterSpans: _ }) {
+        this.expression(context, project, types, this.currentModule(project), lambda, false, sides);
+
+        if (sides.borrow) {
+          this.lendCaptures(context, project, types, lambda, mut held.pending, mut held.lent);
+        }
+
+        return true;
+      }
+    }
+
+    // A call or stage returning a reference (`touch(pass(p))`): a
+    // temporary holds what its result borrows, and the call is lent it, so
+    // those loans live until the call, as a reference name's.
+    if (Option.isSome(callParts(argument)) && this.isReference(context, argument)) {
+      this.expression(context, project, types, this.currentModule(project), argument, true, sides);
+
+      if (sides.borrow) {
+        // The temporary is new each time the call runs: without its
+        // declaration, a loop's next round would keep the loans of this
+        // one alive.
+        let temporary = this.key(argument.id);
+        this.push(Op.Bind { local: temporary });
+        this.borrowFromCallResult(context, project, types, argument, temporary);
+        Vec.push(mut held.lent, temporary);
+      }
+
+      return true;
+    }
+
+    let mut operand: View<Expression> = argument;
+    let mut mutable = false;
+    let mut taken = false;
+    let argumentKind: View<ExpressionKind> = argument.kind;
+
+    if (borrowed is .Some { value: (found, flag) }) {
+      operand = found;
+      mutable = flag;
+      taken = true;
+    }
+    else if (this.isMutableReference(context, argument) && argumentKind is .Name { name: _ }) {
+      mutable = true;
+      taken = true;
+    }
+
+    if (!taken) {
+      return false;
+    }
+
+    let lentReference = operand.id == argument.id;
+
+    if (sides.ownership) {
+      // A lent reference is read, not moved.
+      this.expression(context, project, types, this.currentModule(project), argument, !lentReference, ownershipSide());
+    }
+
+    if (!sides.borrow) {
+      return true;
+    }
+
+    let reached = if (lentReference) {
+      this.targetPlace(context, project, types, argument)
+    }
+    else {
+      this.borrowPlace(context, project, types, operand)
+    };
+
+    match (reached) {
+      | Some { value: found } => {
+          let (place, through) = found;
+
+          if (!lentReference) {
+            this.expression(context, project, types, this.currentModule(project), operand, false, borrowSide());
+          }
+
+          let argumentRange = this.range(project, argument);
+
+          if (Option.isSome(through)) {
+            this.reborrowFact(context, argumentRange.clone(), place, mutable, through.clone());
+          }
+
+          if (through is .Some { value: reference }) {
+            Vec.push(mut held.lent, reference);
+          }
+
+          Vec.push(mut held.pending, (place, mutable, argumentRange, through));
+        }
+      | None => {
+          // A module-level `let` lives for the whole run and is never
+          // written: its borrow holds no loan (01 §04.01).
+          let global = !mutable && this.isGlobalValue(context, project, types, operand);
+
+          if (!global) {
+            // A value made for the call (`area(Shape.Square { side: 2 })`
+            // given to a read parameter) is lent to it alone: no other name
+            // reaches it (02 §06.01.06 "Modes"). So is a function's name
+            // (04 §11.02.12).
+            if (!mutable && (isTemporary(operand) || this.namesAVariant(context, project, types, operand) || this.namesAFunction(project, operand))) {
+              this.expression(context, project, types, this.currentModule(project), operand, false, borrowSide());
+            }
+            else {
+              this.report("O0004", "borrow target is not a supported local place", this.range(project, argument));
+              this.expression(context, project, types, this.currentModule(project), operand, false, borrowSide());
+            }
+          }
+        }
+    };
+
+    return true;
+  }
+
+  // Lowers the arguments passed by value, after the call's loans are
+  // issued.
+  let ownedArguments(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, callee: Expression, arguments: Vec<View<Expression>>, lowered: Vec<bool>, sides: Sides): unit {
+    let mut index: usize = 0;
+
+    let mut cursor3: usize = 0;
+
+    while (cursor3 < Vec.len(arguments)) {
+      let argument = argumentAt(arguments, cursor3);
+      cursor3 = cursor3 + 1;
+
+      if (!lowered[index]) {
+        this.ownedArgument(context, project, types, callee, Vec.len(arguments), index, argument, sides);
+      }
+
+      index = index + 1;
+    }
+  }
+
+  // Lowers the argument at `index` of the `count` the call has, passed by
+  // value.
+  let ownedArgument(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, callee: Expression, count: usize, index: usize, argument: Expression, sides: Sides): unit {
+    let kind: View<ExpressionKind> = argument.kind;
+
+    if (sides.borrow && kind is .Placeholder && this.isReference(context, argument)) {
+      this.placeholderReference(context, project, types, callee, count, index, argument);
+      return;
+    }
+
+    // An element of a container of read views (`parts[1]` of a
+    // `Slice<str>`) is a read view, copied as a name's is
+    // (02 §06.01.07).
+    let readViewPlace =
+      (kind is .Index { value: _, index: _ } || kind is .Field { value: _, name: _ })
+      && !this.isMutableReference(context, argument);
+
+    if (sides.borrow && this.isReference(context, argument) && !(kind is .Name { name: _ }) && !readViewPlace && !this.isStaticText(types, argument)) {
+      this.report("O0004", "reference arguments must be direct borrows or reference names", this.range(project, argument));
+    }
+
+    this.expression(context, project, types, this.currentModule(project), argument, true, sides);
+  }
+
+  // A `$` can't stand for a view parameter: the partial application would
+  // hold the view it is called with. A lambda borrows it for each call
+  // instead (06 §15.04).
+  let placeholderReference(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, callee: Expression, count: usize, index: usize, placeholder: Expression): unit {
+    let mut name = String.from("value");
+
+    if (this.parameterName(context, project, types, callee, count, index) is .Some { value: found }) {
+      name = found.clone();
+    }
+
+    // The lambda's parameter is written with its mode (02 §06.01.06).
+    let mut parameter = name.clone();
+
+    if (this.ty(context, placeholder) is .Some { value: found }) {
+      if (found is .Reference { mutable: mutable, target: target }) {
+        let targetText = sourceText(target);
+
+        if (mutable) {
+          parameter = "mut {name}: {targetText}";
+        }
+        else {
+          let written = sourceText(found.clone());
+
+          if (written.startsWith("View<")) {
+            parameter = "{name}: {targetText}";
+          }
+          else {
+            parameter = "{name}: {written}";
+          }
+        }
+      }
+      else {
+        let written = sourceText(found.clone());
+        parameter = "{name}: {written}";
+      }
+    }
+
+    let range = this.range(project, placeholder);
+    this.error("O0022", "`$` can't stand for the view parameter `{name}`; write a lambda: `({parameter}) => \{ … }`", move range);
+  }
+
+  // The name of parameter `index` of the function or method `callee`
+  // names, when it is called with all `count` of its parameters.
+  let parameterName(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, callee: Expression, count: usize, index: usize): Option<String> {
+    let .Some { value: target } = NodeMap.get(project.referenceIndex, this.key(callee.id)) else {
+      return Option.None;
+    };
+
+    let .Global { key: key } = target else { return Option.None; };
+    let mut found: Option<String> = Option.None;
+
+    for (let candidate in project.modules) {
+      if (Option.isNone(found) && candidate.modulePath == key.module) {
+        found = moduleParameter(project, candidate, key, count, index);
+      }
+    }
+
+    return found;
+  }
+
+  // A generic body may call an `Fn`-bounded value again and again, so a
+  // closure that can be called once can't be passed for one, unless the
+  // operation calls it once (`Thread.spawn`).
+  let fnBoundClosures(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, callee: Expression, arguments: Vec<View<Expression>>): unit {
+    if (this.knownCallee(context, project, types, callee) is .Some { value: entry }) {
+      if (entry.callsOnce) {
+        return;
+      }
+    }
+
+    let mut cursor4: usize = 0;
+
+    while (cursor4 < Vec.len(arguments)) {
+      let argument = argumentAt(arguments, cursor4);
+      cursor4 = cursor4 + 1;
+
+      // A function lent to a read parameter is borrowed in the elaborated
+      // tree (03 §09.03.03 "Functions given for `Fn` bounds").
+      let mut given: View<Expression> = argument;
+      let argumentKind: View<ExpressionKind> = argument.kind;
+
+      if (argumentKind is .Unary { operator, operand }) {
+        if (operator == UnaryOperator.BorrowShared && NodeSet.contains(types.fnBoundArguments, this.key(operand.id))) {
+          given = operand;
+        }
+      }
+
+      if (NodeSet.contains(types.fnBoundArguments, this.key(given.id)) && this.isConsumingClosure(context, given)) {
+        let range = this.range(project, given);
+        this.error("O0013", String.from("this closure moves a capture, so it can be called only once; an `Fn` bound may call it again"), move range);
+      }
+    }
+  }
+
+  // The call itself: it uses its reference arguments and the references it
+  // reborrows through, so their loans live until here; then its two-phase
+  // loans become mutable and its own loans end.
+  let endCall(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, call: Expression, arguments: Vec<View<Expression>>, move held: CallLoans): unit {
+    let callLoans = held.loans;
+    let twoPhase = held.twoPhase;
+    let mut lent = held.lent;
+
+    let mut cursor5: usize = 0;
+
+    while (cursor5 < Vec.len(arguments)) {
+      let argument = argumentAt(arguments, cursor5);
+      cursor5 = cursor5 + 1;
+
+      if (this.referenceLocal(context, project, types, argument) is .Some { value: reference }) {
+        Vec.push(mut lent, reference);
+      }
+
+      // `&read` lends a closure to the call, and the closure's own loans
+      // with it: they live until the call too.
+      if (borrowOperand(argument) is .Some { value: (operand, _) }) {
+        if (this.closureLocal(context, project, types, operand) is .Some { value: closure }) {
+          Vec.push(mut lent, closure);
+        }
+      }
+    }
+
+    Vec.sort(mut lent);
+    Vec.dedup(mut lent);
+
+    // Activate first: a lent reference is still live when the call's
+    // mutable borrows start, so `run(r, mut b)` with `r` a view of `b`
+    // conflicts.
+    if (Vec.len(twoPhase) > 0) {
+      this.push(Op.Activate { loans: twoPhase });
+    }
+
+    let range = this.range(project, call);
+
+    for (let reference in Vec.drain(mut lent)) {
+      this.push(Op.Touch { local: reference; range: range.clone() });
+    }
+
+    if (Vec.len(callLoans) > 0) {
+      this.push(Op.EndLoans { loans: callLoans; range: range; scope: false });
+    }
+  }
+
+  // The receiver of the method call `call` and how the method takes it,
+  // when it borrows it (`this: &Self` or `this: &mut Self`).
+  let borrowedReceiver(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, call: Expression): Option<(View<Expression>, ReceiverMode)> {
+    let .Some { value: parts } = callParts(call) else { return Option.None; };
+    let (callee, _) = parts;
+    let kind: View<ExpressionKind> = callee.kind;
+    let .Field { value: value, name: name } = kind else { return Option.None; };
+
+    if (this.receiverMode(context, project, types, value, name) is .Some { value: mode }) {
+      if (mode is .Shared) {
+        return Option.Some { value: (value, ReceiverMode.Shared) };
+      }
+
+      if (mode is .Mutable) {
+        return Option.Some { value: (value, ReceiverMode.Mutable) };
+      }
+    }
+
+    return Option.None;
+  }
+
+  // Whether `value` is neither `Copy` nor a reference.
+  let isOwned(this, context: OwnershipContext, types: TypeCheckOutput, value: Expression): bool {
+    return !this.isCopy(context, types, value) && !this.isReference(context, value);
+  }
+
+  // Whether the call is a partial application that holds an owned value: an
+  // argument, or a consuming receiver, that is neither `Copy` nor a
+  // reference. Its call passes that value on, so it is called once and the
+  // call moves it (03 §09.01).
+  let partialIsCalledOnce(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, callee: Expression, arguments: Vec<View<Expression>>): bool {
+    let mut placeholder = false;
+
+    let mut cursor6: usize = 0;
+
+    while (cursor6 < Vec.len(arguments)) {
+      let argument = argumentAt(arguments, cursor6);
+      cursor6 = cursor6 + 1;
+
+      if (isPlaceholder(argument)) {
+        placeholder = true;
+      }
+    }
+
+    if (!placeholder) {
+      return false;
+    }
+
+    let kind: View<ExpressionKind> = callee.kind;
+
+    if (kind is .Field { value: value, name: name }) {
+      if (this.receiverMode(context, project, types, value, name) is .Some { value: mode }) {
+        if (mode is .Consume && this.isOwned(context, types, value)) {
+          return true;
+        }
+      }
+    }
+
+    let mut cursor7: usize = 0;
+
+    while (cursor7 < Vec.len(arguments)) {
+      let argument = argumentAt(arguments, cursor7);
+      cursor7 = cursor7 + 1;
+
+      if (!isPlaceholder(argument) && this.isOwned(context, types, argument)) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  // Whether calling `callee` goes through a `dyn Fn`, a `&dyn Fn` or a
+  // `Box<dyn Fn>`, or is a method of a `dyn Trait`.
+  let isDynamicCallee(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, callee: Expression): bool {
+    let kind: View<ExpressionKind> = callee.kind;
+
+    if (kind is .Field { value: value, name: _ }) {
+      if (this.ty(context, value) is .Some { value: found }) {
+        let unwrapped = unwrapReferenceType(found);
+        let mut receiver: Type = unwrapped.clone();
+
+        if (unwrapped is .Named { key: key, arguments: arguments }) {
+          if (isBox(key) && Vec.len(arguments) > 0) {
+            receiver = arguments[0].clone();
+          }
+        }
+
+        if (receiver is .DynamicTrait { traitKey: _, arguments: _, associated: _, effects: _, capabilities: _ }) {
+          return true;
+        }
+      }
+    }
+
+    if (this.ty(context, callee) is .Some { value: found }) {
+      let mut ty: Type = found.clone();
+
+      if (found is .Reference { mutable: _, target: target }) {
+        ty = target.clone();
+      }
+
+      if (ty is .DynamicFunction { parameters: _, result: _, effects: _, capabilities: _ }) {
+        return true;
+      }
+
+      if (ty is .Named { key: key, arguments: arguments }) {
+        if (isBox(key) && Vec.len(arguments) > 0) {
+          return arguments[0] is .DynamicFunction { parameters: _, result: _, effects: _, capabilities: _ };
+        }
+      }
+    }
+
+    return false;
+  }
+
+  // The borrowed parameter `expression` names, if any.
+  let borrowedParameter(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, expression: Expression): Option<NodeKey> {
+    let .Some { value: place } = this.local(context, project, types, expression) else {
+      return Option.None;
+    };
+
+    if (OrderedMap.contains(this.borrowedParameters, place.declaration)) {
+      return Option.Some { value: place.declaration };
+    }
+
+    return Option.None;
+  }
+}
+
+// A value made by the expression itself, not a place that names one: a
+// literal, a call, or an operator's result (`-x`, `a + b`).
+export let isTemporary(expression: Expression): bool {
+  let kind: View<ExpressionKind> = expression.kind;
+
+  // `-x`, `+x` and `!x` make a new value (02 §06.01.06 "Lending at a call").
+  if (kind is .Unary { operator: operator, operand: _ }) {
+    return
+      operator == UnaryOperator.Negative
+      || operator == UnaryOperator.Positive
+      || operator == UnaryOperator.Not;
+  }
+
+  if (kind is .Name { name: _ } || kind is .Field { value: _, name: _ } || kind is .Index { value: _, index: _ } || kind is .Placeholder) {
+    return false;
+  }
+
+  return true;
+}
+
+// The name of parameter `index` of the function or method `key` names in
+// `candidate`, when it takes `count` parameters.
+let moduleParameter(project: ResolvedProject, candidate: ResolvedModule, key: SymbolKey, count: usize, index: usize): Option<String> {
+  let mut found: Option<String> = Option.None;
+
+  for (let declaration in candidate.ast.declarations) {
+    if (Option.isNone(found)) {
+      found = declarationParameter(project, candidate, declaration, key, count, index);
+    }
+  }
+
+  return found;
+}
+
+let declarationParameter(project: ResolvedProject, candidate: ResolvedModule, declaration: Declaration, key: SymbolKey, count: usize, index: usize): Option<String> {
+  let kind: View<DeclarationKind> = declaration.kind;
+
+  if (kind is .Function { function: function }) {
+    if (function.name == key.name && Vec.len(function.parameters) == count) {
+      return Option.Some { value: function.parameters[index].name.clone() };
+    }
+  }
+  else if (kind is .Impl { declaration: implementation }) {
+    return methodParameter(project, candidate, implementation, key, count, index);
+  }
+
+  return Option.None;
+}
+
+let methodParameter(project: ResolvedProject, candidate: ResolvedModule, implementation: ImplDeclaration, key: SymbolKey, count: usize, index: usize): Option<String> {
+  let .Some { value: split } = key.splitMember() else { return Option.None; };
+  let (owner, member) = split.clone();
+  let mut owns = false;
+
+  if (NodeMap.get(project.referenceIndex, candidate.key(implementation.target.id)) is .Some { value: implemented }) {
+    if (implemented is .Global { key: implementedKey }) {
+      owns = implementedKey.name == owner;
+    }
+  }
+
+  let mut found: Option<String> = Option.None;
+
+  if (owns) {
+    for (let method in implementation.methods) {
+      if (Option.isNone(found) && method.name == member && Vec.len(method.parameters) == count) {
+        found = Option.Some { value: method.parameters[index].name.clone() };
+      }
+    }
+  }
+
+  return found;
+}
+
+// The argument at `index`.
+let argumentAt(arguments: Vec<View<Expression>>, index: usize): View<Expression> {
+  return arguments[index];
+}

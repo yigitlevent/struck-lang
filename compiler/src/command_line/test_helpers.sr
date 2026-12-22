@@ -1,0 +1,687 @@
+import driver:test_helpers(freshRoot, writeFile);
+import target(hostTarget);
+
+
+// What the command line's tests share: projects for `struck test` and
+// diagnostics to render.
+
+export let squareSource(): str { return "let square(x: i32): i32 \{\n    return x * x;\n}\n"; }
+
+// The root of a project of `src/main.sr` and `tests/main.tests.sr`, written
+// to a fresh folder.
+export let testProject(label: str, source: str, tests: str): String {
+  let root = freshRoot("{label}\u{0}{source}\u{0}{tests}");
+  writeFile(root, "src/main.sr", source);
+  writeFile(root, "tests/main.tests.sr", tests);
+  return root;
+}
+
+// `struck test` with no option.
+export let defaultOptions(): TestOptions {
+  return TestOptions { native: false; link: Vec.new(); libraries: Vec.new(); skip: Vec.new() };
+}
+
+// One byte of `src/main.sr`, from `start`.
+export let mainRange(start: u32): SourceRange {
+  return SourceRange { path: String.from("src/main.sr"); startByte: start; endByte: start + 1 };
+}
+
+// Child processes: the `struck` binary the command-line tests run, and what a
+// run of it printed.
+
+// The struck binary: `STRUCK_CLI_BINARY` when it is set, so the same tests
+// can pin another build, else the compiler's second stage.
+export let struckBinary(): String {
+  let chosen = match (Env.get("STRUCK_CLI_BINARY")) {
+    | Some(path) => { path }
+    | None       => { stageTwo(Env.os() == "windows") }
+  };
+
+  return match (Path.of(chosen).canonical()) {
+    | Ok { value }     => { value.text.clone() }
+    | Err { error: _ } => { panic("the struck binary is missing: {chosen}") }
+  };
+}
+
+// The compiler's second stage, which `scripts/fixed-point.sh` writes with
+// `.exe` on Windows.
+let stageTwo(windows: bool): String {
+  if (windows) {
+    return String.from("../target/fixed/stage2.exe");
+  }
+
+  return String.from("../target/fixed/stage2");
+}
+
+// The words of `text`, split at spaces; none for an empty text.
+export let words(text: str): Vec<String> {
+  let mut found: Vec<String> = Vec.new();
+
+  for (let word in str.split(text, " ")) {
+    if (String.len(word) > 0) {
+      Vec.push(mut found, String.from(word));
+    }
+  }
+
+  return found;
+}
+
+// The folder a child works in: `folder`, or this process's own when it is
+// empty.
+let workingFolder(folder: str): String {
+  if (String.len(folder) > 0) {
+    return String.from(folder);
+  }
+
+  return Result.expect(Directory.current(), "the current folder").text.clone();
+}
+
+// The exit code of a child; `None` when a signal ended it.
+let statusCode(status: ExitStatus): Option<i32> {
+  return match (status) {
+    | Exited { code }        => { Option.Some { value: code } }
+    | Signaled { signal: _ } => { Option.None }
+  };
+}
+
+// `program` run in `folder` (this process's own when empty) with
+// `arguments`, its input empty.
+export let runProgram(program: str, folder: str, arguments: Vec<String>): CliRun {
+  let mut command = Command.new(program).folder(workingFolder(folder));
+
+  for (let argument in arguments) {
+    command = command.arg(argument);
+  }
+
+  let finished = match (command.output()) {
+    | Ok { value }     => { value }
+    | Err { error: _ } => { panic("couldn't start {program}") }
+  };
+
+  let code = statusCode(finished.status);
+
+  return CliRun {
+    code: code;
+    stdout: String.fromUtf8Lossy(finished.stdout);
+    stderr: String.fromUtf8Lossy(finished.stderr);
+  };
+}
+
+// `struck` with the arguments of `arguments` (split at spaces), run in the
+// folder the tests run in.
+export let struck(arguments: str): CliRun {
+  return runProgram(struckBinary(), "", forHost(words(arguments)));
+}
+
+// `struck` run in `folder`.
+export let struckIn(folder: str, arguments: str): CliRun {
+  return runProgram(struckBinary(), folder, forHost(words(arguments)));
+}
+
+// `struck` run in `folder` with the variable `name` set to `value`.
+export let struckWithVariable(folder: str, arguments: str, name: str, value: str): CliRun {
+  let mut command = Command.new(struckBinary()).folder(workingFolder(folder)).env(name, value);
+
+  let split = words(arguments);
+
+  for (let argument in split) {
+    command = command.arg(argument);
+  }
+
+  let finished = match (command.output()) {
+    | Ok { value: done } => { done }
+    | Err { error: _ }   => { panic("couldn't start struck") }
+  };
+
+  return CliRun {
+    code: statusCode(finished.status);
+    stdout: String.fromUtf8Lossy(finished.stdout);
+    stderr: String.fromUtf8Lossy(finished.stderr);
+  };
+}
+
+// `struck` run in `folder` with arguments that may hold spaces or be empty.
+export let struckWith(folder: str, arguments: Vec<String>): CliRun {
+  return runProgram(struckBinary(), folder, forHost(arguments));
+}
+
+let feedChild(move mut pipe: Pipe, bytes: Vec<u8>): unit {
+  let written = pipe.writeAll(bytes);
+}
+
+let drainChild(move mut pipe: Pipe): Vec<u8> {
+  let mut text: Vec<u8> = Vec.new();
+  let read = pipe.readAll(mut text);
+  return text;
+}
+
+// `program` started with its streams piped, `input` written to it, and the
+// run waited for: the input and the output go on threads of their own, so a
+// long input and a long reply can't block each other.
+export let runWithInput(program: str, folder: str, arguments: Vec<String>, input: str): CliRun {
+  let mut command = Command.new(program).folder(workingFolder(folder));
+
+  for (let argument in arguments) {
+    command = command.arg(argument);
+  }
+
+  let mut child = match (command.spawn()) {
+    | Ok { value }     => { value }
+    | Err { error: _ } => { panic("couldn't start {program}") }
+  };
+
+  let inPipe = Option.unwrap(child.takeInput());
+  let outPipe = Option.unwrap(child.takeOutput());
+  let errPipe = Option.unwrap(child.takeErrors());
+  let bytes: Vec<u8> = String.bytes(input) |> Sequence.collect();
+  let feeding = Thread.spawn(() => { return feedChild(move inPipe, bytes); });
+  let reading = Thread.spawn(() => { return drainChild(move outPipe); });
+  let failing = Thread.spawn(() => { return drainChild(move errPipe); });
+
+  let ended = match (child.wait()) {
+    | Ok { value }     => { value }
+    | Err { error: _ } => { panic("waiting for {program} failed") }
+  };
+
+  let stdout = JoinHandle.join(move reading);
+  let stderr = JoinHandle.join(move failing);
+  JoinHandle.join(move feeding);
+
+  return CliRun {
+    code: statusCode(ended);
+    stdout: String.fromUtf8Lossy(stdout);
+    stderr: String.fromUtf8Lossy(stderr);
+  };
+}
+
+// `struck` with `arguments`, its input `input`.
+export let struckFed(folder: str, arguments: str, input: str): CliRun {
+  return runWithInput(struckBinary(), folder, words(arguments), input);
+}
+
+// The output pipe of `child` closed, as a reader that stops early does.
+let closeOutput(mut child: Child): unit {
+  let pipe = child.takeOutput();
+}
+
+// `struck` with `arguments`, its output pipe closed at once, the way
+// `struck … | head` closes it.
+export let struckWithClosedOutput(arguments: str): CliRun {
+  let mut command = Command.new(struckBinary());
+
+  let split = words(arguments);
+
+  for (let argument in split) {
+    command = command.arg(argument);
+  }
+
+  let mut child = match (command.spawn()) {
+    | Ok { value }     => { value }
+    | Err { error: _ } => { panic("couldn't start struck") }
+  };
+
+  closeOutput(mut child);
+  let errPipe = Option.unwrap(child.takeErrors());
+  let failing = Thread.spawn(() => { return drainChild(move errPipe); });
+
+  let ended = match (child.wait()) {
+    | Ok { value }     => { value }
+    | Err { error: _ } => { panic("waiting for struck failed") }
+  };
+
+  let stderr = JoinHandle.join(move failing);
+
+  return CliRun {
+    code: statusCode(ended);
+    stdout: String.new();
+    stderr: String.fromUtf8Lossy(stderr);
+  };
+}
+
+// Whether the run ended with exit code `code`.
+export let exitedWith(run: CliRun, code: i32): bool {
+  return run.code == Option.Some { value: code };
+}
+
+// The run written out, to say why a check failed.
+export let shown(run: CliRun): String {
+  let code = match (run.code) {
+    | Some(number) => { "{number}" }
+    | None         => { String.from("a signal") }
+  };
+
+  return "exit {code}\nstdout: {run.stdout}\nstderr: {run.stderr}";
+}
+
+// Fails the test with the run written out unless `holds`.
+export let ensureRun(holds: bool, why: str, run: CliRun): unit {
+  if (!holds) {
+    panic("{why}\n{shown(run)}");
+  }
+}
+
+// Whether the program `name` starts: `name --version` runs and succeeds.
+export let toolRuns(name: str): bool {
+  return match (Command.new(name).arg("--version").output()) {
+    | Ok { value }     => { value.status.success() }
+    | Err { error: _ } => { false }
+  };
+}
+
+// `relative` below `root`.
+export let below(root: str, relative: str): String {
+  return Path.of(root).join(relative).text.clone();
+}
+
+// The text of the file at `path`; a missing file fails the test.
+export let textOf(path: str): String {
+  return Result.expect(File.readText(path), "the file reads");
+}
+
+// The path of a fixture or example of the repository, relative to the folder
+// the tests run in.
+export let repoPath(relative: str): String { return "../{relative}"; }
+
+// A fresh folder named for `label`, holding `src/main.sr` and, when `types`
+// isn't empty, `types/main.srd`. Each test gives its own label.
+export let cliProject(label: str, types: str, source: str): String {
+  let root = freshRoot("cli-{label}");
+
+  if (String.len(types) > 0) {
+    writeFile(root, "types/main.srd", types);
+  }
+
+  writeFile(root, "src/main.sr", source);
+  return root;
+}
+
+// A project named `demo` of the given `kind` whose `src/main.sr` is `source`.
+export let buildable(label: str, kind: str, source: str): String {
+  let root = cliProject(label, "", source);
+  writeFile(root, "struck.json", "\{\n  \"name\": \"demo\",\n  \"version\": \"0.1.0\",\n  \"kind\": \"{kind}\"\n}\n");
+  return root;
+}
+
+// The target triple the tests build for: this machine's.
+export let hostTriple(): String { return hostTarget().triple.clone(); }
+
+// The program `struck build` writes for `name` in `mode` under `root` for
+// this machine, `<name>.exe` on Windows (05 §14.01.05).
+export let hostProgram(root: str, mode: str, name: str): String {
+  let triple = hostTriple();
+  let mut file = String.from(name);
+
+  if (Env.os() == "windows") {
+    file = "{name}.exe";
+  }
+
+  return below(root, ".out/{triple}/{mode}/{file}");
+}
+
+// `arguments` with `--target <host>` after a `build` that names no target,
+// on Windows: a manifest without a target, as the tests' and the examples'
+// are, builds for Linux x86-64 (05 §14.01.08), and a test's build runs on the
+// machine that built it.
+let onHost(arguments: Vec<String>, host: str, windows: bool): Vec<String> {
+  let mut named = false;
+
+  for (let argument in arguments) {
+    if (argument == "--target") {
+      named = true;
+    }
+  }
+
+  if (!windows || named || Vec.len(arguments) == 0 || arguments[0] != "build") {
+    return arguments.clone();
+  }
+
+  let mut given: Vec<String> = Vec.new();
+  Vec.push(mut given, String.from("build"));
+  Vec.push(mut given, String.from("--target"));
+  Vec.push(mut given, String.from(host));
+  let mut index: usize = 1;
+
+  while (index < Vec.len(arguments)) {
+    Vec.push(mut given, arguments[index].clone());
+    index = index + 1;
+  }
+
+  return given;
+}
+
+// `onHost` for this machine.
+let forHost(arguments: Vec<String>): Vec<String> {
+  let host = hostTriple();
+  return onHost(arguments, host, Env.os() == "windows");
+}
+
+// `struck build --json` with `arguments` in the project at `root`: its
+// exit code and the JSON it printed.
+export let buildJson(root: str, arguments: str): (Option<i32>, Json) {
+  let run = struckIn(root, "build --json {arguments}");
+
+  let printed = match (Json.parse(run.stdout)) {
+    | Ok { value }     => { value }
+    | Err { error: _ } => { panic("--json prints one JSON object\n{shown(run)}") }
+  };
+
+  return (run.code, printed);
+}
+
+// The `code` of each diagnostic of a result.
+export let resultCodes(result: Json): Vec<String> {
+  let mut found: Vec<String> = Vec.new();
+  let listed = Option.unwrap(result.get("diagnostics"));
+
+  if (listed is .Array { items }) {
+    for (let item in items) {
+      Vec.push(mut found, textAtKey(item, "code"));
+    }
+  }
+
+  return found;
+}
+
+let textAtKey(value: Json, key: str): String {
+  return match (value.get(key)) {
+    | Some(inner) => { String.from(Option.unwrapOr(inner.asText(), "")) }
+    | None        => { String.new() }
+  };
+}
+
+// Whether `bytes` holds `needle`.
+export let holdsBytes(bytes: Vec<u8>, needle: str): bool {
+  let wanted: Vec<u8> = String.bytes(needle) |> Sequence.collect();
+  let width = Vec.len(wanted);
+  let total = Vec.len(bytes);
+  let mut start: usize = 0;
+
+  while (start + width <= total) {
+    let mut same = true;
+    let mut offset: usize = 0;
+
+    while (same && offset < width) {
+      same = bytes[start + offset] == wanted[offset];
+      offset = offset + 1;
+    }
+
+    if (same) {
+      return true;
+    }
+
+    start = start + 1;
+  }
+
+  return false;
+}
+
+// How many nestings `deepSource` writes.
+export let deepShapeCount(): usize { return 17; }
+
+// The name of the nesting `index`.
+export let deepShapeName(index: usize): String {
+  let names: Array<str, 17> = [
+    "parens",
+    "negation",
+    "not",
+    "tries",
+    "sum",
+    "pipeline",
+    "loops",
+    "ifs",
+    "reference_type",
+    "fields",
+    "calls",
+    "indexes",
+    "lambdas",
+    "matches",
+    "records",
+    "patterns",
+    "unclosed",
+  ];
+
+  return String.from(names[index]);
+}
+
+let repeatText(text: str, times: usize): String {
+  let mut joined = String.new();
+
+  for (let step in 0..times) {
+    String.push(mut joined, text);
+  }
+
+  return joined;
+}
+
+// `head`, `open` n times, `middle`, `close` n times, `tail`.
+let wrapText(head: str, open: str, middle: str, close: str, tail: str, n: usize): String {
+  let mut joined = String.from(head);
+  String.push(mut joined, repeatText(open, n));
+  String.push(mut joined, middle);
+  String.push(mut joined, repeatText(close, n));
+  String.push(mut joined, tail);
+  return joined;
+}
+
+// The deeply nested source of `n` levels for the shape `index`: the parser
+// must reject what is too deep with one diagnostic, and nothing may overflow
+// the stack.
+export let deepSource(index: usize, n: usize): String {
+  if (index == 0) {
+    return wrapText("let f(): i32 \{ return ", "(", "1", ")", "; }", n);
+  }
+
+  if (index == 1) {
+    return wrapText("let f(): i32 \{ return ", "-", "1; }", "", "", n);
+  }
+
+  if (index == 2) {
+    return wrapText("let f(): bool \{ return ", "!", "true; }", "", "", n);
+  }
+
+  if (index == 3) {
+    return wrapText("let f(x: i32) \{ let r = ", "try ", "x; }", "", "", n);
+  }
+
+  if (index == 4) {
+    return wrapText("let f(): i32 \{ return 1", " + 1", "", "", "; }", n);
+  }
+
+  if (index == 5) {
+    return wrapText("let f(x: i32): i32 \{ return x", " |> g", "", "", "; }", n);
+  }
+
+  if (index == 6) {
+    return wrapText("let f(b: bool) \{ ", "while (b) \{ ", "", "}", " }", n);
+  }
+
+  if (index == 7) {
+    return wrapText("let f(b: bool) \{ ", "if (b) \{ ", "", "}", " }", n);
+  }
+
+  if (index == 8) {
+    return wrapText("let f(x: ", "&", "i32) \{ }", "", "", n);
+  }
+
+  if (index == 9) {
+    return wrapText("let f(x: i32): i32 \{ return x", ".a", "", "", "; }", n);
+  }
+
+  if (index == 10) {
+    return wrapText("let f(): i32 \{ return g", "()", "", "", "; }", n);
+  }
+
+  if (index == 11) {
+    return wrapText("let f(x: i32): i32 \{ return x", "[0]", "", "", "; }", n);
+  }
+
+  if (index == 12) {
+    return wrapText("let f() \{ let g = ", "(x: i32) => \{ ", "1", " }", "; }", n);
+  }
+
+  if (index == 13) {
+    return wrapText("let f(b: bool): i32 \{ return ", "match (b) \{ true => \{ ", "1", " }; false => \{ 0 }; }", "; }", n);
+  }
+
+  if (index == 14) {
+    return wrapText("let f() \{ let b = ", "Box \{ v: ", "1", "; }", "; }", n);
+  }
+
+  if (index == 15) {
+    return wrapText("let f(w: W): i32 \{ return match (w) \{ W \{ inner: ", "W.W \{ inner: ", "x", " }", " } => \{ 1 } }; }", n);
+  }
+
+  if (index == 16) {
+    return wrapText("let f() \{ ", "(", "", "", "", n);
+  }
+
+  return String.new();
+}
+
+// The schema and the source of the small project the SAI commands' tests ask
+// about.
+export let graphTypes(): str { return "type Pair = \{ pub a: i32; pub b: i32; }\n"; }
+
+export let graphSource(): str {
+  return "let sum(p: Pair): i32 \{ return p.a + p.b; }\nlet main(): i32 \{ return sum(Pair \{ a: 1; b: 2; }); }\n";
+}
+
+// The real absolute path of `path`.
+export let absolutePath(path: str): String {
+  return match (Path.of(path).canonical()) {
+    | Ok { value }     => { value.text.clone() }
+    | Err { error: _ } => { panic("{path} isn't there") }
+  };
+}
+
+// The folder `source` and all it holds, copied to `destination`.
+export let copyTree(source: str, destination: str): unit {
+  let _ = Directory.create(destination);
+  let .Ok(entries) = Directory.list(source) else { return; };
+
+  for (let entry in entries) {
+    let target = below(destination, entry.name);
+
+    if (entry.kind is .Folder) {
+      copyTree(entry.path.text, target);
+    }
+    else {
+      let bytes = Result.expect(File.readBytes(entry.path.text), "the file reads");
+      let _ = File.writeBytes(target, bytes);
+    }
+  }
+}
+
+// How many times `needle` occurs in `text`.
+export let occurrences(text: str, needle: str): usize {
+  return Sequence.count(str.split(text, needle)) - 1;
+}
+
+// `struck run --interpreted --watch` in `folder`, driven by `saves`: each
+// waits for its text to appear once more on standard output, then writes
+// its file (a path below `folder`). After the last, it waits for `until`
+// and stops the loop. A watchdog stops it after 120 s, so a missing text
+// ends the run instead of hanging it.
+export let struckWatching(folder: str, saves: Vec<(String, String, String)>, until: str): CliRun {
+  return struckWatchingWith(folder, Vec.new(), saves, until);
+}
+
+// `struckWatching` with `flags` after `--watch`.
+export let struckWatchingWith(folder: str, flags: Vec<String>, saves: Vec<(String, String, String)>, until: str): CliRun {
+  let mut command = Command.new(struckBinary()).folder(workingFolder(folder)).arg("run").arg("--interpreted").arg("--watch");
+
+  for (let flag in flags) {
+    command = command.arg(flag);
+  }
+
+  let mut child = match (command.spawn()) {
+    | Ok { value }     => { value }
+    | Err { error: _ } => { panic("couldn't start struck") }
+  };
+
+  let mut outPipe = Option.unwrap(child.takeOutput());
+  let errPipe = Option.unwrap(child.takeErrors());
+  let failing = Thread.spawn(() => { return drainChild(move errPipe); });
+  let running = Arc.new(Mutex.new(child));
+  let done = Arc.new(AtomicBool.new(false));
+  let watched = running.clone();
+  let finished = done.clone();
+
+  let watchdog = Thread.spawn(() => {
+    let mut waited = 0;
+
+    while (waited < 1200 && !finished.load()) {
+      Thread.sleep(Duration.fromMillis(100));
+      waited = waited + 1;
+    }
+
+    if (!finished.load()) {
+      let mut guard = watched.lock();
+      let _ = guard.kill();
+    }
+  });
+
+  let mut seen: Vec<u8> = Vec.new();
+  let mut start: usize = 0;
+
+  for (let save in saves) {
+    let (marker, path, text) = save.clone();
+
+    match (readUntil(mut outPipe, mut seen, start, marker)) {
+      | Some { value } => {
+          start = value;
+          writeFile(folder, path, text);
+        }
+      | None => {}
+    };
+  }
+
+  let _ = readUntil(mut outPipe, mut seen, start, String.from(until));
+  done.store(true);
+  JoinHandle.join(move watchdog);
+  let mut guard = running.lock();
+  let _ = guard.kill();
+  let _ = guard.wait();
+  let stderr = JoinHandle.join(move failing);
+
+  return CliRun {
+    code: Option.None;
+    stdout: String.fromUtf8Lossy(seen);
+    stderr: String.fromUtf8Lossy(stderr);
+  };
+}
+
+// Reads `pipe` into `seen` until `marker` stands after byte `from`; where
+// it ends, or `None` when the output ends first.
+let readUntil(mut pipe: Pipe, mut seen: Vec<u8>, start: usize, marker: String): Option<usize> {
+  let mut chunk: Vec<u8> = Vec.new();
+
+  for (let unused in 0..4096) {
+    Vec.push(mut chunk, 0);
+  }
+
+  while (true) {
+    let text = String.fromUtf8Lossy(seen.clone());
+
+    if (text.slice(start, String.len(text)) is .Some(rest)) {
+      if (rest.find(marker) is .Some(at)) {
+        return Option.Some { value: start + at + String.len(marker) };
+      }
+    }
+
+    let count = match (pipe.read(mut chunk)) {
+      | Ok { value }     => { value }
+      | Err { error: _ } => { 0 }
+    };
+
+    if (count == 0) {
+      return Option.None;
+    }
+
+    for (let index in 0..count) {
+      Vec.push(mut seen, chunk[index]);
+    }
+  }
+
+  return Option.None;
+}

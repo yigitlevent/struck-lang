@@ -14,6 +14,7 @@ This is a Struck project. Struck is a statically typed systems language without 
 - `struck inspect graph <NAME>`: what a symbol uses and what uses it; `struck inspect performance` lists allocations, dynamic calls and copies.
 - `struck api diff <REV>`: the exported API's changes since a git revision, each breaking or compatible.
 - `struck test --json`: the test results as JSON.
+- `struck test --native <PATH>`: each run builds the whole compiler (~2 min) before its tests start. Give a folder, such as `tests/sai`, to run many files in one build; never loop over files.
 - `struck run <script>`: run a script from `struck.json`'s `scripts`.
 - `struck --stdio`: the semantic API (SAI) as JSON-RPC on stdin/stdout, for symbol, type and layout queries.
 
@@ -123,3 +124,51 @@ test "the example adds up" {
 1. Read the code and the range: `struck check` prints `path:line:column: error[CODE]: message`.
 2. Run `struck explain CODE` for the rule and its usual fixes.
 3. Prefer the repairs `struck check --json` lists; they are the compiler's own.
+
+## Writing Struck
+
+The mistakes that cost the most when porting Rust to this project. Check with `target/fixed/stage2 check --root compiler` from the repository root (build it with `scripts/fixed-point.sh`), not the `struck` on PATH. The editor reformats a file when it is saved, so read it again before an edit. A `continuation.stale` result means a file changed while the check ran: run it again. Add each new pitfall here as one line.
+
+- **Early exits.** There is no `break`, `continue`, `loop`, `?` or prefix `*`.
+  - A `let … else` block must leave, with `return` or a `panic`.
+  - Inside a loop, use a flag (`let mut more = true; while (more && …) { …; more = Option.isSome(this.takeSymbol(Symbol.Comma)); }`) or a test in the condition (`while (Option.isSome(f())) { let x = Option.unwrap(f()); … }`).
+  - In place of `continue`, use an `else` branch. In place of a deep `break`, use a helper method that returns `Option`.
+  - `|> try` works only in a function that returns an `Option` or a `Result`.
+- **Views and moves.**
+  - An `is` binding is a read view (02 §06.01.06).
+  - To take the value: `if (Option.isSome(x)) { let v = Option.unwrap(move x); … }`, a `match` on an owned value, or a `let … else` on an owned place.
+  - A `mut` binding in a pattern is a writable view, never an owned value. Bind plainly, then `let mut v = x;`.
+  - A `match`, `let … else` or `is` on a field of a read value moves its bindings (O0010). Bind the field first: `let kind: View<ExpressionKind> = expression.kind;`, then `match (kind)`.
+  - Out of a view, a `String` moves with `.clone()`. The syntax-tree types implement no `Clone`: read them in place, or rebuild the node from its `Copy` fields.
+  - To take a part out of a place you can only change, swap something in: `let old = Mem.replace(mut node.kind, ExpressionKind.Placeholder);`.
+  - A tuple pattern on a view binds views of its parts: `if (entry is (module, declaration))` reads both, with no `.clone()` of the tuple.
+- **Marks.**
+  - An argument to a `move` parameter is written `move x` (`this.error(code, message, move range)`, `Vec.push(mut v, move x)`), except a temporary, which takes no mark.
+  - `match (move x)` and `return move x` are no forms: write `match (x)` and `return x`.
+  - A parameter that is drained is `move mut`.
+- **Types.**
+  - A string literal is `str`: a `String` parameter takes `String.from("…")`.
+  - A local that holds a `str` from a call is a view (O0004): make it a `String`.
+  - A function that returns a view writes its return type out: behind a type alias the pinned first compiler gives O0005.
+  - A variant value types as its own variant, so give the type when a local is assigned another variant later, or when a literal lists several variants: `let mut form: VariantForm = VariantForm.Named;`, `let operators: Vec<(Symbol, BinaryOperator)> = Vec.from([…]);`.
+  - A `for` over an array literal needs the literal bound first: `let prefixes: Array<str, 3> = […];`. So does a `for` over a call's result (T0015): `let names = privateTypes(); for (let name in names)`.
+  - A nominal type is built with `.from` (`NodeId.from(n)`).
+  - A `dyn Fn` states its effects: `dyn Fn(mut Parser) -> Option<T> @effects(alloc)`.
+  - A free function passed to a `dyn Fn` parameter is bound to a local first (`let classify = orOperator; f(classify)`): the pinned first compiler gives O0004 for a bare name. A method path (`Parser.parseUnary`) passes as it is.
+  - A `Box<T>` reads as its `T`, and there is no way to take the `T` out.
+  - An `Rc<T>` reads as its `T` too, but a field of one that a call or `|> try` gives as a temporary doesn't build natively with the pinned first compiler: bind it to a local first (`let sized = this.layout(module, ty) |> try; let size = sized.size;`).
+  - To pass a `Box<T>` field where a `T` is asked for, bind it to a view first, then clone that: `let inner: View<Type> = result; f(inner.clone())`. `result.clone()` is still a `Box<T>` (T0002).
+- **Library gaps.** There is no `usize.max()`. `usize.from` takes no `u32` (T0059): a byte offset becomes a `usize` with `usize.fromLossy`. There is no `Vec.truncate`, `Vec.pop` or `Option.take`: use `Vec.remove`. Consume a `Vec` with `for (let x in Vec.drain(mut v))`. There is no `Result.unwrapErr`: `match` on the result.
+- **Native builds.** `struck check` accepts some forms the native backend can't build yet. `==` on a recursive type such as `Json` is one: compare `writeCanonical()` texts, which also ignores key order as `serde_json` does. A static method called through a type alias (`TestListParams.fromJson` for an alias of `TestRunParams`) is another: name the aliased type. `Sequence.collect` is a third: push into a `Vec` in a loop.
+- **Tables.** There is no `static`: a Rust `const` table becomes a function that returns it (`manifestFields()`), and an `include_str!` an `Asset.bytes("stl/…")` of a file the manifest's `assets` lists.
+- **Tests.** `struck test` starts no process, so a test can't run `git` (`Command` gives `NotFound`), and it can't catch a panic: name what replaces such a test in a comment line that starts with the Rust test's camel-case name (`// rejectsAPanic: not ported, …`). A test that checks source uses `driver:test_helpers` (`checkCodes`, `checkSource`, `checkRoot`), which runs the resolver and the type checker. `struck test <file>` checks the whole project first, so one broken test file stops every run. A test file `tests/<m>.tests.sr` sees the private names of module `<m>`: a local or an import with one of those names gives R0010 (import it `as` another name). `assert` takes the condition alone, no message.
+- **Modules.**
+  - Every method in `src/<path>.sr` needs its signature in an `impl` block of `types/<path>.srd` (R0014).
+  - A submodule (`parser:records`) can't read a private field of its parent's type (R0024): make the field `pub`.
+  - A function from another module is imported: `import lexer:part_format(partFormat);`, `import parser(maxNesting);`. No parameter or local may have an imported name (R0010).
+- **Syntax.**
+  - A statement `match` ends with `};`.
+  - `{` in a string literal is `\{`.
+  - A string literal can't hold another one inside `{…}` (L0014): bind `textAt(x, "a.b")` to a local first. An identifier can't start with `_`.
+  - Words such as `table`, `copy`, `loop`, `clone`, `export`, `schema`, `nominal` and `parallel` are keywords and can't name a local, a method or a file (`parallels.tests.sr`).
+  - `_` is no pattern, so a `match` has no catch-all arm: use `is` and `if`/`else`.

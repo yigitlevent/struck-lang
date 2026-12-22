@@ -1,0 +1,2122 @@
+import lexer(lexSpan);
+import lexer:helpers(isAlphanumeric);
+import lexer:part_format(partFormat);
+import parser(shorthandParameter);
+import parser:methods(reservedNames);
+
+
+impl Parser = {
+  let parseExpression(mut this): Option<Expression> {
+    let .Some(value) = this.nested(Parser.parsePipeline) else { return Option.None; };
+    this.noTernary();
+    return Option.Some { value: value };
+  }
+
+  // Struck has no `?:` (06 §15.11): a written one is P0034 at the `?`,
+  // and its branches are read and dropped.
+  let noTernary(mut this) {
+    let .Some(question) = this.takeSymbol(Symbol.Question) else { return; };
+    let range = this.source.range(question.span);
+    this.error("P0034", String.from("Struck has no `?:`; write `if (condition) \{ a } else \{ b }`"), move range);
+
+    // A chain `a ? b : c ? d : e` gives one diagnostic.
+    while (true) {
+      let mut branches = Option.isSome(this.nested(Parser.parsePipeline));
+
+      if (branches) {
+        branches = Option.isSome(this.takeSymbol(Symbol.Colon));
+      }
+
+      if (branches) {
+        branches = Option.isSome(this.nested(Parser.parsePipeline));
+      }
+
+      if (!branches || Option.isNone(this.takeSymbol(Symbol.Question))) {
+        return;
+      }
+    }
+  }
+
+  // `|>` is the loosest operator, below `||` (06 §15.11).
+  let parsePipeline(mut this): Option<Expression> {
+    let .Some(first) = this.parseLogicalOr() else { return Option.None; };
+    let mut expression = first;
+    let mut levels: usize = 0;
+
+    while (Option.isSome(this.takeSymbol(Symbol.Pipeline))) {
+      levels = levels + 1;
+
+      if (!this.enter()) {
+        this.leave(levels);
+        return Option.None;
+      }
+
+      // `x |> try` is the `try` of `x` (03 §09.05 "Propagation with
+      // `try`").
+      if (this.takeKeyword(Keyword.Try)) {
+        let tryStart = expression.span.start;
+        let tryEnd = this.previous().span.end;
+        let trySpan = Span { start: tryStart; end: tryEnd };
+
+        expression = Expression {
+          id: this.nodeId();
+          kind: ExpressionKind.Unary {
+            operator: UnaryOperator.Try;
+            operand: Box.new(move expression);
+          };
+          span: trySpan;
+        };
+      }
+      else {
+        let .Some(right) = this.parseLogicalOr() else {
+          this.leave(levels);
+          return Option.None;
+        };
+
+        expression = this.pipelineStage(move expression, move right);
+      }
+    }
+
+    this.leave(levels);
+    return Option.Some { value: expression };
+  }
+
+  // The stage `right` after `piped |>`. `x |> match ($) { … }` is
+  // `match (x) { … }` (06 §15.08 "Pipelines").
+  let pipelineStage(mut this, move piped: Expression, move right: Expression): Expression {
+    let stage = this.matchStageIndex(right.kind);
+
+    if (Option.isSome(stage)) {
+      let rightId = right.id;
+      let matchSpan = Span { start: piped.span.start; end: right.span.end };
+      let .Match { scrutinee: _, arms } = right.kind else { return piped; };
+      let _ = Vec.remove(mut this.matchStages, Option.unwrap(move stage));
+      this.strayStages(arms);
+
+      return Expression {
+        id: rightId;
+        kind: ExpressionKind.Match { scrutinee: Box.new(move piped); arms: arms };
+        span: matchSpan;
+      };
+    }
+
+    if (right.kind is .Call { callee: _, arguments: _ }) {
+      return this.pipelineCall(move piped, move right);
+    }
+
+    return this.joinStage(move piped, move right);
+  }
+
+  // `x |> f(mut $)` marks the piped value: it is `(mut x) |> f($)`, so
+  // the call sees `f(mut x)` (03 §09.04.01). A `$` that comes first,
+  // marked or not, is dropped, `(mut x) |> f()`, so the stage stays a
+  // chain's step; a second `$` keeps it for P0011.
+  let pipelineCall(mut this, move mut piped: Expression, move right: Expression): Expression {
+    let rightId = right.id;
+    let rightSpan = right.span;
+    let .Call { callee, arguments } = right.kind else { return piped; };
+    let mut args = arguments;
+    let mut placeholders: usize = 0;
+
+    for (let argument in args) {
+      if (isPlaceholder(argument)) {
+        placeholders = placeholders + 1;
+      }
+    }
+
+    if (placeholders == 1 && Vec.len(args) > 0 && isPlaceholder(args[0])) {
+      let _ = Vec.remove(mut args, 0);
+    }
+
+    let mut firstMark: Option<UnaryOperator> = Option.None;
+
+    if (Vec.len(args) > 0) {
+      firstMark = markedPlaceholder(args[0].kind);
+    }
+
+    if (firstMark is .Some(firstOperator)) {
+      let _ = Vec.remove(mut args, 0);
+      let firstSpan = piped.span;
+
+      piped = Expression {
+        id: this.nodeId();
+        kind: ExpressionKind.Unary { operator: firstOperator; operand: Box.new(move piped) };
+        span: firstSpan;
+      };
+    }
+
+    let mut position: usize = 0;
+    let count = Vec.len(args);
+    let mut searching = true;
+
+    while (searching && position < count) {
+      if (markedPlaceholder(args[position].kind) is .Some(operator)) {
+        let marked = Vec.remove(mut args, position);
+        let inner = unmarked(move marked);
+        Vec.insert(mut args, position, move inner);
+        let markSpan = piped.span;
+
+        piped = Expression {
+          id: this.nodeId();
+          kind: ExpressionKind.Unary { operator: operator; operand: Box.new(move piped) };
+          span: markSpan;
+        };
+
+        searching = false;
+      }
+      else {
+        position = position + 1;
+      }
+    }
+
+    let stage = Expression {
+      id: rightId;
+      kind: ExpressionKind.Call { callee: callee; arguments: args };
+      span: rightSpan;
+    };
+
+    return this.joinStage(move piped, move stage);
+  }
+
+  // `x |> f(a, $)` fills the one `$` with `x` (03 §09.04); each further
+  // `$` is P0011.
+  let joinStage(mut this, move piped: Expression, move stage: Expression): Expression {
+    let extras = extraPlaceholders(stage.kind);
+
+    for (let extra in extras) {
+      let extraRange = this.source.range(extra);
+      this.error("P0011", String.from("a pipeline stage takes exactly one `$`; the piped value fills it"), move extraRange);
+    }
+
+    return this.binary(BinaryOperator.Pipeline, move piped, move stage);
+  }
+
+  let parseLogicalOr(mut this): Option<Expression> {
+    let classify = orOperator;
+    return this.parseLeftAssociative(Parser.parseLogicalAnd, classify);
+  }
+
+  let parseLogicalAnd(mut this): Option<Expression> {
+    let classify = andOperator;
+    return this.parseLeftAssociative(Parser.parseEquality, classify);
+  }
+
+  let parseEquality(mut this): Option<Expression> {
+    let .Some(first) = this.parseRelational() else { return Option.None; };
+    let mut expression = first;
+    let mut operator: Option<BinaryOperator> = Option.None;
+
+    if (Option.isSome(this.takeSymbol(Symbol.Equal))) {
+      operator = Option.Some { value: BinaryOperator.Equal };
+    }
+    else if (Option.isSome(this.takeSymbol(Symbol.NotEqual))) {
+      operator = Option.Some { value: BinaryOperator.NotEqual };
+    }
+
+    if (operator is .Some(chosen)) {
+      let .Some(right) = this.parseRelational() else { return Option.None; };
+      expression = this.binary(chosen, move expression, move right);
+
+      if (this.atSymbol(Symbol.Equal) || this.atSymbol(Symbol.NotEqual)) {
+        this.unexpected("equality comparisons cannot be chained");
+      }
+    }
+
+    return Option.Some { value: expression };
+  }
+
+  let parseRelational(mut this): Option<Expression> {
+    let .Some(first) = this.parseBitOr() else { return Option.None; };
+    let mut expression = first;
+
+    // `value is pattern`, at the precedence of a comparison (06 §15.11).
+    if (this.takeKeyword(Keyword.Is)) {
+      let .Some(pattern) = this.parseOrPattern() else { return Option.None; };
+      let isSpan = Span { start: expression.span.start; end: pattern.span.end };
+
+      return Option.Some {
+        value: Expression {
+          id: this.nodeId();
+          kind: ExpressionKind.Is { value: Box.new(move expression); pattern: pattern };
+          span: isSpan;
+        };
+      };
+    }
+
+    // `x <<= 1` and `x >>= 1` are compound assignments, not comparisons.
+    let mut operator: Option<BinaryOperator> = Option.None;
+
+    if (Option.isSome(this.atShiftAssignment())) {
+      operator = Option.None;
+    }
+    else if (Option.isSome(this.takeSymbol(Symbol.Less))) {
+      operator = Option.Some { value: BinaryOperator.Less };
+    }
+    else if (Option.isSome(this.takeSymbol(Symbol.LessEqual))) {
+      operator = Option.Some { value: BinaryOperator.LessEqual };
+    }
+    else if (Option.isSome(this.takeSymbol(Symbol.Greater))) {
+      operator = Option.Some { value: BinaryOperator.Greater };
+    }
+    else if (Option.isSome(this.takeSymbol(Symbol.GreaterEqual))) {
+      operator = Option.Some { value: BinaryOperator.GreaterEqual };
+    }
+
+    if (operator is .Some(chosen)) {
+      let .Some(right) = this.parseBitOr() else { return Option.None; };
+      expression = this.binary(chosen, move expression, move right);
+
+      if (this.atSymbol(Symbol.Less) || this.atSymbol(Symbol.LessEqual) || this.atSymbol(Symbol.Greater) || this.atSymbol(Symbol.GreaterEqual)) {
+        this.unexpected("relational comparisons cannot be chained");
+      }
+    }
+
+    return Option.Some { value: expression };
+  }
+
+  let parseBitOr(mut this): Option<Expression> {
+    let classify = bitOrOperator;
+    return this.parseLeftAssociative(Parser.parseBitXor, classify);
+  }
+
+  let parseBitXor(mut this): Option<Expression> {
+    let classify = bitXorOperator;
+    return this.parseLeftAssociative(Parser.parseBitAnd, classify);
+  }
+
+  let parseBitAnd(mut this): Option<Expression> {
+    let classify = bitAndOperator;
+    return this.parseLeftAssociative(Parser.parseShift, classify);
+  }
+
+  // `a << n` and `a >> n`: each operator is two `<` or `>` tokens with
+  // nothing between them, so `Vec<Vec<T>>` lexes as it always has
+  // (06 §15.11).
+  let parseShift(mut this): Option<Expression> {
+    let .Some(first) = this.parseAdditive() else { return Option.None; };
+    let mut expression = first;
+    let mut levels: usize = 0;
+
+    while (Option.isSome(this.atShift())) {
+      let operator = Option.unwrap(this.atShift());
+      let _ = this.bump();
+      let _ = this.bump();
+      levels = levels + 1;
+
+      if (!this.enter()) {
+        this.leave(levels);
+        return Option.None;
+      }
+
+      let .Some(right) = this.parseAdditive() else {
+        this.leave(levels);
+        return Option.None;
+      };
+
+      expression = this.binary(operator, move expression, move right);
+    }
+
+    this.leave(levels);
+    return Option.Some { value: expression };
+  }
+
+  // The shift whose two tokens start here: `<` `<` or `>` `>`, adjacent.
+  let atShift(this): Option<BinaryOperator> {
+    if (this.adjacentPair(Symbol.Less, Symbol.Less)) {
+      return Option.Some { value: BinaryOperator.ShiftLeft };
+    }
+
+    if (this.adjacentPair(Symbol.Greater, Symbol.Greater)) {
+      return Option.Some { value: BinaryOperator.ShiftRight };
+    }
+
+    return Option.None;
+  }
+
+  // The shift of a compound assignment whose two tokens start here:
+  // `<` `<=` or `>` `>=`, adjacent.
+  let atShiftAssignment(this): Option<BinaryOperator> {
+    if (this.adjacentPair(Symbol.Less, Symbol.LessEqual)) {
+      return Option.Some { value: BinaryOperator.ShiftLeft };
+    }
+
+    if (this.adjacentPair(Symbol.Greater, Symbol.GreaterEqual)) {
+      return Option.Some { value: BinaryOperator.ShiftRight };
+    }
+
+    return Option.None;
+  }
+
+  // Whether `a` and then `b` start here, with nothing between them.
+  let adjacentPair(this, a: Symbol, b: Symbol): bool {
+    let first = this.current();
+    let second = this.peekN(1);
+
+    return
+      first.span.end == second.span.start
+      && first.kind is .Symbol { symbol: x }
+      && x == a
+      && second.kind is .Symbol { symbol: y }
+      && y == b;
+  }
+
+  let parseAdditive(mut this): Option<Expression> {
+    let classify = additiveOperator;
+    return this.parseLeftAssociative(Parser.parseMultiplicative, classify);
+  }
+
+  let parseMultiplicative(mut this): Option<Expression> {
+    let classify = multiplicativeOperator;
+    return this.parseLeftAssociative(Parser.parseUnary, classify);
+  }
+
+  let parseLeftAssociative(mut this, next: dyn Fn(mut Parser) -> Option<Expression> @effects(alloc), classify: dyn Fn(Symbol) -> Option<BinaryOperator>): Option<Expression> {
+    let .Some(first) = next(mut this) else { return Option.None; };
+    let mut expression = first;
+
+    // Each operator wraps the chain so far one level deeper.
+    let mut levels: usize = 0;
+
+    while (Option.isSome(operatorAt(this, classify))) {
+      let operator = Option.unwrap(operatorAt(this, classify));
+      let _ = this.bump();
+      levels = levels + 1;
+
+      if (!this.enter()) {
+        this.leave(levels);
+        return Option.None;
+      }
+
+      let .Some(right) = next(mut this) else {
+        this.leave(levels);
+        return Option.None;
+      };
+
+      expression = this.binary(operator, move expression, move right);
+    }
+
+    this.leave(levels);
+    return Option.Some { value: expression };
+  }
+
+  let parseUnary(mut this): Option<Expression> {
+    // `&x`, `&mut x` and `*x` are no expressions (02 §06.01.07): each
+    // is a syntax error, and the operand is read as if unwritten.
+    while (this.atSymbol(Symbol.Ampersand) || this.atSymbol(Symbol.Star)) {
+      let symbol = if (this.atSymbol(Symbol.Star)) {
+        Symbol.Star
+      }
+      else {
+        Symbol.Ampersand
+      };
+
+      let written = this.bump().span;
+
+      let found = if (symbol == Symbol.Star) {
+        "*"
+      }
+      else {
+        "&"
+      };
+
+      this.oldForm(written, "an expression", found);
+
+      if (symbol == Symbol.Ampersand) {
+        let _ = this.takeKeyword(Keyword.Mut);
+      }
+    }
+
+    let mut operator: Option<UnaryOperator> = Option.None;
+    let mut start = this.current().span.start;
+
+    if (this.atSymbol(Symbol.Bang)) {
+      operator = Option.Some { value: UnaryOperator.Not };
+      start = this.bump().span.start;
+    }
+    else if (this.atSymbol(Symbol.Plus)) {
+      operator = Option.Some { value: UnaryOperator.Positive };
+      start = this.bump().span.start;
+    }
+    else if (this.atSymbol(Symbol.Minus)) {
+      operator = Option.Some { value: UnaryOperator.Negative };
+      start = this.bump().span.start;
+    }
+    else if (this.atKeyword(Keyword.Try)) {
+      return this.parsePrefixTry();
+    }
+
+    if (operator is .Some(chosen)) {
+      let .Some(operand) = this.nested(Parser.parseUnary) else { return Option.None; };
+      let unarySpan = Span { start: start; end: operand.span.end };
+
+      return Option.Some {
+        value: Expression {
+          id: this.nodeId();
+          kind: ExpressionKind.Unary { operator: chosen; operand: Box.new(move operand) };
+          span: unarySpan;
+        };
+      };
+    }
+
+    return this.parsePostfix();
+  }
+
+  // `try expr`, the removed prefix form of `expr |> try` (03 §09.05
+  // "Propagation with `try`"): P0031, whose proven repair writes the
+  // stage. The tree is the stage's, so the rest of the file checks.
+  let parsePrefixTry(mut this): Option<Expression> {
+    let mut before: Option<TokenKind> = Option.None;
+
+    if (this.position > this.base) {
+      before = Option.Some { value: this.tokens[this.position - 1].kind.clone() };
+    }
+
+    let word = this.bump().span;
+    let .Some(operand) = this.nested(Parser.parseUnary) else { return Option.None; };
+    let span = Span { start: word.start; end: operand.span.end };
+    let written = Option.expect(this.source.slice(operand.span), "an operand's range is in the text");
+
+    // `try (a |> b)` is `a |> b |> try`: the pipe is left-associative.
+    let mut value = written;
+
+    if (isPipeline(operand.kind) && written.startsWith("(") && written.endsWith(")")) {
+      value = Option.expect(written.slice(1, String.len(written)
+        - 1), "inside the parentheses").trim();
+    }
+
+    // The stage binds looser than any operator next to it but `?`, `:`,
+    // `|>` and the separators.
+    let looseBefore = looseBeforeTry(before);
+    let next: View<Token> = this.current();
+    let looseAfter = looseAfterTry(next.kind);
+
+    let replacement = if (looseBefore && looseAfter) {
+      "{value} |> try"
+    }
+    else {
+      "({value} |> try)"
+    };
+
+    let rangeOfWord = this.source.range(word);
+    let mut diagnostic = Diagnostic.error("P0031", "`try` is a pipeline stage: write `{replacement}`", move rangeOfWord);
+    let rangeOfSpan = this.source.range(span);
+
+    Vec.push(mut diagnostic.repairs, Repair {
+      label: "write `{replacement}`";
+      certainty: RepairCertainty.Proven;
+      edits: Vec.from([TextEdit { range: rangeOfSpan; replacement: replacement }]);
+    });
+
+    Vec.push(mut this.diagnostics, move diagnostic);
+
+    return Option.Some {
+      value: Expression {
+        id: this.nodeId();
+        kind: ExpressionKind.Unary { operator: UnaryOperator.Try; operand: Box.new(move operand) };
+        span: span;
+      };
+    };
+  }
+
+  // One call argument: `[mut | move] ($ | expression)` (06 §15.16
+  // `argument`). `move` followed by a lambda is a `move` lambda.
+  let parseArgument(mut this): Option<Expression> {
+    let mut mark: Option<UnaryOperator> = Option.None;
+
+    if (this.atKeyword(Keyword.Mut)) {
+      mark = Option.Some { value: UnaryOperator.Mut };
+    }
+    else if (this.atKeyword(Keyword.Move) && !this.moveStartsLambda()) {
+      mark = Option.Some { value: UnaryOperator.Move };
+    }
+
+    let start = this.current().span.start;
+
+    if (Option.isSome(mark)) {
+      let _ = this.bump();
+    }
+
+    let operand = if (Option.isNone(mark) && this.startsFieldShorthand()) {
+      let .Some(shorthand) = this.parseFieldShorthand(true) else { return Option.None; };
+      shorthand
+    }
+    else if (this.atSymbol(Symbol.Dollar)) {
+      let dollar = this.bump().span;
+
+      Expression { id: this.nodeId(); kind: ExpressionKind.Placeholder; span: dollar }
+    }
+    else {
+      let .Some(parsed) = this.parseExpression() else { return Option.None; };
+      parsed
+    };
+
+    let .Some(operator) = mark else { return Option.Some { value: operand }; };
+    let markedSpan = Span { start: start; end: operand.span.end };
+
+    return Option.Some {
+      value: Expression {
+        id: this.nodeId();
+        kind: ExpressionKind.Unary { operator: operator; operand: Box.new(move operand) };
+        span: markedSpan;
+      };
+    };
+  }
+
+  // Whether the cursor is at `.field`: a field is named in lower case,
+  // and `.Variant` is a variant (06 §15.08 "Field shorthand").
+  // `.Name`: a variant of the expected union (01 §05.03 "Cheap
+  // variants"). Names are enforced, so a capital tells it from a field.
+  let startsDotVariant(this): bool {
+    if (!this.atSymbol(Symbol.Dot) || this.peekN(1).kind != TokenKind.Identifier) {
+      return false;
+    }
+
+    if (this.source.slice(this.peekN(1).span) is .Some(name)) {
+      return startsUpper(name);
+    }
+
+    return false;
+  }
+
+  // `.None`, `.Some(n)` or `.Overflow { at: at }`.
+  let parseDotVariant(mut this): Option<Expression> {
+    let start = this.bump().span.start;
+    let .Some(name) = this.takeIdentifier() else { return Option.None; };
+
+    let mut payload: VariantArguments = VariantArguments.None;
+
+    if (Option.isSome(this.takeSymbol(Symbol.LeftParen))) {
+      let mut arguments: Vec<Expression> = Vec.new();
+
+      let mut more = true;
+
+      while (more && !this.atEof() && !this.atSymbol(Symbol.RightParen)) {
+        let .Some(argument) = this.parseExpression() else { return Option.None; };
+        Vec.push(mut arguments, move argument);
+
+        more = Option.isSome(this.takeSymbol(Symbol.Comma));
+      }
+
+      let _ = this.expectSymbol(Symbol.RightParen, "expected `,` or `)` after the variant's fields");
+      payload = VariantArguments.Positional { arguments: arguments };
+    }
+    else if (this.atSymbol(Symbol.LeftBrace)) {
+      let .Some(record) = this.parseRecordExpression(start, Option.None) else {
+        return Option.None;
+      };
+
+      let recordKind = move record.kind;
+      let .Record { typePath: _, fields } = recordKind else { return Option.None; };
+      payload = VariantArguments.Record { fields: fields };
+    }
+
+    let end = this.previous().span.end;
+
+    return Option.Some {
+      value: Expression {
+        id: this.nodeId();
+        kind: ExpressionKind.Variant { name: name; payload: payload };
+        span: Span { start: start; end: end };
+      };
+    };
+  }
+
+  let startsFieldShorthand(this): bool {
+    if (!this.atSymbol(Symbol.Dot) || this.peekN(1).kind != TokenKind.Identifier) {
+      return false;
+    }
+
+    if (this.source.slice(this.peekN(1).span) is .Some(name)) {
+      return startsLowerOrUnderscore(name);
+    }
+
+    return false;
+  }
+
+  // An expression that starts with `.field`: the lambda of one
+  // parameter whose body is the whole expression, with its span (06
+  // §15.08 "Field shorthand"). Only a call's argument may be one
+  // (P0029), and it reads the parameter once (P0030); the repair of
+  // each writes the lambda.
+  let parseFieldShorthand(mut this, argument: bool): Option<Expression> {
+    let start = this.current().span.start;
+    let outer = this.shorthand.clone();
+    this.shorthand = Option.Some { value: Shorthand { dots: Vec.new() } };
+    let parsedBody = this.parseExpression();
+    let built = this.shorthand.clone();
+    this.shorthand = outer;
+    let .Some(shorthand) = built else { return Option.None; };
+    let .Some(body) = parsedBody else { return Option.None; };
+    let span = Span { start: start; end: body.span.end };
+    let dot = Span { start: start; end: start + 1 };
+
+    if (!argument || Vec.len(shorthand.dots) > 1) {
+      let lambda = this.shorthandLambda(span, shorthand.dots);
+
+      let code = if (argument) {
+        "P0030"
+      }
+      else {
+        "P0029"
+      };
+
+      let mut message = "a field shorthand is a call's argument; write the lambda: `{lambda}`";
+      let mut at = dot;
+
+      if (argument) {
+        message = "a field shorthand reads its value once; write the lambda: `{lambda}`";
+        at = Span { start: shorthand.dots[1]; end: shorthand.dots[1] + 1 };
+      }
+
+      let atRange = this.source.range(at);
+      let mut diagnostic = Diagnostic.error(code, move message, move atRange);
+      let spanRange = this.source.range(span);
+
+      Vec.push(mut diagnostic.repairs, Repair {
+        label: "write `{lambda}`";
+        certainty: RepairCertainty.Proven;
+        edits: Vec.from([TextEdit { range: spanRange; replacement: lambda }]);
+      });
+
+      Vec.push(mut this.diagnostics, move diagnostic);
+    }
+
+    let parameter = Parameter {
+      id: this.nodeId();
+      name: String.from(shorthandParameter());
+      ty: Option.None;
+      mode: ParameterMode.Read;
+      mutable: false;
+      span: dot;
+    };
+
+    let bodySpan = body.span;
+
+    return Option.Some {
+      value: Expression {
+        id: this.nodeId();
+        kind: ExpressionKind.Lambda {
+          isMove: false;
+          parameters: Vec.from([parameter]);
+          body: Block {
+            span: bodySpan;
+            statements: Vec.from([
+              Statement.Return { span: bodySpan; value: Option.Some { value: Box.new(move body) } },
+            ]);
+            tail: Option.None;
+          };
+          parameterSpans: span;
+        };
+        span: span;
+      };
+    };
+  }
+
+  // The lambda a field shorthand at `span` is: `(p) => p.health`, with
+  // a parameter name the text doesn't use.
+  let shorthandLambda(this, span: Span, dots: Vec<u32>): String {
+    let text = Option.expect(this.source.slice(span), "the shorthand's range is in the text");
+    let candidates = ["p", "q", "r", "item", "value"];
+    let mut name = "item0";
+    let mut chosen = false;
+
+    for (let candidate in candidates) {
+      if (!chosen && !usesWord(text, candidate)) {
+        name = candidate;
+        chosen = true;
+      }
+    }
+
+    let mut body = String.new();
+    let mut copied: usize = 0;
+
+    for (let dot in dots) {
+      let at = usize.fromLossy(dot - span.start);
+      String.push(mut body, Option.expect(text.slice(copied, at), "before the dot"));
+      String.push(mut body, name);
+      copied = at;
+    }
+
+    String.push(mut body, Option.expect(text.slice(copied, String.len(text)), "after the last dot"));
+    return "({name}) => {body}";
+  }
+
+  // Whether the `move` at the cursor starts a `move` lambda.
+  let moveStartsLambda(this): bool { return this.looksLikeLambdaAfter(1); }
+
+  let parsePostfix(mut this): Option<Expression> {
+    let .Some(primary) = this.parsePrimary() else { return Option.None; };
+
+    // Each call, field or index wraps the chain so far one level deeper.
+    let mut levels: usize = 0;
+    let result = this.parsePostfixChain(move primary, mut levels);
+    this.leave(levels);
+    return result;
+  }
+
+  let parsePostfixChain(mut this, move start: Expression, mut levels: usize): Option<Expression> {
+    let mut expression = start;
+    let mut chaining = true;
+
+    while (chaining) {
+      if (this.atSymbol(Symbol.LeftParen) || this.atSymbol(Symbol.Dot) || this.atSymbol(Symbol.LeftBracket)) {
+        levels = levels + 1;
+
+        if (!this.enter()) {
+          return Option.None;
+        }
+      }
+
+      if (Option.isSome(this.takeSymbol(Symbol.LeftParen))) {
+        let mut arguments: Vec<Expression> = Vec.new();
+
+        let mut more = true;
+
+        while (more && !this.atEof() && !this.atSymbol(Symbol.RightParen)) {
+          if (this.atSymbol(Symbol.Underscore)) {
+            this.unexpected("`_` is not a placeholder; use `$` for partial application, as in `f($, 1)`");
+            let _ = this.bump();
+          }
+          else {
+            let .Some(argument) = this.parseArgument() else { return Option.None; };
+            Vec.push(mut arguments, move argument);
+          }
+
+          more = Option.isSome(this.takeSymbol(Symbol.Comma));
+        }
+
+        let _ = this.expectSymbol(Symbol.RightParen, "expected `)` after arguments");
+        let callSpan = Span { start: expression.span.start; end: this.previous().span.end };
+
+        expression = Expression {
+          id: this.nodeId();
+          kind: ExpressionKind.Call { callee: Box.new(move expression); arguments: arguments };
+          span: callSpan;
+        };
+      }
+      else if (Option.isSome(this.takeSymbol(Symbol.Dot))) {
+        let .Some(member) = this.expectMemberName("expected a field name after `.`") else {
+          return Option.None;
+        };
+
+        let (name, nameSpan) = member;
+        let fieldSpan = Span { start: expression.span.start; end: nameSpan.end };
+
+        expression = Expression {
+          id: this.nodeId();
+          span: fieldSpan;
+          kind: ExpressionKind.Field { value: Box.new(move expression); name: name };
+        };
+      }
+      else if (this.atSymbol(Symbol.Colon) && this.peekN(1).kind == TokenKind.Symbol {
+        symbol: Symbol.Colon;
+      }) {
+        let .Some(turbofish) = this.parseTurbofish(move expression) else { return Option.None; };
+        expression = turbofish;
+      }
+      else if (Option.isSome(this.takeSymbol(Symbol.LeftBracket))) {
+        let .Some(index) = this.parseRangeOrExpression() else { return Option.None; };
+        let _ = this.expectSymbol(Symbol.RightBracket, "expected `]` after index");
+        let indexSpan = Span { start: expression.span.start; end: this.previous().span.end };
+
+        expression = Expression {
+          id: this.nodeId();
+          span: indexSpan;
+          kind: ExpressionKind.Index {
+            value: Box.new(move expression);
+            index: Box.new(move index);
+          };
+        };
+      }
+      else {
+        chaining = false;
+      }
+    }
+
+    return Option.Some { value: expression };
+  }
+
+  // An index, a `for` loop's iterable or a parenthesized expression: an
+  // expression, or a range `a..b` of two additive expressions (06 §15.10).
+  let parseRangeOrExpression(mut this): Option<Expression> {
+    // A range's start is additive; anything else is a whole expression,
+    // so `a < b..c` leaves `..` unparsed (P0001).
+    let savedPosition = this.position;
+    let savedDiagnostics = Vec.len(this.diagnostics);
+    let savedNumbers = this.numbers.clone();
+    let savedDeep = this.reportedTooDeep;
+    let attempt = this.parseAdditive();
+    let mut ranged = false;
+
+    if (Option.isSome(attempt)) {
+      ranged = this.atSymbol(Symbol.DotDot);
+    }
+
+    if (!ranged) {
+      this.position = savedPosition;
+      truncateDiagnostics(mut this.diagnostics, savedDiagnostics);
+      this.numbers = savedNumbers;
+      this.reportedTooDeep = savedDeep;
+      return this.parseExpression();
+    }
+
+    let .Some(first) = attempt else { return Option.None; };
+    let _ = this.bump();
+    let .Some(last) = this.parseAdditive() else { return Option.None; };
+    let rangeId = this.nodeId();
+    let rangeSpan = Span { start: first.span.start; end: last.span.end };
+
+    return Option.Some {
+      value: Expression {
+        id: rangeId;
+        span: rangeSpan;
+        kind: ExpressionKind.Range { start: Box.new(move first); end: Box.new(move last) };
+      };
+    };
+  }
+
+  // Whether a `..` comes before the `)` that closes the group just
+  // opened, outside any bracket nested in it.
+  let rangeBeforeClose(this): bool {
+    let mut depth: usize = 0;
+    let mut offset: usize = 0;
+
+    while (true) {
+      let token = this.peekN(offset);
+
+      if (token.kind is .Eof) {
+        return false;
+      }
+
+      if (token.kind is .Symbol { symbol }) {
+        if (symbol == Symbol.DotDot && depth == 0) {
+          return true;
+        }
+
+        if (symbol == Symbol.LeftParen || symbol == Symbol.LeftBracket || symbol == Symbol.LeftBrace) {
+          depth = depth + 1;
+        }
+        else if (symbol == Symbol.RightParen || symbol == Symbol.RightBracket || symbol == Symbol.RightBrace) {
+          if (depth == 0) {
+            return false;
+          }
+
+          depth = depth - 1;
+        }
+      }
+
+      offset = offset + 1;
+    }
+
+    return false;
+  }
+
+  // `value::<A, B>` after a name or a field (06 §15.08 "Function calls").
+  let parseTurbofish(mut this, move value: Expression): Option<Expression> {
+    let _ = this.bump();
+    let _ = this.bump();
+
+    if (!isNameOrField(value.kind)) {
+      this.unexpected("`::<...>` follows a function or method name");
+      return Option.None;
+    }
+
+    if (!this.atSymbol(Symbol.Less)) {
+      this.unexpected("expected `<` after `::`, as in `sizeOf::<Vec3>()`");
+      return Option.None;
+    }
+
+    let .Some(parsed) = this.parseTypeArguments(false) else { return Option.None; };
+    let (arguments, _) = parsed;
+    let id = this.nodeId();
+    let turbofishSpan = Span { start: value.span.start; end: this.previous().span.end };
+
+    return Option.Some {
+      value: Expression {
+        id: id;
+        span: turbofishSpan;
+        kind: ExpressionKind.Turbofish { value: Box.new(move value); arguments: arguments };
+      };
+    };
+  }
+
+  // `[a, b, c]` (06 §15.16 `array_literal`), with a `,` after the last
+  // element allowed.
+  let parseArrayLiteral(mut this): Option<Expression> {
+    let start = this.bump().span.start;
+    let mut elements: Vec<Expression> = Vec.new();
+
+    let mut more = true;
+
+    while (more && !this.atEof() && !this.atSymbol(Symbol.RightBracket)) {
+      let .Some(element) = this.parseExpression() else { return Option.None; };
+      Vec.push(mut elements, move element);
+
+      more = Option.isSome(this.takeSymbol(Symbol.Comma));
+    }
+
+    let _ = this.expectSymbol(Symbol.RightBracket, "expected `,` or `]` in an array literal");
+    let id = this.nodeId();
+    let end = this.previous().span.end;
+
+    return Option.Some {
+      value: Expression {
+        id: id;
+        kind: ExpressionKind.ArrayLiteral { elements: elements };
+        span: Span { start: start; end: end };
+      };
+    };
+  }
+
+  let parsePrimary(mut this): Option<Expression> {
+    let tokenSpan = this.current().span;
+    let kind = this.current().kind.clone();
+
+    if (isLiteralKind(kind)) {
+      let .Some(literal) = this.parseLiteral() else { return Option.None; };
+
+      return Option.Some {
+        value: Expression {
+          id: this.nodeId();
+          kind: ExpressionKind.Literal { literal: literal };
+          span: tokenSpan;
+        };
+      };
+    }
+
+    if (kind is .InterpolatedString { pieces }) {
+      let _ = this.bump();
+      return Option.Some { value: this.interpolatedString(pieces, tokenSpan) };
+    }
+
+    if (kind is .Identifier && this.looksLikeTypedRecord()) {
+      let .Some(typePath) = this.parsePath() else { return Option.None; };
+      return this.parseRecordExpression(tokenSpan.start, Option.Some { value: typePath });
+    }
+
+    if (kind is .Identifier) {
+      let .Some(name) = this.takeIdentifier() else { return Option.None; };
+
+      return Option.Some {
+        value: Expression {
+          id: this.nodeId();
+          kind: ExpressionKind.Name { name: name };
+          span: tokenSpan;
+        };
+      };
+    }
+
+    if (this.atKeyword(Keyword.SelfType) && this.looksLikeTypedRecord()) {
+      let .Some(typePath) = this.parsePath() else { return Option.None; };
+      return this.parseRecordExpression(tokenSpan.start, Option.Some { value: typePath });
+    }
+
+    // `Self` heads a path as a type name does (01 §05.04.01); the
+    // resolver gives it the impl's type.
+    if (this.atKeyword(Keyword.SelfType)) {
+      let selfSpan = this.bump().span;
+
+      return Option.Some {
+        value: Expression {
+          id: this.nodeId();
+          kind: ExpressionKind.Name { name: String.from("Self") };
+          span: selfSpan;
+        };
+      };
+    }
+
+    // `this` is valid as an expression — it's the receiver parameter (type: &Self).
+    if (this.atKeyword(Keyword.This)) {
+      let thisSpan = this.bump().span;
+
+      return Option.Some {
+        value: Expression {
+          id: this.nodeId();
+          kind: ExpressionKind.Name { name: String.from("this") };
+          span: thisSpan;
+        };
+      };
+    }
+
+    if (this.atKeyword(Keyword.Move)) {
+      let moveStart = this.bump().span.start;
+
+      if (!this.looksLikeLambda()) {
+        this.unexpected("expected a lambda after `move`");
+        return Option.None;
+      }
+
+      return this.parseLambda(true, moveStart);
+    }
+
+    if (this.atSymbol(Symbol.LeftParen)) {
+      if (this.looksLikeLambda()) {
+        return this.parseLambda(false, tokenSpan.start);
+      }
+
+      let _ = this.bump();
+
+      // `()` is the `unit` value (06 §15.16 `primary_expression`).
+      if (Option.isSome(this.takeSymbol(Symbol.RightParen))) {
+        let unitId = this.nodeId();
+        let unitEnd = this.previous().span.end;
+
+        return Option.Some {
+          value: Expression {
+            id: unitId;
+            kind: ExpressionKind.Literal { literal: Literal.Unit };
+            span: Span { start: tokenSpan.start; end: unitEnd };
+          };
+        };
+      }
+
+      // `(a..b)` is a range as a value (02 §07.06.04 "Sequences").
+      // Only a `..` before the matching `)` tries one, so nested
+      // parentheses are parsed once each.
+      let mut inner: Option<Expression> = Option.None;
+
+      if (this.rangeBeforeClose()) {
+        inner = this.parseRangeOrExpression();
+      }
+      else {
+        inner = this.parseExpression();
+      }
+
+      let .Some(grouped) = inner else { return Option.None; };
+      let isRangeValue = isRange(grouped.kind);
+
+      // `(a, b, …)` is a tuple (06 §15.16 `tuple_expression`).
+      if (!isRangeValue && Option.isSome(this.takeSymbol(Symbol.Comma))) {
+        let mut elements: Vec<Expression> = Vec.new();
+        Vec.push(mut elements, move grouped);
+
+        let mut more = true;
+
+        while (more && !this.atEof() && !this.atSymbol(Symbol.RightParen)) {
+          let .Some(element) = this.parseExpression() else { return Option.None; };
+          Vec.push(mut elements, move element);
+
+          more = Option.isSome(this.takeSymbol(Symbol.Comma));
+        }
+
+        let _ = this.expectSymbol(Symbol.RightParen, "expected `,` or `)` in a tuple");
+        let tupleSpan = Span { start: tokenSpan.start; end: this.previous().span.end };
+        let mut malformed = Vec.len(elements) < 2;
+
+        if (this.source.slice(tupleSpan) is .Some(written)) {
+          if (written.endsWith(",)")) {
+            malformed = true;
+          }
+        }
+
+        if (malformed) {
+          let tupleRange = this.source.range(tupleSpan);
+          this.error("P0014", String.from("a tuple has two or more elements, as in `(1, true)`, and no trailing `,`"), move tupleRange);
+        }
+
+        return Option.Some {
+          value: Expression {
+            id: this.nodeId();
+            kind: ExpressionKind.Tuple { elements: elements };
+            span: tupleSpan;
+          };
+        };
+      }
+
+      let _ = this.expectSymbol(Symbol.RightParen, "expected `)` after expression");
+      let groupId = this.nodeId();
+      let groupSpan = Span { start: tokenSpan.start; end: this.previous().span.end };
+
+      return Option.Some { value: Expression { id: groupId; span: groupSpan; kind: grouped.kind } };
+    }
+
+    if (this.atSymbol(Symbol.LeftBrace)) {
+      return this.parseRecordExpression(tokenSpan.start, Option.None);
+    }
+
+    if (this.atSymbol(Symbol.LeftBracket)) {
+      return this.parseArrayLiteral();
+    }
+
+    if (this.atKeyword(Keyword.If)) {
+      return this.parseIfExpression();
+    }
+
+    if (this.atKeyword(Keyword.Match)) {
+      return this.parseMatchExpression();
+    }
+
+    if (this.atSymbol(Symbol.Dot) && this.startsDotVariant()) {
+      return this.parseDotVariant();
+    }
+
+    if (this.atSymbol(Symbol.Dot) && this.startsFieldShorthand()) {
+      let held = this.shorthand.clone();
+
+      if (held is .Some(current)) {
+        let mut dots = current.dots.clone();
+        Vec.push(mut dots, tokenSpan.start);
+        this.shorthand = Option.Some { value: Shorthand { dots: dots } };
+
+        return Option.Some {
+          value: Expression {
+            id: this.nodeId();
+            kind: ExpressionKind.Name { name: String.from(shorthandParameter()) };
+            span: tokenSpan;
+          };
+        };
+      }
+
+      return this.parseFieldShorthand(false);
+    }
+
+    if (this.atSymbol(Symbol.Dollar)) {
+      this.unexpected("`$` is a placeholder only as a call argument, as in `f($, 1)`");
+      let _ = this.bump();
+      return Option.None;
+    }
+
+    if (this.atSymbol(Symbol.Underscore)) {
+      let underscore = this.current().span;
+      let _ = this.bump();
+      let underscoreRange = this.source.range(underscore);
+      this.error("P0001", String.from("`_` is a pattern wildcard only; use `_` in a match arm, not as a standalone expression"), move underscoreRange);
+      return Option.None;
+    }
+
+    this.unexpected("expected an expression");
+    return Option.None;
+  }
+
+  let parseIfExpression(mut this): Option<Expression> {
+    let keyword = this.bump().span;
+    let start = keyword.start;
+    let _ = this.expectSymbol(Symbol.LeftParen, "expected `(` after `if`");
+    let .Some(condition) = this.parseExpression() else { return Option.None; };
+    let _ = this.expectSymbol(Symbol.RightParen, "expected `)` after condition");
+    let .Some(thenBlock) = this.parseBlock(true) else { return Option.None; };
+
+    if (!this.takeKeyword(Keyword.Else)) {
+      // At the `if` whose `else` is missing: in a chain, the last
+      // `else if` (06 §15.10).
+      let range = this.source.range(keyword);
+      this.error("P0001", String.from("value-producing `if` expressions require `else`"), move range);
+      return Option.None;
+    }
+
+    let elseBlock = if (this.atKeyword(Keyword.If)) {
+      // `else if`: an `else` block whose value is the next `if`,
+      // with its range (06 §15.10).
+      let .Some(inner) = this.parseIfExpression() else { return Option.None; };
+      let innerSpan = inner.span;
+
+      Block {
+        statements: Vec.new();
+        tail: Option.Some { value: Box.new(move inner) };
+        span: innerSpan;
+      }
+    }
+    else {
+      let .Some(plain) = this.parseBlock(true) else { return Option.None; };
+      plain
+    };
+
+    let id = this.nodeId();
+    let end = this.previous().span.end;
+
+    return Option.Some {
+      value: Expression {
+        id: id;
+        kind: ExpressionKind.If {
+          condition: Box.new(move condition);
+          thenBlock: thenBlock;
+          elseBlock: elseBlock;
+        };
+        span: Span { start: start; end: end };
+      };
+    };
+  }
+
+  // A `match`'s subject. `$` alone is the piped value of the stage the
+  // `match` is (06 §15.08 "Pipelines"); `parsePipeline` takes it. A
+  // marked `$` or a `$` beside other code in the subject is `P0032`.
+  let parseMatchSubject(mut this): Option<Expression> {
+    let marked =
+      (this.atKeyword(Keyword.Mut) || this.atKeyword(Keyword.Move))
+      && this.peekN(1).kind == TokenKind.Symbol { symbol: Symbol.Dollar };
+
+    if (marked) {
+      let start = this.bump().span.start;
+      let dollar = this.bump().span;
+
+      this.matchStageError(Span {
+        start: start;
+        end: dollar.end;
+      }, "a `match` subject has no mark; write `match ($)`");
+
+      Vec.push(mut this.matchStages, dollar);
+
+      return Option.Some {
+        value: Expression { id: this.nodeId(); kind: ExpressionKind.Placeholder; span: dollar };
+      };
+    }
+
+    if (this.atSymbol(Symbol.Dollar) && this.peekN(1).kind == TokenKind.Symbol {
+      symbol: Symbol.RightParen;
+    }) {
+      let alone = this.bump().span;
+      Vec.push(mut this.matchStages, alone);
+
+      return Option.Some {
+        value: Expression { id: this.nodeId(); kind: ExpressionKind.Placeholder; span: alone };
+      };
+    }
+
+    let .Some(subject) = this.parseExpression() else { return Option.None; };
+    let stray = this.unclaimed(strayPlaceholders(subject));
+
+    for (let span in stray) {
+      this.matchStageError(span, "a `match` stage's subject is `$` alone; match the piped value with `match ($)`");
+    }
+
+    return Option.Some { value: subject };
+  }
+
+  // `spans` less the subjects of `match ($)` forms, which are reported
+  // on their own.
+  let unclaimed(this, spans: Vec<Span>): Vec<Span> {
+    let mut kept: Vec<Span> = Vec.new();
+
+    for (let span in spans) {
+      if (!containsSpan(this.matchStages, span)) {
+        Vec.push(mut kept, span);
+      }
+    }
+
+    return kept;
+  }
+
+  // The index in `matchStages` of the `match ($)` form `kind` is, if it is
+  // one.
+  let matchStageIndex(this, kind: ExpressionKind): Option<usize> {
+    if (kind is .Match { scrutinee, arms: _ }) {
+      let mut index: usize = 0;
+
+      for (let stage in this.matchStages) {
+        if (stage == scrutinee.span) {
+          return Option.Some { value: index };
+        }
+
+        index = index + 1;
+      }
+    }
+
+    return Option.None;
+  }
+
+  // The `$` left in the arms of a piped `match`: each is P0032.
+  let strayStages(mut this, arms: Vec<MatchArm>): unit {
+    let stray = this.unclaimed(strayInArms(arms));
+
+    for (let extra in stray) {
+      this.matchStageError(extra, "the piped value fills the `match`'s subject; bind it in the arm's pattern");
+    }
+  }
+
+  let matchStageError(mut this, span: Span, message: str) {
+    let range = this.source.range(span);
+    this.error("P0032", String.from(message), move range);
+  }
+
+  let parseMatchExpression(mut this): Option<Expression> {
+    let start = this.bump().span.start;
+    let _ = this.expectSymbol(Symbol.LeftParen, "expected `(` after `match`");
+    let .Some(scrutinee) = this.parseMatchSubject() else { return Option.None; };
+    let _ = this.expectSymbol(Symbol.RightParen, "expected `)` after scrutinee");
+    let _ = this.expectSymbol(Symbol.LeftBrace, "expected `\{` before match arms");
+    let mut arms: Vec<MatchArm> = Vec.new();
+
+    while (!(this.atSymbol(Symbol.RightBrace) || this.atEof())) {
+      let armStart = this.current().span.start;
+
+      // An arm may start with `|` (06 §15.05 "Or-patterns").
+      let _ = this.takeSymbol(Symbol.Pipe);
+      let .Some(pattern) = this.parseOrPattern() else { return Option.None; };
+
+      // `pattern if (condition) =>` (06 §15.05 "Guards").
+      let mut guard: Option<Expression> = Option.None;
+
+      if (this.takeKeyword(Keyword.If)) {
+        let _ = this.expectSymbol(Symbol.LeftParen, "expected `(` after `if`");
+        let .Some(condition) = this.parseExpression() else { return Option.None; };
+        let _ = this.expectSymbol(Symbol.RightParen, "expected `)` after the guard");
+        guard = Option.Some { value: condition };
+      }
+
+      let _ = this.expectSymbol(Symbol.FatArrow, "expected `=>` between pattern and body");
+      let .Some(block) = this.parseBlock(true) else { return Option.None; };
+      this.noSemicolonAfterBrace();
+      let armEnd = this.previous().span.end;
+
+      Vec.push(mut arms, MatchArm {
+        pattern: pattern;
+        guard: guard;
+        block: block;
+        span: Span { start: armStart; end: armEnd };
+        fromLetElse: false;
+      });
+    }
+
+    let _ = this.expectSymbol(Symbol.RightBrace, "expected `}` after match arms");
+    let id = this.nodeId();
+    let end = this.previous().span.end;
+
+    return Option.Some {
+      value: Expression {
+        id: id;
+        kind: ExpressionKind.Match { scrutinee: Box.new(move scrutinee); arms: arms };
+        span: Span { start: start; end: end };
+      };
+    };
+  }
+
+  // A string literal with parts as the chain of `String.new`,
+  // `String.with` and `String.withText` calls, in written order (06
+  // §15.09). A call and a text piece have the literal's
+  // range, a part's borrow the part with its braces, and its names and
+  // fields the text inside them. A part's `String.with` callee has the
+  // part's range, so an error about its type argument (T0037) points at
+  // the part. Empty text pieces add no call.
+  let interpolatedString(mut this, pieces: Vec<StringPiece>, literal: Span): Expression {
+    let mut chain = this.stringCall("new", Vec.new(), literal, literal);
+
+    for (let piece in pieces) {
+      match (piece) {
+        | Text { text } => {
+            if (String.len(text) > 0) {
+              let textArgument = Expression {
+                id: this.nodeId();
+                kind: ExpressionKind.Literal { literal: Literal.String { text: text.clone() } };
+                span: literal;
+              };
+
+              let mut textArguments: Vec<Expression> = Vec.new();
+              Vec.push(mut textArguments, move chain);
+              Vec.push(mut textArguments, move textArgument);
+              chain = this.stringCall("withText", move textArguments, literal, literal);
+            }
+          }
+        | Part { span } => {
+            let (method, partArgument) = this.formattedPart(span);
+            let callee = Span { start: span.start - 1; end: span.end + 1 };
+            let mut partArguments: Vec<Expression> = Vec.new();
+            Vec.push(mut partArguments, move chain);
+            Vec.push(mut partArguments, move partArgument);
+            chain = this.stringCall(method, move partArguments, callee, literal);
+          }
+      };
+    }
+
+    return chain;
+  }
+
+  // The call that adds the part whose inner text is at `part`, and its
+  // argument: `with` and the part's value, or, for a part with a format
+  // (06 §15.09.05), `withText` and the value's text written with the
+  // format's calls (02 §07.06.14). Each call has the part's range with
+  // its braces, so an error about the value's type is at the part; a
+  // format that isn't one is P0035 at its text.
+  let formattedPart(mut this, part: Span): (str, Expression) {
+    let braces = Span { start: part.start - 1; end: part.end + 1 };
+
+    let .Some(split) = partFormat(this.source, part) else {
+      return ("with", this.interpolatedPart(part, braces));
+    };
+
+    let value = this.interpolatedPart(split.expression, braces);
+
+    let .Some(spec) = split.spec.clone() else {
+      let formatRange = this.source.range(split.format);
+      this.error("P0035", String.from("a part's format is an optional `<` or `>`, a width and `.` with decimals, as in `\{value:>9.2}`"), move formatRange);
+      return ("with", value);
+    };
+
+    let text = if (spec.decimals is .Some(decimalDigits)) {
+      let decimals = this.integerLiteral(decimalDigits.clone(), split.format);
+
+      let callee = Expression {
+        id: this.nodeId();
+        kind: ExpressionKind.Field { value: Box.new(move value); name: String.from("toFixed") };
+        span: braces;
+      };
+
+      Expression {
+        id: this.nodeId();
+        kind: ExpressionKind.Call { callee: Box.new(move callee); arguments: Vec.from([decimals]) };
+        span: braces;
+      }
+    }
+    else {
+      this.stringCall("of", Vec.from([value]), braces, braces)
+    };
+
+    let padded = if (spec.width is .Some(widthDigits)) {
+      let width = this.integerLiteral(widthDigits.clone(), split.format);
+
+      let method = if (spec.left) {
+        "padRight"
+      }
+      else {
+        "padLeft"
+      };
+
+      let mut padArguments: Vec<Expression> = Vec.new();
+      Vec.push(mut padArguments, move text);
+      Vec.push(mut padArguments, move width);
+      this.stringCall(method, move padArguments, braces, braces)
+    }
+    else {
+      text
+    };
+
+    return ("withText", padded);
+  }
+
+  // An integer literal of a part's format, with the format's range.
+  let integerLiteral(mut this, move digits: String, span: Span): Expression {
+    return Expression {
+      id: this.nodeId();
+      kind: ExpressionKind.Literal { literal: Literal.Integer { text: digits } };
+      span: span;
+    };
+  }
+
+  // The value of the part whose expression's text is at `part` (06
+  // "String literals"): the expression parsed from the part's own
+  // tokens, so each node has the range of its text. `with`'s read
+  // parameter reads a place through a borrow and takes a temporary as it
+  // is (02 §06.01.06). An empty part is P0001.
+  let interpolatedPart(mut this, part: Span, braces: Span): Expression {
+    let .Some(parsed) = this.partExpression(part, braces) else {
+      return Expression {
+        id: this.nodeId();
+        kind: ExpressionKind.Literal { literal: Literal.String { text: String.new() } };
+        span: part;
+      };
+    };
+
+    return parsed;
+  }
+
+  // The one expression the part at `part` holds; `None` after its error.
+  let partExpression(mut this, part: Span, braces: Span): Option<Expression> {
+    let mut lexical = lexSpan(this.source, part);
+    Vec.extend(mut this.diagnostics, move lexical.diagnostics);
+    let mut empty = false;
+
+    if (Vec.len(lexical.tokens) > 0) {
+      if (lexical.tokens[0].kind is .Eof) {
+        empty = true;
+      }
+    }
+
+    if (empty) {
+      let bracesRange = this.source.range(braces);
+      let mut diagnostic = Diagnostic.error("P0001", String.from("a part of a string literal holds an expression, and this one is empty; write `\\\{` for a brace"), move bracesRange);
+      let openRange = this.source.range(Span { start: braces.start; end: braces.start + 1 });
+
+      Vec.push(mut diagnostic.repairs, Repair {
+        label: String.from("write the brace as `\\\{`");
+        certainty: RepairCertainty.Suggested;
+        edits: Vec.from([TextEdit { range: openRange; replacement: String.from("\\\{") }]);
+      });
+
+      Vec.push(mut this.diagnostics, move diagnostic);
+      return Option.None;
+    }
+
+    let mut partTokens = move lexical.tokens;
+    reservedNames(this.source, mut partTokens, mut this.diagnostics);
+
+    // The part's tokens follow the file's, and its first is the position
+    // `base` marks.
+    let outerLength = Vec.len(this.tokens);
+    let outerPosition = this.position;
+    let outerBase = this.base;
+    Vec.extend(mut this.tokens, move partTokens);
+    this.position = outerLength;
+    this.base = outerLength;
+
+    let expression = this.parseExpression();
+
+    if (Option.isSome(expression) && !this.atEof()) {
+      this.unexpected("expected `}` to end the part of the string literal");
+    }
+
+    truncateTokens(mut this.tokens, outerLength);
+    this.position = outerPosition;
+    this.base = outerBase;
+    return expression;
+  }
+
+  // `String.<method>(arguments)`: the call and `String` have the range
+  // `span`, the callee `calleeSpan`.
+  let stringCall(mut this, method: str, move arguments: Vec<Expression>, calleeSpan: Span, span: Span): Expression {
+    let typeName = Expression {
+      id: this.nodeId();
+      kind: ExpressionKind.Name { name: String.from("String") };
+      span: span;
+    };
+
+    let callee = Expression {
+      id: this.nodeId();
+      kind: ExpressionKind.Field { value: Box.new(move typeName); name: String.from(method) };
+      span: calleeSpan;
+    };
+
+    return Expression {
+      id: this.nodeId();
+      kind: ExpressionKind.Call { callee: Box.new(move callee); arguments: arguments };
+      span: span;
+    };
+  }
+}
+
+// The `$` in `expression` that no pipeline stage inside it fills: each is
+// out of place in a `match` stage (06 §15.08 "Pipelines").
+let strayPlaceholders(expression: Expression): Vec<Span> {
+  let mut finder = Placeholders { spans: Vec.new() };
+  finder.visitExpression(expression);
+  return finder.spans;
+}
+
+let blockPlaceholders(block: Block): Vec<Span> {
+  let mut finder = Placeholders { spans: Vec.new() };
+  finder.visitBlock(block);
+  return finder.spans;
+}
+
+// The strays of every arm's guard and block.
+let strayInArms(arms: Vec<MatchArm>): Vec<Span> {
+  let mut stray: Vec<Span> = Vec.new();
+
+  for (let arm in arms) {
+    Vec.extend(mut stray, guardPlaceholders(arm.guard));
+    Vec.extend(mut stray, blockPlaceholders(arm.block));
+  }
+
+  return stray;
+}
+
+let guardPlaceholders(guard: Option<Expression>): Vec<Span> {
+  if (guard is .Some(condition)) {
+    return strayPlaceholders(condition);
+  }
+
+  return Vec.new();
+}
+
+impl Placeholders = {
+  let visitExpression(mut this, expression: Expression) {
+    if (expression.kind is .Placeholder) {
+      Vec.push(mut this.spans, expression.span);
+      return;
+    }
+
+    this.visitKind(expression, expression.kind);
+  }
+
+  // A later stage's `$` is that stage's.
+  let visitKind(mut this, expression: Expression, kind: ExpressionKind) {
+    if (kind is .Binary { operator, left, right: _ }) {
+      if (operator == BinaryOperator.Pipeline) {
+        this.visitExpression(left);
+        return;
+      }
+    }
+
+    this.walkExpression(expression);
+  }
+
+  let visitBlock(mut this, block: Block) {
+    this.walkBlock(block);
+  }
+
+  let visitFunction(mut this, function: Function) {
+    if (function.body is .Some { value: body }) {
+      this.visitBlock(body);
+    }
+  }
+
+  let walkBlock(mut this, block: Block): unit {
+    for (let statement in block.statements) {
+      this.walkStatement(statement);
+    }
+
+    if (block.tail is Some { value: tail }) {
+      this.visitExpression(tail);
+    }
+  }
+
+  let walkStatement(mut this, statement: Statement): unit {
+    match (statement) {
+      | Binding { binding } => {
+          this.visitExpression(binding.value);
+        }
+      | Destructure { pattern: _, value, span: _ } => {
+          this.visitExpression(value);
+        }
+      | Function { function } => {
+          this.visitFunction(function);
+        }
+      | Return { value, span: _ } => {
+          if (value is Some { value: inner }) {
+            this.visitExpression(inner);
+          }
+        }
+      | Assignment { target, value, span: _ } => {
+          this.visitExpression(target);
+          this.visitExpression(value);
+        }
+      | CompoundAssignment { operator: _, target, value, span: _ } => {
+          this.visitExpression(target);
+          this.visitExpression(value);
+        }
+      | Expression { expression, discarded: _, span: _ } => {
+          this.visitExpression(expression);
+        }
+      | Unsafe { block, span: _ } => {
+          this.visitBlock(block);
+        }
+      | If { condition, thenBlock, elseBlock, span: _ } => {
+          this.visitExpression(condition);
+          this.visitBlock(thenBlock);
+
+          if (elseBlock is Some { value: otherwise }) {
+            this.visitBlock(otherwise);
+          }
+        }
+      | ForEach { bindingId: _, binding: _, bindingSpan: _, mutable: _, iterable, body, isParallel: _, span: _ } => {
+          this.visitExpression(iterable);
+          this.visitBlock(body);
+        }
+      | ForC { statement: loop } => {
+          this.visitExpression(loop.binding.value);
+          this.visitExpression(loop.condition);
+          this.visitExpression(loop.updateTarget);
+          this.visitExpression(loop.updateValue);
+          this.visitBlock(loop.body);
+        }
+      | While { condition, body, span: _ } => {
+          this.visitExpression(condition);
+          this.visitBlock(body);
+        }
+      | FieldLoop { bindingId: _, binding: _, bindingSpan: _, ty: _, body, span: _ } => {
+          this.visitBlock(body);
+        }
+    };
+  }
+
+  let walkInitializers(mut this, fields: Vec<RecordInitializer>): unit {
+    for (let field in fields) {
+      match (field) {
+        | Field { name: _, nameSpan: _, value } => { this.visitExpression(value); }
+        | Update { value }                      => { this.visitExpression(value); }
+      };
+    }
+  }
+
+  let walkExpression(mut this, expression: Expression): unit {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    match (kind) {
+      | Name { name: _ } => {}
+      | Literal { literal: _ } => {}
+      | Placeholder => {}
+      | Call { callee, arguments } => {
+          this.visitExpression(callee);
+
+          for (let argument in arguments) {
+            this.visitExpression(argument);
+          }
+        }
+      | Unary { operator: _, operand } => {
+          this.visitExpression(operand);
+        }
+      | Field { value, name: _ } => {
+          this.visitExpression(value);
+        }
+      | Turbofish { value, arguments: _ } => {
+          this.visitExpression(value);
+        }
+      | Index { value, index } => {
+          this.visitExpression(value);
+          this.visitExpression(index);
+        }
+      | Range { start, end } => {
+          this.visitExpression(start);
+          this.visitExpression(end);
+        }
+      | Binary { operator: _, left, right } => {
+          this.visitExpression(left);
+          this.visitExpression(right);
+        }
+      | Tuple { elements } => {
+          for (let element in elements) {
+            this.visitExpression(element);
+          }
+        }
+      | ArrayLiteral { elements } => {
+          for (let element in elements) {
+            this.visitExpression(element);
+          }
+        }
+      | Record { typePath: _, fields } => {
+          this.walkInitializers(fields);
+        }
+      | If { condition, thenBlock, elseBlock } => {
+          this.visitExpression(condition);
+          this.visitBlock(thenBlock);
+          this.visitBlock(elseBlock);
+        }
+      | Match { scrutinee, arms } => {
+          this.visitExpression(scrutinee);
+
+          for (let arm in arms) {
+            if (arm.guard is Some { value: guard }) {
+              this.visitExpression(guard);
+            }
+
+            this.visitBlock(arm.block);
+          }
+        }
+      | Variant { name: _, payload } => {
+          match (payload) {
+            | None => {}
+            | Positional { arguments } => {
+                for (let argument in arguments) {
+                  this.visitExpression(argument);
+                }
+              }
+            | Record { fields } => {
+                this.walkInitializers(fields);
+              }
+          };
+        }
+      | Is { value, pattern: _ } => {
+          this.visitExpression(value);
+        }
+      | Lambda { isMove: _, parameters: _, body, parameterSpans: _ } => {
+          this.visitBlock(body);
+        }
+    };
+  }
+}
+
+let isPlaceholder(expression: Expression): bool {
+  if (expression.kind is .Placeholder) {
+    return true;
+  }
+
+  return false;
+}
+
+let isPipeline(kind: ExpressionKind): bool {
+  if (kind is .Binary { operator, left: _, right: _ }) {
+    return operator == BinaryOperator.Pipeline;
+  }
+
+  return false;
+}
+
+let isRange(kind: ExpressionKind): bool {
+  if (kind is .Range { start: _, end: _ }) {
+    return true;
+  }
+
+  return false;
+}
+
+let isNameOrField(kind: ExpressionKind): bool {
+  if (kind is .Name { name: _ }) {
+    return true;
+  }
+
+  if (kind is .Field { value: _, name: _ }) {
+    return true;
+  }
+
+  return false;
+}
+
+// `mut $` or `move $`: the mark it has.
+let markedPlaceholder(kind: ExpressionKind): Option<UnaryOperator> {
+  if (kind is .Unary { operator, operand }) {
+    if (isPlaceholder(operand) && (operator == UnaryOperator.Mut || operator == UnaryOperator.Move)) {
+      return Option.Some { value: operator };
+    }
+  }
+
+  return Option.None;
+}
+
+// The operand of a marked `$`: the `$` itself.
+let unmarked(move marked: Expression): Expression {
+  // The operand is a bare `$`, so the same node rebuilt is it.
+  if (marked.kind is .Unary { operator: _, operand }) {
+    return Expression { id: operand.id; kind: ExpressionKind.Placeholder; span: operand.span };
+  }
+
+  panic("a marked placeholder is a unary");
+}
+
+// The `$` of a call after the first, for P0011.
+let extraPlaceholders(kind: ExpressionKind): Vec<Span> {
+  let mut extra: Vec<Span> = Vec.new();
+
+  if (kind is .Call { callee: _, arguments }) {
+    let mut seen: usize = 0;
+
+    for (let argument in arguments) {
+      if (isPlaceholder(argument)) {
+        if (seen > 0) {
+          Vec.push(mut extra, argument.span);
+        }
+
+        seen = seen + 1;
+      }
+    }
+  }
+
+  return extra;
+}
+
+let containsSpan(spans: Vec<Span>, span: Span): bool {
+  for (let held in spans) {
+    if (held == span) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+let truncateDiagnostics(mut items: Vec<Diagnostic>, length: usize) {
+  while (Vec.len(items) > length) {
+    let _ = Vec.remove(mut items, Vec.len(items) - 1);
+  }
+}
+
+let truncateTokens(mut items: Vec<Token>, length: usize) {
+  while (Vec.len(items) > length) {
+    let _ = Vec.remove(mut items, Vec.len(items) - 1);
+  }
+}
+
+let isLiteralKind(kind: TokenKind): bool {
+  if (kind is .IntegerLiteral { suffix: _, text: _ }) {
+    return true;
+  }
+
+  if (kind is .FloatLiteral { suffix: _ }) {
+    return true;
+  }
+
+  if (kind is .StringLiteral { value: _ }) {
+    return true;
+  }
+
+  if (kind is .CharacterLiteral { value: _ }) {
+    return true;
+  }
+
+  if (kind is .BooleanLiteral { value: _ }) {
+    return true;
+  }
+
+  return false;
+}
+
+// Whether `name` starts with a capital: a variant's, not a field's.
+let startsUpper(name: str): bool {
+  if (String.len(name) == 0) {
+    return false;
+  }
+
+  let byte = String.byteAt(name, 0);
+  return byte >= b'A' && byte <= b'Z';
+}
+
+let startsLowerOrUnderscore(name: str): bool {
+  if (String.len(name) == 0) {
+    return false;
+  }
+
+  let byte = String.byteAt(name, 0);
+  return (byte >= b'a' && byte <= b'z') || byte == b'_';
+}
+
+// Whether `word` is one of the words of `text`, which end at any byte
+// that is no letter, digit or `_`.
+let usesWord(text: str, word: str): bool {
+  let length = String.len(text);
+  let mut wordStart: usize = 0;
+  let mut at: usize = 0;
+
+  while (at <= length) {
+    let mut boundary = at == length;
+
+    if (!boundary) {
+      let byte = String.byteAt(text, at);
+      boundary = !(isAlphanumeric(byte) || byte == b'_');
+    }
+
+    if (boundary) {
+      if (text.slice(wordStart, at) is .Some(found)) {
+        if (found == word) {
+          return true;
+        }
+      }
+
+      wordStart = at + 1;
+    }
+
+    at = at + 1;
+  }
+
+  return false;
+}
+
+// The tokens before `try`: whether the stage binds looser than what
+// precedes it.
+let looseBeforeTry(before: Option<TokenKind>): bool {
+  if (before is .Some(kind)) {
+    if (kind is .Symbol { symbol }) {
+      return
+        symbol == Symbol.LeftParen
+        || symbol == Symbol.LeftBrace
+        || symbol == Symbol.LeftBracket
+        || symbol == Symbol.Comma
+        || symbol == Symbol.Semicolon
+        || symbol == Symbol.RightBrace
+        || symbol == Symbol.Assign
+        || symbol == Symbol.PlusEqual
+        || symbol == Symbol.MinusEqual
+        || symbol == Symbol.StarEqual
+        || symbol == Symbol.SlashEqual
+        || symbol == Symbol.PercentEqual
+        || symbol == Symbol.CaretEqual
+        || symbol == Symbol.AmpersandEqual
+        || symbol == Symbol.PipeEqual
+        || symbol == Symbol.FatArrow
+        || symbol == Symbol.Question
+        || symbol == Symbol.Colon
+        || symbol == Symbol.Pipeline;
+    }
+
+    if (kind is .Keyword { keyword }) {
+      return keyword == Keyword.Return;
+    }
+
+    return false;
+  }
+
+  return true;
+}
+
+let looseAfterTry(kind: TokenKind): bool {
+  if (kind is .Eof) {
+    return true;
+  }
+
+  if (kind is .Symbol { symbol }) {
+    return
+      symbol == Symbol.RightParen
+      || symbol == Symbol.RightBrace
+      || symbol == Symbol.RightBracket
+      || symbol == Symbol.Comma
+      || symbol == Symbol.Semicolon
+      || symbol == Symbol.Question
+      || symbol == Symbol.Colon
+      || symbol == Symbol.Pipeline;
+  }
+
+  return false;
+}
+
+// The first of `operators` whose symbol is the current token's.
+let operatorAt(p: Parser, classify: dyn Fn(Symbol) -> Option<BinaryOperator>): Option<BinaryOperator> {
+  if (p.current().kind is .Symbol { symbol: found }) {
+    return classify(found);
+  }
+
+  return Option.None;
+}
+
+let orOperator(symbol: Symbol): Option<BinaryOperator> {
+  if (symbol == Symbol.OrOr) {
+    return Option.Some { value: BinaryOperator.Or };
+  }
+
+  return Option.None;
+}
+
+let andOperator(symbol: Symbol): Option<BinaryOperator> {
+  if (symbol == Symbol.AndAnd) {
+    return Option.Some { value: BinaryOperator.And };
+  }
+
+  return Option.None;
+}
+
+let bitOrOperator(symbol: Symbol): Option<BinaryOperator> {
+  if (symbol == Symbol.Pipe) {
+    return Option.Some { value: BinaryOperator.BitOr };
+  }
+
+  return Option.None;
+}
+
+let bitXorOperator(symbol: Symbol): Option<BinaryOperator> {
+  if (symbol == Symbol.Caret) {
+    return Option.Some { value: BinaryOperator.BitXor };
+  }
+
+  return Option.None;
+}
+
+let bitAndOperator(symbol: Symbol): Option<BinaryOperator> {
+  if (symbol == Symbol.Ampersand) {
+    return Option.Some { value: BinaryOperator.BitAnd };
+  }
+
+  return Option.None;
+}
+
+let additiveOperator(symbol: Symbol): Option<BinaryOperator> {
+  if (symbol == Symbol.Plus) {
+    return Option.Some { value: BinaryOperator.Add };
+  }
+
+  if (symbol == Symbol.Minus) {
+    return Option.Some { value: BinaryOperator.Subtract };
+  }
+
+  return Option.None;
+}
+
+let multiplicativeOperator(symbol: Symbol): Option<BinaryOperator> {
+  if (symbol == Symbol.Star) {
+    return Option.Some { value: BinaryOperator.Multiply };
+  }
+
+  if (symbol == Symbol.Slash) {
+    return Option.Some { value: BinaryOperator.Divide };
+  }
+
+  if (symbol == Symbol.Percent) {
+    return Option.Some { value: BinaryOperator.Remainder };
+  }
+
+  return Option.None;
+}

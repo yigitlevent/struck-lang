@@ -1,0 +1,91 @@
+import layering:test_helpers(circle, edgeAt, hasEdge, moduleEdges, topModules);
+
+
+// The layering of the compiler's modules (04 §11.01 "Module layering"): no
+// top-level module of `src/` may depend on one that depends on it.
+//
+// A module depends on another when a file of it, outside its tests and test
+// helpers, has an `import` line for a module below the other. Comments don't
+// count.
+
+test "rejectsModulesThatDependOnEachOtherInACircle" {
+  let modules = topModules();
+  let edges = moduleEdges(modules);
+
+  // The modules of `src/` were found, and their imports read.
+  assert(Vec.len(modules) > 20);
+  assert(hasEdge(edges, "lower", "ir") && hasEdge(edges, "driver", "typecheck"));
+
+  let mut circles: Vec<String> = Vec.new();
+
+  for (let module in modules) {
+    if (circle(edges, module) is .Some(path)) {
+      Vec.push(mut circles, path.clone());
+    }
+  }
+
+  for (let path in circles) {
+    print("modules depend on each other in a circle: {path}");
+  }
+
+  assert(Vec.len(circles) == 0);
+}
+
+// The modules a second backend shares stay free of the LLVM one, and the
+// leaves stay leaves.
+test "rejectsADependencyFromASharedModuleOnABackendOrAStage" {
+  let modules = topModules();
+  let edges = moduleEdges(modules);
+  let mut found: Vec<String> = Vec.new();
+
+  let irForbidden: Array<str, 4> = ["llvm", "native", "lower", "interp"];
+
+  for (let other in irForbidden) {
+    if (hasEdge(edges, "ir", other)) {
+      let place = edgeAt(edges, "ir", other);
+      Vec.push(mut found, "`ir` depends on `{other}` at {place}");
+    }
+  }
+
+  let lowerForbidden: Array<str, 3> = ["llvm", "native", "interp"];
+
+  for (let other in lowerForbidden) {
+    if (hasEdge(edges, "lower", other)) {
+      let place = edgeAt(edges, "lower", other);
+      Vec.push(mut found, "`lower` depends on `{other}` at {place}");
+    }
+  }
+
+  // The interpreter runs the typed IR, not the LLVM text (04 §11.01.06).
+  let interpForbidden: Array<str, 2> = ["llvm", "native"];
+
+  for (let other in interpForbidden) {
+    if (hasEdge(edges, "interp", other)) {
+      let place = edgeAt(edges, "interp", other);
+      Vec.push(mut found, "`interp` depends on `{other}` at {place}");
+    }
+  }
+
+  if (hasEdge(edges, "semantic", "driver")) {
+    let place = edgeAt(edges, "semantic", "driver");
+    Vec.push(mut found, "`semantic` depends on `driver` at {place}");
+  }
+
+  let leaves: Array<str, 4> = ["target", "runtime", "source", "effect"];
+
+  for (let leaf in leaves) {
+    for (let edge in edges) {
+      if (edge.module == leaf) {
+        let needed = edge.needs.clone();
+        let place = edge.at.clone();
+        Vec.push(mut found, "`{leaf}` depends on `{needed}` at {place}");
+      }
+    }
+  }
+
+  for (let problem in found) {
+    print(problem);
+  }
+
+  assert(Vec.len(found) == 0);
+}

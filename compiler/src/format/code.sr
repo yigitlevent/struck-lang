@@ -1,0 +1,1101 @@
+// Blocks, statements and expressions (06 §15.15).
+
+import format:doc(armLead, indent, render);
+
+
+export let statementSpan(statement: Statement): Span {
+  return match (statement) {
+    | Binding { binding } => {
+        binding.span
+      }
+    | Function { function } => {
+        function.span
+      }
+    | ForC { statement: forC } => {
+        forC.span
+      }
+    | Return { value: _, span } => {
+        span
+      }
+    | Assignment { target: _, value: _, span } => {
+        span
+      }
+    | CompoundAssignment { operator: _, target: _, value: _, span } => {
+        span
+      }
+    | Expression { expression: _, discarded: _, span } => {
+        span
+      }
+    | Unsafe { block: _, span } => {
+        span
+      }
+    | If { condition: _, thenBlock: _, elseBlock: _, span } => {
+        span
+      }
+    | ForEach { bindingId: _, binding: _, bindingSpan: _, mutable: _, iterable: _, body: _, isParallel: _, span } => {
+        span
+      }
+    | Destructure { pattern: _, value: _, span } => {
+        span
+      }
+    | While { condition: _, body: _, span } => {
+        span
+      }
+    | FieldLoop { bindingId: _, binding: _, bindingSpan: _, ty: _, body: _, span } => {
+        span
+      }
+  };
+}
+
+let sameSpan(a: Span, b: Span): bool { return a.start == b.start && a.end == b.end; }
+
+let spanBetween(start: u32, end: u32): Span { return Span { start: start; end: end }; }
+
+let codeItemSpan(item: CodeItem): Span {
+  return match (item) {
+    | Statement { span } => { span }
+    | LetElse { span }   => { span }
+    | Tail { span }      => { span }
+  };
+}
+
+// 0 for a statement, 1 for a let-else, 2 for the block's value.
+let codeItemKind(item: CodeItem): u8 {
+  return match (item) {
+    | Statement { span: _ } => { 0 }
+    | LetElse { span: _ }   => { 1 }
+    | Tail { span: _ }      => { 2 }
+  };
+}
+
+// The `if` an `else` block holds and nothing else (06 §15.10).
+let elseIf(block: Block): Option<ElseIf> {
+  let count = Vec.len(block.statements);
+
+  if (count == 1 && Option.isNone(block.tail)) {
+    let first: View<Statement> = block.statements[0];
+
+    if (first is If { condition: _, thenBlock: _, elseBlock: _, span }) {
+      return Option.Some { value: ElseIf.Statement { span: span } };
+    }
+  }
+
+  if (count == 0) {
+    if (block.tail is Some { value: tail }) {
+      let kind: View<ExpressionKind> = tail.kind;
+
+      if (kind is If { condition: _, thenBlock: _, elseBlock: _ }) {
+        if (sameSpan(tail.span, block.span)) {
+          return Option.Some { value: ElseIf.Value { span: tail.span } };
+        }
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// A `match` the parser made from `let <pattern> = <value> else <block>;`
+// (06 §15.10 "Let-else"): two arms, both from a let-else.
+let isLetElse(expression: Expression): bool {
+  let kind: View<ExpressionKind> = expression.kind;
+
+  if (kind is Match { scrutinee: _, arms }) {
+    return Vec.len(arms) == 2 && arms[0].fromLetElse && arms[1].fromLetElse;
+  }
+
+  return false;
+}
+
+// The one statement or value of a block that may print on one line.
+let single(block: Block): Option<Content> {
+  let count = Vec.len(block.statements);
+
+  if (block.tail is Some { value: tail }) {
+    if (count == 0 && !isLetElse(tail)) {
+      return Option.Some { value: Content.Tail { span: tail.span } };
+    }
+
+    return Option.None;
+  }
+
+  if (count == 1) {
+    let statement: View<Statement> = block.statements[0];
+
+    if (statement is Expression { expression, discarded: _, span: _ }) {
+      if (isLetElse(expression)) {
+        return Option.None;
+      }
+    }
+
+    return Option.Some { value: Content.Statement { span: statementSpan(statement) } };
+  }
+
+  return Option.None;
+}
+
+// Whether the block is a single `return`.
+let singleReturn(block: Block): bool {
+  if (Option.isSome(block.tail)) {
+    return false;
+  }
+
+  if (Vec.len(block.statements) != 1) {
+    return false;
+  }
+
+  let statement: View<Statement> = block.statements[0];
+
+  if (statement is Return { value: _, span: _ }) {
+    return true;
+  }
+
+  return false;
+}
+
+// A block's statements and value as written: a let-else's `match`
+// becomes its statement, then the rest of the block it took.
+let items(block: Block, mut out: Vec<CodeItem>): unit {
+  for (let statement in block.statements) {
+    let mut plain = true;
+
+    if (statement is Expression { expression, discarded: _, span: _ }) {
+      if (isLetElse(expression)) {
+        plain = false;
+        Vec.push(mut out, CodeItem.LetElse { span: expression.span });
+        letElseRest(expression, mut out);
+      }
+    }
+
+    if (plain) {
+      Vec.push(mut out, CodeItem.Statement { span: statementSpan(statement) });
+    }
+  }
+
+  if (block.tail is Some { value: tail }) {
+    if (isLetElse(tail)) {
+      Vec.push(mut out, CodeItem.LetElse { span: tail.span });
+      letElseRest(tail, mut out);
+    }
+    else {
+      Vec.push(mut out, CodeItem.Tail { span: tail.span });
+    }
+  }
+}
+
+// The items of the block a let-else's first arm holds.
+let letElseRest(expression: Expression, mut out: Vec<CodeItem>): unit {
+  let kind: View<ExpressionKind> = expression.kind;
+
+  if (kind is Match { scrutinee: _, arms }) {
+    items(arms[0].block, mut out);
+  }
+}
+
+// The widest line of a text and the width of its last line.
+let lineWidths(text: str): (usize, usize) {
+  let mut widest = 0;
+  let mut last = 0;
+
+  for (let line in String.lines(text)) {
+    let width = Sequence.count(String.chars(line));
+
+    if (width > widest) {
+      widest = width;
+    }
+
+    last = width;
+  }
+
+  return (widest, last);
+}
+
+// `text` without `width` spaces at its start, if it has them.
+let stripIndent(text: str, width: usize): String {
+  let mut spaces = true;
+  let mut at = 0;
+
+  while (spaces && at < width) {
+    if (at >= String.len(text) || String.byteAt(text, at) != 32) {
+      spaces = false;
+    }
+
+    at += 1;
+  }
+
+  if (!spaces) {
+    return String.from(text);
+  }
+
+  return String.from(text.slice(width, String.len(text)) |> Option.unwrapOr(""));
+}
+
+let ifBreak(broken: str): Doc {
+  return Doc.IfBreak {
+    broken: Box.new(Doc.Text { text: String.from(broken) });
+    flat: Box.new(Doc.Text { text: String.new() });
+  };
+}
+
+impl Builder = {
+  let functionBody(mut this, body: Block, mut out: Vec<Doc>): unit {
+    if (singleReturn(body) && !this.hasCommentIn(body.span)) {
+      let docs = this.shortBlock(body);
+      Vec.push(mut out, Doc.group(move docs, Fit.Width));
+    }
+    else {
+      this.block(body, mut out);
+    }
+  }
+
+  let shortBlock(mut this, block: Block): Vec<Doc> {
+    let (open, end) = this.range(block.span);
+    let close = end - 1;
+    let mut docs: Vec<Doc> = Vec.new();
+    this.to(open, mut docs);
+    this.emit(open, mut docs);
+    this.depth += 1;
+    let mut inner: Vec<Doc> = Vec.new();
+    this.line(Doc.Line, mut inner);
+
+    match (single(block)) {
+      | Some { value } => {
+          match (value) {
+            | Statement { span: _ } => {
+                this.statement(block.statements[0], mut inner);
+              }
+            | Tail { span: _ } => {
+                if (block.tail is Some { value: tail }) {
+                  this.expression(tail, mut inner);
+                }
+              }
+          };
+        }
+      | None => {}
+    };
+
+    this.to(close, mut inner);
+    this.depth -= 1;
+    Vec.push(mut docs, Doc.indent(move inner));
+    this.line(Doc.Line, mut docs);
+    this.emit(close, mut docs);
+    return docs;
+  }
+
+  let block(mut this, block: Block, mut out: Vec<Doc>): unit {
+    let (open, end) = this.range(block.span);
+    let close = end - 1;
+    this.to(open, mut out);
+    this.emit(open, mut out);
+    // A `for` over a pattern starts its body with a statement the parser
+    // made from the header: it is not written inside the braces.
+    let insideStart = this.tokens[open].span.end;
+    let mut all: Vec<CodeItem> = Vec.new();
+    items(block, mut all);
+    let mut written: Vec<CodeItem> = Vec.new();
+
+    for (let item in Vec.drain(mut all)) {
+      if (codeItemSpan(item).start >= insideStart) {
+        Vec.push(mut written, move item);
+      }
+    }
+
+    let inside = Span { start: insideStart; end: this.tokens[close].span.start };
+
+    if (Vec.len(written) == 0 && !this.hasCommentIn(inside)) {
+      this.to(close, mut out);
+      this.emit(close, mut out);
+      return;
+    }
+
+    this.depth += 1;
+    let mut docs: Vec<Doc> = Vec.new();
+    this.line(Doc.Hard, mut docs);
+    let mut spans: Vec<Span> = Vec.new();
+
+    for (let item in written) {
+      Vec.push(mut spans, codeItemSpan(item));
+    }
+
+    let ends = this.ends(spans, close);
+    let mut pieces: Vec<BuildPiece> = Vec.new();
+    let mut index = 0;
+
+    while (index < Vec.len(written)) {
+      let piece = this.blockPiece(block, written[index], ends[index]);
+      Vec.push(mut pieces, move piece);
+      index += 1;
+    }
+
+    Vec.extend(mut docs, Builder.join(move pieces, Blanks.Kept));
+    this.endComments(close, mut docs);
+    this.depth -= 1;
+    Vec.push(mut out, Doc.indent(move docs));
+    this.line(Doc.Hard, mut out);
+    this.emit(close, mut out);
+  }
+
+  let blockPiece(mut this, block: Block, item: CodeItem, end: usize): BuildPiece {
+    let at = this.cursor;
+    let (lead, blankBefore) = this.lead(at);
+    this.last = Last.Start;
+    let mut docs: Vec<Doc> = Vec.new();
+    let _ = this.buildItem(block, item, mut docs);
+    this.to(end, mut docs);
+    let width = this.depth * indent() + this.armColumns;
+    let rendered = render(docs, width);
+    let body = stripIndent(rendered, width);
+    let trail = this.trail();
+
+    return BuildPiece {
+      lead: lead;
+      blankBefore: blankBefore;
+      body: body;
+      trail: trail;
+      importKey: Option.None;
+    };
+  }
+
+  let buildItem(mut this, block: Block, item: CodeItem, mut out: Vec<Doc>): bool {
+    let wanted = codeItemSpan(item);
+    let kind = codeItemKind(item);
+    let mut done = false;
+
+    for (let statement in block.statements) {
+      if (!done) {
+        let mut plain = true;
+
+        if (statement is Expression { expression, discarded: _, span: _ }) {
+          if (isLetElse(expression)) {
+            plain = false;
+
+            if (kind == 1 && sameSpan(expression.span, wanted)) {
+              this.letElse(expression, mut out);
+              done = true;
+            }
+            else {
+              done = this.buildLetElseRest(expression, item, mut out);
+            }
+          }
+        }
+
+        if (plain && kind == 0 && sameSpan(statementSpan(statement), wanted)) {
+          this.statement(statement, mut out);
+          done = true;
+        }
+      }
+    }
+
+    if (!done) {
+      if (block.tail is Some { value: tail }) {
+        if (isLetElse(tail)) {
+          if (kind == 1 && sameSpan(tail.span, wanted)) {
+            this.letElse(tail, mut out);
+            done = true;
+          }
+          else {
+            done = this.buildLetElseRest(tail, item, mut out);
+          }
+        }
+        else if (kind == 2 && sameSpan(tail.span, wanted)) {
+          this.child(tail, mut out);
+          done = true;
+        }
+      }
+    }
+
+    return done;
+  }
+
+  let buildLetElseRest(mut this, expression: Expression, item: CodeItem, mut out: Vec<Doc>): bool {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is Match { scrutinee: _, arms }) {
+      return this.buildItem(arms[0].block, item, mut out);
+    }
+
+    return false;
+  }
+
+  let letElse(mut this, expression: Expression, mut out: Vec<Doc>): unit {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is Match { scrutinee, arms }) {
+      this.child(scrutinee, mut out);
+      let otherwise: View<Block> = arms[1].block;
+
+      if (Option.isSome(single(otherwise)) && !this.hasCommentIn(otherwise.span)) {
+        let docs = this.shortBlock(otherwise);
+        Vec.push(mut out, Doc.group(move docs, Fit.Width));
+      }
+      else {
+        this.block(otherwise, mut out);
+      }
+    }
+  }
+
+  let statement(mut this, statement: Statement, mut out: Vec<Doc>): unit {
+    match (statement) {
+      | Binding { binding } => {
+          this.child(binding.value, mut out);
+        }
+      | Function { function } => {
+          this.function(function, Option.None, mut out);
+        }
+      | Return { value, span: _ } => {
+          if (value is Some { value: written }) {
+            this.child(written, mut out);
+          }
+        }
+      | Assignment { target, value, span: _ } => {
+          this.child(target, mut out);
+          this.child(value, mut out);
+        }
+      | CompoundAssignment { operator: _, target, value, span: _ } => {
+          this.child(target, mut out);
+          this.child(value, mut out);
+        }
+      | Expression { expression, discarded: _, span: _ } => {
+          this.child(expression, mut out);
+        }
+      | Unsafe { block, span: _ } => {
+          this.block(block, mut out);
+        }
+      | If { condition, thenBlock, elseBlock, span: _ } => {
+          this.ifThen(condition, thenBlock, mut out);
+
+          if (elseBlock is Some { value: otherwise }) {
+            this.elseBranch(otherwise, mut out);
+          }
+        }
+      | ForEach { bindingId: _, binding: _, bindingSpan: _, mutable: _, iterable, body, isParallel: _, span: _ } => {
+          this.conditionPart(iterable, mut out);
+          this.block(body, mut out);
+        }
+      | ForC { statement: forC } => {
+          this.conditionPart(forC.binding.value, mut out);
+          this.conditionPart(forC.condition, mut out);
+          this.conditionPart(forC.updateTarget, mut out);
+          this.conditionPart(forC.updateValue, mut out);
+          this.block(forC.body, mut out);
+        }
+      | Destructure { pattern: _, value, span: _ } => {
+          this.child(value, mut out);
+        }
+      | While { condition, body, span: _ } => {
+          this.conditionPart(condition, mut out);
+          this.block(body, mut out);
+        }
+      | FieldLoop { bindingId: _, binding: _, bindingSpan: _, ty: _, body, span: _ } => {
+          this.block(body, mut out);
+        }
+    };
+  }
+
+  let ifThen(mut this, condition: Expression, thenBlock: Block, mut out: Vec<Doc>): unit {
+    this.conditionPart(condition, mut out);
+    this.block(thenBlock, mut out);
+  }
+
+  let elseBranch(mut this, elseBlock: Block, mut out: Vec<Doc>): unit {
+    this.line(Doc.Hard, mut out);
+
+    match (elseIf(elseBlock)) {
+      | Some { value } => {
+          match (value) {
+            | Statement { span: _ } => {
+                this.elseIfStatement(elseBlock, mut out);
+              }
+            | Value { span: _ } => {
+                if (elseBlock.tail is Some { value: inner }) {
+                  this.child(inner, mut out);
+                }
+              }
+          };
+        }
+      | None => {
+          this.block(elseBlock, mut out);
+        }
+    };
+  }
+
+  let elseIfStatement(mut this, elseBlock: Block, mut out: Vec<Doc>): unit {
+    let (open, end) = this.range(elseBlock.span);
+    let inner: View<Statement> = elseBlock.statements[0];
+    let innerSpan = statementSpan(inner);
+
+    if (!this.isSymbol(open, Symbol.LeftBrace)) {
+      // Written `else if`: the block is the inner `if`.
+      let start = this.first(innerSpan.start);
+      this.to(start, mut out);
+      this.statement(inner, mut out);
+      return;
+    }
+
+    let close = end - 1;
+    let beforeInner = spanBetween(this.tokens[open].span.end, innerSpan.start);
+    let afterInner = spanBetween(innerSpan.end, this.tokens[close].span.start);
+    let ownComment = this.hasCommentIn(beforeInner) || this.hasCommentIn(afterInner);
+
+    if (ownComment || this.first(innerSpan.end) != close) {
+      this.block(elseBlock, mut out);
+      return;
+    }
+
+    this.to(open, mut out);
+    this.dropToken(open);
+    this.statement(inner, mut out);
+    this.to(close, mut out);
+    this.dropToken(close);
+  }
+
+  let conditionPart(mut this, condition: Expression, mut out: Vec<Doc>): unit {
+    let outer: Option<Span> = this.condition;
+    this.condition = Option.Some { value: condition.span };
+    this.child(condition, mut out);
+    this.condition = outer;
+  }
+
+  let insideString(this, span: Span): bool {
+    // The first token that starts at or after `span`.
+    let mut low = 0;
+    let mut high = Vec.len(this.tokens);
+
+    while (low < high) {
+      let middle = (low + high) / 2;
+
+      if (this.tokens[middle].span.start < span.start) {
+        low = middle + 1;
+      }
+      else {
+        high = middle;
+      }
+    }
+
+    if (low == 0) {
+      return false;
+    }
+
+    let kind: View<TokenKind> = this.tokens[low - 1].kind;
+
+    if (kind is InterpolatedString { pieces: _ }) {
+      return this.tokens[low - 1].span.end >= span.end;
+    }
+
+    return false;
+  }
+
+  let child(mut this, expression: Expression, mut out: Vec<Doc>): unit {
+    let start = this.first(expression.span.start);
+    this.to(start, mut out);
+    this.expression(expression, mut out);
+  }
+
+  let expression(mut this, expression: Expression, mut out: Vec<Doc>): unit {
+    if (this.insideString(expression.span)) {
+      return;
+    }
+
+    let kind: View<ExpressionKind> = expression.kind;
+
+    match (kind) {
+      | Record { typePath: _, fields } => {
+          this.record(expression, fields, mut out);
+        }
+      | ArrayLiteral { elements } => {
+          this.array(expression, elements, mut out);
+        }
+      | Lambda { isMove: _, parameters: _, body, parameterSpans: _ } => {
+          match (body.expressionBody()) {
+            | Some { value } => { this.child(value, mut out); }
+            | None           => { this.functionBody(body, mut out); }
+          };
+        }
+      | Match { scrutinee, arms } => {
+          if (this.isMatchStage(expression)) {
+            this.pipeline(expression, mut out);
+          }
+          else {
+            this.child(scrutinee, mut out);
+            this.matchBody(expression, arms, mut out);
+          }
+        }
+      | If { condition, thenBlock, elseBlock } => {
+          this.ifThen(condition, thenBlock, mut out);
+          this.elseBranch(elseBlock, mut out);
+        }
+      | Binary { operator, left: _, right: _ } => {
+          if (operator == BinaryOperator.Pipeline) {
+            this.pipeline(expression, mut out);
+          }
+          else {
+            this.binaryChain(expression, mut out);
+          }
+        }
+      | Unary { operator: _, operand } => {
+          this.child(operand, mut out);
+        }
+      | Call { callee, arguments } => {
+          this.child(callee, mut out);
+
+          for (let argument in arguments) {
+            this.child(argument, mut out);
+          }
+        }
+      | Field { value, name: _ } => {
+          this.child(value, mut out);
+        }
+      | Turbofish { value, arguments: _ } => {
+          this.child(value, mut out);
+        }
+      | Index { value, index } => {
+          this.child(value, mut out);
+          this.child(index, mut out);
+        }
+      | Range { start, end } => {
+          this.child(start, mut out);
+          this.child(end, mut out);
+        }
+      | Tuple { elements } => {
+          for (let element in elements) {
+            this.child(element, mut out);
+          }
+        }
+      | Variant { name: _, payload } => {
+          match (payload) {
+            | Record { fields } => {
+                this.record(expression, fields, mut out);
+              }
+            | Positional { arguments } => {
+                for (let argument in arguments) {
+                  this.child(argument, mut out);
+                }
+              }
+            | None => {}
+          };
+        }
+      | Is { value, pattern: _ } => {
+          this.child(value, mut out);
+        }
+      | Literal { literal: _ } => {}
+      | Name { name: _ } => {}
+      | Placeholder => {}
+    };
+
+    let (_, end) = this.range(expression.span);
+    this.to(end, mut out);
+  }
+
+  let record(mut this, expression: Expression, fields: Vec<RecordInitializer>, mut out: Vec<Doc>): unit {
+    let (_, end) = this.range(expression.span);
+    let .Some(open) = this.find(Symbol.LeftBrace, end) else { return; };
+    let close = this.matching(open);
+    this.to(open, mut out);
+    let count = Vec.len(fields);
+
+    if (count == 0) {
+      this.emit(open, mut out);
+      this.to(close + 1, mut out);
+      return;
+    }
+
+    let mut group: Vec<Doc> = Vec.new();
+    this.emit(open, mut group);
+    this.depth += 1;
+    let mut inner: Vec<Doc> = Vec.new();
+    this.line(Doc.Line, mut inner);
+    let mut index = 0;
+
+    while (index < count) {
+      let field: View<RecordInitializer> = fields[index];
+      let last = index + 1 == count;
+
+      match (field) {
+        | Field { name: _, nameSpan: _, value } => {
+            this.listEntry(value, Symbol.Semicolon, true, last, close, mut inner);
+          }
+        | Update { value } => {
+            this.listEntry(value, Symbol.Semicolon, false, last, close, mut inner);
+          }
+      };
+
+      index += 1;
+    }
+
+    this.to(close, mut inner);
+    this.depth -= 1;
+    Vec.push(mut group, Doc.indent(move inner));
+    this.line(Doc.Line, mut group);
+    this.emit(close, mut group);
+    Vec.push(mut out, Doc.group(move group, Fit.Width));
+  }
+
+  let array(mut this, expression: Expression, elements: Vec<Expression>, mut out: Vec<Doc>): unit {
+    let (open, _) = this.range(expression.span);
+    let close = this.matching(open);
+    this.to(open, mut out);
+    let count = Vec.len(elements);
+
+    if (count == 0) {
+      this.emit(open, mut out);
+      this.to(close + 1, mut out);
+      return;
+    }
+
+    let mut group: Vec<Doc> = Vec.new();
+    this.emit(open, mut group);
+    this.depth += 1;
+    let mut inner: Vec<Doc> = Vec.new();
+    this.line(Doc.Soft, mut inner);
+    let mut index = 0;
+
+    while (index < count) {
+      this.listEntry(elements[index], Symbol.Comma, true, index + 1 == count, close, mut inner);
+      index += 1;
+    }
+
+    this.to(close, mut inner);
+    this.depth -= 1;
+    Vec.push(mut group, Doc.indent(move inner));
+    this.line(Doc.Soft, mut group);
+    this.emit(close, mut group);
+    Vec.push(mut out, Doc.group(move group, Fit.Width));
+  }
+
+  let listEntry(mut this, value: Expression, separatorSymbol: Symbol, trailing: bool, last: bool, close: usize, mut docs: Vec<Doc>): unit {
+    this.child(value, mut docs);
+    let separator = this.first(value.span.end);
+    let hasSeparator = separator < close && this.isSymbol(separator, separatorSymbol);
+
+    if (last) {
+      this.to(separator, mut docs);
+
+      if (hasSeparator) {
+        this.dropToken(separator);
+      }
+
+      if (trailing) {
+        if (separatorSymbol == Symbol.Semicolon) {
+          Vec.push(mut docs, ifBreak(";"));
+        }
+        else {
+          Vec.push(mut docs, ifBreak(","));
+        }
+      }
+    }
+    else {
+      if (hasSeparator) {
+        this.to(separator + 1, mut docs);
+      }
+
+      this.line(Doc.Line, mut docs);
+    }
+  }
+
+  let isMatchStage(this, expression: Expression): bool {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is Match { scrutinee: _, arms: _ }) {
+      return !this.isKeyword(this.first(expression.span.start), Keyword.Match);
+    }
+
+    return false;
+  }
+
+  let matchBody(mut this, expression: Expression, arms: Vec<MatchArm>, mut out: Vec<Doc>): unit {
+    let (_, end) = this.range(expression.span);
+    let .Some(open) = this.find(Symbol.LeftBrace, end) else { return; };
+    let close = this.matching(open);
+    this.to(open, mut out);
+    this.emit(open, mut out);
+    this.depth += 1;
+    let mut docs: Vec<Doc> = Vec.new();
+    this.line(Doc.Hard, mut docs);
+    let mut spans: Vec<Span> = Vec.new();
+
+    for (let arm in arms) {
+      Vec.push(mut spans, arm.span);
+    }
+
+    let ends = this.ends(spans, close);
+    let mut built: Vec<Arm> = Vec.new();
+    let mut widths: Vec<usize> = Vec.new();
+    let mut index = 0;
+
+    while (index < Vec.len(arms)) {
+      let arm = this.matchArm(arms[index], ends[index], mut widths);
+      Vec.push(mut built, move arm);
+      index += 1;
+    }
+
+    // `=>` aligns after the widest line of any pattern.
+    let mut widest = 0;
+
+    for (let width in widths) {
+      if (width > widest) {
+        widest = width;
+      }
+    }
+
+    let mut position = 0;
+
+    while (position < Vec.len(built)) {
+      let pad = widest - built[position].last;
+      let spaces = " ".repeat(pad);
+
+      let padding = Doc.IfBreak {
+        broken: Box.new(Doc.Text { text: String.new() });
+        flat: Box.new(Doc.Text { text: spaces });
+      };
+
+      Vec.insert(mut built[position].body, 0, move padding);
+      position += 1;
+    }
+
+    Vec.push(mut docs, Doc.arms(move built));
+    this.endComments(close, mut docs);
+    this.depth -= 1;
+    Vec.push(mut out, Doc.indent(move docs));
+    this.line(Doc.Hard, mut out);
+    this.emit(close, mut out);
+  }
+
+  let matchArm(mut this, arm: MatchArm, end: usize, mut widths: Vec<usize>): Arm {
+    let at = this.cursor;
+    let (lead, _) = this.lead(at);
+    let cursor = this.cursor;
+
+    // Every arm starts with `| ` (06 §15.15 "`match`").
+    if (this.isSymbol(cursor, Symbol.Pipe)) {
+      this.dropToken(cursor);
+    }
+
+    this.last = Last.Start;
+    let mut pattern: Vec<Doc> = Vec.new();
+    Vec.push(mut pattern, Doc.Text { text: String.from("| ") });
+    // A guard aligns with the patterns (06 §15.05 "Guards").
+    let (_, stop) = this.range(arm.pattern.span);
+    let mut patternEnd = stop;
+    let guard: View<Option<Expression>> = arm.guard;
+
+    if (guard is Some { value: condition }) {
+      patternEnd = this.first(condition.span.end) + 1;
+    }
+
+    // An or-pattern starts a line before each `|` (06 §15.15 "`match`").
+    let patternKind: View<PatternKind> = arm.pattern.kind;
+
+    if (patternKind is Or { patterns: alternatives }) {
+      let mut next = 1;
+
+      while (next < Vec.len(alternatives)) {
+        let bar = this.first(alternatives[next].span.start) - 1;
+        this.to(bar, mut pattern);
+        this.line(Doc.Hard, mut pattern);
+        next += 1;
+      }
+    }
+
+    this.to(patternEnd, mut pattern);
+    let rendered = render(pattern, 0);
+    let (widest, last) = lineWidths(rendered);
+    let mut body: Vec<Doc> = Vec.new();
+    let (blockOpen, _) = this.range(arm.block.span);
+    this.to(blockOpen, mut body);
+    // The body prints past the arm's `| `.
+    this.armColumns += armLead();
+
+    if (Option.isSome(single(arm.block)) && !this.hasCommentIn(arm.block.span)) {
+      let short = this.shortBlock(arm.block);
+      Vec.extend(mut body, move short);
+    }
+    else {
+      this.block(arm.block, mut body);
+    }
+
+    this.armColumns -= armLead();
+
+    this.to(end, mut body);
+    let trail = this.trail();
+    Vec.push(mut widths, widest);
+
+    return Arm { lead: lead; pattern: pattern; last: last; body: body; trail: trail };
+  }
+
+  let leads(this, expression: Expression): bool {
+    let (head, end) = this.range(expression.span);
+
+    if (head == 0) {
+      return false;
+    }
+
+    let afterKeyword =
+      this.isKeyword(head - 1, Keyword.Return)
+      || this.isSymbol(head - 1, Symbol.Assign);
+
+    return afterKeyword && this.isSymbol(end, Symbol.Semicolon);
+  }
+
+  let pipeline(mut this, expression: Expression, mut out: Vec<Doc>): unit {
+    let lead = this.leads(expression);
+    let mut group: Vec<Doc> = Vec.new();
+    let mut inner: Vec<Doc> = Vec.new();
+    this.pipeStage(expression, lead, mut group, mut inner);
+    Vec.push(mut group, Doc.indent(move inner));
+    Vec.push(mut out, Doc.group(move group, Fit.Width));
+  }
+
+  let pipeStage(mut this, current: Expression, lead: bool, mut group: Vec<Doc>, mut inner: Vec<Doc>): unit {
+    let kind: View<ExpressionKind> = current.kind;
+
+    if (kind is Binary { operator, left, right }) {
+      if (operator == BinaryOperator.Pipeline) {
+        this.pipeNext(left, lead, mut group, mut inner);
+        this.depth += 1;
+        this.line(Doc.Line, mut inner);
+        this.child(right, mut inner);
+        this.depth -= 1;
+      }
+    }
+
+    if (kind is Match { scrutinee, arms }) {
+      this.pipeNext(scrutinee, lead, mut group, mut inner);
+      this.depth += 1;
+      this.line(Doc.Line, mut inner);
+      this.matchStage(current, scrutinee, arms, mut inner);
+      this.depth -= 1;
+    }
+  }
+
+  let pipeNext(mut this, next: Expression, lead: bool, mut group: Vec<Doc>, mut inner: Vec<Doc>): unit {
+    if (this.continuesPipeline(next)) {
+      this.pipeStage(next, lead, mut group, mut inner);
+    }
+    else if (lead) {
+      this.depth += 1;
+      this.line(Doc.Line, mut inner);
+      this.child(next, mut inner);
+      this.depth -= 1;
+    }
+    else {
+      this.child(next, mut group);
+    }
+  }
+
+  let continuesPipeline(this, expression: Expression): bool {
+    let kind: View<ExpressionKind> = expression.kind;
+    let mut stage = false;
+
+    if (kind is Binary { operator, left: _, right: _ }) {
+      stage = operator == BinaryOperator.Pipeline;
+    }
+
+    if (this.isMatchStage(expression)) {
+      stage = true;
+    }
+
+    return stage && !this.isSymbol(this.first(expression.span.start), Symbol.LeftParen);
+  }
+
+  let matchStage(mut this, expression: Expression, subject: Expression, arms: Vec<MatchArm>, mut out: Vec<Doc>): unit {
+    let (_, end) = this.range(expression.span);
+    let (_, start) = this.range(subject.span);
+    let mut keyword = start;
+    let mut found = false;
+    let mut scan = start;
+
+    while (!found && scan < end) {
+      if (this.isKeyword(scan, Keyword.Match)) {
+        keyword = scan;
+        found = true;
+      }
+
+      scan += 1;
+    }
+
+    this.to(keyword, mut out);
+    this.matchBody(expression, arms, mut out);
+    this.to(end, mut out);
+  }
+
+  let binaryChain(mut this, expression: Expression, mut out: Vec<Doc>): unit {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is Binary { operator, left: _, right: _ }) {
+      let level = operator.precedence();
+      let mut spare: Vec<Doc> = Vec.new();
+
+      if (this.insideCondition(expression)) {
+        this.chainOperands(expression, true, level, true, false, mut out, mut spare);
+        return;
+      }
+
+      let lead = this.leads(expression);
+      let mut group: Vec<Doc> = Vec.new();
+      let mut inner: Vec<Doc> = Vec.new();
+      this.chainOperands(expression, true, level, false, lead, mut group, mut inner);
+      Vec.push(mut group, Doc.indent(move inner));
+      Vec.push(mut out, Doc.group(move group, Fit.Width));
+    }
+  }
+
+  let chainOperands(mut this, current: Expression, isTop: bool, level: u8, flat: bool, lead: bool, mut group: Vec<Doc>, mut inner: Vec<Doc>): unit {
+    let kind: View<ExpressionKind> = current.kind;
+    let mut continues = false;
+
+    if (kind is Binary { operator, left: _, right: _ }) {
+      continues = operator.precedence() == level && (isTop || !this.parenthesized(current));
+    }
+
+    if (continues) {
+      if (kind is Binary { operator: _, left, right }) {
+        this.chainOperands(left, false, level, flat, lead, mut group, mut inner);
+
+        if (flat) {
+          this.child(right, mut group);
+        }
+        else {
+          this.depth += 1;
+
+          // A `)` closing the operand before stays on its line; the break
+          // goes before the operator.
+          while (this.isSymbol(this.cursor, Symbol.RightParen)) {
+            let at = this.cursor;
+            this.emit(at, mut inner);
+          }
+
+          this.line(Doc.Line, mut inner);
+          this.child(right, mut inner);
+          this.depth -= 1;
+        }
+      }
+    }
+    else if (flat) {
+      this.child(current, mut group);
+    }
+    else if (lead) {
+      this.depth += 1;
+      this.line(Doc.Line, mut inner);
+      this.child(current, mut inner);
+      this.depth -= 1;
+    }
+    else {
+      this.child(current, mut group);
+    }
+  }
+
+  let insideCondition(this, expression: Expression): bool {
+    let condition: Option<Span> = this.condition;
+
+    if (condition is Some { value: span }) {
+      return span.start <= expression.span.start && expression.span.end <= span.end;
+    }
+
+    return false;
+  }
+
+  let parenthesized(this, expression: Expression): bool {
+    let (start, end) = this.range(expression.span);
+    return this.isSymbol(start, Symbol.LeftParen) && end > start && this.matching(start) == end - 1;
+  }
+}

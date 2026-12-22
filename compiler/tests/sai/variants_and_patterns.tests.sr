@@ -1,0 +1,145 @@
+import sai:test_helpers(at, call, lenAt, offsetOf, rangeText, saiAt, saiProject, textAt);
+
+
+// 01 §05.03 "Cheap variants" and "`is` expressions", 06 §15.05
+// "Or-patterns": tools see the variant a `.Name` names and the one binding
+// the patterns of an arm share.
+
+let shapeTypes(): str {
+  return "type Shape = | Circle \{ r: i32 } | Square \{ side: i32 } | Dot;\n";
+}
+
+let shapeSource(): str {
+  return "let size(s: Shape): i32 \{\nreturn match (s) \{\n.Circle \{ r: x } | .Square \{ side: x } if (x > 10) => \{ x * 2 }\n.Circle \{ r: x } | .Square \{ side: x } => \{ x }\n.Dot => \{ 0 }\n};\n}\nlet main(): i32 \{\nlet s: Shape = .Square \{ side: 3 };\nlet o: Option<i32> = .Some(4);\nif (o is .Some(n) && n > 2) \{ return n; }\nreturn size(s) + size(Shape.Dot) + radius(s);\n}\nlet radius(s: Shape): i32 \{\nreturn match (s) \{\n.Circle(y) => \{ y }\n.Square | .Dot => \{ 0 }\n};\n}\nlet bare(s: Shape): i32 \{\nreturn match (s) \{\nCircle \{ r } => \{ r }\nShape.Square \{ side } => \{ side }\nDot => \{ 0 }\n};\n}\n";
+}
+
+// The target of `symbol.at` `skip` bytes after the first `needle` of the
+// source.
+let targetAt(sai: Sai, needle: str, skip: usize): Json {
+  let offset = offsetOf(shapeSource(), needle, 0) + skip;
+  let found = call(sai, "symbol.at", "\{\"path\": \"src/main.sr\", \"offset\": {offset}}");
+  return at(found, "target");
+}
+
+// Whether the target at `needle` has a name that ends in `name`.
+let namedEndingIn(sai: Sai, needle: str, skip: usize, name: str): bool {
+  let target = targetAt(sai, needle, skip);
+  return textAt(target, "name").endsWith(name);
+}
+
+// Whether the target at `needle` is the variant `name`.
+let isTheVariant(sai: Sai, needle: str, skip: usize, name: str): bool {
+  let target = targetAt(sai, needle, skip);
+  return textAt(target, "kind") == "variant" && textAt(target, "name") == name;
+}
+
+// The number of references `symbol.references` finds at the first
+// `needle` of the source, `skip` bytes in.
+let referenceCount(sai: Sai, needle: str, skip: usize): usize {
+  let offset = offsetOf(shapeSource(), needle, 0) + skip;
+  let result = call(sai, "symbol.references", "\{\"path\": \"src/main.sr\", \"offset\": {offset}}");
+  return lenAt(result, "references");
+}
+
+// The byte offset of the last `needle` in `text`.
+let lastOffsetOf(text: str, needle: str): usize {
+  let mut found = offsetOf(text, needle, 0);
+  let mut more = true;
+
+  while (more) {
+    let rest = Option.unwrap(text.slice(found + 1, String.len(text)));
+
+    match (rest.find(needle)) {
+      | Some(next) => { found = found + 1 + next; }
+      | None       => { more = false; }
+    };
+  }
+
+  return found;
+}
+
+test "acceptsHoverOnADotVariantAsTheVariantItNames" {
+  let root = saiProject(shapeTypes(), shapeSource());
+  let sai = saiAt(root);
+  assert(namedEndingIn(sai, ".Square \{ side: 3", 1, "Square"));
+  assert(namedEndingIn(sai, ".Some(4)", 1, "Some"));
+}
+
+test "acceptsReferencesToAnOrPatternBindingFromEveryPattern" {
+  let root = saiProject(shapeTypes(), shapeSource());
+  let sai = saiAt(root);
+  // Both patterns declare `x`; the guard and the block read it.
+  assert(referenceCount(sai, "x * 2", 0) >= 3);
+}
+
+test "acceptsHoverOnAnIsBindingAsALocal" {
+  let root = saiProject(shapeTypes(), shapeSource());
+  let sai = saiAt(root);
+  let target = targetAt(sai, "n > 2", 0);
+  assert(textAt(target, "name") == "n");
+}
+
+test "acceptsDefinitionOfADotVariantAtItsDeclaration" {
+  let root = saiProject(shapeTypes(), shapeSource());
+  let sai = saiAt(root);
+  let target = targetAt(sai, ".Square \{ side: 3", 1);
+  let declared = rangeText(shapeTypes(), shapeSource(), at(target, "declarations.0"));
+  // Declared in the union.
+  assert(declared.contains("Square \{ side: i32 }"));
+}
+
+test "acceptsAPositionalPayloadAsItsVariantAndALocal" {
+  let root = saiProject(shapeTypes(), shapeSource());
+  let sai = saiAt(root);
+  assert(namedEndingIn(sai, ".Circle(y)", 1, "Circle"));
+  let binding = targetAt(sai, "\{ y }", 2);
+  // The payload's field binds `y`, with the field's type.
+  assert(textAt(binding, "kind") == "local" && textAt(binding, "name") == "y");
+  assert(textAt(binding, "type.name") == "i32");
+}
+
+test "acceptsHoverOnABindingInsideAGuard" {
+  let root = saiProject(shapeTypes(), shapeSource());
+  let sai = saiAt(root);
+  let target = targetAt(sai, "x > 10", 0);
+  // The guard reads the arm's `x`.
+  assert(textAt(target, "kind") == "local" && textAt(target, "name") == "x");
+}
+
+test "acceptsHoverOnAVariantAPatternNamesAlone" {
+  let root = saiProject(shapeTypes(), shapeSource());
+  let sai = saiAt(root);
+  assert(isTheVariant(sai, ".Circle(y)", 1, "Circle"));
+  assert(isTheVariant(sai, ".Dot => \{ 0 }", 1, "Dot"));
+  assert(isTheVariant(sai, ".Square | .Dot", 1, "Square"));
+  assert(isTheVariant(sai, ".Some(n)", 1, "Some"));
+  assert(isTheVariant(sai, "\nCircle \{ r } =>", 1, "Circle"));
+  assert(isTheVariant(sai, "\nDot => \{", 1, "Dot"));
+}
+
+test "acceptsReferencesToAVariantFromDotPatterns" {
+  let root = saiProject(shapeTypes(), shapeSource());
+  let sai = saiAt(root);
+  // Four dot patterns, one dot expression and `Shape.Square { side }`.
+  assert(referenceCount(sai, ".Square | .Dot", 1) >= 6);
+}
+
+// `Shape.Dot` written as a path names the variant, not a field of `Shape`,
+// wherever it stands.
+test "acceptsAVariantWrittenAsAPathAtItsName" {
+  let types = "type Shape = | Circle \{ r: i32 } | Dot;\n";
+  let code = "let size(s: Shape): i32 \{ return 0; }\nlet main(): i32 \{ let k: Shape = Shape.Dot; return size(Shape.Dot); }\n";
+  let root = saiProject(types, code);
+  let sai = saiAt(root);
+  let firstOffset = offsetOf(code, "Shape.Dot", 0) + 7;
+  let first = call(sai, "symbol.at", "\{\"path\": \"src/main.sr\", \"offset\": {firstOffset}}");
+
+  assert(textAt(first, "target.kind") == "variant"
+    && textAt(first, "target.symbol.name") == "Shape.Dot");
+
+  let lastOffset = lastOffsetOf(code, "Shape.Dot") + 7;
+  let last = call(sai, "symbol.at", "\{\"path\": \"src/main.sr\", \"offset\": {lastOffset}}");
+
+  assert(textAt(last, "target.kind") == "variant"
+    && textAt(last, "target.symbol.name") == "Shape.Dot");
+}

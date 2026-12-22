@@ -1,0 +1,362 @@
+import driver:test_helpers(writeFile);
+import format(format as formatSource);
+import sai:test_helpers(assertAbout, at, call, callError, callErrorText, defaultSource, defaultTypes, hasField, inheritedSource, inheritedTypes, initializeAt, jsonAt, jsonText, lenAt, readAt, saiAt, saiProject, sameJson, textAt);
+
+
+// How many times `needle` occurs in `text`, without overlaps.
+let countOf(text: str, needle: str): usize {
+  let mut count: usize = 0;
+  let mut start: usize = 0;
+  let mut more = true;
+
+  while (more) {
+    let rest = Option.unwrap(text.slice(start, String.len(text)));
+
+    match (str.find(rest, needle)) {
+      | Some(found) => {
+          count = count + 1;
+          start = start + found + String.len(needle);
+        }
+      | None => {
+          more = false;
+        }
+    };
+  }
+
+  return count;
+}
+
+// The params of `type.inspect` for `name` of `module`.
+let typeParams(module: str, name: str): String {
+  return "\{\"type\": \{\"module\": \"{module}\", \"name\": \"{name}\"}}";
+}
+
+// The params of `symbol.inspect` for `name` of `main`, a `kind`.
+let symbolParams(name: str, kind: str): String {
+  return "\{\"symbol\": \{\"module\": \"main\", \"name\": \"{name}\", \"kind\": \"{kind}\"}}";
+}
+
+test "acceptsExplainingKnownCodesAndPagesLargeResultsWithBoundContinuations" {
+  let sai = saiAt(saiProject(defaultTypes(), defaultSource()));
+  let explained = call(sai, "code.explain", "\{\"diagnostic_code\": \"T0002\"}");
+  assertAbout(textAt(explained, "rule") == "type.mismatch", explained);
+  assertAbout(sameJson(explained, "repairs", "[]"), explained);
+  let first = call(sai, "type.inspect", "\{\"type\": \{\"module\": \"main\", \"name\": \"Point\"}, \"output_budget\": \{\"max_items\": 1}}");
+  assertAbout(lenAt(first, "fields") == 1, first);
+  assertAbout(textAt(first, "fields.0.name") == "x", first);
+  assertAbout(sameJson(first, "meta.truncated", "true"), first);
+  let token = textAt(first, "meta.continuation");
+  assertAbout(String.len(token) > 0, first);
+  let second = call(sai, "type.inspect", "\{\"type\": \{\"module\": \"main\", \"name\": \"Point\"}, \"output_budget\": \{\"max_items\": 1}, \"continuation\": \"{token}\"}");
+  assertAbout(lenAt(second, "fields") == 1, second);
+  assertAbout(textAt(second, "fields.0.name") == "y", second);
+  assertAbout(sameJson(second, "meta.truncated", "false"), second);
+  assertAbout(sameJson(second, "meta.continuation", "null"), second);
+  let error = callError(sai, "type.inspect", "\{\"type\": \{\"module\": \"main\", \"name\": \"Shape\"}, \"continuation\": \"{token}\"}");
+  assert(callErrorText(error) == "continuation.invalid");
+}
+
+test "acceptsValidatingOutputBudgetLimitsAndContinuationSyntax" {
+  let sai = saiAt(saiProject(defaultTypes(), defaultSource()));
+  let budgets: Array<str, 3> = ["\{}", "\{ \"max_bytes\": 1 }", "\{ \"max_items\": 2001 }"];
+
+  for (let budget in budgets) {
+    let error = callError(sai, "type.inspect", "\{\"type\": \{\"module\": \"main\", \"name\": \"Point\"}, \"output_budget\": {budget}}");
+    assert(str.startsWith(callErrorText(error), "invalid params"));
+  }
+
+  let error = callError(sai, "type.inspect", "\{\"type\": \{\"module\": \"main\", \"name\": \"Point\"}, \"continuation\": \"not-a-token\"}");
+  assert(callErrorText(error) == "continuation.invalid");
+}
+
+test "acceptsByteBudgetLimitsEachPageAndContinuationsCoverAllItems" {
+  let root = saiProject(defaultTypes(), defaultSource());
+  let mut fields = String.new();
+  let mut expected: Vec<String> = Vec.new();
+  let mut index: usize = 0;
+
+  while (index < 20) {
+    if (index > 0) {
+      String.push(mut fields, " ");
+    }
+
+    String.push(mut fields, "field{index}: i32;");
+    Vec.push(mut expected, "field{index}");
+    index = index + 1;
+  }
+
+  writeFile(root, "types/main.srd", "type Many = \{ {fields} } type Huge = | Payload \{ {fields} }");
+  let sai = saiAt(root);
+  let mut continuation = String.new();
+  let mut names: Vec<String> = Vec.new();
+  let mut pageCount: usize = 0;
+  let mut more = true;
+
+  while (more) {
+    let tail = if (String.len(continuation) > 0) {
+      ", \"continuation\": \"{continuation}\""
+    }
+    else {
+      String.new()
+    };
+
+    let page = call(sai, "type.inspect", "\{\"type\": \{\"module\": \"main\", \"name\": \"Many\"}, \"output_budget\": \{\"max_bytes\": 600}{tail}}");
+    let written = Result.expect(page.write(), "the page writes");
+    assert(String.len(written) <= 600);
+    let mut field: usize = 0;
+
+    while (field < lenAt(page, "fields")) {
+      Vec.push(mut names, textAt(page, "fields.{field}.name"));
+      field = field + 1;
+    }
+
+    pageCount = pageCount + 1;
+
+    if (Option.unwrap(at(page, "meta.truncated").asBool())) {
+      continuation = textAt(page, "meta.continuation");
+      assert(pageCount < 20);
+    }
+    else {
+      more = false;
+    }
+  }
+
+  assert(Vec.len(names) == 20);
+  Vec.sort(mut expected);
+  assert(names == expected);
+  let error = callError(sai, "type.inspect", "\{\"type\": \{\"module\": \"main\", \"name\": \"Huge\"}, \"output_budget\": \{\"max_bytes\": 600, \"max_items\": 1}}");
+  assert(str.startsWith(callErrorText(error), "invalid params"));
+}
+
+// A `&dyn Fn` parameter shows as a dynamic function type with its effects.
+test "acceptsInspectingADynFnParameterWithItsEffects" {
+  let sai = saiAt(saiProject("", "let apply(f: dyn Fn(i32) -> i32 @effects(io, alloc), x: i32): i32 \{ return f(x); }"));
+  let inspected = call(sai, "symbol.inspect", symbolParams("apply", "function"));
+  assertAbout(textAt(inspected, "signature.parameters.0.type.kind") == "reference", inspected);
+
+  assertAbout(textAt(inspected, "signature.parameters.0.type.target.kind")
+    == "dynamic_function", inspected);
+
+  assertAbout(sameJson(inspected, "signature.parameters.0.type.target.effects", "[\"alloc\", \"io\"]"), inspected);
+
+  assertAbout(textAt(inspected, "signature.parameters.0.type.target.result.name")
+    == "i32", inspected);
+}
+
+// A trait is inspected like a type, and a type lists the traits it
+// implements.
+test "acceptsInspectingTraitsAndTheTraitsATypeImplements" {
+  let sai = saiAt(saiProject("type Counter = \{ count: i32; }trait Stream = \{ type Item; let next(mut this): Option<Self.Item>; }trait Convert<T> = \{ let from(move value: T): Self; }impl Counter = \{ when Stream \{ type Item = i32; } }impl Counter = \{ when Convert<i32>; }", "impl Counter = \{ when Stream \{ let next(this) \{ return Option.None; } } }impl Counter = \{ when Convert<i32> \{ let from(value) \{ return \{ count: value }; } } }"));
+  let sequence = call(sai, "type.inspect", typeParams("main", "Stream"));
+  assertAbout(textAt(sequence, "kind") == "trait", sequence);
+  assertAbout(sameJson(sequence, "associated_types", "[\"Item\"]"), sequence);
+  let convert = call(sai, "type.inspect", typeParams("main", "Convert"));
+  assertAbout(sameJson(convert, "type_parameters", "[\"T\"]"), convert);
+  let counter = call(sai, "type.inspect", typeParams("main", "Counter"));
+  assertAbout(sameJson(counter, "traits", "[\{ \"kind\": \"named\", \"module\": \"main\", \"name\": \"Convert\", \"arguments\": [\{ \"kind\": \"primitive\", \"name\": \"i32\" }] }, \{ \"kind\": \"named\", \"module\": \"main\", \"name\": \"Stream\", \"arguments\": [] }]"), counter);
+  let resolved = call(sai, "symbol.resolve", "\{\"module\": \"main\", \"name\": \"Stream\"}");
+  assertAbout(str.contains(jsonAt(resolved, ""), "\"trait\""), resolved);
+}
+
+// An `Fn` bound is a constraint.
+test "acceptsInspectingAnFnBound" {
+  let sai = saiAt(saiProject("", "let apply<F: Fn(i32) -> i32>(move f: F): i32 \{ return f(1); }"));
+  let apply = call(sai, "symbol.inspect", symbolParams("apply", "function"));
+  assertAbout(sameJson(apply, "constraints", "[\"F: Fn(i32) -> i32\"]"), apply);
+}
+
+// A `where` predicate on another type is a constraint too.
+test "acceptsInspectingAWherePredicateOnAnotherType" {
+  let sai = saiAt(saiProject("type Pair<T> = \{ a: T; b: T; }trait Echo = \{ let echo(this): i32; }impl<T: Echo> Pair<T> = \{ when Echo; }", "impl<T: Echo> Pair<T> = \{ when Echo \{ let echo(this) \{ return this.a.echo(); } } }let both<T>(move p: Pair<T>): i32 where T: Copy, Pair<T>: Echo \{ return p.echo(); }"));
+  let both = call(sai, "symbol.inspect", symbolParams("both", "function"));
+  assertAbout(sameJson(both, "constraints", "[\"T: Copy\", \"Pair<T>: Echo\"]"), both);
+}
+
+// A `dyn Trait` parameter shows its trait and its associated types.
+test "acceptsInspectingADynTraitParameterWithItsAssociatedTypes" {
+  let sai = saiAt(saiProject("@dyn trait Stream = \{ type Item; let next(mut this): Option<Self.Item>; }", "let first(mut s: dyn Stream<Item = i32>): Option<i32> \{ return s.next(); }"));
+  let inspected = call(sai, "symbol.inspect", symbolParams("first", "function"));
+  assertAbout(textAt(inspected, "signature.parameters.0.type.kind") == "reference", inspected);
+  assertAbout(sameJson(inspected, "signature.parameters.0.type.mutable", "true"), inspected);
+
+  assertAbout(textAt(inspected, "signature.parameters.0.type.target.kind")
+    == "dynamic_trait", inspected);
+
+  assertAbout(textAt(inspected, "signature.parameters.0.type.target.name") == "Stream", inspected);
+
+  assertAbout(textAt(inspected, "signature.parameters.0.type.target.associated.Item.name")
+    == "i32", inspected);
+}
+
+// A `dyn` type's `+ Send + Sync` (1.12.0, 03 §10.01).
+test "acceptsInspectingTheCapabilitiesADynTypeStates" {
+  let sai = saiAt(saiProject("@dyn trait Echo = \{ let echo(this): i32; }", "let run(f: dyn Fn() -> i32 + Send, s: dyn Echo + Sync + Send, g: dyn Fn() -> i32): i32 \{ return f() + s.echo() + g(); }"));
+  let inspected = call(sai, "symbol.inspect", symbolParams("run", "function"));
+  assertAbout(sameJson(inspected, "signature.parameters.0.type.target.capabilities", "[\"Send\"]"), inspected);
+  assertAbout(sameJson(inspected, "signature.parameters.1.type.target.capabilities", "[\"Send\", \"Sync\"]"), inspected);
+  // absent when none
+  assertAbout(!hasField(inspected, "signature.parameters.2.type.target", "capabilities"), inspected);
+}
+
+// The operator traits are prelude traits, and a type's operator impls echo in
+// its `traits`, `Rhs` filled in.
+test "acceptsInspectingOperatorTraitsAndATypesOperatorImpls" {
+  let sai = saiAt(saiProject("type Vec2 = \{ x: f32; y: f32; }impl Vec2 = \{ when Add \{ type Output = Vec2; let add(move this: Self, move other: Self): Vec2; } }impl Vec2 = \{ when Eq; }", "impl Vec2 = \{ when Add \{ let add(this, other) \{ return Vec2 \{ x: this.x + other.x; y: this.y + other.y; }; } } }impl Vec2 = \{ when Eq \{ let eq(this, other) \{ return this.x == other.x && this.y == other.y; } } }"));
+  let add = call(sai, "type.inspect", typeParams("core", "Add"));
+  assertAbout(textAt(add, "kind") == "trait", add);
+  assertAbout(sameJson(add, "type_parameters", "[\"Rhs\"]"), add);
+  assertAbout(sameJson(add, "associated_types", "[\"Output\"]"), add);
+  let vec2 = call(sai, "type.inspect", typeParams("main", "Vec2"));
+  assertAbout(sameJson(vec2, "traits", "[\{ \"kind\": \"named\", \"module\": \"core\", \"name\": \"Add\", \"arguments\": [\{ \"kind\": \"named\", \"module\": \"main\", \"name\": \"Vec2\", \"arguments\": [] }] }, \{ \"kind\": \"named\", \"module\": \"core\", \"name\": \"Eq\", \"arguments\": [] }]"), vec2);
+}
+
+// A valid `impl Copy` shows in the type's `traits`; an invalid one (T0052)
+// does not.
+test "acceptsInspectingWhichUserTypesAreCopy" {
+  let sai = saiAt(saiProject("type Point = \{ x: i32; } impl Point = \{ when Copy; }type Guard = \{ id: i32; } impl Guard = \{ let drop(mut this): unit; }impl Guard = \{ when Copy; }", "impl Guard = \{ let drop(mut this) \{} }"));
+  let point = call(sai, "type.inspect", typeParams("main", "Point"));
+  assertAbout(sameJson(point, "traits", "[\{ \"kind\": \"named\", \"module\": \"core\", \"name\": \"Copy\", \"arguments\": [] }]"), point);
+  let guard = call(sai, "type.inspect", typeParams("main", "Guard"));
+  assertAbout(!hasField(guard, "", "traits"), guard);
+}
+
+// A call through an `Fn` bound, a trait bound or a `dyn` has a stated set,
+// which never holds `panic`. A static bound takes `panic` at the call that
+// picks the closure or impl; a `dyn` call may always panic; a generic that
+// calls through a bound may panic.
+test "rejectsAFalsePureThroughABoundOrADyn" {
+  let root = saiProject("@dyn trait Check = \{ let check(this): i32; }type Calm = \{ v: i32; }type Wild = \{ v: i32; }impl Calm = \{ when Check; }impl Wild = \{ when Check; }", "impl Calm = \{ when Check \{ let check(this) \{ return this.v; } } }impl Wild = \{ when Check \{ let check(this) \{ panic(\"wild\"); return 0; } } }let apply<F>(move f: F): i32 where F: Fn() -> i32 \{ return f(); }let forward<G>(move g: G): i32 where G: Fn() -> i32 \{ return apply(move g); }let viaBound<C>(item: C): i32 where C: Check \{ return item.check(); }let viaDyn(f: dyn Fn() -> i32): i32 \{ return f(); }let viaDynTrait(item: dyn Check): i32 \{ return item.check(); }let fnBoundCalm(): i32 \{ return apply(() => \{ return 1; }); }let fnBoundWild(): i32 \{ return apply(() => \{ panic(\"x\"); return 0; }); }let forwardWild(): i32 \{ return forward(() => \{ panic(\"y\"); return 0; }); }let traitBoundCalm(): i32 \{ let calm = Calm \{ v: 1 }; return viaBound(calm); }let traitBoundWild(): i32 \{ let wild = Wild \{ v: 1 }; return viaBound(wild); }let dynCaller(): i32 \{ return viaDyn(() => \{ return 1; }); }");
+  let sai = saiAt(root);
+  let check = call(sai, "code.check", "\{\"project_root\": {jsonText(root)}}");
+  assertAbout(sameJson(check, "diagnostics", "[]"), check);
+
+  let cases: Array<(str, str), 9> = [
+    ("viaBound", "[\"panic\"]"),
+    ("viaDyn", "[\"panic\"]"),
+    ("viaDynTrait", "[\"panic\"]"),
+    ("fnBoundCalm", "[]"),
+    ("fnBoundWild", "[\"panic\"]"),
+    ("forwardWild", "[\"panic\"]"),
+    ("traitBoundCalm", "[]"),
+    ("traitBoundWild", "[\"panic\"]"),
+    ("dynCaller", "[\"panic\"]"),
+  ];
+
+  for (let entry in cases) {
+    let (name, names) = entry;
+    let inspected = call(sai, "symbol.inspect", symbolParams(name, "function"));
+    assertAbout(sameJson(inspected, "effects", "\{ \"status\": \"known\", \"names\": {names} }"), inspected);
+  }
+}
+
+test "acceptsInspectingAnInheritedMethod" {
+  let sai = saiAt(saiProject(inheritedTypes(), inheritedSource()));
+  let inspected = call(sai, "symbol.inspect", symbolParams("Square.doubled", "method"));
+  // the trait's signature
+  assertAbout(textAt(inspected, "signature.result.name") == "i32", inspected);
+  // inherited from the trait
+  assertAbout(sameJson(inspected, "inherited_from", "\{ \"module\": \"main\", \"name\": \"Measure\", \"kind\": \"trait\" }"), inspected);
+  let own = call(sai, "symbol.inspect", symbolParams("Square.area", "method"));
+  // a written method isn't inherited
+  assertAbout(at(own, "inherited_from").isNull(), own);
+}
+
+test "acceptsInspectingAnInheritedMethodAsDeclaredAndAnImplMethodAsComputed" {
+  // 03 §09.03.01: a trait states its methods' effects; an impl's body is
+  // computed.
+  let sai = saiAt(saiProject(inheritedTypes(), inheritedSource()));
+  let _ = initializeAt(sai, "1.21.0");
+  let cases: Array<(str, str), 2> = [("Square.doubled", "true"), ("Square.area", "false")];
+
+  for (let entry in cases) {
+    let (name, declared) = entry;
+    let inspected = call(sai, "symbol.inspect", symbolParams(name, "method"));
+    assertAbout(sameJson(inspected, "effects_declared", declared), inspected);
+  }
+}
+
+test "acceptsInspectingASectionMethodWithTheTraitAsItsSignatureSource" {
+  // 01 §05.04.06: the `.srd` section doesn't write the signature.
+  let sai = saiAt(saiProject("type Point = \{ x: i64; } trait Size = \{ let size(this): i64; } impl Point = \{ when Size; }", "impl Point = \{ when Size \{ let size(this) \{ return this.x; } } }\nlet main(): i64 \{ return Point \{ x: 1 }.size(); }"));
+  let before = call(sai, "symbol.inspect", symbolParams("Point.size", "method"));
+  // not before 1.22.0
+  assertAbout(!hasField(before, "", "signature_from"), before);
+  let _ = initializeAt(sai, "1.22.0");
+  let inspected = call(sai, "symbol.inspect", symbolParams("Point.size", "method"));
+  assertAbout(textAt(inspected, "signature.result.name") == "i64", inspected);
+  assertAbout(sameJson(inspected, "signature_from", "\{ \"module\": \"main\", \"name\": \"Size\", \"kind\": \"trait\" }"), inspected);
+}
+
+let shapeSchema(): str {
+  return "type Circle = \{ radius: f64; }\ntrait Shape = \{\n  let area(this): f64;\n  let scale(mut this, by: f64): unit;\n}\nimpl Circle = \{\n  when Shape;\n}\n";
+}
+
+// Runs `code.fix` round after round, as `struck fix` does, on the project
+// at `root`: the last result.
+let fixUntilDone(root: str): Json {
+  let sai = saiAt(root);
+  let mut last = call(sai, "code.fix", "\{}");
+  let mut rounds: usize = 1;
+
+  while (rounds < 8 && !sameJson(last, "edits", "[]")) {
+    last = call(sai, "code.fix", "\{}");
+    rounds = rounds + 1;
+  }
+
+  return last;
+}
+
+// The fixed text checks clean and is what `struck format` prints.
+let assertFixedAndFormatted(last: Json, text: str): unit {
+  assertAbout(sameJson(last, "diagnostics", "[]"), last);
+  let source = Result.expect(SourceFile.new(String.from("src/main.sr"), String.from(text)), "the fixed file fits a source file");
+  let formatted = Result.expect(formatSource(source), "the fixed file formats");
+  // the fix is not formatted
+  assert(formatted == text);
+}
+
+// A `when` section's missing method gets a stub in the `.sr` (01 §05.04.06).
+test "acceptsFixingAMissingMethodInASectionThatExists" {
+  let root = saiProject(shapeSchema(), "impl Circle = \{\n  when Shape \{\n    let area(this) \{ return this.radius; }\n  }\n}\n");
+  let last = fixUntilDone(root);
+  let text = readAt(root, "src/main.sr");
+  assert(str.contains(text, "    let scale(this, by) \{\n      panic(\"not implemented: Circle.scale\");\n    }\n"));
+  assertFixedAndFormatted(last, text);
+}
+
+test "acceptsFixingTwoMissingMethodsWithNoSection" {
+  let root = saiProject(shapeSchema(), "impl Circle = \{\n}\n");
+  let last = fixUntilDone(root);
+  let text = readAt(root, "src/main.sr");
+  assert(countOf(text, "when Shape \{") == 1);
+
+  assert(str.contains(text, "panic(\"not implemented: Circle.area\");")
+    && str.contains(text, "panic(\"not implemented: Circle.scale\");"));
+
+  assertFixedAndFormatted(last, text);
+}
+
+test "acceptsFixingAMissingMethodWithNoImplBlock" {
+  let root = saiProject(shapeSchema(), "let main(): i32 \{ return 0; }\n");
+  let last = fixUntilDone(root);
+  let text = readAt(root, "src/main.sr");
+  assert(str.contains(text, "impl Circle = \{\n  when Shape \{\n"));
+  assert(countOf(text, "panic(\"not implemented") == 2);
+  assertFixedAndFormatted(last, text);
+}
+
+test "acceptsFixingAMissingMethodInASectionWithNoBody" {
+  let root = saiProject(shapeSchema(), "impl Circle = \{\n  when Shape;\n}\n");
+  let last = fixUntilDone(root);
+  let text = readAt(root, "src/main.sr");
+  assert(countOf(text, "panic(\"not implemented") == 2);
+  assertFixedAndFormatted(last, text);
+}
+
+test "acceptsFixingAMissingMethodInAnImplBlockOnOneLine" {
+  let root = saiProject(shapeSchema(), "impl Circle = \{}\n");
+  let last = fixUntilDone(root);
+  let text = readAt(root, "src/main.sr");
+  assert(countOf(text, "panic(\"not implemented") == 2);
+  assertFixedAndFormatted(last, text);
+}

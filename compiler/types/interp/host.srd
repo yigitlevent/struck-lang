@@ -1,0 +1,170 @@
+// The host's side of a run's inputs (04 §11.01.06 "Run inputs"): the
+// runtime's console, file, clock, entropy, resolver and process operations
+// as a native program has them, through the standard library. A handle is
+// an index into the table of its kind.
+type HostIo = {
+  // Standard input read a block at a time, and how much of it was taken.
+  pub stdin: Vec<u8>;
+  pub stdinAt: usize;
+  pub files: Vec<Option<File>>;
+  // The kind of the last failed operation, as `RawFile.lastError` gives it.
+  pub lastError: i32;
+  // The names the last listing, `current`, `canonical` or `executable`
+  // kept, and the addresses of the last lookup.
+  pub names: Vec<Vec<u8>>;
+  pub found: Vec<Vec<u8>>;
+  // The reading the monotonic clock counts from.
+  pub origin: Option<Instant>;
+  pub random: Option<Random>;
+  // The command being built.
+  pub program: String;
+  pub arguments: Vec<String>;
+  pub variables: Vec<(String, String)>;
+  pub folder: Option<String>;
+  pub children: Vec<Option<HostChild>>;
+  pub pipes: Vec<Option<HostPipe>>;
+  // Whether the console's writes are kept as a test's are, for a run whose
+  // output is read back (SAI `run.watch`), not written.
+  pub capture: bool;
+  // A flag another thread sets to stop the run, and the nanoseconds of the
+  // monotonic clock it may run for; `stopped` reads both every 1,024 steps.
+  pub cancel: Option<Arc<AtomicBool>>;
+  pub limit: Option<i64>;
+  pub ticks: u32;
+  // The helper the run calls C through (04 §12.05 "C calls from the
+  // interpreter"): its program and the functions it numbers, or why there
+  // is none; started at the first C call.
+  pub bridgeProgram: Option<String>;
+  pub bridgeImports: Vec<String>;
+  pub bridgeExports: Vec<String>;
+  pub bridgeError: Option<String>;
+  pub bridge: Option<CBridge>;
+  // Where a save's new version arrives, for a run that keeps its state.
+  pub swaps: Option<Arc<SwapBox>>;
+}
+
+// A save's new version for a run that keeps its state (05 §14.01.04
+// "Keeping state"): the lowered program, the symbols whose body changed,
+// and the functions the save changed, for the report.
+type SwapRequest = {
+  pub module: IrModule;
+  pub changed: Vec<String>;
+  pub names: Vec<String>;
+}
+
+// What the run did with a new version: swapped it in, or stopped to start
+// over, and why.
+type SwapOutcome =
+  | Swapped { names: Vec<String> }
+  | Restart { cause: String }
+
+// Where the watch loop leaves a new version and the run says what it did
+// with it: the run looks at `ready` at each call.
+type SwapBox = {
+  pub ready: AtomicBool;
+  pub pending: Mutex<Option<SwapRequest>>;
+  pub outcome: Mutex<Option<SwapOutcome>>;
+}
+
+// The running helper: the ends of its pipes, and the blocks it holds a
+// mirror of, by number.
+type CBridge = {
+  pub child: Child;
+  pub input: Pipe;
+  pub output: Pipe;
+  pub errors: Pipe;
+  pub mirrored: OrderedSet<u32>;
+}
+
+// How a host run is watched (05 §14.01.04 "Watching"): whether its
+// console writes are kept instead of written, the flag that stops it, and
+// the milliseconds it may run for.
+type HostOptions = {
+  pub capture: bool;
+  pub cancel: Option<Arc<AtomicBool>>;
+  pub millis: Option<i64>;
+  // The helper that calls C, its numbering, or why there is none.
+  pub bridgeProgram: Option<String>;
+  pub bridgeImports: Vec<String>;
+  pub bridgeExports: Vec<String>;
+  pub bridgeError: Option<String>;
+  // Where a save's new version arrives, for `--keep-state`.
+  pub swaps: Option<Arc<SwapBox>>;
+}
+
+// A started child: its process while it runs piped, the code of one
+// started with the parent's console, which ran to its end, and the handles
+// of its three pipes, -1 for none.
+type HostChild = {
+  pub child: Option<Child>;
+  pub ended: Option<i64>;
+  pub pipes: Array<i64, 3>;
+}
+
+// An end of a pipe: the pipe while it is open, the bytes read from it and
+// not yet taken, and whether it ended.
+type HostPipe = {
+  pub pipe: Option<Pipe>;
+  pub writer: bool;
+  pub bytes: Vec<u8>;
+  pub at: usize;
+  pub ended: bool;
+}
+
+impl HostIo = {
+  // The host's operations, the clock counting from now.
+  let new(): HostIo;
+  // A table with nothing open, for a run that never reaches the host.
+  let empty(): HostIo;
+  // Fails with `error`'s kind: -1.
+  let fail(mut this, error: IoError): i32;
+  let consoleByte(mut this): i32;
+  let consoleBuffered(this): usize;
+  let consoleWait(mut this, milliseconds: i64): i32;
+  let writeOut(mut this, byte: u8): unit;
+  let flushOut(mut this): unit;
+  let fileOpen(mut this, path: str, mode: u32): i64;
+  let fileByte(mut this, handle: i64): i32;
+  // Up to `length` bytes of the file, fewer at its end; `None` when the
+  // read failed.
+  let fileInto(mut this, handle: i64, length: u64): Option<Vec<u8>>;
+  let fileWriteByte(mut this, handle: i64, byte: u8): i32;
+  let fileSeek(mut this, handle: i64, position: u64): i32;
+  let filePosition(mut this, handle: i64): i64;
+  let fileSync(mut this, handle: i64): i32;
+  let fileClose(mut this, handle: i64): i32;
+  let rename(mut this, source: str, target: str): i32;
+  let remove(mut this, path: str): i32;
+  let kind(mut this, path: str, follow: bool): i32;
+  let size(mut this, path: str): i64;
+  let modified(mut this, path: str): i64;
+  let makeFolder(mut this, path: str): i32;
+  let removeFolder(mut this, path: str): i32;
+  let setPermissions(mut this, path: str, mode: u32): i32;
+  let list(mut this, path: str): i64;
+  let current(mut this): i64;
+  let canonical(mut this, path: str): i64;
+  let executable(mut this): i64;
+  let commandBegin(mut this, program: str): unit;
+  let commandArgument(mut this, value: str): unit;
+  let commandVariable(mut this, name: str, value: str): unit;
+  let commandFolder(mut this, path: str): unit;
+  let start(mut this, piped: bool): i64;
+  let pipe(this, child: i64, which: u32): i64;
+  let pipeRead(mut this, handle: i64): i32;
+  let pipeBuffered(this, handle: i64): usize;
+  let pipeWrite(mut this, handle: i64, byte: u8): i32;
+  let pipeClose(mut this, handle: i64): i32;
+  let pipeMove(mut this, handle: i64): i64;
+  let drain(mut this, child: i64): i32;
+  let drainPipe(mut this, handle: i64): unit;
+  let wait(mut this, child: i64): i64;
+  let kill(mut this, child: i64): i32;
+  let release(mut this, child: i64): unit;
+  let lookup(mut this, host: str): i32;
+  let clock(this, system: bool): u64;
+  let entropy(mut this): u64;
+  let sleep(this, nanos: i64): unit;
+  // Whether the run should stop: the flag is set or the time is up.
+  let stopped(mut this): bool;
+}

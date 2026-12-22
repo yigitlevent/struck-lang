@@ -1,0 +1,391 @@
+import layout:layouter(typeLayout);
+import target(defaultTarget, hostTargetFor, supportedTriples, target);
+import typecheck(displayType, layoutTypeName, primitiveType);
+
+
+let key(name: str): SymbolKey {
+  return SymbolKey {
+    module: Vec.from([String.from("a")]);
+    name: String.from(name);
+    kind: SymbolKind.Type;
+  };
+}
+
+let named(name: str): Type { return Type.Named { key: key(name); arguments: Vec.new() }; }
+
+let integer(signed: bool, bits: u16): Type { return Type.Integer { signed: signed; bits: bits }; }
+
+let byte(): Type { return integer(true, 8); }
+
+let float(bits: u8): Type { return Type.Float { bits: bits }; }
+
+let pointerTo(mutable: bool, move pointee: Type): Type {
+  return Type.Reference { mutable: mutable; target: Box.new(move pointee) };
+}
+
+let field(name: str, move ty: Type): (String, Type) { return (String.from(name), ty); }
+
+let noAttributes(): Vec<Attribute> { return Vec.new(); }
+
+let attribute(name: str, move arguments: Vec<AttributeArgument>): Vec<Attribute> {
+  return Vec.from([
+    Attribute {
+      name: String.from(name);
+      arguments: arguments;
+      argumentSpans: Vec.new();
+      span: Span { start: 0; end: 1 };
+    },
+  ]);
+}
+
+// `@align(text)`.
+let alignTo(text: str): Vec<Attribute> {
+  return attribute("align", Vec.from([
+    AttributeArgument.Literal { literal: Literal.Integer { text: String.from(text) } },
+  ]));
+}
+
+// `@repr(name)`.
+let reprOf(name: str): Vec<Attribute> {
+  return attribute("repr", Vec.from([AttributeArgument.Identifier { name: String.from(name) }]));
+}
+
+let declare(mut declared: TypeTable, name: str, move fields: Vec<(String, Type)>, move attributes: Vec<Attribute>): unit {
+  let entry = RecordEntry {
+    fields: fields;
+    attributes: attributes;
+    parameters: Vec.new();
+    flattened: Vec.new();
+    hasHandles: false;
+  };
+
+  let _ = OrderedMap.insert(mut declared.records, key(name), move entry);
+}
+
+// A table with the one record `name`.
+let tableOf(name: str, move fields: Vec<(String, Type)>, move attributes: Vec<Attribute>): TypeTable {
+  let mut declared = TypeTable.new();
+  declare(mut declared, name, move fields, move attributes);
+  return declared;
+}
+
+let packed(ty: Type, declared: TypeTable): LayoutFacts {
+  return match (typeLayout(ty, declared)) {
+    | Ok { value: facts }  => { facts }
+    | Err { error: error } => { panic(error.reason) }
+  };
+}
+
+// The code of the error that laying out `ty` gives.
+let layoutCode(ty: Type, declared: TypeTable): String {
+  return match (typeLayout(ty, declared)) {
+    | Ok { value: _ }      => { String.from("laid out") }
+    | Err { error: error } => { error.code.clone() }
+  };
+}
+
+// `size alignment padding`.
+let sizes(facts: LayoutFacts): String { return "{facts.size} {facts.alignment} {facts.padding}"; }
+
+// Each field's offset, separated by spaces.
+let offsets(facts: LayoutFacts): String {
+  let mut text = String.new();
+
+  for (let slot in facts.fields) {
+    String.push(mut text, "{slot.offset} ");
+  }
+
+  return text;
+}
+
+test "acceptsFixedPrimitiveSizes" {
+  let declared = TypeTable.new();
+
+  let cases: Vec<(Type, u64, u64)> = Vec.from([
+    (integer(false, 8), 1, 1),
+    (integer(true, 32), 4, 4),
+    (integer(true, 128), 16, 16),
+    (float(16), 2, 2),
+    (float(32), 4, 4),
+    (float(64), 8, 8),
+    (Type.Bool, 1, 1),
+    (Type.Char, 4, 4),
+    (Type.Isize, 8, 8),
+    (Type.Usize, 8, 8),
+    (Type.Str, 16, 8),
+  ]);
+
+  for (let entry in cases) {
+    if (entry is (ty, size, alignment)) {
+      let facts = packed(ty, declared);
+      assert(facts.size == size && facts.alignment == alignment);
+      assert(Vec.len(facts.fields) == 0);
+    }
+  }
+
+  assert(packed(Type.Unit, declared).size == 0);
+  assert(packed(pointerTo(false, byte()), declared).size == defaultTarget().pointerSize);
+}
+
+test "acceptsRecordFieldsPackedInDeclarationOrder" {
+  let mut declared = tableOf("Inner", Vec.from([field("a", byte())]), noAttributes());
+
+  declare(mut declared, "Outer", Vec.from([
+    field("a", byte()),
+    field("b", integer(true, 64)),
+    field("c", float(32)),
+    field("d", named("Inner")),
+  ]), noAttributes());
+
+  let facts = packed(named("Outer"), declared);
+  assert(facts.representation == Representation.Struck);
+  assert(sizes(facts) == "24 8 10");
+  let mut slots = String.new();
+
+  for (let slot in facts.fields) {
+    String.push(mut slots, "{slot.name} {slot.offset} {slot.size} {slot.padding}, ");
+  }
+
+  assert(slots == "a 0 1 0, b 8 8 7, c 16 4 0, d 20 1 0, ");
+}
+
+// 06 §15.09.06: an `f16` is 2 bytes, aligned to 2, in a record as alone.
+test "acceptsF16FieldsAtTwoBytes" {
+  let declared = tableOf("Vertex", Vec.from([
+    field("u", float(16)),
+    field("v", float(16)),
+    field("w", byte()),
+  ]), noAttributes());
+
+  let facts = packed(named("Vertex"), declared);
+  assert(facts.size == 6 && facts.alignment == 2);
+  assert(offsets(facts) == "0 2 4 ");
+}
+
+test "acceptsReprCAsTheCRepresentationGuarantee" {
+  let facts = packed(named("Vec3"), tableOf("Vec3", Vec.from([
+    field("x", float(32)),
+    field("y", float(32)),
+    field("z", float(32)),
+  ]), reprOf("C")));
+
+  assert(facts.representation == Representation.C);
+  assert(facts.size == 12 && facts.alignment == 4);
+}
+
+test "acceptsAnAlignThatRaisesTheEffectiveAlignmentAndSize" {
+  let mut declared = tableOf("Vec3", Vec.from([
+    field("x", float(32)),
+    field("y", float(32)),
+    field("z", float(32)),
+  ]), alignTo("16"));
+
+  declare(mut declared, "Embedded", Vec.from([field("v", named("Vec3"))]), noAttributes());
+  assert(sizes(packed(named("Vec3"), declared)) == "16 16 4");
+  // The embedded field inherits the aligned record's alignment.
+  let facts = packed(named("Embedded"), declared);
+  assert(facts.size == 16 && facts.alignment == 16);
+}
+
+test "acceptsANestedAlignOnEmbeddedRecordFields" {
+  let mut declared = tableOf("Padded", Vec.from([
+    field("x", float(32)),
+    field("y", float(32)),
+    field("z", float(32)),
+  ]), alignTo("16"));
+
+  declare(mut declared, "Holder", Vec.from([field("p", named("Padded"))]), noAttributes());
+  let facts = packed(named("Holder"), declared);
+  assert(facts.fields[0].alignment == 16);
+  assert(facts.size == 16);
+  // Embedding under `@repr(C)` on the holder does not change the embedded
+  // field's own alignment.
+  declare(mut declared, "CHolder", Vec.from([field("p", named("Padded"))]), reprOf("C"));
+  let holder = packed(named("CHolder"), declared);
+  assert(holder.representation == Representation.C);
+  assert(holder.fields[0].alignment == 16);
+}
+
+test "rejectsInvalidAlignmentRequests" {
+  // Non-power-of-two, above maximum, zero, and below the natural alignment of
+  // a field are all `layout.invalid_alignment` (B0002).
+  let texts: Array<str, 4> = ["3", "32", "0", "1"];
+
+  for (let text in texts) {
+    let declared = tableOf("Vec3", Vec.from([field("x", float(32))]), alignTo(text));
+    assert(layoutCode(named("Vec3"), declared) == "B0002");
+  }
+}
+
+test "rejectsUnsupportedTypeShapes" {
+  let declared = TypeTable.new();
+  // A mutable reference is a pointer, like a shared one.
+  let pointer = packed(pointerTo(true, byte()), declared);
+  assert(pointer.size == 8 && pointer.alignment == 8);
+
+  // A function value is one code pointer.
+  let function = packed(Type.Function {
+    parameters: Vec.from([byte()]);
+    result: Box.new(Type.Unit);
+  }, declared);
+
+  assert(function.size == 8 && function.alignment == 8);
+
+  // A `dyn Fn` has no size of its own.
+  let dynamic = Type.DynamicFunction {
+    parameters: Vec.new();
+    result: Box.new(Type.Unit);
+    effects: EffectSet.empty();
+    capabilities: Capabilities { send: false; sync: false };
+  };
+
+  assert(layoutCode(dynamic, declared) == "B0001");
+  // Resolved name that is not a plain record (unknown to the record table).
+  assert(layoutCode(named("NotARecord"), declared) == "B0001");
+}
+
+test "rejectsInvalidReprArguments" {
+  // Missing argument.
+  let missing = tableOf("Vec3", Vec.from([field("x", float(32))]), attribute("repr", Vec.new()));
+  assert(layoutCode(named("Vec3"), missing) == "B0001");
+  // Non-C representation.
+  let other = tableOf("Vec3", Vec.from([field("x", float(32))]), reprOf("packed"));
+  assert(layoutCode(named("Vec3"), other) == "B0001");
+}
+
+// `char` is a 4-byte Unicode scalar with 4-byte alignment.
+test "acceptsCharAlignmentInARecord" {
+  let declared = tableOf("Glyph", Vec.from([
+    field("tag", integer(false, 8)),
+    field("value", Type.Char),
+  ]), noAttributes());
+
+  let facts = packed(named("Glyph"), declared);
+  assert(sizes(facts) == "8 4 3");
+  assert(facts.fields[1].offset == 4);
+}
+
+// Each record is packed once. Every level holds the next
+// one twice, so repacking at each level would take 4^20 steps.
+test "acceptsDeeplyNestedRecordsLaidOutOncePerRecord" {
+  let mut declared = tableOf("R20", Vec.from([field("v", byte())]), noAttributes());
+  let mut level: usize = 20;
+
+  while (level > 0) {
+    let inner = "R{level}";
+    level = level - 1;
+
+    declare(mut declared, "R{level}", Vec.from([
+      field("a", named(inner)),
+      field("b", named(inner)),
+    ]), alignTo("1"));
+  }
+
+  assert(packed(named("R0"), declared).size == 1048576);
+}
+
+// A requested alignment pads the end, not the fields.
+test "acceptsARequestedAlignmentThatMovesNoFieldOffset" {
+  let declared = tableOf("Pair", Vec.from([field("a", byte()), field("b", byte())]), alignTo("8"));
+  let facts = packed(named("Pair"), declared);
+  assert(sizes(facts) == "8 8 6");
+  assert(offsets(facts) == "0 1 ");
+}
+
+// 05 §14.01.01: `struck init` writes the machine's own triple when the
+// table has it, and the first entry otherwise.
+test "acceptsTheHostTargetForAMachineTheTableHolds" {
+  assert(hostTargetFor("aarch64", "linux").triple == "aarch64-unknown-linux-gnu");
+  assert(hostTargetFor("x86_64", "linux").triple == "x86_64-unknown-linux-gnu");
+  // Not in the table.
+  assert(hostTargetFor("riscv64", "linux").triple == "x86_64-unknown-linux-gnu");
+  assert(hostTargetFor("x86_64", "freebsd").triple == "x86_64-unknown-linux-gnu");
+  // A Mac names its architecture `arm64`.
+  assert(hostTargetFor("arm64", "macos").triple == "aarch64-apple-darwin");
+  assert(hostTargetFor("aarch64", "macos").triple == "aarch64-apple-darwin");
+  // Intel Macs are not in the table.
+  assert(hostTargetFor("x86_64", "macos").triple == "x86_64-unknown-linux-gnu");
+  assert(hostTargetFor("x86_64", "windows").triple == "x86_64-pc-windows-msvc");
+  assert(hostTargetFor("aarch64", "windows").triple == "x86_64-unknown-linux-gnu");
+}
+
+test "acceptsTheFourEntriesOfTheTargetTable" {
+  let triples = supportedTriples();
+  assert(Vec.len(triples) == 4);
+  assert(triples[0] == "x86_64-unknown-linux-gnu" && triples[1] == "aarch64-unknown-linux-gnu");
+  assert(triples[2] == "aarch64-apple-darwin" && triples[3] == "x86_64-pc-windows-msvc");
+  let host = Option.unwrap(target("x86_64-unknown-linux-gnu"));
+  assert(host.pointerSize == 8 && host.maxAlignment == 16 && host.int128Alignment == 16);
+  assert(defaultTarget().triple == host.triple);
+  let arm = Option.unwrap(target("aarch64-unknown-linux-gnu"));
+  assert(arm.pointerSize == 8 && arm.maxAlignment == 16 && arm.int128Alignment == 16);
+  assert(Vec.len(arm.cAbis) == 1 && arm.cAbis[0] == "C");
+  // Apple's ARM64 ABI has the caller extend a narrow integer argument, as
+  // SysV AMD64 does and AAPCS64 on Linux doesn't (04 §12.05).
+  let mac = Option.unwrap(target("aarch64-apple-darwin"));
+  assert(mac.pointerSize == 8 && mac.maxAlignment == 16 && mac.int128Alignment == 16);
+  assert(Vec.len(mac.cAbis) == 1 && mac.cAbis[0] == "C");
+  assert(mac.cExtendsNarrow && host.cExtendsNarrow && !arm.cExtendsNarrow);
+  assert(Option.isNone(target("x86_64-apple-darwin")));
+  // The Windows x64 ABI extends no narrow integer (04 §12.05).
+  let windows = Option.unwrap(target("x86_64-pc-windows-msvc"));
+  assert(windows.pointerSize == 8 && windows.maxAlignment == 16 && windows.int128Alignment == 16);
+  assert(Vec.len(windows.cAbis) == 1 && windows.cAbis[0] == "C" && !windows.cExtendsNarrow);
+}
+
+test "acceptsLayoutFactsFromTheTargetItIsGiven" {
+  let mut declared = tableOf("Pair", Vec.from([
+    field("a", byte()),
+    field("r", pointerTo(false, byte())),
+  ]), noAttributes());
+
+  declare(mut declared, "Wide", Vec.from([
+    field("a", byte()),
+    field("w", integer(true, 128)),
+  ]), noAttributes());
+
+  declare(mut declared, "Aligned", Vec.from([field("a", byte())]), alignTo("16"));
+  // The same declarations on the table's own target.
+  let host = packed(named("Pair"), declared);
+  assert(host.size == 16 && host.target == "x86_64-unknown-linux-gnu");
+  assert(packed(named("Wide"), declared).size == 32);
+  assert(layoutCode(named("Aligned"), declared) == "laid out");
+
+  // And on one with 4-byte pointers, an 8-byte `i128` alignment and an 8-byte
+  // largest alignment: layout reads each from the entry it is given.
+  declared.target = TargetEntry {
+    triple: String.from("test-narrow");
+    pointerSize: 4;
+    maxAlignment: 8;
+    int128Alignment: 8;
+    cAbis: Vec.from([String.from("C")]);
+    cExtendsNarrow: true;
+  };
+
+  let pair = packed(named("Pair"), declared);
+  assert(pair.size == 8 && pair.alignment == 4 && pair.target == "test-narrow");
+  assert(packed(pointerTo(false, Type.Str), declared).size == 8);
+  assert(packed(named("Wide"), declared).size == 24);
+  assert(layoutCode(named("Aligned"), declared) == "B0002");
+}
+
+test "acceptsTheTypeCheckersPrimitives" {
+  let names: Array<str, 9> = ["unit", "never", "bool", "char", "str", "i8", "u128", "isize", "f64"];
+
+  for (let name in names) {
+    assert(layoutTypeName(Option.unwrap(primitiveType(name))) == name);
+  }
+
+  assert(Option.isNone(primitiveType("Point")));
+}
+
+test "acceptsTypeNamesWithoutModulesOrCallables" {
+  let point = Type.Named { key: key("Point"); arguments: Vec.from([byte()]) };
+  assert(layoutTypeName(point) == "Point<i8>");
+  assert(displayType(point) == "a:Point<i8>");
+  let function = Type.Function { parameters: Vec.from([byte()]); result: Box.new(Type.Unit) };
+  assert(layoutTypeName(function) == "?");
+  assert(layoutTypeName(Type.Error) == "?");
+  let nested = Type.Tuple { elements: Vec.from([pointerTo(true, move point), function]) };
+  assert(layoutTypeName(nested) == "(&mut Point<i8>, ?)");
+}

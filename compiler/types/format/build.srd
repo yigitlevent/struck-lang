@@ -38,19 +38,100 @@ impl Blanks = {
   when Copy;
 }
 
-// The builder of a document. Rust borrows the source text, the tokens and
-// the comments; here the methods take them as parameters (`text: String`,
-// `tokens: Vec<Token>`, `comments: Vec<Comment>`).
+// The builder of a document. It owns the source text, the tokens (without
+// the end-of-file token) and the comments, and walks them with the syntax
+// tree in source order.
 type Builder = {
+  pub text: String;
+  pub tokens: Vec<Token>;
+  pub comments: Vec<Comment>;
   pub roles: Roles;
-  nextComment: usize;
+  pub nextComment: usize;
   pub cursor: usize;
   pub last: Last;
   // Where the last token or comment printed ends in the source.
-  lastEnd: u32;
+  pub lastEnd: u32;
   // How many indents deep the document being built is.
   pub depth: usize;
+  // The columns past `depth` indents: the match arm bodies round the
+  // document being built each indent past the arm's `| ` (06 §15.15
+  // "`match`").
+  pub armColumns: usize;
   // The condition or `for` header part being printed, whose operator
   // chains stay on their line (06 §15.15.01 "Width").
   pub condition: Option<Span>;
+}
+
+impl Builder = {
+  let new(move text: String, move tokens: Vec<Token>, move comments: Vec<Comment>, move roles: Roles): Builder;
+  // The source text of the token at `at`.
+  let tokenText(this, at: usize): String;
+  let symbolAt(this, at: usize): Option<Symbol>;
+  // Whether the token at `at` is `symbol`; Rust's `is`.
+  let isSymbol(this, at: usize, symbol: Symbol): bool;
+  let isKeyword(this, at: usize, keyword: Keyword): bool;
+  // The first token that starts at or after `position`.
+  let first(this, position: u32): usize;
+  // The tokens inside `span`, as a half-open range.
+  let range(this, span: Span): (usize, usize);
+  let startOf(this, at: usize): u32;
+  let newlines(this, start: u32, to: u32): usize;
+  let commentText(this, comment: Comment): String;
+  // The bracket that closes the one at `open`, counting `(`, `[`, `{`
+  // and the `<` of type arguments.
+  let matching(this, open: usize): usize;
+  // Prints the token at `at`, after the comments before it.
+  let emit(mut this, at: usize, mut out: Vec<Doc>): unit;
+  // Prints every token before `end` not yet printed, flat.
+  let to(mut this, end: usize, mut out: Vec<Doc>): unit;
+  // Leaves out the token at `at` without printing it.
+  let dropToken(mut this, at: usize): unit;
+  // A break the document decides: no space follows it. A comment after
+  // the code on the line before it stays on that line.
+  let line(mut this, move doc: Doc, mut out: Vec<Doc>): unit;
+  // Rust's `indented`, in two halves: `indentStart` goes one level deeper,
+  // the code is built into a fresh list, and `indentEnd` comes back out and
+  // wraps the list in an indented document.
+  let indentStart(mut this): unit;
+  let indentEnd(mut this, move docs: Vec<Doc>): Doc;
+  // A forced break; one level deeper after a comment inside a line of code.
+  let hardBreak(this, continuation: bool): Doc;
+  // The comments before `position` that are inside a line of code.
+  let commentsBefore(mut this, position: u32, mut out: Vec<Doc>): unit;
+  // Whether any comment starts inside `span`.
+  let hasCommentIn(this, span: Span): bool;
+  // The comments on their own lines before the token at `before`: each
+  // with its line break, and a blank line after it if the author left one.
+  let lead(mut this, before: usize): (Vec<Doc>, bool);
+  let leadUntil(mut this, limit: u32): (Vec<Doc>, bool);
+  // The comments at the top of the file that a blank line separates
+  // from its first declaration: they stay first when imports are sorted.
+  let head(mut this): Vec<Doc>;
+  // The comments after the code on its last line.
+  let trail(mut this): Vec<Doc>;
+  // The comments left before the token at `before`, each on its own
+  // line: those at the end of a block.
+  let endComments(mut this, before: usize, mut out: Vec<Doc>): unit;
+  // Rust's `piece`, in two halves: `pieceBegin` takes the comments before
+  // the cursor, then the caller builds the piece's docs, and `pieceEnd`
+  // prints every token before `end` and renders the piece at this depth.
+  let pieceBegin(mut this): (Vec<Doc>, bool);
+  let pieceEnd(mut this, end: usize, move mut docs: Vec<Doc>, move lead: Vec<Doc>, blankBefore: bool): BuildPiece;
+  // Where each item's tokens end, given the items' spans: a `;` after
+  // an item is its own; any other token between two items starts the
+  // next (an `export`, an attribute, `parallel`).
+  let ends(this, spans: Vec<Span>, regionEnd: usize): Vec<usize>;
+  // The pieces, one per line, with the blank lines 06 §15.15 asks
+  // for between them.
+  let join(move mut pieces: Vec<BuildPiece>, blanks: Blanks): Vec<Doc>;
+  // Whether a space goes between the tokens at `previous` and `next`.
+  let space(this, previous: usize, next: usize): bool;
+  let generic(this, at: usize, symbol: Symbol): bool;
+  let unary(this, at: usize): bool;
+  // An identifier, a literal, `this`, `Self`, `$` or `_`: what a call's
+  // `(` follows directly.
+  let word(this, at: usize): bool;
+  let wantedSpace(this, previous: usize, next: usize): bool;
+  // Whether the two tokens, written together, would read as other tokens.
+  let wouldJoin(this, previous: usize, next: usize): bool;
 }

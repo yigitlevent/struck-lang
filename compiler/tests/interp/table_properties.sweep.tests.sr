@@ -1,0 +1,451 @@
+import fuzz:test_helpers(fuzzCases);
+import interp:test_helpers(returns);
+
+
+// Random sequences of table operations against a model (02 §07.01, §07.04).
+//
+// Each case is a random sequence of table operations, written as a Struck
+// function. A model runs the same sequence. After every operation the Struck
+// code checks, against the model's values:
+//
+// - the row count, and that every column has that many entries;
+// - that each row's fields still belong together (`health` is `id * 10`,
+//   `position` is `{ x: id; y: 0 }`), read both by column and by row view;
+// - the order of the rows (a hash of the `id` column);
+// - what every handle finds.
+//
+// The `try` forms run with no budget, so they succeed. A case returns the
+// number of the first step that disagrees, or 0. The generator is seeded, so
+// a failure reproduces from the seed: `STRUCK_FUZZ_CASES` sets how many cases
+// run (default 200), `STRUCK_FUZZ_SEED` changes the seed.
+
+// Cases per program: one project check covers this many.
+let batchSize(): usize { return 10; }
+
+// Operations per case.
+let stepCount(): usize { return 16; }
+
+let tableTypes(): str {
+  return "type Vec2 = \{ x: i32; y: i32; } impl Vec2 = \{ when Copy; }@handles table Player \{ id: i32; position: Vec2; health: i32; }";
+}
+
+// `make(n)` builds row `n`. `check(t)` returns the hash of the `id` column in
+// row order, or -1 if a row's fields don't belong together or a column's
+// length differs from the table's. `id` and `gone` read what a handle lookup
+// or `removeHandle` gave, 0 for none.
+let tableHelpers(): str {
+  return "let make(n: i32): Player \{ return Player \{ id: n; position: Vec2 \{ x: n; y: 0; }; health: n * 10; }; }let id(found: Option<Row<Player>>): i32 \{ return match (found) \{ Some \{ value: r } => \{ r.id } None => \{ 0 } }; }let gone(move found: Option<Player>): i32 \{ return match (found) \{ Some \{ value: p } => \{ p.id } None => \{ 0 } }; }let done(move r: Result<unit, AllocError<Player>>): i32 \{ return match (r) \{ Result.Ok ok => \{ 1 } Result.Err err => \{ 0 } }; }let extended(move r: Result<unit, AllocError<Table<Player>>>): i32 \{ return match (r) \{ Result.Ok ok => \{ 1 } Result.Err err => \{ 0 } }; }let check(t: Table<Player>): i32 \{let n: usize = Table.len(t);if (Slice.len(t.id) != n || Slice.len(t.health) != n || Slice.len(t.position) != n) \{ return 0 - 1; }let mut i: usize = 0;let mut h = 0;while (i < n) \{let v = t.id[i];if (t.health[i] != v * 10 || t.position[i].x != v || t.position[i].y != 0) \{ return 0 - 1; }let r = Table.row(t, i);if (r.health != v * 10 || r.position.x != v) \{ return 0 - 1; }h = (h * 7 + v) % 1000003;i += 1;}return h;}";
+}
+
+// A table of a union (02 §07.01): one sub-table per variant.
+let unionTypes(): str {
+  return "table Item | Big \{ id: i32; weight: i32; } | Small \{ id: i32; } | Empty;";
+}
+
+// `check(t)` hashes both id sub-tables in row order, or returns -1 if a `Big`
+// row's fields don't belong together.
+let unionHelpers(): str {
+  return "let done(move r: Result<unit, AllocError<Item>>): i32 \{ return match (r) \{ Result.Ok ok => \{ 1 } Result.Err err => \{ 0 } }; }let check(t: Table<Item>): i32 \{let mut h = 0;let mut i: usize = 0;while (i < Table.len(t.Big)) \{let v = t.Big.id[i];if (t.Big.weight[i] != v * 3) \{ return 0 - 1; }h = (h * 7 + v) % 1000003;i += 1;}for (let r in t.Small) \{ h = (h * 11 + r.id) % 1000003; }return h;}";
+}
+
+// The hash of the `id` column of `rows`, as `check` computes it.
+let rowsHash(rows: Vec<i32>): i64 {
+  let mut h: i64 = 0;
+
+  for (let v in rows) {
+    h = (h * 7 + i64.from(v)) % 1000003;
+  }
+
+  return h;
+}
+
+let containsRow(rows: Vec<i32>, wanted: i32): bool {
+  let mut found = false;
+
+  for (let v in rows) {
+    found = found || v == wanted;
+  }
+
+  return found;
+}
+
+// What handle `j` finds: its row's id while the row is in the table. Ids are
+// never reused, so a removed row's id is gone for good.
+let finds(rows: Vec<i32>, handles: Vec<i32>, j: usize): i32 {
+  let v = handles[j];
+
+  if (containsRow(rows, v)) {
+    return v;
+  }
+
+  return 0;
+}
+
+// The key a sort by `id % m` gives `v`, negated for the descending form.
+let sortKey(v: i32, m: i32, negate: bool): i32 {
+  if (negate) {
+    return 0 - v % m;
+  }
+
+  return v % m;
+}
+
+// A stable sort of `rows` by `sortKey`.
+let sortRows(mut rows: Vec<i32>, m: i32, negate: bool): unit {
+  let mut i: usize = 1;
+
+  while (i < Vec.len(rows)) {
+    let x = rows[i];
+    let mut j = i;
+
+    while (j > 0 && sortKey(rows[j - 1], m, negate) > sortKey(x, m, negate)) {
+      rows[j] = rows[j - 1];
+      j = j - 1;
+    }
+
+    rows[j] = x;
+    i = i + 1;
+  }
+}
+
+// The rows of `rows` whose id's remainder by `m` isn't `r`.
+let keepRows(mut rows: Vec<i32>, m: i32, r: i32): unit {
+  let mut kept: Vec<i32> = Vec.new();
+
+  for (let v in rows) {
+    if (v % m != r) {
+      Vec.push(mut kept, v);
+    }
+  }
+
+  rows = kept;
+}
+
+// One case: a Struck function `case{k}` and the operations it ran.
+let tableCase(mut rng: Rng, k: usize): (String, Vec<String>) {
+  let mut rows: Vec<i32> = Vec.new();
+  let mut handles: Vec<i32> = Vec.new();
+  let mut next: i32 = 0;
+  let mut body = String.new();
+  let mut ops: Vec<String> = Vec.new();
+
+  let steps = stepCount();
+
+  for (let s in 1..steps + 1) {
+    let len = Vec.len(rows);
+    let pick = rng.below(16);
+    let mut op = String.new();
+
+    if (pick == 0 || pick == 1) {
+      next = next + 1;
+      Vec.push(mut rows, next);
+      op = "Table.push(mut t, make({next}));";
+    }
+    else if (pick == 2 || pick == 3) {
+      next = next + 1;
+      let j = Vec.len(handles);
+      Vec.push(mut rows, next);
+      Vec.push(mut handles, next);
+      op = "let h{j} = Table.pushHandle(mut t, make({next}));";
+    }
+    else if (pick == 4) {
+      next = next + 1;
+      let i = rng.below(len + 1);
+      Vec.insert(mut rows, i, next);
+      op = "Table.insert(mut t, {i}, make({next}));";
+    }
+    else if (pick == 5 && len > 0) {
+      let i = rng.below(len);
+      let v = Vec.remove(mut rows, i);
+      op = "let r{s} = Table.remove(mut t, {i}); if (r{s}.id != {v}) \{ return {s}; }";
+    }
+    else if (pick == 6 && len > 0) {
+      let i = rng.below(len);
+      let v = Vec.swapRemove(mut rows, i);
+      op = "let r{s} = Table.swapRemove(mut t, {i}); if (r{s}.id != {v}) \{ return {s}; }";
+    }
+    else if (pick == 7 && Vec.len(handles) > 0) {
+      let j = rng.below(Vec.len(handles));
+      let v = finds(rows, handles, j);
+      let mut at: usize = 0;
+
+      while (at < Vec.len(rows)) {
+        if (rows[at] == v) {
+          let _ = Vec.swapRemove(mut rows, at);
+          at = Vec.len(rows);
+        }
+        else {
+          at = at + 1;
+        }
+      }
+
+      op = "if (gone(Table.removeHandle(mut t, h{j})) != {v}) \{ return {s}; }";
+    }
+    else if (pick == 8) {
+      let m = 2 + i32.fromLossy(rng.below(3));
+
+      if (rng.below(2) == 0) {
+        sortRows(mut rows, m, false);
+        op = "Table.sortBy(mut t, (r: Row<Player>) => \{ return r.id % {m}; });";
+      }
+      else {
+        sortRows(mut rows, m, true);
+        op = "Table.sortBy(mut t, (r: Row<Player>) => \{ return 0 - r.id % {m}; });";
+      }
+    }
+    else if (pick == 9) {
+      let m = 2 + i32.fromLossy(rng.below(3));
+      let r = i32.fromLossy(rng.below(usize.fromLossy(m)));
+      keepRows(mut rows, m, r);
+      op = "Table.retain(mut t, (r: Row<Player>) => \{ return r.id % {m} != {r}; });";
+    }
+    else if (pick == 10) {
+      let count = rng.below(4);
+      op = "let mut o{s}: Table<Player> = Table.new();";
+
+      for (let c in 0..count) {
+        next = next + 1;
+        Vec.push(mut rows, next);
+
+        // A donor's handles belong to it: they don't carry over.
+        String.push(mut op, " let d{s}x{next} = Table.pushHandle(mut o{s}, make({next}));");
+      }
+
+      if (rng.below(2) == 0) {
+        String.push(mut op, " Table.extend(mut t, move o{s});");
+      }
+      else {
+        String.push(mut op, " if (extended(Table.tryExtend(mut t, move o{s})) != 1) \{ return {s}; }");
+      }
+    }
+    else if (pick == 11) {
+      let count = rng.below(4);
+      op = "let mut v{s}: Vec<Player> = Vec.new();";
+
+      for (let c in 0..count) {
+        next = next + 1;
+        Vec.push(mut rows, next);
+        String.push(mut op, " Vec.push(mut v{s}, make({next}));");
+      }
+
+      String.push(mut op, " Table.extendRows(mut t, move v{s});");
+    }
+    else if (pick == 12) {
+      next = next + 1;
+      Vec.push(mut rows, next);
+      op = "if (done(Table.tryPush(mut t, make({next}))) != 1) \{ return {s}; }";
+    }
+    else if (pick == 13) {
+      next = next + 1;
+      let i = rng.below(len + 1);
+      Vec.insert(mut rows, i, next);
+      op = "if (done(Table.tryInsert(mut t, {i}, make({next}))) != 1) \{ return {s}; }";
+    }
+    else if (pick == 14) {
+      next = next + 1;
+      let j = Vec.len(handles);
+      Vec.push(mut rows, next);
+      Vec.push(mut handles, next);
+      op = "let h{j} = match (Table.tryPushHandle(mut t, make({next}))) \{ Result.Ok ok => \{ ok.value } Result.Err err => \{ Table.pushHandle(mut t, make(0)) } };";
+    }
+    else if (rng.below(4) == 0) {
+      rows = Vec.new();
+      op = String.from("Table.clear(mut t);");
+    }
+    else {
+      op = "Table.reserve(mut t, {rng.below(8)});";
+    }
+
+    String.push(mut body, op);
+    Vec.push(mut ops, op.clone());
+    String.push(mut body, " if (Table.len(t) != {Vec.len(rows)} || check(t) != {rowsHash(rows)}) \{ return {s}; }");
+
+    let known = Vec.len(handles);
+
+    for (let j in 0..known) {
+      String.push(mut body, " if (id(Table.get(t, h{j})) != {finds(rows, handles, j)}) \{ return {s}; }");
+    }
+  }
+
+  let function = "let case{k}(): i32 \{ let mut t: Table<Player> = Table.new(); {body} return 0; }";
+  return (function, ops);
+}
+
+// The hash of a union table's two id sub-tables, as `check` computes it.
+let unionHash(big: Vec<i32>, small: Vec<i32>): i64 {
+  let mut h: i64 = 0;
+
+  for (let v in big) {
+    h = (h * 7 + i64.from(v)) % 1000003;
+  }
+
+  for (let v in small) {
+    h = (h * 11 + i64.from(v)) % 1000003;
+  }
+
+  return h;
+}
+
+// The rows of `rows` whose id isn't a multiple of `m`.
+let dropMultiples(mut rows: Vec<i32>, m: i32): unit {
+  let mut kept: Vec<i32> = Vec.new();
+
+  for (let v in rows) {
+    if (v % m != 0) {
+      Vec.push(mut kept, v);
+    }
+  }
+
+  rows = kept;
+}
+
+// One case over a table of a union: a Struck function `case{k}`.
+let unionCase(mut rng: Rng, k: usize): (String, Vec<String>) {
+  let mut big: Vec<i32> = Vec.new();
+  let mut small: Vec<i32> = Vec.new();
+  let mut empty: usize = 0;
+  let mut next: i32 = 0;
+  let mut body = String.new();
+  let mut ops: Vec<String> = Vec.new();
+
+  let steps = stepCount();
+
+  for (let s in 1..steps + 1) {
+    let pick = rng.below(10);
+    let mut op = String.new();
+
+    if (pick == 0 || pick == 1) {
+      next = next + 1;
+      Vec.push(mut big, next);
+      let weight = next * 3;
+      op = "Table.push(mut t, Item.Big \{ id: {next}; weight: {weight}; });";
+    }
+    else if (pick == 2 || pick == 3) {
+      next = next + 1;
+      Vec.push(mut small, next);
+      op = "if (done(Table.tryPush(mut t, Item.Small \{ id: {next}; })) != 1) \{ return {s}; }";
+    }
+    else if (pick == 4) {
+      empty = empty + 1;
+      op = String.from("Table.push(mut t, Item.Empty);");
+    }
+    else if (pick == 5 && Vec.len(big) > 0) {
+      let i = rng.below(Vec.len(big));
+      let v = Vec.remove(mut big, i);
+      op = "let r{s} = Table.remove(mut t.Big, {i}); if (match (r{s}) \{ Item.Big b => \{ b.id } Item.Small x => \{ 0 } Item.Empty => \{ 0 } } != {v}) \{ return {s}; }";
+    }
+    else if (pick == 6 && Vec.len(small) > 0) {
+      let i = rng.below(Vec.len(small));
+      let _ = Vec.swapRemove(mut small, i);
+      op = "let r{s} = Table.swapRemove(mut t.Small, {i});";
+    }
+    else if (pick == 7) {
+      small = Vec.new();
+      op = String.from("Table.clear(mut t.Small);");
+    }
+    else if (pick == 8 && rng.below(3) == 0) {
+      big = Vec.new();
+      small = Vec.new();
+      empty = 0;
+      op = String.from("Table.clear(mut t);");
+    }
+    else {
+      let m = 2 + i32.fromLossy(rng.below(3));
+      dropMultiples(mut big, m);
+      op = "Table.retain(mut t.Big, (r: Row<Item.Big>) => \{ return r.id % {m} != 0; });";
+    }
+
+    String.push(mut body, op);
+    Vec.push(mut ops, op.clone());
+    let total = Vec.len(big) + Vec.len(small) + empty;
+    String.push(mut body, " if (Table.len(t) != {total} || Table.len(t.Empty) != {empty} || check(t) != {unionHash(big, small)}) \{ return {s}; }");
+  }
+
+  let function = "let case{k}(): i32 \{ let mut t: Table<Item> = Table.new(); {body} return 0; }";
+  return (function, ops);
+}
+
+// Adds case `k` to the program's source and `main`, and its operations to
+// `traces`.
+let addCase(mut source: String, mut entry: String, mut traces: Vec<Vec<String>>, k: usize, move made: (String, Vec<String>)): unit {
+  let (function, ops) = made;
+  String.push(mut source, function);
+  Vec.push(mut traces, move ops);
+  let tag = (k + 1) * 1000;
+  String.push(mut entry, " let f{k} = case{k}(); if (f{k} != 0) \{ return {tag} + f{k}; }");
+}
+
+// One program of `count` cases from `first` on, and each case's operations.
+// The batches are drawn first, in order, so a seed gives the same cases.
+let runBatch(types: str, helpers: str, first: usize, count: usize, union: bool, mut rng: Rng, seed: u64): unit {
+  let mut source = String.from(helpers);
+  let mut entry = String.from("let main(): i32 \{");
+  let mut traces: Vec<Vec<String>> = Vec.new();
+
+  for (let k in 0..count) {
+    if (union) {
+      addCase(mut source, mut entry, mut traces, k, unionCase(mut rng, k));
+    }
+    else {
+      addCase(mut source, mut entry, mut traces, k, tableCase(mut rng, k));
+    }
+  }
+
+  String.push(mut source, entry);
+  String.push(mut source, " return 0; }");
+  let got = returns(types, source);
+
+  if (got != "0") {
+    let code = Result.unwrapOr(usize.parse(got), 0);
+    let caseAt = code / 1000 - 1;
+    let step = code % 1000;
+    print("case {first + caseAt} (seed {seed}) disagrees with the model at step {step}:");
+    let mut shown: usize = 0;
+
+    for (let op in traces[caseAt]) {
+      if (shown < step) {
+        print(op);
+      }
+
+      shown = shown + 1;
+    }
+
+    assert(false);
+  }
+}
+
+test "acceptsRandomTableOperationsKeepingRowsAndHandlesTogether" {
+  let cases = fuzzCases(200);
+  let mut rng = Rng.fromEnv(0x7ab1_e5ee_d5a1_f00d);
+  let seed = rng.state;
+  let mut done: usize = 0;
+
+  while (done < cases) {
+    let mut count = batchSize();
+
+    if (cases - done < count) {
+      count = cases - done;
+    }
+
+    runBatch(tableTypes(), tableHelpers(), done, count, false, mut rng, seed);
+    done = done + count;
+  }
+}
+
+test "acceptsRandomUnionTableOperationsKeepingEachVariantTogether" {
+  let cases = fuzzCases(200);
+  let mut rng = Rng.fromEnv(0x0a1e_7ab1_e5ee_d5a1);
+  let seed = rng.state;
+  let mut done: usize = 0;
+
+  while (done < cases) {
+    let mut count = batchSize();
+
+    if (cases - done < count) {
+      count = cases - done;
+    }
+
+    runBatch(unionTypes(), unionHelpers(), done, count, true, mut rng, seed);
+    done = done + count;
+  }
+}

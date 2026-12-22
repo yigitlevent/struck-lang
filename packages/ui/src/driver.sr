@@ -1,0 +1,1750 @@
+import cells(wrap);
+import focus(followPatches);
+
+
+impl<Model, Msg: Clone> Driver<Model, Msg> = {
+  let new(move model, move program, size) {
+    let tree = program.view(model);
+    let laid = layOut(tree, size, Vec.new());
+    let subscriptions = subscriptionsOf(program, model);
+    let mut intervals: Vec<Interval> = Vec.new();
+    let none: Vec<Interval> = Vec.new();
+    scheduled(subscriptions, none, Duration.zero(), mut intervals);
+
+    return Driver {
+      program: program;
+      model: model;
+      tree: tree;
+      laid: laid;
+      size: size;
+      actions: Vec.new();
+      patches: Vec.new();
+      focus: Option.None;
+      windowFocused: true;
+      now: Duration.zero();
+      hovered: Option.None;
+      pressed: Option.None;
+      lastClick: Option.None;
+      scrolls: Vec.new();
+      timers: Vec.new();
+      pending: Vec.new();
+      clipboard: String.new();
+      store: Vec.new();
+      quitted: false;
+      subscriptions: subscriptions;
+      intervals: intervals;
+    };
+  }
+
+  let send(mut this, move message) {
+    let action = this.program.update(mut this.model, message);
+
+    let mut answers: Vec<Msg> = Vec.new();
+
+    if (!action.isNone()) {
+      Vec.push(mut this.actions, move action);
+      let index = Vec.len(this.actions) - 1;
+
+      let mut started = Started {
+        timers: Vec.new();
+        pending: Vec.new();
+        messages: Vec.new();
+        quit: false;
+      };
+
+      let mut path: Vec<usize> = Vec.from([index]);
+      startAction(this.actions[index], mut path, this.now, mut this.clipboard, mut this.store, mut started);
+
+      for (let timer in Vec.drain(mut started.timers)) {
+        Vec.push(mut this.timers, move timer);
+      }
+
+      for (let waiting in Vec.drain(mut started.pending)) {
+        Vec.push(mut this.pending, move waiting);
+      }
+
+      answers = started.messages;
+      this.quitted = this.quitted || started.quit;
+    }
+
+    let fresh = this.program.view(this.model);
+    let old = Mem.replace(mut this.tree, move fresh);
+    this.patches = Patch.between(old, this.tree);
+    let focus = Mem.replace(mut this.focus, Option.None);
+    this.focus = followPatches(move focus, this.patches);
+    let hovered = Mem.replace(mut this.hovered, Option.None);
+    this.hovered = followPatches(move hovered, this.patches);
+
+    if (this.pressed is .Some { value: held }) {
+      let path = held.path.clone();
+      let moved = followPatches(Option.Some(path), this.patches);
+
+      if (Option.isSome(moved)) {
+        this.pressed = Option.Some(Pressed {
+          path: Option.unwrap(move moved);
+          at: held.at;
+          dragging: held.dragging;
+        });
+      }
+      else {
+        this.pressed = Option.None;
+      }
+    }
+
+    this.laid = layOut(this.tree, this.size, this.scrolls);
+    this.subscriptions = subscriptionsOf(this.program, this.model);
+    let before = Mem.replace(mut this.intervals, Vec.new());
+    scheduled(this.subscriptions, before, this.now, mut this.intervals);
+
+    for (let answer in Vec.drain(mut answers)) {
+      this.send(move answer);
+    }
+  }
+
+  let clickKey(mut this, key) {
+    let found = clickOf(this.tree, key);
+
+    if (Option.isNone(found)) {
+      return false;
+    }
+
+    this.send(Option.unwrap(move found));
+    return true;
+  }
+
+  let typeInto(mut this, key, text) {
+    let found = textOf(this.tree, key, String.from(text));
+
+    if (Option.isNone(found)) {
+      return false;
+    }
+
+    this.send(Option.unwrap(move found));
+    return true;
+  }
+
+  let event(mut this, move event) {
+    match (event) {
+      | Press { press, at: _ } => {
+          let mut path: Vec<usize> = Vec.new();
+
+          if (this.focus is .Some { value: focused }) {
+            path = focused.clone();
+          }
+
+          deliver(mut this, path, Input.Pressed { press: press.clone() });
+        }
+      | Text { text, at: _ } => {
+          if (this.focus is .Some { value: focused }) {
+            let path = focused.clone();
+            deliver(mut this, path, Input.Typed { text: text.clone() });
+          }
+        }
+      | Paste { text, at: _ } => {
+          if (this.focus is .Some { value: focused }) {
+            let path = focused.clone();
+            deliver(mut this, path, Input.Pasted { text: text.clone() });
+          }
+        }
+      | Focus { gained, at: _ } => {
+          this.windowFocused = gained;
+        }
+      | Pointer { input, at } => {
+          pointerInput(mut this, input, at);
+        }
+      | Resize { size, at: _ } => {
+          this.size = size;
+          this.laid = layOut(this.tree, this.size, this.scrolls);
+          let mut messages: Vec<Msg> = Vec.new();
+          resized(this.subscriptions, size, mut messages);
+
+          for (let message in Vec.drain(mut messages)) {
+            this.send(move message);
+          }
+        }
+    };
+  }
+
+  let press(mut this, key) {
+    this.event(Event.Press { press: KeyPress.of(key); at: this.now });
+  }
+
+  let pressWith(mut this, key, modifiers) {
+    this.event(Event.Press { press: KeyPress.with(key, modifiers); at: this.now });
+  }
+
+  let typeText(mut this, text) {
+    this.event(Event.Text { text: String.from(text); at: this.now });
+  }
+
+  let paste(mut this, text) {
+    this.event(Event.Paste { text: String.from(text); at: this.now });
+  }
+
+  let resize(mut this, size) {
+    this.event(Event.Resize { size: size; at: this.now });
+  }
+
+  let advance(mut this, by) {
+    let until = this.now + by;
+    let mut more = true;
+
+    while (more) {
+      let mut timer: Option<usize> = Option.None;
+      let mut index: usize = 0;
+
+      for (let each in this.timers) {
+        if (each.due <= until) {
+          if (timer is .Some { value: best }) {
+            if (each.due < this.timers[best].due) {
+              timer = Option.Some(index);
+            }
+          }
+          else {
+            timer = Option.Some(index);
+          }
+        }
+
+        index = index + 1;
+      }
+
+      let mut tick: Option<usize> = Option.None;
+      index = 0;
+
+      for (let each in this.intervals) {
+        if (each.next <= until) {
+          if (tick is .Some { value: best }) {
+            if (each.next < this.intervals[best].next) {
+              tick = Option.Some(index);
+            }
+          }
+          else {
+            tick = Option.Some(index);
+          }
+        }
+
+        index = index + 1;
+      }
+
+      if (timer is .Some { value: first } && tick is .Some { value: other }) {
+        if (this.intervals[other].next < this.timers[first].due) {
+          timer = Option.None;
+        }
+        else {
+          tick = Option.None;
+        }
+      }
+
+      more = Option.isSome(timer) || Option.isSome(tick);
+
+      if (Option.isSome(timer)) {
+        let fired = Vec.remove(mut this.timers, Option.unwrap(move timer));
+        this.now = fired.due;
+        this.send(move fired.message);
+      }
+      else if (Option.isSome(tick)) {
+        let at = Option.unwrap(move tick);
+        let interval = this.intervals[at].interval;
+        let due = this.intervals[at].next;
+        this.intervals[at].next = due + interval;
+        this.now = due;
+        let id = this.intervals[at].id.clone();
+        let message = tickOf(this.subscriptions, id, due);
+
+        if (Option.isSome(message)) {
+          this.send(Option.unwrap(move message));
+        }
+      }
+    }
+
+    this.now = until;
+  }
+
+  let pending(this) {
+    let mut out = String.new();
+
+    for (let path in this.pending) {
+      if (actionAt(this.actions, path, 0) is .Some { value: action }) {
+        if (String.len(out) > 0) {
+          String.push(mut out, "\n");
+        }
+
+        String.push(mut out, waitingLine(action));
+      }
+    }
+
+    return out;
+  }
+
+  let replyText(mut this, index, text) {
+    return reply(mut this, index, Reply.Text { text: String.from(text) });
+  }
+
+  let replyDone(mut this, index) { return reply(mut this, index, Reply.Done); }
+
+  let replyResponse(mut this, index, move response) {
+    return reply(mut this, index, Reply.Response { response: response });
+  }
+
+  let replyFailure(mut this, index, reason) {
+    return reply(mut this, index, Reply.Failure { reason: String.from(reason) });
+  }
+
+  let clipboard(this) { return this.clipboard.clone(); }
+
+  let stored(this, key) {
+    for (let entry in this.store) {
+      if (entry is (name, value) && name == String.from(key)) {
+        return Option.Some(value.clone());
+      }
+    }
+
+    return Option.None;
+  }
+
+  let quitted(this) { return this.quitted; }
+
+  let pointerMove(mut this, x, y) {
+    this.event(Event.Pointer { input: PointerInput.Move { at: Point.of(x, y) }; at: this.now });
+  }
+
+  let pointerPress(mut this, x, y) {
+    this.event(Event.Pointer {
+      input: PointerInput.Press { at: Point.of(x, y); button: PointerButton.Primary };
+      at: this.now;
+    });
+  }
+
+  let pointerRelease(mut this, x, y) {
+    this.event(Event.Pointer {
+      input: PointerInput.Release { at: Point.of(x, y); button: PointerButton.Primary };
+      at: this.now;
+    });
+  }
+
+  let click(mut this, x, y) {
+    this.pointerPress(x, y);
+    this.pointerRelease(x, y);
+  }
+
+  let wheel(mut this, x, y, dy) {
+    this.event(Event.Pointer {
+      input: PointerInput.Wheel { at: Point.of(x, y); dx: 0.0; dy: dy };
+      at: this.now;
+    });
+  }
+
+  let hoveredKey(this) {
+    if (this.hovered is .Some { value: path }) {
+      let mut depth = Slice.len(path);
+      let mut more = true;
+      let mut found: Option<String> = Option.None;
+
+      while (more) {
+        let prefix: Slice<usize> = path[0..depth];
+        found = keyAt(this.tree, prefix, 0);
+        more = Option.isNone(found) && depth > 0;
+
+        if (more) {
+          depth = depth - 1;
+        }
+      }
+
+      return found;
+    }
+
+    return Option.None;
+  }
+
+  let scrollOffset(this, key) {
+    let id = String.from("key {key}");
+
+    for (let entry in this.scrolls) {
+      if (entry is (name, offset) && name == id) {
+        return offset;
+      }
+    }
+
+    return 0.0;
+  }
+
+  let focusKey(mut this, key) {
+    let found = pathOfKey(this.tree, key);
+
+    if (Option.isNone(found)) {
+      return false;
+    }
+
+    this.focus = found;
+    return true;
+  }
+
+  let focusedKey(this) {
+    if (this.focus is .Some { value: path }) {
+      return keyAt(this.tree, path, 0);
+    }
+
+    return Option.None;
+  }
+
+  let focusPath(this) { return this.focus.clone(); }
+  let windowFocused(this) { return this.windowFocused; }
+  let model(this): View<Model> { return this.model; }
+  let tree(this): View<Element<Msg>> { return this.tree; }
+  let laid(this): View<Laid> { return this.laid; }
+  let actions(this): Slice<Action<Msg>> { return this.actions; }
+  let patches(this): Slice<Patch> { return this.patches; }
+
+  let screen(this) {
+    let mut out = String.from("size {units(this.size.width)}x{units(this.size.height)}\n\n");
+    String.push(mut out, drawn(this.tree, this.laid, this.size));
+    String.push(mut out, "\n");
+    outline(this.tree, this.laid, 0, mut out);
+    return out;
+  }
+}
+
+// Whether `element` has `key`.
+let hasKey<Msg>(element: Element<Msg>, key: str): bool {
+  return element.key is .Some { value: own } && own == String.from(key);
+}
+
+// The click message of the first element with `key`, depth first.
+let clickOf<Msg: Clone>(element: Element<Msg>, key: str): Option<Msg> {
+  if (hasKey(element, key)) {
+    if (element.handlers.click is .Some { value: message }) {
+      return Option.Some(message.clone());
+    }
+
+    return Option.None;
+  }
+
+  let kind: View<ElementKind<Msg>> = element.kind;
+
+  return match (kind) {
+    | Text { text: _ }    => { Option.None }
+    | Row { children }    => { clickIn(children, key) }
+    | Column { children } => { clickIn(children, key) }
+    | Layers { children } => { clickIn(children, key) }
+    | Scroll { child }    => { clickOf(child, key) }
+    | Spacer              => { Option.None }
+  };
+}
+
+let clickIn<Msg: Clone>(children: Slice<Element<Msg>>, key: str): Option<Msg> {
+  for (let child in children) {
+    let found = clickOf(child, key);
+
+    if (Option.isSome(found)) {
+      return found;
+    }
+  }
+
+  return Option.None;
+}
+
+// The message the first element with `key` gives for `text`, depth first.
+let textOf<Msg>(element: Element<Msg>, key: str, text: String): Option<Msg> {
+  if (hasKey(element, key)) {
+    if (element.handlers.text is .Some { value: handler }) {
+      return handler(text);
+    }
+
+    return Option.None;
+  }
+
+  let kind: View<ElementKind<Msg>> = element.kind;
+
+  return match (kind) {
+    | Text { text: _ }    => { Option.None }
+    | Row { children }    => { textIn(children, key, text) }
+    | Column { children } => { textIn(children, key, text) }
+    | Layers { children } => { textIn(children, key, text) }
+    | Scroll { child }    => { textOf(child, key, text.clone()) }
+    | Spacer              => { Option.None }
+  };
+}
+
+let textIn<Msg>(children: Slice<Element<Msg>>, key: str, text: String): Option<Msg> {
+  for (let child in children) {
+    let found = textOf(child, key, text.clone());
+
+    if (Option.isSome(found)) {
+      return found;
+    }
+  }
+
+  return Option.None;
+}
+
+// `n` units as text: a whole number with no fraction.
+let units(n: f32): String {
+  if (Math.round(n) == n) {
+    let whole = i64.fromLossy(n);
+    return "{whole}";
+  }
+
+  return "{n}";
+}
+
+let lengthText(length: Length): String {
+  if (length is .Fixed { value }) {
+    return "fixed({units(value)})";
+  }
+
+  if (length is .Percent { value }) {
+    return "percent({units(value)})";
+  }
+
+  if (length is .Fill { weight }) {
+    return "fill({units(weight)})";
+  }
+
+  return String.from("content");
+}
+
+let mainText(align: MainAlign): str {
+  if (align is .Center) {
+    return "center";
+  }
+
+  if (align is .End) {
+    return "end";
+  }
+
+  if (align is .SpaceBetween) {
+    return "space-between";
+  }
+
+  return "start";
+}
+
+let crossText(align: CrossAlign): str {
+  if (align is .Start) {
+    return "start";
+  }
+
+  if (align is .Center) {
+    return "center";
+  }
+
+  if (align is .End) {
+    return "end";
+  }
+
+  return "stretch";
+}
+
+// ` name=value` for a rule's length and bounds that aren't the default.
+let ruleText(mut out: String, name: str, rule: SizeRule) {
+  if (!(rule.length is .Content)) {
+    let shown = lengthText(rule.length);
+    String.push(mut out, " {name}={shown}");
+  }
+
+  if (rule.min is .Some { value }) {
+    String.push(mut out, " min-{name}={units(value)}");
+  }
+
+  if (rule.max is .Some { value }) {
+    String.push(mut out, " max-{name}={units(value)}");
+  }
+}
+
+// The layout's attributes that aren't the default, each as ` name=value`.
+let layoutText(mut out: String, layout: Layout) {
+  let plain = Layout.default();
+  ruleText(mut out, "width", layout.width);
+  ruleText(mut out, "height", layout.height);
+  let padding = layout.padding;
+
+  if (padding != plain.padding) {
+    if (padding == Edges.all(padding.top)) {
+      String.push(mut out, " padding={units(padding.top)}");
+    }
+    else {
+      String.push(mut out, " padding={units(padding.top)},{units(padding.right)},{units(padding.bottom)},{units(padding.left)}");
+    }
+  }
+
+  if (layout.gap != plain.gap) {
+    String.push(mut out, " gap={units(layout.gap)}");
+  }
+
+  if (layout.main != plain.main) {
+    String.push(mut out, " main={mainText(layout.main)}");
+  }
+
+  if (layout.cross != plain.cross) {
+    String.push(mut out, " cross={crossText(layout.cross)}");
+  }
+}
+
+// `element` and its children, one a line, from `depth`.
+let outline<Msg>(element: Element<Msg>, laid: Laid, depth: usize, mut out: String): unit {
+  for (let step in 0..depth) {
+    String.push(mut out, "  ");
+  }
+
+  let kind: View<ElementKind<Msg>> = element.kind;
+
+  let name: String = match (kind) {
+    | Text { text }          => { "text \"{text}\"" }
+    | Row { children: _ }    => { String.from("row") }
+    | Column { children: _ } => { String.from("column") }
+    | Layers { children: _ } => { String.from("layers") }
+    | Scroll { child: _ }    => { String.from("scroll") }
+    | Spacer                 => { String.from("spacer") }
+  };
+
+  String.push(mut out, name);
+
+  if (element.key is .Some { value: key }) {
+    String.push(mut out, " key={key}");
+  }
+
+  layoutText(mut out, element.layout);
+
+  if (Option.isSome(element.handlers.click)) {
+    String.push(mut out, " on-click");
+  }
+
+  if (Option.isSome(element.handlers.doubleClick)) {
+    String.push(mut out, " on-double-click");
+  }
+
+  if (Option.isSome(element.handlers.pointer)) {
+    String.push(mut out, " on-pointer");
+  }
+
+  if (Option.isSome(element.handlers.drag)) {
+    String.push(mut out, " on-drag");
+  }
+
+  if (Option.isSome(element.handlers.text)) {
+    String.push(mut out, " on-text");
+  }
+
+  if (Option.isSome(element.handlers.key)) {
+    String.push(mut out, " on-key");
+  }
+
+  if (Option.isSome(element.handlers.paste)) {
+    String.push(mut out, " on-paste");
+  }
+
+  let rect = laid.rect;
+  String.push(mut out, " @{units(rect.x)},{units(rect.y)} {units(rect.width)}x{units(rect.height)}");
+
+  if (laid.extent != Size.of(rect.width, rect.height)) {
+    String.push(mut out, " extent={units(laid.extent.width)}x{units(laid.extent.height)}");
+  }
+
+  String.push(mut out, "\n");
+
+  match (kind) {
+    | Text { text: _ }    => {}
+    | Row { children }    => { outlineAll(children, laid.children, depth + 1, mut out); }
+    | Column { children } => { outlineAll(children, laid.children, depth + 1, mut out); }
+    | Layers { children } => { outlineAll(children, laid.children, depth + 1, mut out); }
+    | Scroll { child }    => { outline(child, laid.children[0], depth + 1, mut out); }
+    | Spacer              => {}
+  };
+}
+
+let outlineAll<Msg>(children: Slice<Element<Msg>>, laid: Slice<Laid>, depth: usize, mut out: String): unit {
+  let mut index: usize = 0;
+
+  for (let child in children) {
+    outline(child, laid[index], depth, mut out);
+    index = index + 1;
+  }
+}
+
+// `tree` laid out on a screen of `size`, each scroll element's content
+// moved up by its offset in `scrolls`, snapped to whole cells.
+let layOut<Msg>(tree: Element<Msg>, size: Size, scrolls: Slice<(String, f32)>): Laid {
+  let mut laid = Laid.of(tree, Rect.of(0.0, 0.0, size.width, size.height), CellMeasure.new());
+
+  if (Slice.len(scrolls) > 0) {
+    let mut path: Vec<usize> = Vec.new();
+    scrollAll(tree, mut laid, mut path, scrolls);
+  }
+
+  return laid.snapped();
+}
+
+// The name a scroll element's offset is kept under: its key, or else its
+// path.
+let scrollId<Msg>(element: Element<Msg>, path: Slice<usize>): String {
+  if (element.key is .Some { value: key }) {
+    return "key {key}";
+  }
+
+  let mut out = String.from("path");
+
+  for (let step in path) {
+    String.push(mut out, " {step}");
+  }
+
+  return out;
+}
+
+// The offset kept for `id`, or none.
+let offsetOf(scrolls: Slice<(String, f32)>, id: String): f32 {
+  for (let entry in scrolls) {
+    if (entry is (name, offset) && name == id) {
+      return offset;
+    }
+  }
+
+  return 0.0;
+}
+
+// Each scroll element's content in `laid` moved up by its offset.
+let scrollAll<Msg>(element: Element<Msg>, mut laid: Laid, mut path: Vec<usize>, scrolls: Slice<(String, f32)>): unit {
+  let kind: View<ElementKind<Msg>> = element.kind;
+
+  match (kind) {
+    | Text { text: _ } => {}
+    | Row { children } => {
+        scrollChildren(children, mut laid, mut path, scrolls);
+      }
+    | Column { children } => {
+        scrollChildren(children, mut laid, mut path, scrolls);
+      }
+    | Layers { children } => {
+        scrollChildren(children, mut laid, mut path, scrolls);
+      }
+    | Scroll { child } => {
+        let offset = offsetOf(scrolls, scrollId(element, path));
+
+        if (offset != 0.0) {
+          shiftUp(mut laid.children[0], offset);
+        }
+
+        Vec.push(mut path, 0);
+        scrollAll(child, mut laid.children[0], mut path, scrolls);
+        let last = Vec.len(path) - 1;
+        let gone = Vec.remove(mut path, last);
+      }
+    | Spacer => {}
+  };
+}
+
+let scrollChildren<Msg>(children: Slice<Element<Msg>>, mut laid: Laid, mut path: Vec<usize>, scrolls: Slice<(String, f32)>): unit {
+  let mut index: usize = 0;
+
+  for (let child in children) {
+    Vec.push(mut path, index);
+    scrollAll(child, mut laid.children[index], mut path, scrolls);
+    let last = Vec.len(path) - 1;
+    let gone = Vec.remove(mut path, last);
+    index = index + 1;
+  }
+}
+
+// `laid` and its children moved up by `by`.
+let shiftUp(mut laid: Laid, by: f32): unit {
+  laid.rect.y = laid.rect.y - by;
+  let count = Vec.len(laid.children);
+
+  for (let index in 0..count) {
+    shiftUp(mut laid.children[index], by);
+  }
+}
+
+// The cells of a screen in a frame, a `char` each, row after row.
+let drawn<Msg>(tree: Element<Msg>, laid: Laid, size: Size): String {
+  let width = cellsOf(size.width);
+  let height = cellsOf(size.height);
+  let mut cells: Vec<char> = Vec.new();
+
+  for (let at in 0..width * height) {
+    Vec.push(mut cells, ' ');
+  }
+
+  let screen = Clip { left: 0; top: 0; right: i64.fromLossy(width); bottom: i64.fromLossy(height) };
+  draw(tree, laid, screen, width, mut cells);
+  let mut edge = String.from("+");
+
+  for (let at in 0..width) {
+    String.push(mut edge, "-");
+  }
+
+  String.push(mut edge, "+\n");
+  let mut out = edge.clone();
+
+  for (let row in 0..height) {
+    String.push(mut out, "|");
+
+    for (let column in 0..width) {
+      let c = cells[row * width + column];
+      String.push(mut out, "{c}");
+    }
+
+    String.push(mut out, "|\n");
+  }
+
+  String.push(mut out, edge);
+  return out;
+}
+
+// Whole cells of a length, none when it is below one.
+let cellsOf(length: f32): usize {
+  if (length < 1.0) {
+    return 0;
+  }
+
+  return usize.fromLossy(Math.floor(length));
+}
+
+// The cells of `element` and its children, inside `clip`: each element is
+// drawn only inside its own rectangle and its parents'.
+let draw<Msg>(element: Element<Msg>, laid: Laid, clip: Clip, width: usize, mut cells: Vec<char>): unit {
+  let inner = clip.within(laid.rect);
+  let kind: View<ElementKind<Msg>> = element.kind;
+
+  match (kind) {
+    | Text { text }       => { drawText(text, laid.rect, inner, width, mut cells); }
+    | Row { children }    => { drawAll(children, laid.children, inner, width, mut cells); }
+    | Column { children } => { drawAll(children, laid.children, inner, width, mut cells); }
+    | Layers { children } => { drawAll(children, laid.children, inner, width, mut cells); }
+    | Scroll { child }    => { draw(child, laid.children[0], inner, width, mut cells); }
+    | Spacer              => {}
+  };
+}
+
+// `text` wrapped to `rect`'s width, from its top left cell, inside `clip`.
+let drawText(text: str, rect: Rect, clip: Clip, width: usize, mut cells: Vec<char>): unit {
+  let lines = wrap(text, rect.width);
+  let mut row = i64.fromLossy(rect.y);
+
+  for (let line in lines) {
+    let mut column = i64.fromLossy(rect.x);
+
+    for (let c in String.chars(line)) {
+      if (clip.holds(column, row)) {
+        cells[usize.fromLossy(row) * width + usize.fromLossy(column)] = c;
+      }
+
+      column = column + 1;
+    }
+
+    row = row + 1;
+  }
+}
+
+let drawAll<Msg>(children: Slice<Element<Msg>>, laid: Slice<Laid>, clip: Clip, width: usize, mut cells: Vec<char>): unit {
+  let mut index: usize = 0;
+
+  for (let child in children) {
+    draw(child, laid[index], clip, width, mut cells);
+    index = index + 1;
+  }
+}
+
+impl Clip = {
+  let within(this, rect) {
+    let left = i64.fromLossy(rect.x);
+    let top = i64.fromLossy(rect.y);
+    let right = left + i64.fromLossy(rect.width);
+    let bottom = top + i64.fromLossy(rect.height);
+
+    return Clip {
+      left: Math.max(this.left, left);
+      top: Math.max(this.top, top);
+      right: Math.min(this.right, right);
+      bottom: Math.min(this.bottom, bottom);
+    };
+  }
+
+  let holds(this, column, row) {
+    return column >= this.left && column < this.right && row >= this.top && row < this.bottom;
+  }
+}
+
+// The message the element at `path` below `element`, or the nearest of its
+// parents, gives for `input`; `element` is at `depth` steps of the path.
+let bubble<Msg>(element: Element<Msg>, path: Slice<usize>, depth: usize, input: Input): Option<Msg> {
+  if (depth < Slice.len(path)) {
+    let index = path[depth];
+    let kind: View<ElementKind<Msg>> = element.kind;
+
+    let deeper: Option<Msg> = match (kind) {
+      | Text { text: _ }    => { Option.None }
+      | Row { children }    => { bubbleIn(children, index, path, depth, input) }
+      | Column { children } => { bubbleIn(children, index, path, depth, input) }
+      | Layers { children } => { bubbleIn(children, index, path, depth, input) }
+      | Scroll { child }    => { bubble(child, path, depth + 1, input) }
+      | Spacer              => { Option.None }
+    };
+
+    if (Option.isSome(deeper)) {
+      return deeper;
+    }
+  }
+
+  let handlers: View<Handlers<Msg>> = element.handlers;
+
+  let got: Option<Msg> = match (input) {
+    | Pressed { press } => {
+        let mut out: Option<Msg> = Option.None;
+
+        if (handlers.key is .Some { value: handler }) {
+          out = handler(press.clone());
+        }
+
+        out
+      }
+    | Typed { text } => {
+        let mut out: Option<Msg> = Option.None;
+
+        if (handlers.text is .Some { value: handler }) {
+          out = handler(text.clone());
+        }
+
+        out
+      }
+    | Pasted { text } => {
+        let mut out: Option<Msg> = Option.None;
+
+        if (handlers.paste is .Some { value: handler }) {
+          out = handler(text.clone());
+        }
+        else if (handlers.text is .Some { value: handler }) {
+          out = handler(text.clone());
+        }
+
+        out
+      }
+  };
+
+  return got;
+}
+
+let bubbleIn<Msg>(children: Slice<Element<Msg>>, index: usize, path: Slice<usize>, depth: usize, input: Input): Option<Msg> {
+  if (index < Slice.len(children)) {
+    return bubble(children[index], path, depth + 1, input);
+  }
+
+  return Option.None;
+}
+
+// The path of the first element with `key`, depth first.
+let pathOfKey<Msg>(element: Element<Msg>, key: str): Option<Vec<usize>> {
+  if (hasKey(element, key)) {
+    return Option.Some(Vec.new());
+  }
+
+  let kind: View<ElementKind<Msg>> = element.kind;
+
+  let found: Option<Vec<usize>> = match (kind) {
+    | Text { text: _ }    => { Option.None }
+    | Row { children }    => { pathIn(children, key) }
+    | Column { children } => { pathIn(children, key) }
+    | Layers { children } => { pathIn(children, key) }
+    | Scroll { child }    => { prefixed(0, pathOfKey(child, key)) }
+    | Spacer              => { Option.None }
+  };
+
+  return found;
+}
+
+let pathIn<Msg>(children: Slice<Element<Msg>>, key: str): Option<Vec<usize>> {
+  let mut index: usize = 0;
+
+  for (let child in children) {
+    let found = pathOfKey(child, key);
+
+    if (Option.isSome(found)) {
+      return prefixed(index, move found);
+    }
+
+    index = index + 1;
+  }
+
+  return Option.None;
+}
+
+// `index` and then `rest`, when there is a rest.
+let prefixed(index: usize, move rest: Option<Vec<usize>>): Option<Vec<usize>> {
+  if (Option.isNone(rest)) {
+    return Option.None;
+  }
+
+  let mut out: Vec<usize> = Vec.from([index]);
+  let mut steps = Option.unwrap(move rest);
+
+  for (let step in Vec.drain(mut steps)) {
+    Vec.push(mut out, step);
+  }
+
+  return Option.Some(out);
+}
+
+// The key of the element at `path` below `element`.
+let keyAt<Msg>(element: Element<Msg>, path: Slice<usize>, depth: usize): Option<String> {
+  if (depth == Slice.len(path)) {
+    return element.key.clone();
+  }
+
+  let index = path[depth];
+  let kind: View<ElementKind<Msg>> = element.kind;
+
+  let found: Option<String> = match (kind) {
+    | Text { text: _ }    => { Option.None }
+    | Row { children }    => { keyIn(children, index, path, depth) }
+    | Column { children } => { keyIn(children, index, path, depth) }
+    | Layers { children } => { keyIn(children, index, path, depth) }
+    | Scroll { child }    => { keyAt(child, path, depth + 1) }
+    | Spacer              => { Option.None }
+  };
+
+  return found;
+}
+
+let keyIn<Msg>(children: Slice<Element<Msg>>, index: usize, path: Slice<usize>, depth: usize): Option<String> {
+  if (index < Slice.len(children)) {
+    return keyAt(children[index], path, depth + 1);
+  }
+
+  return Option.None;
+}
+
+// Sends the message the element at `path`, or else the nearest parent of
+// it, gives for `input`.
+let deliver<Model, Msg: Clone>(mut app: Driver<Model, Msg>, path: Vec<usize>, move input: Input): unit {
+  let found = bubble(app.tree, path, 0, input);
+
+  if (Option.isSome(found)) {
+    app.send(Option.unwrap(move found));
+  }
+}
+
+// The element at `path` below `element`, from `depth` steps of the path.
+let elementAt<Msg>(element: Element<Msg>, path: Slice<usize>, depth: usize): Option<View<Element<Msg>>> {
+  if (depth == Slice.len(path)) {
+    return Option.Some(element);
+  }
+
+  let index = path[depth];
+  let kind: View<ElementKind<Msg>> = element.kind;
+
+  let found: Option<View<Element<Msg>>> = match (kind) {
+    | Text { text: _ }    => { Option.None }
+    | Row { children }    => { elementIn(children, index, path, depth) }
+    | Column { children } => { elementIn(children, index, path, depth) }
+    | Layers { children } => { elementIn(children, index, path, depth) }
+    | Scroll { child }    => { elementAt(child, path, depth + 1) }
+    | Spacer              => { Option.None }
+  };
+
+  return found;
+}
+
+let elementIn<Msg>(children: Slice<Element<Msg>>, index: usize, path: Slice<usize>, depth: usize): Option<View<Element<Msg>>> {
+  if (index < Slice.len(children)) {
+    return elementAt(children[index], path, depth + 1);
+  }
+
+  return Option.None;
+}
+
+// The laid out element at `path` below `laid`.
+let laidAt(laid: Laid, path: Slice<usize>, depth: usize): Option<View<Laid>> {
+  if (depth == Slice.len(path)) {
+    return Option.Some(laid);
+  }
+
+  let index = path[depth];
+
+  if (index < Vec.len(laid.children)) {
+    return laidAt(laid.children[index], path, depth + 1);
+  }
+
+  return Option.None;
+}
+
+// The path of the deepest element at `point`, the topmost of overlapping
+// ones: the last child first. A point outside an element is outside its
+// children too, as they are drawn only inside it.
+let hit(laid: Laid, point: Point): Option<Vec<usize>> {
+  if (!laid.rect.contains(point)) {
+    return Option.None;
+  }
+
+  let mut index = Vec.len(laid.children);
+
+  while (index > 0) {
+    index = index - 1;
+    let below = hit(laid.children[index], point);
+
+    if (Option.isSome(below)) {
+      return prefixed(index, move below);
+    }
+  }
+
+  return Option.Some(Vec.new());
+}
+
+// Which handler a search looks for.
+let hasHandler<Msg>(element: Element<Msg>, which: str): bool {
+  let handlers: View<Handlers<Msg>> = element.handlers;
+
+  if (which == "click") {
+    return Option.isSome(handlers.click);
+  }
+
+  if (which == "double") {
+    return Option.isSome(handlers.doubleClick);
+  }
+
+  if (which == "drag") {
+    return Option.isSome(handlers.drag);
+  }
+
+  if (which == "pointer") {
+    return Option.isSome(handlers.pointer);
+  }
+
+  return
+    Option.isSome(handlers.text)
+    || Option.isSome(handlers.key)
+    || Option.isSome(handlers.paste);
+}
+
+// The longest start of `path` whose element has the handler `which`.
+let nearest<Msg>(tree: Element<Msg>, path: Slice<usize>, which: str): Option<Vec<usize>> {
+  let mut depth = Slice.len(path) + 1;
+
+  while (depth > 0) {
+    depth = depth - 1;
+    let prefix: Slice<usize> = path[0..depth];
+
+    if (elementAt(tree, prefix, 0) is .Some { value: element } && hasHandler(element, which)) {
+      let mut out: Vec<usize> = Vec.new();
+
+      for (let step in prefix) {
+        Vec.push(mut out, step);
+      }
+
+      return Option.Some(out);
+    }
+  }
+
+  return Option.None;
+}
+
+// Whether `a` and `b` are at most a unit apart on each axis.
+let near(a: Point, b: Point): bool {
+  return Math.abs(a.x - b.x) <= 1.0 && Math.abs(a.y - b.y) <= 1.0;
+}
+
+// Whether `path` starts with `prefix`.
+let within(path: Slice<usize>, prefix: Slice<usize>): bool {
+  if (Slice.len(prefix) > Slice.len(path)) {
+    return false;
+  }
+
+  let mut index: usize = 0;
+
+  while (index < Slice.len(prefix)) {
+    if (path[index] != prefix[index]) {
+      return false;
+    }
+
+    index = index + 1;
+  }
+
+  return true;
+}
+
+// The message the element at `path` gives for `event` from its pointer
+// handler.
+let pointerMessage<Msg>(tree: Element<Msg>, path: Slice<usize>, move event: PointerEvent): Option<Msg> {
+  if (elementAt(tree, path, 0) is .Some { value: element } && element.handlers.pointer is .Some { value: handler }) {
+    return handler(event);
+  }
+
+  return Option.None;
+}
+
+// The message the element at `path` gives for `drag`.
+let dragMessage<Msg>(tree: Element<Msg>, path: Slice<usize>, move drag: Drag): Option<Msg> {
+  if (elementAt(tree, path, 0) is .Some { value: element } && element.handlers.drag is .Some { value: handler }) {
+    return handler(drag);
+  }
+
+  return Option.None;
+}
+
+// The click message of the element at `path`, or its double-click message.
+let clickMessage<Msg: Clone>(tree: Element<Msg>, path: Slice<usize>, double: bool): Option<Msg> {
+  if (elementAt(tree, path, 0) is .Some { value: element }) {
+    if (double && element.handlers.doubleClick is .Some { value: message }) {
+      return Option.Some(message.clone());
+    }
+
+    if (!double && element.handlers.click is .Some { value: message }) {
+      return Option.Some(message.clone());
+    }
+  }
+
+  return Option.None;
+}
+
+// What the pointer did, as messages sent in order.
+let pointerInput<Model, Msg: Clone>(mut app: Driver<Model, Msg>, input: PointerInput, time: Duration): unit {
+  let mut messages: Vec<Msg> = Vec.new();
+
+  match (input) {
+    | Move { at } => {
+        pointerMoved(mut app, at, mut messages);
+      }
+    | Press { at, button } => {
+        if (button == PointerButton.Primary) {
+          pressedAt(mut app, at);
+        }
+      }
+    | Release { at, button } => {
+        if (button == PointerButton.Primary) {
+          releasedAt(mut app, at, time, mut messages);
+        }
+      }
+    | Wheel { at, dx: _, dy } => {
+        wheeled(mut app, at, dy);
+      }
+  };
+
+  for (let message in Vec.drain(mut messages)) {
+    app.send(move message);
+  }
+}
+
+// Hover: the elements the pointer left get `Leave`, the deepest first, and
+// those it came over `Enter`; the nearest with a pointer handler gets
+// `Moved`. A held press that moves more than a unit becomes a drag.
+let pointerMoved<Model, Msg: Clone>(mut app: Driver<Model, Msg>, at: Point, mut messages: Vec<Msg>): unit {
+  let now = hit(app.laid, at);
+  let mut old: Vec<usize> = Vec.new();
+  let mut wasOver = false;
+
+  if (app.hovered is .Some { value: path }) {
+    old = path.clone();
+    wasOver = true;
+  }
+
+  let mut new: Vec<usize> = Vec.new();
+  let mut isOver = false;
+
+  if (now is .Some { value: path }) {
+    new = path.clone();
+    isOver = true;
+  }
+
+  // The elements both paths go through: the root and the first `shared`
+  // steps.
+  let mut shared: usize = 0;
+
+  while (shared < Vec.len(old) && shared < Vec.len(new) && old[shared] == new[shared]) {
+    shared = shared + 1;
+  }
+
+  if (wasOver) {
+    let mut depth = Vec.len(old) + 1;
+    let mut lowest: usize = 0;
+
+    if (isOver) {
+      lowest = shared + 1;
+    }
+
+    while (depth > lowest) {
+      depth = depth - 1;
+      let prefix: Slice<usize> = old[0..depth];
+
+      if (pointerMessage(app.tree, prefix, PointerEvent.Leave) is .Some { value: message }) {
+        Vec.push(mut messages, message.clone());
+      }
+    }
+  }
+
+  if (isOver) {
+    let mut depth: usize = 0;
+
+    if (wasOver) {
+      depth = shared + 1;
+    }
+
+    while (depth <= Vec.len(new)) {
+      let prefix: Slice<usize> = new[0..depth];
+
+      if (pointerMessage(app.tree, prefix, PointerEvent.Enter) is .Some { value: message }) {
+        Vec.push(mut messages, message.clone());
+      }
+
+      depth = depth + 1;
+    }
+
+    if (nearest(app.tree, new, "pointer") is .Some { value: path }) {
+      if (laidAt(app.laid, path, 0) is .Some { value: laid }) {
+        let local = Point.of(at.x - laid.rect.x, at.y - laid.rect.y);
+
+        if (pointerMessage(app.tree, path, PointerEvent.Moved {
+          at: local;
+        }) is .Some { value: message }) {
+          Vec.push(mut messages, message.clone());
+        }
+      }
+    }
+  }
+
+  app.hovered = now;
+
+  if (app.pressed is .Some { value: held }) {
+    let start = held.at;
+    let path = held.path.clone();
+    let mut dragging = held.dragging;
+
+    if (!dragging && !near(start, at)) {
+      dragging = true;
+
+      dragTo(app.tree, path, Drag {
+        phase: DragPhase.Start;
+        start: start;
+        at: start;
+      }, mut messages);
+    }
+
+    if (dragging) {
+      dragTo(app.tree, path, Drag { phase: DragPhase.Move; start: start; at: at }, mut messages);
+    }
+
+    app.pressed = Option.Some(Pressed { path: path; at: start; dragging: dragging });
+  }
+}
+
+// `drag` to the nearest element on `path` with a drag handler.
+let dragTo<Msg>(tree: Element<Msg>, path: Vec<usize>, move drag: Drag, mut messages: Vec<Msg>): unit {
+  if (nearest(tree, path, "drag") is .Some { value: target }) {
+    let got = dragMessage(tree, target, move drag);
+
+    if (Option.isSome(got)) {
+      Vec.push(mut messages, Option.unwrap(move got));
+    }
+  }
+}
+
+// A primary press: kept until its release, and the focus to the deepest
+// element under it that takes keys or text, or to none.
+let pressedAt<Model, Msg: Clone>(mut app: Driver<Model, Msg>, at: Point): unit {
+  let found = hit(app.laid, at);
+
+  if (Option.isNone(found)) {
+    app.pressed = Option.None;
+    return;
+  }
+
+  let path = Option.unwrap(move found);
+  app.focus = nearest(app.tree, path, "focus");
+  app.pressed = Option.Some(Pressed { path: path; at: at; dragging: false });
+}
+
+// A primary release: the end of a drag, or a click on the nearest element
+// of the press with a click handler when the release is over it too; a
+// second click there within 500 ms and a unit is also a double click.
+let releasedAt<Model, Msg: Clone>(mut app: Driver<Model, Msg>, at: Point, time: Duration, mut messages: Vec<Msg>): unit {
+  let held = Mem.replace(mut app.pressed, Option.None);
+
+  if (Option.isNone(held)) {
+    return;
+  }
+
+  let press = Option.unwrap(move held);
+
+  if (press.dragging) {
+    dragTo(app.tree, press.path.clone(), Drag {
+      phase: DragPhase.End;
+      start: press.at;
+      at: at;
+    }, mut messages);
+
+    return;
+  }
+
+  let over = hit(app.laid, at);
+  let target = nearest(app.tree, press.path, "click");
+  let mut clicked: Option<Vec<usize>> = Option.None;
+
+  if (target is .Some { value: path } && over is .Some { value: under } && within(under, path)) {
+    clicked = Option.Some(path.clone());
+  }
+
+  if (Option.isNone(clicked)) {
+    let double = nearest(app.tree, press.path, "double");
+
+    if (double is .Some { value: path } && over is .Some { value: under } && within(under, path)) {
+      clicked = Option.Some(path.clone());
+    }
+  }
+
+  if (Option.isNone(clicked)) {
+    app.lastClick = Option.None;
+    return;
+  }
+
+  let path = Option.unwrap(move clicked);
+
+  if (clickMessage(app.tree, path, false) is .Some { value: message }) {
+    Vec.push(mut messages, message.clone());
+  }
+
+  let mut isDouble = false;
+
+  if (app.lastClick is .Some { value: last }) {
+    let since = time - last.time;
+    isDouble = last.path == path && near(last.at, at) && since.asMillis() <= 500;
+  }
+
+  if (isDouble) {
+    if (nearest(app.tree, press.path, "double") is .Some { value: twice }) {
+      if (clickMessage(app.tree, twice, true) is .Some { value: message }) {
+        Vec.push(mut messages, message.clone());
+      }
+    }
+
+    app.lastClick = Option.None;
+  }
+  else {
+    app.lastClick = Option.Some(Clicked { path: path; at: at; time: time });
+  }
+}
+
+// The wheel: the deepest scroll element under the pointer scrolls by `dy`,
+// from 0 to as far as its content is longer than it.
+let wheeled<Model, Msg: Clone>(mut app: Driver<Model, Msg>, at: Point, dy: f32): unit {
+  let found = hit(app.laid, at);
+
+  if (Option.isNone(found)) {
+    return;
+  }
+
+  let path = Option.unwrap(move found);
+  let mut depth = Vec.len(path) + 1;
+  let mut target: Option<usize> = Option.None;
+
+  while (depth > 0 && Option.isNone(target)) {
+    depth = depth - 1;
+    let prefix: Slice<usize> = path[0..depth];
+
+    if (elementAt(app.tree, prefix, 0) is .Some { value: element } && element.kind is .Scroll { child: _ }) {
+      target = Option.Some(depth);
+    }
+  }
+
+  if (Option.isNone(target)) {
+    return;
+  }
+
+  let prefix: Slice<usize> = path[0..Option.unwrap(move target)];
+  let mut id = String.new();
+  let mut room: f32 = 0.0;
+
+  if (elementAt(app.tree, prefix, 0) is .Some { value: element }) {
+    id = scrollId(element, prefix);
+  }
+
+  if (laidAt(app.laid, prefix, 0) is .Some { value: laid }) {
+    room = laid.extent.height - laid.rect.height;
+  }
+
+  let mut offset = offsetOf(app.scrolls, id.clone()) + dy;
+
+  if (offset > room) {
+    offset = room;
+  }
+
+  if (offset < 0.0) {
+    offset = 0.0;
+  }
+
+  let mut kept: Vec<(String, f32)> = Vec.new();
+
+  for (let entry in app.scrolls) {
+    if (entry is (name, value) && name != id) {
+      Vec.push(mut kept, (name.clone(), value));
+    }
+  }
+
+  Vec.push(mut kept, (id, offset));
+  app.scrolls = kept;
+  app.laid = layOut(app.tree, app.size, app.scrolls);
+}
+
+// What the driver does at once for `action`, at `path` in its actions: a
+// timer is set, a file or HTTP action waits, the clipboard and the store
+// answer, `Quit` is kept.
+let startAction<Msg: Clone>(action: Action<Msg>, mut path: Vec<usize>, now: Duration, mut clipboard: String, mut store: Vec<(String, String)>, mut started: Started<Msg>): unit {
+  match (action) {
+    | Nothing => {}
+    | Batch { actions } => {
+        let mut index: usize = 0;
+
+        for (let inner in actions) {
+          Vec.push(mut path, index);
+          startAction(inner, mut path, now, mut clipboard, mut store, mut started);
+          let last = Vec.len(path) - 1;
+          let gone = Vec.remove(mut path, last);
+          index = index + 1;
+        }
+      }
+    | After { delay, message } => {
+        Vec.push(mut started.timers, Timer { due: now + delay; message: message.clone() });
+      }
+    | ReadFile { path: _, done: _ } => {
+        Vec.push(mut started.pending, path.clone());
+      }
+    | WriteFile { path: _, text: _, done: _ } => {
+        Vec.push(mut started.pending, path.clone());
+      }
+    | Request { request: _, done: _ } => {
+        Vec.push(mut started.pending, path.clone());
+      }
+    | CopyText { text } => {
+        clipboard = text.clone();
+      }
+    | ReadClipboard { done } => {
+        let answer = done(clipboard.clone());
+
+        if (Option.isSome(answer)) {
+          Vec.push(mut started.messages, Option.unwrap(move answer));
+        }
+      }
+    | Store { key, value } => {
+        let mut kept: Vec<(String, String)> = Vec.new();
+
+        for (let entry in store) {
+          if (entry is (name, old) && name != key) {
+            Vec.push(mut kept, (name.clone(), old.clone()));
+          }
+        }
+
+        Vec.push(mut kept, (key.clone(), value.clone()));
+        store = kept;
+      }
+    | Load { key, done } => {
+        let mut found: Option<String> = Option.None;
+
+        for (let entry in store) {
+          if (entry is (name, value) && name == key) {
+            found = Option.Some(value.clone());
+          }
+        }
+
+        let answer = done(found);
+
+        if (Option.isSome(answer)) {
+          Vec.push(mut started.messages, Option.unwrap(move answer));
+        }
+      }
+    | Quit => {
+        started.quit = true;
+      }
+  };
+}
+
+// The action at `path` in `actions`: an index, then an index in each batch.
+let actionAt<Msg>(actions: Slice<Action<Msg>>, path: Slice<usize>, depth: usize): Option<View<Action<Msg>>> {
+  if (depth >= Slice.len(path) || path[depth] >= Slice.len(actions)) {
+    return Option.None;
+  }
+
+  let action: View<Action<Msg>> = actions[path[depth]];
+
+  if (depth + 1 == Slice.len(path)) {
+    return Option.Some(action);
+  }
+
+  if (action is .Batch { actions: inner }) {
+    return actionAt(inner, path, depth + 1);
+  }
+
+  return Option.None;
+}
+
+// The line `pending` shows for a waiting action.
+let waitingLine<Msg>(action: Action<Msg>): String {
+  let mut line = String.new();
+
+  match (action) {
+    | ReadFile { path, done: _ }           => { line = "read {path}"; }
+    | WriteFile { path, text: _, done: _ } => { line = "write {path}"; }
+    | Request { request, done: _ }         => { line = "request {request.method} {request.url}"; }
+    | Nothing                              => {}
+    | Batch { actions: _ }                 => {}
+    | After { delay: _, message: _ }       => {}
+    | CopyText { text: _ }                 => {}
+    | ReadClipboard { done: _ }            => {}
+    | Store { key: _, value: _ }           => {}
+    | Load { key: _, done: _ }             => {}
+    | Quit                                 => {}
+  };
+
+  return line;
+}
+
+// Gives `answer` to the waiting action at `index` and sends the message it
+// returns. False when nothing waits there or `answer` is not its kind.
+let reply<Model, Msg: Clone>(mut app: Driver<Model, Msg>, index: usize, move answer: Reply): bool {
+  if (index >= Vec.len(app.pending)) {
+    return false;
+  }
+
+  let path = app.pending[index].clone();
+  let mut fits = false;
+  let mut message: Option<Msg> = Option.None;
+
+  if (actionAt(app.actions, path, 0) is .Some { value: action }) {
+    match (action) {
+      | ReadFile { path: _, done } => {
+          if (answer is .Text { text }) {
+            fits = true;
+            message = done(Result.Ok(text.clone()));
+          }
+          else if (answer is .Failure { reason }) {
+            fits = true;
+            message = done(Result.Err(reason.clone()));
+          }
+        }
+      | WriteFile { path: _, text: _, done } => {
+          if (answer is .Done) {
+            fits = true;
+            message = done(Result.Ok(()));
+          }
+          else if (answer is .Failure { reason }) {
+            fits = true;
+            message = done(Result.Err(reason.clone()));
+          }
+        }
+      | Request { request: _, done } => {
+          if (answer is .Response { response }) {
+            fits = true;
+            message = done(Result.Ok(response.clone()));
+          }
+          else if (answer is .Failure { reason }) {
+            fits = true;
+            message = done(Result.Err(reason.clone()));
+          }
+        }
+      | Nothing => {}
+      | Batch { actions: _ } => {}
+      | After { delay: _, message: _ } => {}
+      | CopyText { text: _ } => {}
+      | ReadClipboard { done: _ } => {}
+      | Store { key: _, value: _ } => {}
+      | Load { key: _, done: _ } => {}
+      | Quit => {}
+    };
+  }
+
+  if (!fits) {
+    return false;
+  }
+
+  let gone = Vec.remove(mut app.pending, index);
+
+  if (Option.isSome(message)) {
+    app.send(Option.unwrap(move message));
+  }
+
+  return true;
+}
+
+// What `program` listens to for `model`.
+let subscriptionsOf<Model, Msg>(program: Program<Model, Msg>, model: Model): Subscription<Msg> {
+  if (program.subscriptions is .Some { value: subscriber }) {
+    return subscriber(model);
+  }
+
+  return Subscription.Nothing;
+}
+
+// The intervals of `subscriptions` with their next tick: one of `old` with
+// the same id and length keeps its tick, any other ticks first an interval
+// after `now`.
+let scheduled<Msg>(subscriptions: Subscription<Msg>, old: Slice<Interval>, now: Duration, mut out: Vec<Interval>): unit {
+  match (subscriptions) {
+    | Nothing => {}
+    | Batch { subscriptions: inner } => {
+        for (let each in inner) {
+          scheduled(each, old, now, mut out);
+        }
+      }
+    | Every { id, interval, tick: _ } => {
+        let mut next = now + interval;
+
+        for (let kept in old) {
+          if (kept.id == id && kept.interval == interval) {
+            next = kept.next;
+          }
+        }
+
+        Vec.push(mut out, Interval { id: id.clone(); interval: interval; next: next });
+      }
+    | Resizes { resized: _ } => {}
+  };
+}
+
+// The message the interval `id` gives for a tick at `at`.
+let tickOf<Msg>(subscriptions: Subscription<Msg>, id: String, at: Duration): Option<Msg> {
+  let found: Option<Msg> = match (subscriptions) {
+    | Nothing => {
+        Option.None
+      }
+    | Batch { subscriptions: inner } => {
+        let mut first: Option<Msg> = Option.None;
+
+        for (let each in inner) {
+          if (Option.isNone(first)) {
+            first = tickOf(each, id.clone(), at);
+          }
+        }
+
+        first
+      }
+    | Every { id: own, interval: _, tick } => {
+        let mut message: Option<Msg> = Option.None;
+
+        if (own == id) {
+          message = tick(Tick { at: at });
+        }
+
+        message
+      }
+    | Resizes { resized: _ } => {
+        Option.None
+      }
+  };
+
+  return found;
+}
+
+// The messages each `Resizes` of `subscriptions` gives for `size`.
+let resized<Msg>(subscriptions: Subscription<Msg>, size: Size, mut out: Vec<Msg>): unit {
+  match (subscriptions) {
+    | Nothing => {}
+    | Batch { subscriptions: inner } => {
+        for (let each in inner) {
+          resized(each, size, mut out);
+        }
+      }
+    | Every { id: _, interval: _, tick: _ } => {}
+    | Resizes { resized: handler } => {
+        let message = handler(Resized { size: size });
+
+        if (Option.isSome(message)) {
+          Vec.push(mut out, Option.unwrap(move message));
+        }
+      }
+  };
+}

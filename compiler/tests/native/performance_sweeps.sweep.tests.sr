@@ -1,0 +1,120 @@
+import native(clangAvailable, runGiven);
+import native:test_helpers(benchmark, benchmarks, listHas, rustcAvailable);
+import native:timing(benchmarkRoot, buildBoth, buildStruck, scratch);
+
+
+// Every benchmark folder has a Rust twin that gives the Struck program's
+// checksum at the fixture's own sizes, natively.
+test "acceptsEveryRustTwinWithTheStruckChecksum" {
+  if (!clangAvailable() || !rustcAvailable()) {
+    return;
+  }
+
+  let folder = scratch();
+  let all = benchmarks();
+  let mut found: Vec<String> = Vec.new();
+  let entries = Result.expect(Directory.list(benchmarkRoot()), "the benchmarks folder lists");
+
+  for (let entry in entries) {
+    let twin = entry.path.join("rust/main.rs").text;
+
+    if (File.exists(twin)) {
+      Vec.push(mut found, entry.name.clone());
+    }
+  }
+
+  let mut listed: Vec<String> = Vec.new();
+
+  for (let one in all) {
+    Vec.push(mut listed, one.name.clone());
+  }
+
+  // Every benchmark with a Rust twin needs sizes in `benchmarks`.
+  assert(Vec.len(found) == Vec.len(listed));
+
+  for (let name in found) {
+    assert(listHas(listed, name));
+  }
+
+  for (let one in all) {
+    let small = benchmark(one.name, Vec.new());
+    let built = buildBoth(small, folder.path);
+  }
+
+  folder.remove();
+}
+
+// Every benchmark, at the fixture's own sizes, gives one checksum in every
+// build mode (04 §11.04.09).
+test "acceptsEveryBenchmarkWithOneChecksumInEveryMode" {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  let folder = scratch();
+  let all = benchmarks();
+  let modes = NativeMode.all();
+  let mut failures: Vec<String> = Vec.new();
+
+  for (let one in all) {
+    let dir = Path.of(benchmarkRoot()).join(one.name);
+    let sourcePath = dir.join("src/main.sr").text;
+    let typesPath = dir.join("types/main.srd").text;
+    let cPath = dir.join("c").text;
+    let source = Result.expect(File.readText(sourcePath), "the program reads");
+    let mut types: Option<String> = Option.None;
+
+    if (File.readText(typesPath) is .Ok(text)) {
+      types = Option.Some { value: text.clone() };
+    }
+
+    let mut files: Vec<String> = Vec.new();
+
+    if (Directory.list(cPath) is .Ok(entries)) {
+      for (let entry in entries) {
+        Vec.push(mut files, entry.path.text.clone());
+      }
+    }
+
+    let mut checksums: Vec<Option<String>> = Vec.new();
+
+    for (let mode in modes) {
+      let exe = folder.join("{one.name}-{mode.name()}");
+      let built = buildStruck(source, types, files, mode, exe);
+
+      if (built is .Err(error)) {
+        Vec.push(mut failures, "{one.name} {mode.name()}: {error}");
+      }
+      else {
+        let ran = runGiven(exe, Option.None, Option.None, ProcessInputs.empty());
+        let mut sum: Option<String> = Option.None;
+
+        if (ran is .Ok(native)) {
+          sum = native.returned();
+        }
+
+        Vec.push(mut checksums, move sum);
+      }
+    }
+
+    let mut agree = Vec.len(checksums) == Vec.len(modes);
+
+    if (agree) {
+      let first = checksums[0].clone();
+      agree = Option.isSome(first);
+
+      for (let sum in checksums) {
+        if (sum != first) {
+          agree = false;
+        }
+      }
+    }
+
+    if (!agree) {
+      Vec.push(mut failures, "{one.name}: the checksums differ or are missing");
+    }
+  }
+
+  folder.remove();
+  assert(Vec.len(failures) == 0);
+}

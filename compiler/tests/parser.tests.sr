@@ -1,0 +1,741 @@
+import driver(check);
+import driver:tree_text(treeText);
+import lexer(lex);
+
+
+let parseText(file: str, text: str): ParseOutput {
+  let source = Result.unwrap(SourceFile.new(String.from(file), String.from(text)));
+  return parse(source, lex(source));
+}
+
+let parseCode(text: str): ParseOutput { return parseText("test.sr", text); }
+
+let parseSchema(text: str): ParseOutput { return parseText("test.srd", text); }
+
+// The codes of `output`'s diagnostics, joined with commas.
+let codes(output: ParseOutput): String {
+  let mut joined = String.new();
+
+  for (let diagnostic in output.diagnostics) {
+    if (String.len(joined) > 0) {
+      String.push(mut joined, ",");
+    }
+
+    String.push(mut joined, diagnostic.code);
+  }
+
+  return joined;
+}
+
+let hasCode(output: ParseOutput, code: str): bool {
+  for (let diagnostic in output.diagnostics) {
+    if (diagnostic.code == code) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Whether a diagnostic has `code` and a message that holds `text`.
+let hasCodeWith(output: ParseOutput, code: str, text: str): bool {
+  for (let diagnostic in output.diagnostics) {
+    if (diagnostic.code == code && diagnostic.message.contains(text)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+let clean(output: ParseOutput): bool { return Vec.len(output.diagnostics) == 0; }
+
+// Whether the printed tree of `output` holds `needle`.
+let treeHas(output: ParseOutput, needle: str): bool {
+  let text = treeText(output.tree);
+  return text.contains(needle);
+}
+
+// How many times the printed tree holds `needle`.
+let countOf(output: ParseOutput, needle: str): usize {
+  let text = treeText(output.tree);
+  let mut count: usize = 0;
+
+  for (let part in String.split(text, needle)) {
+    count = count + 1;
+  }
+
+  return count - 1;
+}
+
+// Whether the tree has `first` and, after it, `second`.
+let inOrder(output: ParseOutput, first: str, second: str): bool {
+  let text = treeText(output.tree);
+  let at = text.find(first);
+  let later = text.find(second);
+  return at is Some { value: a } && later is Some { value: b } && a < b;
+}
+
+// Whether a line of the tree with `first` is followed by one with `second`.
+let nextLineHas(output: ParseOutput, first: str, second: str): bool {
+  let text = treeText(output.tree);
+  let mut previous = false;
+  let mut found = false;
+
+  for (let line in String.lines(text)) {
+    if (previous && line.contains(second)) {
+      found = true;
+    }
+
+    previous = line.contains(first);
+  }
+
+  return found;
+}
+
+// Whether three lines in a row hold `first`, `second` and `third`.
+let chain3(output: ParseOutput, first: str, second: str, third: str): bool {
+  let text = treeText(output.tree);
+  let mut one = false;
+  let mut two = false;
+  let mut found = false;
+
+  for (let line in String.lines(text)) {
+    if (two && line.contains(third)) {
+      found = true;
+    }
+
+    two = one && line.contains(second);
+    one = line.contains(first);
+  }
+
+  return found;
+}
+
+// `text` without its digits: a tree whose positions moved still has the same
+// shape.
+let shape(text: str): String {
+  let mut kept = String.new();
+
+  for (let c in String.chars(text)) {
+    let code = u32.from(c);
+
+    if (code < 48 || code > 57) {
+      String.push(mut kept, "{c}");
+    }
+  }
+
+  return kept;
+}
+
+let offset(source: str, written: str): usize {
+  return Option.expect(source.find(written), "the text is in the source");
+}
+
+// `<start> <end>`, the span of the first `written` in `source`, as the tree
+// prints it.
+let spanOf(source: str, written: str): String {
+  let start = offset(source, written);
+  let end = start + String.len(written);
+  return "{start} {end}";
+}
+
+// `<kind> <start> <end> `, the head of a tree line.
+let headOf(kind: str, source: str, written: str): String {
+  return "{kind} {spanOf(source, written)} ";
+}
+
+let bodyStatements(output: ParseOutput): usize {
+  let kind: View<DeclarationKind> = output.tree.declarations[0].kind;
+
+  if (kind is Function { function: written }) {
+    if (written.body is Some { value: body }) {
+      return Vec.len(body.statements);
+    }
+  }
+
+  return 0;
+}
+
+let implCounts(output: ParseOutput): Vec<usize> {
+  let mut counts: Vec<usize> = Vec.new();
+
+  for (let declaration in output.tree.declarations) {
+    let kind: View<DeclarationKind> = declaration.kind;
+
+    if (kind is Impl { declaration: written }) {
+      Vec.push(mut counts, Vec.len(written.typeParameters));
+    }
+  }
+
+  return counts;
+}
+
+let rejectsWithP0001(source: str): bool {
+  let output = parseCode(source);
+  return codes(output) == "P0001";
+}
+
+let rejectsTableSyntax(source: str, message: str): bool {
+  let output = parseSchema(source);
+  return hasCodeWith(output, "P0001", message);
+}
+
+let reservesNominal(output: ParseOutput): bool {
+  for (let diagnostic in output.diagnostics) {
+    if (diagnostic.code == "P0013" && diagnostic.rule == "syntax.reserved_word" && diagnostic.message.contains("`nominal`")) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+test "acceptsRefBindingInMain" {
+  let output = parseCode("let main() \{ let mut value: i32 = 1; let first: View<i32> = value; let second: View<i32> = value; let copied = first; value = 2; let unused = copied; let alsoUnused = second; }");
+  assert(clean(output));
+}
+
+test "acceptsParsingAttributesAndAliasedImports" {
+  let output = parseCode("@inline\nexport let increment(value: i32): i32 \{ return value + 1; }\nimport utils:math(add as sum);");
+  assert(clean(output));
+  assert(Vec.len(output.tree.declarations) == 2);
+  assert(output.tree.declarations[0].attributes[0].name == "inline");
+  assert(output.tree.declarations[0].exported);
+  assert(treeHas(output, "Import "));
+  assert(treeHas(output, "module=\"utils:math\""));
+  assert(treeHas(output, "name=\"add\" alias=\"sum\""));
+}
+
+// `move` is a flag on the lambda, and the parser never fills in captures.
+test "acceptsParsingMoveBeforeALambdaAsAFlag" {
+  let output = parseCode("let f(): i32 \{ let g = move () => \{ 1 }; let h = () => \{ 2 }; return 0; }");
+  assert(clean(output));
+  assert(countOf(output, "Lambda ") == 2);
+  assert(inOrder(output, "move=true", "move=false"));
+}
+
+// Lambdas with parameters parse.
+test "acceptsParsingALambdaWithParameters" {
+  let output = parseCode("let f(): i32 \{ let g = (x: i32, y) => \{ x }; return 0; }");
+  assert(clean(output));
+}
+
+// `schema` is reserved as a parameter name.
+test "rejectsSchemaAsAParameterName" {
+  let output = parseCode("let f(schema: i32): i32 \{ return 0; };");
+  let mut reserved = false;
+
+  for (let diagnostic in output.diagnostics) {
+    reserved = reserved || diagnostic.rule == "syntax.reserved_word";
+  }
+
+  assert(reserved);
+}
+
+// `from` names a method after `let` in a trait or impl and after `.`, as in
+// `trait From<T>` and `i32.from(x)`; a `from` clause still parses.
+test "acceptsFromAsAMethodName" {
+  let types = parseSchema("trait From<T> = \{ let from(move value: T): Self; }impl Meters = \{ when From<i32> \{ let from(value: i32): Self; } }");
+  assert(clean(types));
+  assert(treeHas(types, "Trait "));
+  assert(nextLineHas(types, "Trait ", "TypeParameter"));
+  assert(treeHas(types, "Function "));
+  assert(treeHas(types, "name=\"from\""));
+
+  let code = parseCode("let main() \{ let n = i64.from(x); }");
+  assert(clean(code));
+  assert(nextLineHas(code, "Call ", "Field "));
+  assert(nextLineHas(code, "Call ", "name=\"from\""));
+}
+
+// `let _ = expr;` is a discarded expression statement.
+test "acceptsLetUnderscoreAsADiscard" {
+  let output = parseCode("let main() \{ let _ = g(); g(); }");
+  assert(clean(output));
+  assert(countOf(output, "ExpressionStatement ") == 2);
+  assert(inOrder(output, "discarded=true", "discarded=false"));
+}
+
+test "rejectsUnderscoreAsAPlaceholder" {
+  let output = parseCode("let main() \{ let later = run(_); }");
+  assert(codes(output) == "P0001");
+  assert(output.diagnostics[0].message.contains("$"));
+}
+
+// `x |> f(a, $)` means `f(a, x)` (03 §09.04).
+test "acceptsAPlaceholderInAPipelineStage" {
+  let output = parseCode("let main() \{ let value = 1 |> combine(2, $, 3); }");
+  assert(clean(output));
+}
+
+test "rejectsTwoPlaceholdersInOnePipelineStage" {
+  let output = parseCode("let main() \{ let value = 1 |> combine($, 2, $); }");
+  assert(codes(output) == "P0011");
+}
+
+// Generic impl blocks and generic methods.
+test "acceptsGenericImplBlocksAndGenericMethods" {
+  let output = parseSchema("impl<T: Show> Pair<T> = \{ when Show \{ let show(this): str; } }impl<T> Pair<T> = \{ let pick<U>(this, other: U): U; }impl<T> T = \{ when Loud; }impl Pair<i32> = \{}");
+  assert(clean(output));
+  // Each `when` section follows its block with the block's parameters.
+  let expected: Vec<usize> = Vec.from([1, 1, 1, 1, 1, 0]);
+  assert(implCounts(output) == expected);
+  assert(nextLineHas(output, "name=\"T\"", "Bounds"));
+  assert(nextLineHas(output, "name=\"pick\"", "name=\"U\""));
+}
+
+test "rejectsGenericArgumentsLaterStepsBuild" {
+  // A turbofish names types, and associated-type arguments come last.
+  assert(rejectsWithP0001("let main() \{ let n = size::<Item = i32>(); }"));
+  assert(rejectsWithP0001("let f<S: Seq<Item = f32, i32>>(s: S) \{ }"));
+  // A constant argument is a plain decimal literal.
+  assert(rejectsWithP0001("let take(x: Array<i32, 4u8>) \{ }"));
+  // A `where` clause needs a predicate.
+  assert(rejectsWithP0001("let f<T>(a: T): T where \{ return a; }"));
+  // A turbofish needs `<`.
+  assert(rejectsWithP0001("let main() \{ let n = size::(); }"));
+}
+
+// A trait method may be generic.
+test "acceptsAGenericTraitMethod" {
+  let output = parseSchema("trait Mapper = \{ let map<U>(this, move value: U): U; }");
+  assert(clean(output));
+}
+
+test "rejectsMisplacedTableSyntax" {
+  let output = parseCode("table Rows \{ a: i32; }");
+  assert(hasCodeWith(output, "P0003", "table"));
+  assert(rejectsTableSyntax("type P = \{ @flatten a: Vec2; }", "`@flatten`"));
+  assert(rejectsTableSyntax("type U = | A \{ @flatten a: Vec2 }", "`@flatten`"));
+  assert(rejectsTableSyntax("table P \{ @packed a: i32; }", "`@packed`"));
+  assert(rejectsTableSyntax("table P \{ @flatten(x) a: Vec2; }", "`@flatten`"));
+  assert(rejectsTableSyntax("@handles type P = \{ a: i32; }", "`@handles`"));
+  assert(rejectsTableSyntax("@handles(x) table P \{ a: i32; }", "`@handles`"));
+  assert(rejectsTableSyntax("@sorted(a) type P = \{ a: i32; }", "`@sorted`"));
+  assert(rejectsTableSyntax("@sorted(a) let f(): i32;", "`@sorted`"));
+  assert(rejectsTableSyntax("@sorted(1) table P \{ a: i32; }", "`@sorted` takes the names"));
+  assert(rejectsTableSyntax("@sorted(a) @sorted(a) table P \{ a: i32; }", "one `@sorted`"));
+  assert(rejectsTableSyntax("table P<T> \{ a: T; };", "expected `\{`"));
+  assert(rejectsTableSyntax("table P = \{ a: i32; };", "expected `\{`"));
+}
+
+// `nominal` is reserved for the nominal types extension (08), so adding it
+// after 1.0 breaks no program.
+test "rejectsNominalAsAnIdentifier" {
+  let binding = parseCode("let main(): i32 \{ let nominal = 1; return nominal; }");
+  assert(reservesNominal(binding));
+  let declared = parseSchema("type nominal = \{ x: i32; };");
+  assert(reservesNominal(declared));
+}
+
+test "acceptsAMissingSemicolonAtALineEndAsTheStatementEnd" {
+  // `Result` lacks its `;`: the `let` on the next line still parses.
+  let output = parseCode("let main(): i32 \{\n    Result\n\n    let a = 1;\n    return a;\n}");
+  assert(Vec.len(output.diagnostics) == 1 && output.diagnostics[0].code == "P0001");
+  // `Result`, the `let` and the `return`.
+  assert(bodyStatements(output) == 3);
+}
+
+// Parses `written`, where each `;` after a `}` is one 06 §15.03 forbids: each
+// gets one P0024 on the `;`, its repair deletes it, and the repaired text
+// parses cleanly to the tree `written` parsed to.
+let rejectsEachSemicolon(isSchema: bool, written: str, count: usize): unit {
+  let rejected = if (isSchema) {
+    parseSchema(written)
+  }
+  else {
+    parseCode(written)
+  };
+
+  assert(Vec.len(rejected.diagnostics) == count);
+
+  let mut repaired = String.new();
+  let mut position: usize = 0;
+
+  for (let diagnostic in rejected.diagnostics) {
+    assert(diagnostic.code == "P0024");
+    let start = usize.fromLossy(diagnostic.primary.startByte);
+    let end = usize.fromLossy(diagnostic.primary.endByte);
+    assert(Option.expect(written.slice(start, end), "the range is in the text") == ";");
+    assert(Vec.len(diagnostic.repairs) > 0);
+    let edits = diagnostic.repairs[0].edits;
+    assert(Vec.len(edits) == 1);
+    assert(edits[0].range.startByte == diagnostic.primary.startByte);
+    assert(edits[0].range.endByte == diagnostic.primary.endByte);
+    assert(String.len(edits[0].replacement) == 0);
+    String.push(mut repaired, Option.expect(written.slice(position, start), "the text before the `;`"));
+    position = end;
+  }
+
+  String.push(mut repaired, Option.expect(written.slice(position, String.len(written)), "the rest"));
+
+  let parsed = if (isSchema) {
+    parseSchema(repaired)
+  }
+  else {
+    parseCode(repaired)
+  };
+
+  assert(clean(parsed));
+  // Parsing goes on as if the `;` were not there.
+  assert(shape(treeText(rejected.tree)) == shape(treeText(parsed.tree)));
+}
+
+test "rejectsASemicolonAfterAFunctionBlock" {
+  rejectsEachSemicolon(false, "let one(): i32 \{ return 1; };\nlet two(): i32 \{ return 2; };", 2);
+}
+
+test "rejectsASemicolonAfterANestedFunctionBlock" {
+  rejectsEachSemicolon(false, "let main(): i32 \{\n    let one(): i32 \{ return 1; };\n    return one();\n}", 1);
+}
+
+test "rejectsASemicolonAfterARecordType" {
+  rejectsEachSemicolon(true, "type Point = \{ x: f64; y: f64; };\ntype Size = \{ w: f64; };", 2);
+}
+
+test "rejectsASemicolonAfterATable" {
+  rejectsEachSemicolon(true, "@handles\ntable Body \{ name: String; mass: f64; };\ntype Point = \{ x: f64; }", 1);
+}
+
+test "rejectsASemicolonAfterAUnionEndingInARecordVariant" {
+  rejectsEachSemicolon(true, "type Event =\n    | Idle\n    | Arrived \{ tick: u32; name: String; };\ntype Point = \{ x: f64; }", 1);
+}
+
+test "rejectsASemicolonAfterAnImpl" {
+  rejectsEachSemicolon(false, "impl Point = \{\n    let norm(this): f64 \{ return 1.0; };\n};\nlet main(): i32 \{ return 0; }", 2);
+}
+
+test "rejectsASemicolonAfterATrait" {
+  rejectsEachSemicolon(true, "trait Shape = \{\n    let area(this): f64;\n};\ntype Point = \{ x: f64; }", 1);
+}
+
+test "rejectsASemicolonAfterAnExternBlock" {
+  rejectsEachSemicolon(false, "extern \"C\" \{\n    export let mut g: i32;\n};\nlet main(): i32 \{ return 0; }", 1);
+}
+
+test "rejectsASemicolonAfterAMatchArm" {
+  // The `;` after the match ends the `return` statement, and stays.
+  rejectsEachSemicolon(false, "let f(x: bool): i32 \{\n    return match (x) \{\n        true => \{ 1 };\n        false => \{ 2 };\n    };\n}", 2);
+}
+
+test "acceptsASemicolonAfterARecordLiteralStatement" {
+  // A statement ends at its `;`.
+  let output = parseCode("let main(): i32 \{\n    let p = Point \{ x: 1; };\n    let f = () => \{ return 1; };\n    return f();\n}");
+  assert(clean(output));
+}
+
+test "acceptsAUnionEndingInAUnitVariantWithItsSemicolon" {
+  // A union that ends at a name keeps its `;`.
+  let output = parseSchema("type Event =\n    | Arrived \{ tick: u32; }\n    | Idle;");
+  assert(clean(output));
+}
+
+test "rejectsALetStatementWithoutItsSemicolon" {
+  // A statement still needs its `;`.
+  let output = parseCode("let main(): i32 \{\n    let p = Point \{ x: 1 } let q = 2;\n    return q;\n}");
+  assert(hasCode(output, "P0001"));
+}
+
+test "acceptsMutAndMoveMarksOnArguments" {
+  let output = parseCode("let main() \{ push(mut history, move entry, count); }");
+  assert(clean(output));
+  // One mark per argument.
+  assert(countOf(output, "Unary ") == 2);
+  assert(inOrder(output, "operator=Mut", "operator=Move"));
+  assert(nextLineHas(output, "operator=Mut", "name=\"history\""));
+  assert(nextLineHas(output, "operator=Move", "name=\"entry\""));
+  assert(treeHas(output, "name=\"count\""));
+}
+
+test "acceptsAMarkOnAPlaceholderAndOnAField" {
+  let output = parseCode("let main() \{ advance(mut $, mut world.bodies.x, rates); }");
+  assert(clean(output));
+  assert(countOf(output, "operator=Mut") == 2);
+  // `mut $` marks the placeholder.
+  assert(nextLineHas(output, "operator=Mut", "Placeholder"));
+  assert(nextLineHas(output, "operator=Mut", "Field "));
+}
+
+test "acceptsAMoveLambdaAsAnArgument" {
+  let output = parseCode("let main() \{ run(move () => \{ work(); }); }");
+  assert(clean(output));
+  // `move () =>` stays a lambda.
+  assert(nextLineHas(output, "name=\"run\"", "Lambda "));
+  assert(treeHas(output, "move=true"));
+  assert(countOf(output, "Unary ") == 0);
+}
+
+test "acceptsAMutPatternInAMatchArmAndAForTuple" {
+  let output = parseCode("let f(o: Option<Row>): i32 \{ return match (o) \{ Some \{ value: mut row } => \{ 1 } None => \{ 0 } }; }");
+  assert(clean(output));
+  assert(treeHas(output, "payload=record"));
+  assert(nextLineHas(output, "FieldPattern ", "ReferencePattern "));
+  assert(treeHas(output, "mutable=true name=\"row\""));
+
+  let loop = parseCode("let main() \{ for (let (mut value, rate) in Slice.zipMut(mut values, rates)) \{ } }");
+  assert(clean(loop));
+}
+
+test "rejectsRefMutInALetPattern" {
+  let output = parseCode("let main() \{ let (ref mut a, b) = pair; }");
+  assert(codes(output) == "P0001,P0015");
+}
+
+test "acceptsMutAndMoveParametersAsTheirTypes" {
+  let output = parseCode("let record(mut history: Vec<i32>, move entry: Entry, count: i32) \{ }");
+  assert(clean(output));
+  // The written modes.
+  assert(inOrder(output, "name=\"history\" mode=Mut", "name=\"entry\" mode=Move"));
+  assert(inOrder(output, "name=\"entry\" mode=Move", "name=\"count\" mode=Read"));
+  // `mut` is a `&mut` type, `move` a value.
+  assert(nextLineHas(output, "name=\"history\" mode=Mut", "references=&mut"));
+  assert(nextLineHas(output, "name=\"entry\" mode=Move", "references=-"));
+  assert(nextLineHas(output, "name=\"count\" mode=Read", "references=-"));
+  assert(countOf(output, "references=&mut") == 1);
+}
+
+test "acceptsMutAndMoveReceiversAsTheirTypes" {
+  let output = parseCode("impl Counter = \{ let bump(mut this) \{ } let take(move this): i32 \{ return 0; } }");
+  assert(clean(output));
+  // `mut this` is `this: &mut Self`, `move this` is `this: Self`.
+  assert(nextLineHas(output, "name=\"this\" mode=Mut", "path=\"Self\" package=- references=&mut"));
+  assert(nextLineHas(output, "name=\"this\" mode=Move", "path=\"Self\" package=- references=- "));
+}
+
+test "acceptsAMutParameterInALambdaAndAnExternFunction" {
+  let lambda = parseCode("let main() \{ let f = (mut v: Vec<i32>) => \{ }; }");
+  assert(clean(lambda));
+  let external = parseCode("extern \"C\" \{ @effects() import let fill(mut buffer: Buffer): unit; }");
+  assert(clean(external));
+}
+
+test "acceptsModesInAFunctionType" {
+  let output = parseCode("let apply<F: Fn(mut Vec<u8>, move Entry, i32) -> bool>(f: F) \{ }");
+  assert(clean(output));
+  // The written modes.
+  assert(inOrder(output, "CallableParameter mode=Mut", "CallableParameter mode=Move"));
+  assert(inOrder(output, "CallableParameter mode=Move", "CallableParameter mode=Read"));
+  // `mut` is a `&mut` of the type.
+  assert(nextLineHas(output, "CallableParameter mode=Mut", "references=&mut"));
+  assert(nextLineHas(output, "CallableParameter mode=Move", "references=-"));
+  assert(nextLineHas(output, "CallableParameter mode=Read", "references=-"));
+}
+
+test "acceptsAMoveMutParameterAsAnOwnedBindingTheBodyChanges" {
+  let output = parseCode("let sorted(move mut v: Vec<i32>, move w: Vec<i32>): Vec<i32> \{ return v; }");
+  assert(clean(output));
+  // `move mut` is a `move` parameter the body may change.
+  assert(treeHas(output, "name=\"v\" mode=Move mutable=true"));
+  assert(treeHas(output, "name=\"w\" mode=Move mutable=false"));
+  // The `mut` is no part of the type.
+  assert(nextLineHas(output, "name=\"v\" mode=Move mutable=true", "references=-"));
+}
+
+test "acceptsModesOnALambdaParameter" {
+  let output = parseCode("let main() \{ let f = move (move e: Entry, mut v: Vec<i32>, move mut w: Vec<i32>) => \{ }; }");
+  assert(clean(output));
+  // `move` before the list still moves the captures in.
+  assert(treeHas(output, "move=true"));
+  // Each parameter's mode.
+  assert(treeHas(output, "name=\"e\" mode=Move mutable=false"));
+  assert(treeHas(output, "name=\"v\" mode=Mut mutable=false"));
+  assert(treeHas(output, "name=\"w\" mode=Move mutable=true"));
+  assert(inOrder(output, "name=\"e\"", "name=\"v\""));
+  assert(inOrder(output, "name=\"v\"", "name=\"w\""));
+}
+
+// 02 §06.01.04 "A `let` from a place", rule 5: `move` states that a `let`
+// moves its place; the mark spans the word and the place.
+test "acceptsAMoveMarkOnALetValue" {
+  let source = "let main() \{ let name = move entry.name; let run = move () => \{ }; }";
+  let output = parseCode(source);
+  assert(clean(output));
+  // The mark's span.
+  assert(treeHas(output, headOf("Unary", source, "move entry.name")));
+  assert(treeHas(output, "operator=Move"));
+  // `move` before a lambda is a `move` lambda.
+  assert(treeHas(output, headOf("Lambda", source, "move () => \{ }")));
+  assert(treeHas(output, "move=true"));
+  assert(countOf(output, "Unary ") == 1);
+}
+
+test "rejectsAMoveMarkOnAGlobalLet" {
+  let output = parseCode("let g = move h;");
+  // A global has no place to move.
+  assert(!clean(output));
+}
+
+// The offset in the diagnostic's range, as the parser reports it.
+let startOf(output: ParseOutput, index: usize): u32 {
+  return output.diagnostics[index].primary.startByte;
+}
+
+// Whether `output` has one diagnostic, `code`, that starts at `written` of
+// `source` and whose repair writes `replacement`.
+let repairsAt(output: ParseOutput, code: str, start: usize, replacement: str): bool {
+  return
+    codes(output) == code
+    && startOf(output, 0) == u32.fromLossy(start)
+    && output.diagnostics[0].repairs[0].edits[0].replacement == replacement;
+}
+
+// 06 §15.03 rule 6: P0033, whose repair writes the `return`.
+test "rejectsATrailingExpressionInAFunctionsBody" {
+  let output = parseCode("let double(x: i32): i32 \{ x * 2 }");
+  assert(codes(output) == "P0033");
+}
+
+test "acceptsALambdaWithAnExpressionBody" {
+  let source = "let main() \{\n  let next = (n: i64) => n + 1;\n}";
+  let output = parseCode(source);
+  assert(clean(output));
+  let body = spanOf(source, "n + 1");
+  assert(treeHas(output, headOf("Binary", source, "n + 1")));
+  // The body holds only its value.
+  assert(nextLineHas(output, "Block {body}", "Return {body}"));
+  assert(treeHas(output, "Lambda "));
+}
+
+test "acceptsALambdaWithAnExpressionBodyInsideAPipe" {
+  let source = "let main() \{\n  let total = xs |> map((n: i64) => n * 2) |> sum();\n}";
+  let output = parseCode(source);
+  assert(clean(output));
+  let body = spanOf(source, "n * 2");
+  assert(nextLineHas(output, "Return {body}", headOf("Binary", source, "n * 2")));
+  assert(countOf(output, "operator=Pipeline") == 2);
+  assert(countOf(output, "Lambda ") == 1);
+}
+
+test "acceptsEachFieldShorthandInACallAndInAPipe" {
+  let source = "let main() \{\n  let a = map(xs, .position);\n  let b = xs |> filter(.health > 0.0);\n  let c = xs |> filter(.name.len() > 3);\n}";
+  let output = parseCode(source);
+  assert(clean(output));
+  let written: Array<str, 3> = [".position", ".health > 0.0", ".name.len() > 3"];
+
+  for (let shorthand in written) {
+    let place = spanOf(source, shorthand);
+    assert(treeHas(output, headOf("Lambda", source, shorthand)));
+    assert(treeHas(output, "Return {place}"));
+    assert(treeHas(output, "Block {place}"));
+  }
+
+  let place = spanOf(source, ".position");
+  assert(nextLineHas(output, "Return {place}", "Field {place}"));
+  assert(nextLineHas(output, "name=\"position\"", "name=\"$\""));
+}
+
+test "acceptsAVariantAfterADotAsNoFieldShorthand" {
+  let output = parseCode("let main() \{\n  let a = f(.Some);\n}");
+  assert(!hasCode(output, "P0029"));
+  assert(!hasCode(output, "P0030"));
+}
+
+test "rejectsAFieldShorthandOutsideAnArgument" {
+  let source = "let main() \{\n  let f = .health;\n}";
+  let output = parseCode(source);
+  assert(repairsAt(output, "P0029", offset(source, ".health"), "(p) => p.health"));
+}
+
+test "rejectsAFieldShorthandThatReadsItsValueTwice" {
+  let source = "let main() \{\n  let a = map(xs, .x * .x);\n}";
+  let output = parseCode(source);
+  // The second `.x`.
+  assert(repairsAt(output, "P0030", offset(source, ".x * .x") + 5, "(p) => p.x * p.x"));
+}
+
+test "acceptsANestedFieldShorthandAsItsOwnLambda" {
+  let output = parseCode("let main() \{\n  let a = map(xs, .items |> filter(.alive));\n}");
+  assert(clean(output));
+}
+
+test "acceptsTryAsALastAMiddleAndAnArgumentStage" {
+  let source = "let main() \{\n  let a = parse(text) |> try;\n  let b = read(path) |> try |> parse($) |> try;\n  let c = rest(tokens, apply(op) |> try, next);\n}";
+  let output = parseCode(source);
+  assert(clean(output));
+  assert(countOf(output, "operator=Try") == 4);
+  // `a` is a `try` of `parse(text)`.
+  assert(nextLineHas(output, headOf("Unary", source, "parse(text) |> try"), headOf("Call", source, "parse(text)")));
+  // `b` is a `try` of a pipe whose left is a `try` of `read(path)`.
+  assert(nextLineHas(output, headOf("Unary", source, "read(path) |> try |> parse($) |> try"), "operator=Pipeline"));
+  assert(nextLineHas(output, headOf("Unary", source, "read(path) |> try"), headOf("Call", source, "read(path)")));
+  // `c` has a `try` as its second argument.
+  assert(nextLineHas(output, headOf("Unary", source, "apply(op) |> try"), headOf("Call", source, "apply(op)")));
+}
+
+// The `try` of a prefix `try` gives P0031 whose repair writes the stage.
+let rejectsPrefixTry(written: str, replacement: str): bool {
+  let mut source = String.from("let main() \{\n  ");
+  String.push(mut source, written);
+  String.push(mut source, "\n}");
+  let output = parseCode(source);
+  return repairsAt(output, "P0031", offset(source, "try"), replacement);
+}
+
+test "rejectsAPrefixTryWithTheStageAsItsRepair" {
+  assert(rejectsPrefixTry("let a = try parse(text);", "parse(text) |> try"));
+  assert(rejectsPrefixTry("let a = try (read(p) |> parse($));", "read(p) |> parse($) |> try"));
+  assert(rejectsPrefixTry("let a = 1 + try parse(text);", "(parse(text) |> try)"));
+  assert(rejectsPrefixTry("let a = try parse(text) + 1;", "(parse(text) |> try)"));
+  assert(rejectsPrefixTry("let a = try parse(text) |> f($);", "parse(text) |> try"));
+  assert(rejectsPrefixTry("let a = f(try parse(text), 2);", "parse(text) |> try"));
+}
+
+test "acceptsAMatchStageAsAMatchOfThePipedValue" {
+  let source = "let main() \{\n  let a = read(path) |> match ($) \{\n    .Some(v) => \{ v }\n    .None => \{ 0 }\n  } |> double($);\n}";
+  let output = parseCode(source);
+  assert(clean(output));
+  // The match spans the stage from the piped value to its closing brace.
+  let start = offset(source, "read(path) |> match");
+  let end = offset(source, "} |> double") + 1;
+  assert(nextLineHas(output, "operator=Pipeline", "Match {start} {end} "));
+  assert(nextLineHas(output, "Match {start} {end} ", headOf("Call", source, "read(path)")));
+  let arm = spanOf(source, ".Some(v) => \{ v }");
+  assert(treeHas(output, "Arm {arm} fromLetElse=false"));
+}
+
+test "rejectsAPlaceholderInAMatchStageThatIsNotItsSubject" {
+  let source = "let main() \{\n  let a = x |> match (f($)) \{\n    .Some(v) => \{ v }\n  };\n  let b = x |> match ($) \{\n    .Some(v) => \{ add(v, $) }\n  };\n  let c = x |> match (mut $) \{\n    .Some(v) => \{ v }\n  };\n  let d = match ($) \{\n    .Some(v) => \{ v }\n  };\n  let e = x |> match ($) \{\n    .Some(v) => \{ v |> add($, 1) }\n  };\n}";
+  let output = parseCode(source);
+  assert(codes(output) == "P0032,P0032,P0032,P0032");
+  assert(startOf(output, 0) == u32.fromLossy(offset(source, "f($)") + 2));
+  assert(startOf(output, 1) == u32.fromLossy(offset(source, "add(v, $)") + 7));
+  assert(startOf(output, 2) == u32.fromLossy(offset(source, "mut $")));
+  assert(startOf(output, 3) == u32.fromLossy(offset(source, "let d = match ($)") + 15));
+}
+
+// A statement's `else if` is an `else` block that holds only the next `if`
+// (06 §15.10): the tree matches the braced form but for its ranges.
+test "acceptsElseIfAsTheBracedElseBlock" {
+  let written = parseCode("let f(n: i32): i32 \{ if (n < 0) \{ return 1; } else if (n == 0) \{ return 2; } else \{ return 3; } }");
+  let braced = parseCode("let f(n: i32): i32 \{ if (n < 0) \{ return 1; } else \{ if (n == 0) \{ return 2; } else \{ return 3; } } }");
+  assert(clean(written));
+  assert(shape(treeText(written.tree)) == shape(treeText(braced.tree)));
+}
+
+// A value's `else if` is an `else` block whose value is the next `if`.
+test "acceptsElseIfAsAValue" {
+  let output = parseCode("let f(n: i32): i32 \{ return if (n < 0) \{ 1 } else if (n == 0) \{ 2 } else \{ 3 }; }");
+  assert(clean(output));
+  // The `else` block holds no statements, only the next `if` as its value.
+  assert(chain3(output, "Block ", "Tail", "If "));
+}
+
+// The inner `if` and its `else` block start at the inner `if` keyword and
+// end with the chain.
+test "acceptsElseIfWithTheWrittenRange" {
+  let text = "let f(n: i32): i32 \{ if (n < 0) \{ return 1; } else if (n == 0) \{ return 2; } return 3; }";
+  let output = parseCode(text);
+  let start = offset(text, "if (n == 0)");
+  let end = offset(text, "return 2; }") + String.len("return 2; }");
+  assert(chain3(output, "Else", "Block {start} {end}", "If {start} {end}"));
+}
+
+// A block's last `if` chain whose branches end in a value is the block's
+// value; one whose branches end in statements stays a statement (06 §15.10).
+test "acceptsAnIfValueAsTheValueOfABlock" {
+  let text = "let pick(o: Option<i32>, big: bool): i32 \{\n  return match (o) \{\n    | .Some(n) => \{ if (big) \{ n * 10 } else if (n > 0) \{ n } else \{ 0 } }\n    | .None    => \{ -1 }\n  };\n}\nlet main(): i32 \{\n  let mut n = 0;\n  if (n == 0) \{ n = 1; } else \{ n = 2; }\n  return pick(Option.Some \{ value: 4 }, true) + n;\n}";
+  let source = Result.unwrap(SourceFile.new(String.from("main.sr"), String.from(text)));
+  let result = check(source);
+  assert(Vec.len(result.diagnostics) == 0);
+}

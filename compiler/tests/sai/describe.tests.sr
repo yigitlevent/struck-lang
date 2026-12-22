@@ -1,0 +1,162 @@
+import driver:test_helpers(freshRoot, writeFile);
+import project:packages:commands(install);
+import sai:test_helpers(at, call, callError, callErrorText, hasField, initializeAt, lenAt, saiAt, sameJson, textAt);
+import target(defaultTarget);
+
+
+// `project.describe` (04 §11.03).
+
+// A library `geometry` with three modules and a manifest, in a folder of
+// its own for `label`.
+let geometry(label: str): String {
+  let root = freshRoot("sai-describe-{label}");
+  writeFile(root, "struck.json", "\{\n  \"name\": \"geometry\",\n  \"version\": \"0.2.0\",\n  \"kind\": \"library\",\n  \"stl\": [\"alloc\"],\n  \"dependencies\": \{ \"units\": \{ \"url\": \"https://github.com/a/units\", \"version\": \"1.0.0\" } },\n  \"dev_dependencies\": \{ \"checks\": \{ \"path\": \"../checks\" } }\n}");
+  writeFile(root, "types/shapes.srd", "type Square = \{ side: i32 };\ntrait Sized \{ let size(self): i32; }\n");
+  writeFile(root, "src/shapes.sr", "export let area(square: Square): i32 \{ return square.side * square.side; }\nlet hidden(): i32 \{ return 0; }\n");
+  writeFile(root, "src/geo/util.sr", "export let double(x: i32): i32 \{ return x * 2; }\nexport let unit: i32 = 1;\n");
+  writeFile(root, "src/main.sr", "import geo:util(double);\nexport let twice(x: i32): i32 \{ return double(x); }\n");
+  return root;
+}
+
+let describe(sai: Sai, params: str): Json { return call(sai, "project.describe", params); }
+
+// The module named `name` in the result; a missing one fails the test.
+let moduleNamed(result: Json, name: str): Json {
+  let count = lenAt(result, "modules");
+  let mut index: usize = 0;
+
+  while (index < count) {
+    if (textAt(result, "modules.{index}.module") == name) {
+      return at(result, "modules.{index}");
+    }
+
+    index = index + 1;
+  }
+
+  panic("module {name}");
+}
+
+// The modules' names, joined with `,`.
+let moduleNames(result: Json): String {
+  let mut names = String.new();
+  let count = lenAt(result, "modules");
+  let mut index: usize = 0;
+
+  while (index < count) {
+    if (index > 0) {
+      String.push(mut names, ",");
+    }
+
+    String.push(mut names, textAt(result, "modules.{index}.module"));
+    index = index + 1;
+  }
+
+  return names;
+}
+
+test "acceptsThePackageFactsOfTheManifest" {
+  let root = geometry("acceptsThePackageFactsOfTheManifest");
+  let older = describe(saiAt(root), "\{}");
+  // Before 1.47.0 a dependency is its name and requirement.
+  assert(sameJson(older, "package.dependencies", "[\{\"name\": \"units\", \"requirement\": \"1.0.0\"}]"));
+  let current = saiAt(root);
+  let _ = initializeAt(current, "1.47.0");
+  let result = describe(current, "\{}");
+  let triple = defaultTarget().triple;
+  assert(sameJson(result, "package", "\{\"name\": \"geometry\", \"version\": \"0.2.0\", \"kind\": \"library\", \"target\": \"{triple}\", \"stl\": [\"core\", \"alloc\"], \"dependencies\": [\{\"name\": \"units\", \"requirement\": \"1.0.0\", \"url\": \"https://github.com/a/units\", \"version\": \"1.0.0\"}], \"dev_dependencies\": [\{\"name\": \"checks\", \"requirement\": \"../checks\", \"path\": \"../checks\"}]}"));
+  // A library.
+  assert(sameJson(result, "entry_points", "[]"));
+}
+
+test "acceptsEachModuleWithItsFilesAndExportCounts" {
+  let root = geometry("acceptsEachModuleWithItsFilesAndExportCounts");
+  let result = describe(saiAt(root), "\{}");
+  // Sorted.
+  assert(moduleNames(result) == "geo:util,main,shapes");
+  let shapes = moduleNamed(result, "shapes");
+  assert(sameJson(shapes, "", "\{\"module\": \"shapes\", \"files\": [\"src/shapes.sr\", \"types/shapes.srd\"], \"types\": 1, \"functions\": 1, \"traits\": 1, \"values\": 0}"));
+  let util = moduleNamed(result, "geo:util");
+  assert(sameJson(util, "functions", "1"));
+  assert(sameJson(util, "values", "1"));
+}
+
+test "acceptsABinaryWithItsEntryPoint" {
+  let root = freshRoot("sai-describe-acceptsABinaryWithItsEntryPoint");
+  writeFile(root, "src/main.sr", "let helper(): i32 \{ return 1; }\nlet main(): i32 \{ return helper(); }\n");
+  let result = describe(saiAt(root), "\{}");
+  // No manifest.
+  assert(sameJson(result, "package", "null"));
+  assert(sameJson(result, "entry_points", "[\{\"module\": \"main\", \"name\": \"main\", \"kind\": \"function\"}]"));
+}
+
+test "acceptsAProjectWithErrorsAndStillDescribesItsModules" {
+  let root = geometry("acceptsAProjectWithErrorsAndStillDescribesItsModules");
+  writeFile(root, "src/shapes.sr", "export let area(square: Square): i32 \{ return nope; }\n");
+  let result = describe(saiAt(root), "\{}");
+  // The error.
+  assert(lenAt(result, "diagnostics") > 0);
+  assert(sameJson(moduleNamed(result, "shapes"), "functions", "1"));
+}
+
+test "acceptsTestModulesAsModules" {
+  let root = geometry("acceptsTestModulesAsModules");
+  writeFile(root, "tests/main.tests.sr", "test \"twice\" \{ assert(twice(2) == 4); }\n");
+  let result = describe(saiAt(root), "\{}");
+  assert(sameJson(moduleNamed(result, "test:main"), "files", "[\"tests/main.tests.sr\"]"));
+}
+
+test "acceptsTheSameBytesFromTwoRuns" {
+  let root = geometry("acceptsTheSameBytesFromTwoRuns");
+  let first = describe(saiAt(root), "\{}");
+  let second = describe(saiAt(root), "\{}");
+  assert(Result.expect(first.write(), "writes") == Result.expect(second.write(), "writes"));
+}
+
+test "acceptsModulesCutByABudgetAndContinued" {
+  let root = geometry("acceptsModulesCutByABudgetAndContinued");
+  let sai = saiAt(root);
+  let first = describe(sai, "\{\"output_budget\": \{\"max_items\": 2}}");
+  assert(at(first, "meta.truncated").asBool() == Option.Some(true));
+  let token = textAt(first, "meta.continuation");
+  let second = describe(sai, "\{\"continuation\": \"{token}\"}");
+  assert(lenAt(first, "modules") + lenAt(second, "modules") == 3);
+}
+
+test "rejectsAnUnknownParameter" {
+  let root = geometry("rejectsAnUnknownParameter");
+  let error = callError(saiAt(root), "project.describe", "\{\"verbose\": true}");
+  assert(callErrorText(error).startsWith("invalid params"));
+}
+
+// A dependency's modules are not the project's (05 §14.01.09).
+test "acceptsAProjectWithADependencyAndListsOnlyItsOwnModules" {
+  let folder = freshRoot("sai-describe-acceptsAProjectWithADependencyAndListsOnlyItsOwnModules");
+  writeFile(folder, "shapes/struck.json", "\{ \"name\": \"shapes\", \"version\": \"0.1.0\", \"kind\": \"library\" }");
+  writeFile(folder, "shapes/src/area.sr", "export let area(): i32 \{ return 1; }\n");
+  writeFile(folder, "app/struck.json", "\{ \"name\": \"app\", \"version\": \"0.1.0\", \"kind\": \"library\", \"dependencies\": \{ \"shapes\": \{ \"path\": \"../shapes\" } } }");
+  writeFile(folder, "app/src/lib.sr", "import shapes:area(area);\nexport let twice(): i32 \{ return area() * 2; }\n");
+  let app = "{folder}/app";
+  let installed = install(app, "{folder}/cache");
+  assert(Result.isOk(installed));
+  let result = describe(saiAt(app), "\{}");
+  assert(moduleNames(result) == "lib");
+  assert(sameJson(result, "diagnostics", "[]"));
+}
+
+// From 1.51.0 the package facts give what the manifest links (05 §14.01.08
+// "Linking C code").
+test "acceptsThePackageFactsNamingWhatTheManifestLinks" {
+  let root = freshRoot("sai-describe-links");
+  writeFile(root, "struck.json", "\{ \"name\": \"wrap\", \"version\": \"0.1.0\", \"kind\": \"library\", \"links\": [\"m\"], \"c_sources\": [\"c/shim.c\"] }");
+  writeFile(root, "c/shim.c", "int shim(void) \{ return 1; }\n");
+  writeFile(root, "src/main.sr", "export let one(): i32 \{ return 1; }\n");
+  let older = saiAt(root);
+  let _ = initializeAt(older, "1.50.0");
+  let before = describe(older, "\{}");
+  assert(!hasField(before, "package", "links") && !hasField(before, "package", "c_sources"));
+  let current = saiAt(root);
+  let _ = initializeAt(current, "1.51.0");
+  let result = describe(current, "\{}");
+  assert(sameJson(result, "package.links", "[\"m\"]"));
+  assert(sameJson(result, "package.c_sources", "[\"c/shim.c\"]"));
+}

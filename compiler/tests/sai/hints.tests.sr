@@ -1,0 +1,278 @@
+import driver:test_helpers(freshRoot, writeFile);
+import sai:test_helpers(at, call, hasField, lenAt, offsetOf, saiAt, textAt);
+
+
+// `hints.list` (04 §11.03.17).
+
+let hintTypes(): str {
+  return "type Point = \{ x: i64; }\ntype Entry = \{ name: String; score: i32; }\ntype Pair<T> = \{ a: T; b: T; }\nimpl<T> Pair<T> = \{ let pick<U>(this, u: U): U; }\n";
+}
+
+let hintSource(): str {
+  return "impl<T> Pair<T> = \{ let pick<U>(this, move u: U): U \{ return u; } }\n\nlet keep(move s: String): String \{ return s; }\n\nlet deep(): Option<Option<Option<Option<Pair<i32>>>>> \{ return Option.None; }\n\nlet main(): i64 \{\n  let total = 1 + 2;\n  let p = Point \{ x: 2 };\n  let wide = 5i64;\n  let some = Option.Some(3);\n  let stated: i32 = 4;\n  let xs: Vec<i64> = Vec.new();\n  for (let x in xs) \{ let y = x; }\n  let doubled = xs |> map(move $, (v) => v * 2) |> sum;\n  let points: Vec<Point> = Vec.new();\n  let big = points |> filter(move $, .x > 1);\n  let entry = Entry \{ name: String.from(\"a\"); score: 1 };\n  let name = entry.name;\n  let n = String.len(name);\n  let other = Entry \{ name: String.from(\"b\"); score: 2 };\n  let owned = other.name;\n  let kept = keep(move owned);\n  let pair = Pair \{ a: 1; b: 2 };\n  let first = Pair.pick::<i32>;\n  let got = first(pair, 3);\n  let nested = deep();\n  return p.x + wide;\n}\n";
+}
+
+// The project of `types/main.srd` (left out when `types` is empty) and
+// `src/main.sr`, in a folder of its own for `label`.
+let projectFor(label: str, types: str, source: str): String {
+  let root = freshRoot("sai-hints-{label}");
+
+  if (String.len(types) > 0) {
+    writeFile(root, "types/main.srd", types);
+  }
+
+  writeFile(root, "src/main.sr", source);
+  return root;
+}
+
+// The `hints.list` result's hints, an array.
+let hints(sai: Sai, params: str): Json {
+  let result = call(sai, "hints.list", params);
+  return at(result, "hints");
+}
+
+let byteAt(value: Json, path: str): usize {
+  return match (at(value, path).asU64()) {
+    | Some(n) => { usize.fromLossy(n) }
+    | None    => { 0 }
+  };
+}
+
+// The text each hint follows, and its label.
+let placed(all: Json, text: str): Vec<(String, String)> {
+  let mut found: Vec<(String, String)> = Vec.new();
+  let count = lenAt(all, "");
+  let mut index: usize = 0;
+
+  while (index < count) {
+    let start = byteAt(all, "{index}.range.start_byte");
+    let end = byteAt(all, "{index}.range.end_byte");
+
+    let covered = match (text.slice(start, end)) {
+      | Some(part) => { String.from(part) }
+      | None       => { String.new() }
+    };
+
+    Vec.push(mut found, (covered, textAt(all, "{index}.label")));
+    index = index + 1;
+  }
+
+  return found;
+}
+
+// The label of the first hint that follows `name`; empty when none does.
+let labelAfter(found: Vec<(String, String)>, name: str): String {
+  let mut label = String.new();
+  let mut seen = false;
+
+  for (let entry in found) {
+    if (entry is (covered, written)) {
+      if (!seen && covered == name) {
+        label = written.clone();
+        seen = true;
+      }
+    }
+  }
+
+  return label;
+}
+
+// Whether a hint follows `name`.
+let hasHintAfter(found: Vec<(String, String)>, name: str): bool {
+  let mut seen = false;
+
+  for (let entry in found) {
+    if (entry is (covered, ignored)) {
+      if (covered == name) {
+        seen = true;
+      }
+    }
+  }
+
+  return seen;
+}
+
+// 04 §11.03.17: a type hint follows each `let`, `for` binding and lambda
+// parameter that has no written type, unless its value states the type.
+test "acceptsTypeHintsWhereNoTypeIsWritten" {
+  let root = projectFor("acceptsTypeHintsWhereNoTypeIsWritten", hintTypes(), hintSource());
+  let sai = saiAt(root);
+  let all = hints(sai, "\{\"path\": \"src/main.sr\"}");
+  let found = placed(all, hintSource());
+
+  let wanted: Array<(str, str), 7> = [
+    ("total", ": i32"),
+    ("x", ": View<i64>"),
+    ("y", ": i64"),
+    ("v", ": i64"),
+    ("doubled", ": i64"),
+    ("n", ": usize"),
+    ("kept", ": String"),
+  ];
+
+  for (let pair in wanted) {
+    if (pair is (name, label)) {
+      assert(labelAfter(found, name) == label);
+    }
+  }
+
+  // The value states the type.
+  let stated: Array<str, 7> = ["p", "wide", "some", "stated", "xs", "entry", "first"];
+
+  for (let name in stated) {
+    assert(!hasHintAfter(found, name));
+  }
+
+  // A hint writes nothing.
+  let count = lenAt(all, "");
+  let mut index: usize = 0;
+
+  while (index < count) {
+    assert(!hasField(all, "{index}", "edits"));
+    index = index + 1;
+  }
+}
+
+// 04 §11.03.17: a desugared lambda's parameter has no text, so no hint.
+test "acceptsNoHintForAParameterNoOneWrote" {
+  let root = projectFor("acceptsNoHintForAParameterNoOneWrote", hintTypes(), hintSource());
+  let sai = saiAt(root);
+  let all = hints(sai, "\{\"path\": \"src/main.sr\"}");
+  let source = hintSource();
+  let opening = offsetOf(source, "filter(", 0);
+
+  let close =
+    opening
+    + Option.unwrap(Option.unwrap(source.slice(opening, String.len(source))).find(")"));
+
+  let count = lenAt(all, "");
+  let mut index: usize = 0;
+  let mut inside: usize = 0;
+
+  while (index < count) {
+    let start = byteAt(all, "{index}.range.start_byte");
+
+    if (textAt(all, "{index}.kind") == "type" && opening < start && start < close) {
+      inside = inside + 1;
+    }
+
+    index = index + 1;
+  }
+
+  assert(inside == 0);
+}
+
+// 02 §06.01.04 "A `let` from a place": a `let` that views shows its view
+// type, one that moves the value's type.
+test "acceptsAViewTypeForALetThatViews" {
+  let root = projectFor("acceptsAViewTypeForALetThatViews", hintTypes(), hintSource());
+  let sai = saiAt(root);
+  let found = placed(hints(sai, "\{\"path\": \"src/main.sr\"}"), hintSource());
+  assert(labelAfter(found, "name") == ": View<String>");
+  assert(labelAfter(found, "owned") == ": String");
+}
+
+// 04 §11.03.17: a long type is cut at 40 characters, and the tooltip has
+// it whole.
+test "acceptsALongTypeCutWithTheWholeInTheTooltip" {
+  let root = projectFor("acceptsALongTypeCutWithTheWholeInTheTooltip", hintTypes(), hintSource());
+  let sai = saiAt(root);
+  let all = hints(sai, "\{\"path\": \"src/main.sr\"}");
+  let start = offsetOf(hintSource(), "nested", 0);
+  let count = lenAt(all, "");
+  let mut index: usize = 0;
+  let mut hint = Json.Null;
+  let mut seen = false;
+
+  while (index < count) {
+    if (!seen && byteAt(all, "{index}.range.start_byte") == start) {
+      hint = at(all, "{index}");
+      seen = true;
+    }
+
+    index = index + 1;
+  }
+
+  let label = textAt(hint, "label");
+  let mut characters: usize = 0;
+
+  for (let character in String.chars(label)) {
+    characters = characters + 1;
+  }
+
+  assert(characters <= 42 && label.endsWith("…"));
+  assert(textAt(hint, "tooltip") == ": Option<Option<Option<Option<Pair<i32>>>>>");
+}
+
+// 03 §09.04: a chain's hint says whether it fuses, and why not.
+test "acceptsChainHintsForFusedAndAllocatingChains" {
+  let root = projectFor("acceptsChainHintsForFusedAndAllocatingChains", hintTypes(), hintSource());
+  let sai = saiAt(root);
+  let all = hints(sai, "\{\"path\": \"src/main.sr\"}");
+  let count = lenAt(all, "");
+  let mut index: usize = 0;
+  let mut fused = false;
+
+  while (index < count) {
+    if (textAt(all, "{index}.kind") == "chain" && textAt(all, "{index}.label") == "fused") {
+      fused = true;
+    }
+
+    index = index + 1;
+  }
+
+  assert(fused);
+  let unfused = "\nlet main(): i64 \{\n  let xs: Vec<i64> = Vec.new();\n  let ys = xs |> map(move $, (v) => v + 1);\n  return ys |> sum(move $);\n}\n";
+  let other = projectFor("acceptsChainHintsForFusedAndAllocatingChainsUnfused", hintTypes(), unfused);
+  let unfusedSai = saiAt(other);
+  let unfusedAll = hints(unfusedSai, "\{\"path\": \"src/main.sr\"}");
+  let unfusedCount = lenAt(unfusedAll, "");
+  let mut allocating: usize = 0;
+  let mut explained = true;
+  index = 0;
+
+  while (index < unfusedCount) {
+    if (textAt(unfusedAll, "{index}.kind") == "chain" && textAt(unfusedAll, "{index}.label") == "allocates") {
+      allocating = allocating + 1;
+
+      if (String.len(textAt(unfusedAll, "{index}.tooltip")) == 0) {
+        explained = false;
+      }
+    }
+
+    index = index + 1;
+  }
+
+  assert(allocating > 0 && explained);
+}
+
+// 04 §11.03.17: `range` keeps the hints whose text ends inside it.
+test "acceptsHintsOnlyInsideTheRange" {
+  let root = projectFor("acceptsHintsOnlyInsideTheRange", hintTypes(), hintSource());
+  let sai = saiAt(root);
+  let start = offsetOf(hintSource(), "let total", 0);
+  let end = offsetOf(hintSource(), "let p =", 0);
+  let all = hints(sai, "\{\"path\": \"src/main.sr\", \"range\": \{\"path\": \"src/main.sr\", \"start_byte\": {start}, \"end_byte\": {end}}}");
+  let found = placed(all, hintSource());
+  assert(Vec.len(found) == 1);
+  assert(labelAfter(found, "total") == ": i32");
+}
+
+// 04 §11.03.17: a file with a type error still gets the hints of the
+// bindings that have a type.
+test "acceptsHintsInAFileWithATypeError" {
+  let source = "let main(): i32 \{\n  let a = 1;\n  let b: bool = a;\n  return a;\n}\n";
+  let root = projectFor("acceptsHintsInAFileWithATypeError", hintTypes(), source);
+  let sai = saiAt(root);
+  let found = placed(hints(sai, "\{\"path\": \"src/main.sr\"}"), source);
+  assert(labelAfter(found, "a") == ": i32");
+}
+
+// 02 §06.01.07 "`SliceMut<T>`": a writable slice shows as `SliceMut<T>`.
+test "acceptsASliceMutHint" {
+  let source = "let main(): i32 \{\n  let mut v: Vec<i32> = Vec.new();\n  let (left, right) = Slice.splitAtMut(mut v, 0);\n  return 0;\n}\n";
+  let root = projectFor("acceptsASliceMutHint", "", source);
+  let sai = saiAt(root);
+  let found = placed(hints(sai, "\{\"path\": \"src/main.sr\"}"), source);
+  assert(labelAfter(found, "left") == ": SliceMut<i32>");
+}

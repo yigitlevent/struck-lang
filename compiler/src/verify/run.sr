@@ -1,0 +1,845 @@
+// The test runner of `struck test` and SAI `test.run` (05 §13.08): runs
+// tests in the reference interpreter on threads in parallel, or natively,
+// each test in a child process of one program built for them all, and
+// gives one report both print.
+import native(clangAvailable);
+import project(testModule);
+import verify(projectTests);
+
+
+// The calls a test may nest under `struck test`; past it the test fails
+// instead of overflowing its stack.
+export let depth(): u32 { return 10_000; }
+
+// `runBoth` up to the native runs: the tests `needsNative` picks are
+// built into one program, and the rest run in the interpreter.
+let startBoth(checked: CheckedProject, tests: Vec<Test>, options: RunOptions): BothStage {
+  let native = options.native;
+  let mut natives: Vec<Test> = Vec.new();
+  let mut interpreted: Vec<Test> = Vec.new();
+
+  for (let testCase in tests) {
+    if (native || needsNative(testCase)) {
+      Vec.push(mut natives, testCase.clone());
+    }
+    else {
+      Vec.push(mut interpreted, testCase.clone());
+    }
+  }
+
+  let stage = prepareNative(checked, natives, options.link);
+  let interpretedResults = runTests(checked, interpreted);
+
+  return BothStage {
+    tests: tests.clone();
+    natives: natives;
+    native: native;
+    stage: stage;
+    interpreted: interpretedResults;
+  };
+}
+
+// Runs the native tests of `both`; every result, in the tests' order.
+let finishBoth(move both: BothStage): Vec<TestResult> {
+  let mut held = both;
+  let stage = Mem.replace(mut held.stage, emptyStage());
+  let mut nativeResults = finishNative(move stage, held.natives);
+  let mut interpretedResults = Mem.replace(mut held.interpreted, Vec.new());
+  let mut results: Vec<TestResult> = Vec.new();
+
+  for (let testCase in held.tests) {
+    if (held.native || needsNative(testCase)) {
+      if (Vec.len(nativeResults) > 0) {
+        Vec.push(mut results, Vec.remove(mut nativeResults, 0));
+      }
+    }
+    else if (Vec.len(interpretedResults) > 0) {
+      Vec.push(mut results, Vec.remove(mut interpretedResults, 0));
+    }
+  }
+
+  return results;
+}
+
+// A native run of a pure test, which the check ran in the interpreter
+// (05 §13.08), compared with that run: a test the native run passes and the
+// interpreter failed fails, reporting both.
+export let compared(checked: CheckedProject, testCase: Test, move result: TestResult): TestResult {
+  return comparedWith(interpreterFailure(checked, testCase), move result);
+}
+
+// `compared`, given what the interpreter's run reported when it failed.
+let comparedWith(interpreted: Option<String>, move result: TestResult): TestResult {
+  let outcome: View<TestOutcome> = result.outcome;
+
+  if (!(outcome is Passed)) {
+    return result;
+  }
+
+  let mut changed = result;
+
+  if (interpreted is .Some(message)) {
+    changed.outcome = failed("the native run passed, but the interpreter's failed: {message}", Vec.new());
+  }
+
+  return changed;
+}
+
+// The message of the check's V diagnostic inside `testCase`, if its
+// interpreter run failed.
+let interpreterFailure(checked: CheckedProject, testCase: Test): Option<String> {
+  for (let diagnostic in checked.analysis.diagnostics) {
+    if (diagnostic.code.startsWith("V") && diagnostic.primary.path == testCase.extent.path && diagnostic.primary.startByte >= testCase.extent.startByte && diagnostic.primary.endByte <= testCase.extent.endByte) {
+      return Option.Some { value: diagnostic.message.clone() };
+    }
+  }
+
+  return Option.None;
+}
+
+// Whether `test` calls C, which only a native run can (05 §14.01.03).
+let needsNative(testCase: Test): bool { return testCase.effects.contains(Effect.Unsafe); }
+
+// Builds `tests` into one native program, with what their runs read of
+// `checked`.
+let prepareNative(checked: CheckedProject, tests: Vec<Test>, link: Link): NativeStage {
+  let sources = match (checked.project.sourceMap()) {
+    | Ok { value }     => { value }
+    | Err { error: _ } => { SourceMap.new() }
+  };
+
+  let mut stage = NativeStage {
+    program: Option.None;
+    early: Vec.new();
+    root: checked.project.root.clone();
+    sources: sources;
+    asserts: UnorderedMap.new();
+    interpreted: Vec.new();
+  };
+
+  if (Vec.len(tests) == 0) {
+    return stage;
+  }
+
+  if (!clangAvailable()) {
+    for (let testCase in tests) {
+      Vec.push(mut stage.early, resultOf(testCase, stage.sources, TestOutcome.NotRun {
+        reason: String.from("a native run needs `clang`, which isn't on PATH");
+      }));
+    }
+
+    return stage;
+  }
+
+  let mut keys: Vec<SymbolKey> = Vec.new();
+
+  for (let testCase in tests) {
+    Vec.push(mut keys, testCase.key.clone());
+  }
+
+  match (TestProgram.build(checked, keys, link)) {
+    | Ok { value } => {
+        stage.program = Option.Some { value: value };
+      }
+    | Err { error } => {
+        let report = "the tests didn't build natively: {error.located(checked.project.root)}";
+
+        for (let testCase in tests) {
+          Vec.push(mut stage.early, resultOf(testCase, stage.sources, failed(report.clone(), Vec.new())));
+        }
+
+        return stage;
+      }
+  };
+
+  stage.asserts = assertTexts(checked, stage.sources);
+
+  for (let testCase in tests) {
+    Vec.push(mut stage.interpreted, interpreterFailure(checked, testCase));
+  }
+
+  return stage;
+}
+
+// A stage with nothing to run.
+let emptyStage(): NativeStage {
+  return NativeStage {
+    program: Option.None;
+    early: Vec.new();
+    root: String.new();
+    sources: SourceMap.new();
+    asserts: UnorderedMap.new();
+    interpreted: Vec.new();
+  };
+}
+
+// Runs `stage`'s program, each test in a child process of its own, one per
+// core at a time; the results of `tests`, in order.
+let finishNative(move given: NativeStage, tests: Vec<Test>): Vec<TestResult> {
+  let mut stage = given;
+
+  let .Some(program) = Mem.replace(mut stage.program, Option.None) else {
+    return Mem.replace(mut stage.early, Vec.new());
+  };
+
+  let mut outcomes = runNativeInThreads(program, stage.root, tests, stage.sources, stage.asserts);
+  let mut results: Vec<TestResult> = Vec.new();
+  let mut index: usize = 0;
+
+  for (let outcome in Vec.drain(mut outcomes)) {
+    let result = resultOf(tests[index], stage.sources, move outcome);
+    Vec.push(mut results, comparedWith(stage.interpreted[index].clone(), move result));
+    index = index + 1;
+  }
+
+  program.remove();
+  return results;
+}
+
+// The threads a run uses: `STRUCK_TEST_THREADS` when it is a number above
+// 0, else one per core (05 §14.01.03), and never more than `tests`.
+let threadCount(tests: usize): usize {
+  let mut count = Thread.coreCount();
+
+  if (Env.get("STRUCK_TEST_THREADS") is .Some(text)) {
+    if (u32.parse(text) is .Ok(given)) {
+      if (given > 0) {
+        count = usize.fromLossy(given);
+      }
+    }
+  }
+
+  if (count > tests) {
+    count = tests;
+  }
+
+  return count;
+}
+
+// `runNative`'s outcomes, in the tests' order: each thread starts the next
+// test's child process until none is left.
+let runNativeInThreads(program: TestProgram, root: str, tests: Vec<Test>, sources: SourceMap, asserts: UnorderedMap<String, String>): Vec<TestOutcome> {
+  let mut slots: Vec<Option<TestOutcome>> = Vec.new();
+
+  for (let testCase in tests) {
+    Vec.push(mut slots, Option.None);
+  }
+
+  let count = threadCount(Vec.len(tests));
+  let trace = Option.isSome(Env.get("STRUCK_TEST_TRACE"));
+  let next = AtomicUsize.new(0);
+  let outcomes = Mutex.new(move slots);
+
+  Thread.scope((s) => {
+    let mut started: usize = 0;
+
+    while (started < count) {
+      s.spawn(() => {
+        runNativeShare(program, root, tests, sources, asserts, next, outcomes, trace);
+      });
+
+      started = started + 1;
+    }
+  });
+
+  let mut done: Vec<TestOutcome> = Vec.new();
+  let mut held = outcomes.lock();
+
+  for (let slot in Vec.drain(mut held)) {
+    Vec.push(mut done, Option.expect(move slot, "every test ran"));
+  }
+
+  return done;
+}
+
+// One thread of `runNativeInThreads`, tracing as `runShare` does.
+let runNativeShare(program: TestProgram, root: str, tests: Vec<Test>, sources: SourceMap, asserts: UnorderedMap<String, String>, next: AtomicUsize, outcomes: Mutex<Vec<Option<TestOutcome>>>, trace: bool): unit {
+  let mut index = next.fetchAdd(1);
+
+  while (index < Vec.len(tests)) {
+    let mut line: u32 = 0;
+
+    if (trace && sources.lineColumn(tests[index].range) is .Some(place)) {
+      line = place.line;
+    }
+
+    if (trace) {
+      Console.error("running {tests[index].name} {tests[index].range.path}:{line}");
+    }
+
+    let started = Instant.now();
+
+    let outcome = match (program.run(index, root)) {
+      | Ok { value } => {
+          let (run, crash) = value;
+          nativeOutcome(run, crash, asserts)
+        }
+      | Err { error } => {
+          failed(error.text(), Vec.new())
+        }
+    };
+
+    if (trace) {
+      Console.error("ran {tests[index].name} {tests[index].range.path}:{line} in {started.elapsed().asMillis()} ms");
+    }
+
+    let mut held = outcomes.lock();
+    putOutcome(mut held, index, move outcome);
+    index = next.fetchAdd(1);
+  }
+}
+
+let failed(move report: String, move printed: Vec<String>): TestOutcome {
+  return TestOutcome.Failed {
+    report: report;
+    left: Option.None;
+    right: Option.None;
+    printed: printed;
+    assert: Option.None;
+  };
+}
+
+// What a native run of a test found, reported as the interpreter's run is:
+// a false `assert` with its sides, an abort with its report.
+let nativeOutcome(run: NativeRun, crash: Option<String>, asserts: UnorderedMap<String, String>): TestOutcome {
+  let printed = run.printed();
+
+  if (Option.isSome(run.returned())) {
+    return TestOutcome.Passed;
+  }
+
+  let reported = run.report();
+
+  if (reported is .Some(report)) {
+    let prefix = "assert failed at ";
+
+    if (report.startsWith(prefix)) {
+      let at = String.from(Option.unwrap(report.slice(String.len(prefix), String.len(report))));
+      let mut assert: Option<String> = Option.None;
+
+      if (UnorderedMap.get(asserts, at) is .Some(text)) {
+        assert = Option.Some { value: text.clone() };
+      }
+
+      let sides = run.assertSides();
+
+      if (sides is .Some((left, right))) {
+        return TestOutcome.Failed {
+          report: "{report}: left {left}, right {right}";
+          left: Option.Some { value: left.clone() };
+          right: Option.Some { value: right.clone() };
+          printed: printed;
+          assert: assert;
+        };
+      }
+    }
+
+    return failed(report.clone(), move printed);
+  }
+
+  if (crash is .Some(how)) {
+    return failed("the test crashed: {how}", move printed);
+  }
+
+  return match (run.exited()) {
+    | Some { value: code } => { failed("the test called `Process.exit({code})`", move printed) }
+    | None                 => { failed(String.from("the test ended with no result"), move printed) }
+  };
+}
+
+// The text of each `assert` call in the test modules, by its place
+// (`tests/main.tests.sr:4:5`), which a native report names.
+let assertTexts(checked: CheckedProject, sources: SourceMap): UnorderedMap<String, String> {
+  let mut texts: UnorderedMap<String, String> = UnorderedMap.new();
+
+  for (let module in checked.resolved.modules) {
+    if (Vec.len(module.modulePath) > 0 && module.modulePath[0] == testModule()) {
+      let mut asserts = AssertFinder { found: Vec.new() };
+
+      for (let declaration in module.ast.declarations) {
+        if (declaration.kind is .Function { function }) {
+          asserts.visitFunction(module.source, function);
+        }
+      }
+
+      for (let entry in Vec.drain(mut asserts.found)) {
+        let (start, text) = entry;
+
+        let range = SourceRange {
+          path: String.from(module.source.path());
+          startByte: start;
+          endByte: start;
+        };
+
+        if (sources.lineColumn(range) is .Some(place)) {
+          UnorderedMap.insert(mut texts, "{range.path}:{place.line}:{place.column}", move text);
+        }
+      }
+    }
+  }
+
+  return texts;
+}
+
+// A test's result: its name and place, and `outcome`.
+let resultOf(testCase: Test, sources: SourceMap, move outcome: TestOutcome): TestResult {
+  let mut line: u32 = 0;
+
+  if (sources.lineColumn(testCase.range) is .Some(place)) {
+    line = place.line;
+  }
+
+  return TestResult {
+    name: testCase.name.clone();
+    path: testCase.range.path.clone();
+    line: line;
+    outcome: outcome;
+  };
+}
+
+// Runs `tests` in the interpreter on one thread per core (05 §14.01.03),
+// the threads sharing one lowered program; the results come back in the
+// tests' order. A panic ends the whole run with its report (03 §09.05):
+// with `STRUCK_TEST_TRACE` set, each test's name and place go to standard
+// error as it starts, so the report follows the test that reached it, and
+// again with its time when it ends; `STRUCK_BACKTRACE` adds the calls that
+// led to a panic.
+export let runTests(checked: CheckedProject, tests: Vec<Test>): Vec<TestResult> {
+  let sources = match (checked.project.sourceMap()) {
+    | Ok { value }     => { value }
+    | Err { error: _ } => { SourceMap.new() }
+  };
+
+  let mut outcomes = runInThreads(checked, tests, sources);
+  let mut results: Vec<TestResult> = Vec.new();
+  let mut index: usize = 0;
+
+  for (let outcome in Vec.drain(mut outcomes)) {
+    Vec.push(mut results, resultOf(tests[index], sources, move outcome));
+    index = index + 1;
+  }
+
+  return results;
+}
+
+// The bytes of a test thread's stack: deep interpreted calls nest deep in
+// the interpreter.
+let stackBytes(): usize { return 512 * 1024 * 1024; }
+
+// `runTests`'s outcomes, in the tests' order: each thread takes the next
+// test until none is left.
+let runInThreads(checked: CheckedProject, tests: Vec<Test>, sources: SourceMap): Vec<TestOutcome> {
+  let mut done: Vec<TestOutcome> = Vec.new();
+
+  if (Vec.len(tests) == 0) {
+    return done;
+  }
+
+  let mut keys: Vec<SymbolKey> = Vec.new();
+  let mut slots: Vec<Option<TestOutcome>> = Vec.new();
+
+  for (let testCase in tests) {
+    Vec.push(mut keys, testCase.key.clone());
+    Vec.push(mut slots, Option.None);
+  }
+
+  let program = InterpTestProgram.new(checked, keys);
+  let trace = Option.isSome(Env.get("STRUCK_TEST_TRACE"));
+  let count = threadCount(Vec.len(tests));
+  let next = AtomicUsize.new(0);
+  let outcomes = Mutex.new(move slots);
+
+  Thread.scope((s) => {
+    let mut started: usize = 0;
+
+    while (started < count) {
+      s.spawnWithStack(() => {
+        runShare(program, checked, tests, sources, next, outcomes, trace);
+      }, stackBytes());
+
+      started = started + 1;
+    }
+  });
+
+  let mut held = outcomes.lock();
+
+  for (let slot in Vec.drain(mut held)) {
+    Vec.push(mut done, Option.expect(move slot, "every test ran"));
+  }
+
+  return done;
+}
+
+// One thread of `runInThreads`: runs the test `next` names, puts its
+// outcome in its place in `outcomes`, and goes on until no test is left.
+let runShare(program: InterpTestProgram, checked: CheckedProject, tests: Vec<Test>, sources: SourceMap, next: AtomicUsize, outcomes: Mutex<Vec<Option<TestOutcome>>>, trace: bool): unit {
+  let mut index = next.fetchAdd(1);
+
+  while (index < Vec.len(tests)) {
+    let mut line: u32 = 0;
+
+    if (trace && sources.lineColumn(tests[index].range) is .Some(place)) {
+      line = place.line;
+    }
+
+    if (trace) {
+      Console.error("running {tests[index].name} {tests[index].range.path}:{line}");
+    }
+
+    let started = Instant.now();
+    let outcome = runOne(program, checked, tests[index], sources);
+
+    if (trace) {
+      Console.error("ran {tests[index].name} {tests[index].range.path}:{line} in {started.elapsed().asMillis()} ms");
+    }
+
+    let mut held = outcomes.lock();
+    putOutcome(mut held, index, move outcome);
+    index = next.fetchAdd(1);
+  }
+}
+
+// Puts `outcome` in `slots[index]`.
+let putOutcome(mut slots: Vec<Option<TestOutcome>>, index: usize, move outcome: TestOutcome): unit {
+  slots[index] = Option.Some { value: outcome };
+}
+
+// The outcome of `testCase`, run within `depth` calls.
+let runOne(program: InterpTestProgram, checked: CheckedProject, testCase: Test, sources: SourceMap): TestOutcome {
+  let mut limits = Limits.none();
+  limits.depth = Option.Some { value: depth() };
+  let run = program.run(checked, testCase.key, limits);
+  let outcome: View<InterpOutcome> = run.outcome;
+
+  return match (outcome) {
+    | Returned { value: _ } => {
+        TestOutcome.Passed
+      }
+    | Aborted { abort } => {
+        let report = match (run.report) {
+          | Some { value } => { value.clone() }
+          | None           => { abort.describe() }
+        };
+
+        if (abort is Assert { left, right, range }) {
+          if (left is .Some(leftSide)) {
+            if (right is .Some(rightSide)) {
+              let mut assert: Option<String> = Option.None;
+
+              if (sources.slice(range) is .Some(text)) {
+                assert = Option.Some { value: String.from(text) };
+              }
+
+              return TestOutcome.Failed {
+                report: report;
+                left: Option.Some { value: leftSide.clone() };
+                right: Option.Some { value: rightSide.clone() };
+                printed: run.printed.clone();
+                assert: assert;
+              };
+            }
+          }
+        }
+
+        failed(move report, run.printed.clone())
+      }
+    | Exited { code } => {
+        failed("the test called `Process.exit({code})`", run.printed.clone())
+      }
+    | Limit { limit: _ } => {
+        failed("calls nested deeper than {depth()}: a recursion that never ends?", run.printed.clone())
+      }
+    | Fault { what } => {
+        failed("the interpreter failed: {what}", run.printed.clone())
+      }
+    | Unsupported { what } => {
+        TestOutcome.NotRun { reason: "the interpreter can't run {what} yet" }
+      }
+  };
+}
+
+impl TestReport = {
+  // The report of `checked`: its errors when it has any, else the results
+  // of the tests `wanted` keeps. A failed test's V diagnostic from the check
+  // is no such error: the run reports the test itself. The tests
+  // `options.native` keeps run natively, the others in the interpreter as
+  // `runTests` says.
+  let of(checked, wanted, options) {
+    let (errors, started) = startReport(checked, wanted, options);
+
+    let tests = match (started) {
+      | Some { value: both } => { finishBoth(move both) }
+      | None                 => { Vec.new() }
+    };
+
+    return reportOf(move errors, move tests);
+  }
+
+  let ofOwned(checked, wanted, options) {
+    let (errors, started) = startReport(checked, wanted, options);
+    release(move checked);
+
+    let tests = match (started) {
+      | Some { value: both } => { finishBoth(move both) }
+      | None                 => { Vec.new() }
+    };
+
+    return reportOf(move errors, move tests);
+  }
+
+  // 1 when the project has an error or a test failed.
+  let exitCode(this): u8 {
+    if (Vec.len(this.diagnostics) > 0 || this.failed > 0) {
+      return 1;
+    }
+
+    return 0;
+  }
+}
+
+// `TestReport.of` up to the native runs: the check's errors, and when it
+// has none the tests `wanted` keeps, started.
+let startReport(checked: CheckedProject, wanted: dyn Fn(Test) -> bool @effects(alloc), options: RunOptions): (Vec<Diagnostic>, Option<BothStage>) {
+  let mut errors: Vec<Diagnostic> = Vec.new();
+
+  for (let diagnostic in checked.analysis.diagnostics) {
+    if (diagnostic.severity == Severity.Error && !diagnostic.code.startsWith("V")) {
+      Vec.push(mut errors, diagnostic.clone());
+    }
+  }
+
+  if (Vec.len(errors) > 0) {
+    return (errors, Option.None);
+  }
+
+  let mut found = projectTests(checked);
+  let mut selected: Vec<Test> = Vec.new();
+
+  for (let testCase in Vec.drain(mut found)) {
+    if (wanted(testCase)) {
+      Vec.push(mut selected, move testCase);
+    }
+  }
+
+  return (errors, Option.Some { value: startBoth(checked, selected, options) });
+}
+
+// Frees the check: what the native runs read of it is copied out.
+let release(move checked: CheckedProject): unit {}
+
+// The report of `tests`, with the check's `errors`.
+let reportOf(move errors: Vec<Diagnostic>, move tests: Vec<TestResult>): TestReport {
+  let mut notRun: usize = 0;
+  let mut failedCount: usize = 0;
+
+  for (let result in tests) {
+    let outcome: View<TestOutcome> = result.outcome;
+
+    match (outcome) {
+      | Passed => {}
+      | NotRun { reason: _ } => {
+          notRun = notRun + 1;
+        }
+      | Failed { report: _, left: _, right: _, printed: _, assert: _ } => {
+          failedCount = failedCount + 1;
+        }
+    };
+  }
+
+  return TestReport {
+    diagnostics: errors;
+    ran: Vec.len(tests) - notRun;
+    failed: failedCount;
+    notRun: notRun;
+    tests: tests;
+  };
+}
+
+impl AssertFinder = {
+  let visitFunction(mut this, source: SourceFile, function: Function): unit {
+    if (function.body is .Some { value: body }) {
+      this.visitBlock(source, body);
+    }
+  }
+
+  let visitBlock(mut this, source: SourceFile, block: Block): unit {
+    for (let statement in block.statements) {
+      this.visitStatement(source, statement);
+    }
+
+    if (block.tail is .Some { value: tail }) {
+      this.visitExpression(source, tail);
+    }
+  }
+
+  let visitStatement(mut this, source: SourceFile, statement: Statement): unit {
+    match (statement) {
+      | Binding { binding } => {
+          this.visitExpression(source, binding.value);
+        }
+      | Destructure { pattern: _, value, span: _ } => {
+          this.visitExpression(source, value);
+        }
+      | Function { function } => {
+          this.visitFunction(source, function);
+        }
+      | Return { value, span: _ } => {
+          if (value is .Some { value: inner }) {
+            this.visitExpression(source, inner);
+          }
+        }
+      | Assignment { target, value, span: _ } => {
+          this.visitExpression(source, target);
+          this.visitExpression(source, value);
+        }
+      | CompoundAssignment { operator: _, target, value, span: _ } => {
+          this.visitExpression(source, target);
+          this.visitExpression(source, value);
+        }
+      | Expression { expression, discarded: _, span: _ } => {
+          this.visitExpression(source, expression);
+        }
+      | Unsafe { block, span: _ } => {
+          this.visitBlock(source, block);
+        }
+      | If { condition, thenBlock, elseBlock, span: _ } => {
+          this.visitExpression(source, condition);
+          this.visitBlock(source, thenBlock);
+
+          if (elseBlock is .Some { value: otherwise }) {
+            this.visitBlock(source, otherwise);
+          }
+        }
+      | ForEach { bindingId: _, binding: _, bindingSpan: _, mutable: _, iterable, body, isParallel: _, span: _ } => {
+          this.visitExpression(source, iterable);
+          this.visitBlock(source, body);
+        }
+      | ForC { statement: forC } => {
+          this.visitExpression(source, forC.binding.value);
+          this.visitExpression(source, forC.condition);
+          this.visitExpression(source, forC.updateTarget);
+          this.visitExpression(source, forC.updateValue);
+          this.visitBlock(source, forC.body);
+        }
+      | While { condition, body, span: _ } => {
+          this.visitExpression(source, condition);
+          this.visitBlock(source, body);
+        }
+      | FieldLoop { bindingId: _, binding: _, bindingSpan: _, ty: _, body, span: _ } => {
+          this.visitBlock(source, body);
+        }
+    };
+  }
+
+  let visitExpression(mut this, source: SourceFile, expression: Expression): unit {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    if (kind is Call { callee, arguments: _ }) {
+      let calleeKind: View<ExpressionKind> = callee.kind;
+
+      if (calleeKind is Name { name }) {
+        if (name == "assert") {
+          if (source.slice(expression.span) is .Some(text)) {
+            Vec.push(mut this.found, (expression.span.start, String.from(text)));
+          }
+        }
+      }
+    }
+
+    match (kind) {
+      | Name { name: _ } => {}
+      | Literal { literal: _ } => {}
+      | Placeholder => {}
+      | Call { callee, arguments } => {
+          this.visitExpression(source, callee);
+
+          for (let argument in arguments) {
+            this.visitExpression(source, argument);
+          }
+        }
+      | Unary { operator: _, operand } => {
+          this.visitExpression(source, operand);
+        }
+      | Field { value, name: _ } => {
+          this.visitExpression(source, value);
+        }
+      | Turbofish { value, arguments: _ } => {
+          this.visitExpression(source, value);
+        }
+      | Index { value, index } => {
+          this.visitExpression(source, value);
+          this.visitExpression(source, index);
+        }
+      | Range { start, end } => {
+          this.visitExpression(source, start);
+          this.visitExpression(source, end);
+        }
+      | Binary { operator: _, left, right } => {
+          this.visitExpression(source, left);
+          this.visitExpression(source, right);
+        }
+      | Tuple { elements } => {
+          for (let element in elements) {
+            this.visitExpression(source, element);
+          }
+        }
+      | ArrayLiteral { elements } => {
+          for (let element in elements) {
+            this.visitExpression(source, element);
+          }
+        }
+      | Record { typePath: _, fields } => {
+          for (let field in fields) {
+            match (field) {
+              | Field { name: _, nameSpan: _, value } => { this.visitExpression(source, value); }
+              | Update { value }                      => { this.visitExpression(source, value); }
+            };
+          }
+        }
+      | If { condition, thenBlock, elseBlock } => {
+          this.visitExpression(source, condition);
+          this.visitBlock(source, thenBlock);
+          this.visitBlock(source, elseBlock);
+        }
+      | Match { scrutinee, arms } => {
+          this.visitExpression(source, scrutinee);
+
+          for (let arm in arms) {
+            if (arm.guard is .Some { value: guard }) {
+              this.visitExpression(source, guard);
+            }
+
+            this.visitBlock(source, arm.block);
+          }
+        }
+      | Variant { name: _, payload } => {
+          match (payload) {
+            | None => {}
+            | Positional { arguments } => {
+                for (let argument in arguments) {
+                  this.visitExpression(source, argument);
+                }
+              }
+            | Record { fields } => {
+                for (let field in fields) {
+                  match (field) {
+                    | Field { name: _, nameSpan: _, value } => {
+                        this.visitExpression(source, value);
+                      }
+                    | Update { value } => {
+                        this.visitExpression(source, value);
+                      }
+                  };
+                }
+              }
+          };
+        }
+      | Is { value, pattern: _ } => {
+          this.visitExpression(source, value);
+        }
+      | Lambda { isMove: _, parameters: _, body, parameterSpans: _ } => {
+          this.visitBlock(source, body);
+        }
+    };
+  }
+}

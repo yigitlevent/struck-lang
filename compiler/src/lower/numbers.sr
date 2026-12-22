@@ -1,0 +1,958 @@
+import typecheck(unwrapReferenceType);
+import typecheck:conversions(rounding as roundingName, roundingPanic);
+
+
+// Methods of numbers (06 §15.09): the methods every scalar has built in.
+// `cmp`, `eq` and `clone` of any scalar; the integer `wrapping…` operations
+// wrap, `saturating…` stop at the type's bounds, and `checked…` give `None`
+// where `+` would abort.
+
+// 2 to the power `n`, for `n` below 127.
+let powerOfTwo(n: u32): i128 {
+  let mut value: i128 = 1i128;
+  let mut count: u32 = 0u32;
+
+  while (count < n) {
+    value = value * 2i128;
+    count = count + 1u32;
+  }
+
+  return value;
+}
+
+// 2 to the power `n` as a float.
+let powerOfTwoFloat(n: u32): f64 {
+  let mut value: f64 = 1.0;
+  let mut count: u32 = 0u32;
+
+  while (count < n) {
+    value = value * 2.0;
+    count = count + 1u32;
+  }
+
+  return value;
+}
+
+// The smallest and largest values of `kind`, as the IR writes them (a
+// 128-bit constant is its bits: `u128`'s largest is `-1`).
+let bounds(kind: IntKind): (i128, i128) {
+  let bits = kind.bits();
+
+  if (kind.signed()) {
+    if (bits == 128u32) {
+      return (-170141183460469231731687303715884105727i128
+        - 1i128, 170141183460469231731687303715884105727i128);
+    }
+
+    let half = powerOfTwo(bits - 1u32);
+
+    return (-half, half - 1i128);
+  }
+
+  if (bits == 128u32) {
+    return (0i128, -1i128);
+  }
+
+  return (0i128, powerOfTwo(bits) - 1i128);
+}
+
+let intOperand(value: i128, kind: IntKind): Operand {
+  return Operand.Const { value: Constant.Int { value: value; kind: kind } };
+}
+
+let floatOperand(value: f64): Operand {
+  return Operand.Const { value: Constant.Float { value: value; kind: FloatKind.F64 } };
+}
+
+// A value of the variant `variant` of the union `union`.
+let variantRvalue(union: u32, variant: u32, operands: Vec<Operand>): Rvalue {
+  return Rvalue.Aggregate {
+    kind: AggregateKind.Variant { ty: union; variant: variant };
+    operands: operands.clone();
+  };
+}
+
+// The lower-case name a scalar type gives a generated function.
+let scalarOwner(ty: IrType): Option<String> {
+  if (ty is .Int { kind }) {
+    return Option.Some { value: String.from(kind.name()) };
+  }
+
+  if (ty is .Float { kind }) {
+    return Option.Some { value: String.from(kind.name()) };
+  }
+
+  if (ty is .Bool) {
+    return Option.Some { value: String.from("bool") };
+  }
+
+  if (ty is .Char) {
+    return Option.Some { value: String.from("char") };
+  }
+
+  return Option.None;
+}
+
+// A local for each parameter, and the scalars they hold or point at.
+let scalarParameters(mut body: FnLowerer, parameters: Vec<IrType>): Vec<Operand> {
+  let mut values: Vec<Operand> = Vec.new();
+
+  for (let parameter in parameters) {
+    let local = body.local(parameter.clone(), Option.None);
+    let (inner, _) = body.derefAll(IrPlace.ofLocal(local), parameter.clone());
+    Vec.push(mut values, Operand.Copy { place: inner });
+  }
+
+  return values;
+}
+
+impl FnLowerer = {
+  // An operator on a value of a user type (`a + b`, `-a`, `a += b`):
+  // a call of the operator trait's method `name` of `owner`'s type, of
+  // the impl the checker picked for the operator at `site` (01
+  // §05.04.02 "How an operator is resolved"), as the interpreter calls
+  // it.
+  let operatorMethod(mut this, checked: CheckedProject, mut cx: Lowerer, site: Expression, owner: Expression, name: str, move args: Vec<Operand>, move result: IrType, loc: Loc): Lowered<LowerValue> {
+    let ownerKey = this.key(checked, owner.id);
+    let declared = this.checkedType(checked, cx, ownerKey);
+
+    let .Some { value: ownerType } = declared else {
+      return Result.Err {
+        error: this.unsupported(checked, cx, owner.span, "an operator on this type");
+      };
+    };
+
+    let peeled = unwrapReferenceType(ownerType);
+
+    let .Named { key, arguments } = peeled.clone() else {
+      return Result.Err {
+        error: this.unsupported(checked, cx, owner.span, "an operator on this type");
+      };
+    };
+
+    let types = checked.analysis.types;
+    let siteKey = this.key(checked, site.id);
+    let mut holder: Vec<Vec<Type>> = Vec.new();
+
+    if (NodeMap.get(types.operatorImpls, siteKey) is .Some { value: picked }) {
+      if (Vec.len(picked) > 0) {
+        let mut instantiated: Vec<Type> = Vec.new();
+
+        for (let argument in picked) {
+          Vec.push(mut instantiated, types.instantiate(argument.clone(), this.subst.clone()));
+        }
+
+        Vec.push(mut holder, move instantiated);
+      }
+    }
+
+    let wanted: Option<View<Vec<Type>>> = Vec.get(holder, 0usize);
+    let found = cx.implMethodSymbol(checked, Lowerer.unionOf(key.clone()), name, arguments.clone(), wanted);
+
+    if (found is .Err { error }) {
+      return Result.Err { error: this.at(checked, cx, owner.span, error.clone()) };
+    }
+
+    let symbol = Result.unwrap(move found);
+
+    return Result.Ok {
+      value: this.finishCall(cx, Callee.Direct { symbol: symbol }, move args, move result, loc);
+    };
+  }
+
+  // An operand of an operator on a user type. A borrowed `this`
+  // (`let f(this)`), which the checker types as the value, is read
+  // through: a copy, since only a `Copy` type's operator can take it.
+  let operatorOperand(mut this, checked: CheckedProject, mut cx: Lowerer, operand: Expression): Lowered<LowerValue> {
+    let found = this.place(checked, mut cx, operand) |> try;
+
+    if (found is .Some { value: reached }) {
+      let (place, ty) = reached.clone();
+
+      if (ty is .Ptr { mutable: _, target: _ }) {
+        let operandType = this.typeOf(checked, mut cx, operand) |> try;
+
+        if (operandType is .Named { index: _ }) {
+          let (through, _) = this.derefAll(move place, move ty);
+
+          return Result.Ok { value: Option.Some { value: Operand.Copy { place: through } } };
+        }
+      }
+    }
+
+    return this.expression(checked, mut cx, operand);
+  }
+
+  // `value.name(arguments)` where `value` is a scalar (after its
+  // references): the built-in methods of numbers, `bool` and `char`.
+  let scalarMethod(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, receiver: Expression, name: str, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue> {
+    for (let argument in arguments) {
+      let kind: View<ExpressionKind> = argument.kind;
+
+      if (kind is .Placeholder) {
+        return this.scalarPartial(checked, mut cx, call, receiver, name, arguments.clone(), loc);
+      }
+    }
+
+    let found = this.placeOrTemporary(checked, mut cx, receiver, loc) |> try;
+    let .Some { value: reached } = found else { return Result.Ok { value: Option.None }; };
+    let (reachedPlace, reachedType) = reached.clone();
+    let (through, ty) = this.derefAll(move reachedPlace, move reachedType);
+    let a = this.temp(cx, ty.clone(), Rvalue.Use { operand: Operand.Copy { place: through } }, loc);
+    let mut values: Vec<Operand> = Vec.new();
+
+    for (let argument in arguments) {
+      let argumentType = this.typeOf(checked, mut cx, argument) |> try;
+      let evaluated = this.expression(checked, mut cx, argument) |> try;
+      let .Some { value: value } = evaluated else { return Result.Ok { value: Option.None }; };
+      let holder = this.local(argumentType.clone(), Option.None);
+      this.assign(IrPlace.ofLocal(holder), Rvalue.Use { operand: value.clone() }, loc);
+
+      let (inner, _) = this.derefAll(IrPlace.ofLocal(holder), argumentType.clone());
+      Vec.push(mut values, Operand.Copy { place: inner });
+    }
+
+    let result = this.typeOf(checked, mut cx, call) |> try;
+    let value = this.scalarOperation(checked, cx, call.span, name, move a, ty.clone(), move values, move result, loc) |> try;
+
+    return Result.Ok { value: Option.Some { value: value } };
+  }
+
+  // `n.wrappingAdd($)`: a partial application of a scalar's method. A
+  // generated function per type and method does what the call would
+  // (`struck.i32.wrappingAdd`), and the closure holds the receiver and
+  // the arguments given, as any partial application's does.
+  let scalarPartial(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, receiver: Expression, name: str, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue> {
+    let found = this.placeOrTemporary(checked, mut cx, receiver, loc) |> try;
+    let .Some { value: reached } = found else { return Result.Ok { value: Option.None }; };
+    let (reachedPlace, reachedType) = reached.clone();
+    let (through, ty) = this.derefAll(move reachedPlace, move reachedType);
+    let a = this.temp(cx, ty.clone(), Rvalue.Use { operand: Operand.Copy { place: through } }, loc);
+    let mut parameters: Vec<IrType> = Vec.new();
+
+    for (let argument in arguments) {
+      let argumentType = this.typeOf(checked, mut cx, argument) |> try;
+      Vec.push(mut parameters, move argumentType);
+    }
+
+    let callKey = this.key(checked, call.id);
+    let closure = this.checkedType(checked, cx, callKey);
+
+    let .Some { value: closureType } = closure else {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, String.from("a partial application with no closure type"));
+      };
+    };
+
+    let .Closure { lambda: _, parameters: _, result: closureResult, generics: _ } = closureType.clone() else {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, String.from("a partial application with no closure type"));
+      };
+    };
+
+    let result = this.irType(checked, mut cx, closureResult, call.span) |> try;
+    let ownerName = scalarOwner(ty.clone());
+
+    let .Some { value: owner } = ownerName else {
+      return Result.Err {
+        error: this.unsupported(checked, cx, call.span, "a partial application of this method");
+      };
+    };
+
+    let symbol = "struck.{owner}.{name}";
+
+    if (UnorderedSet.insert(mut cx.queued, symbol.clone())) {
+      let mut body = FnLowerer.forBody(checked, mut cx, symbol.clone(), this.module);
+      body.params = 1u32 + u32.fromLossy(Vec.len(parameters));
+      body.result = result.clone();
+      body.subst = this.subst.clone();
+
+      let at = body.loc(checked, mut cx, call.span);
+      body.newBlock();
+      let receiverLocal = body.local(ty.clone(), Option.Some { value: String.from("this") });
+      let values = scalarParameters(mut body, parameters);
+
+      let value = body.scalarOperation(checked, cx, call.span, name, Operand.Copy {
+        place: IrPlace.ofLocal(receiverLocal);
+      }, ty.clone(), move values, result.clone(), at) |> try;
+
+      body.terminate(TerminatorKind.Return { value: value }, at);
+
+      let function = body.finish(checked, mut cx, call.span) |> try;
+      Vec.push(mut cx.module.functions, move function);
+    }
+
+    return this.partial(checked, mut cx, call, Callee.Direct { symbol: symbol }, Vec.from([
+      a.clone(),
+    ]), arguments.clone(), loc);
+  }
+
+  // What `a.name(values…)` gives, for a scalar `a` of type `ty`.
+  let scalarOperation(mut this, checked: CheckedProject, cx: Lowerer, span: Span, name: str, move a: Operand, move ty: IrType, move values: Vec<Operand>, move result: IrType, loc: Loc): Lowered<Operand> {
+    let count = Vec.len(values);
+    let mut kind: Option<IntKind> = Option.None;
+
+    if (ty is .Int { kind: found }) {
+      kind = Option.Some { value: found };
+    }
+
+    if (name == "eq" && count == 1) {
+      return Result.Ok {
+        value: this.temp(cx, IrType.Bool, Rvalue.Compare {
+          op: CmpOp.Eq;
+          left: a.clone();
+          right: values[0].clone();
+        }, loc);
+      };
+    }
+
+    if (name == "clone" && count == 0) {
+      return Result.Ok { value: a };
+    }
+
+    if (name == "cmp" && count == 1) {
+      if (ty is .Float { kind: float }) {
+        let x = this.totalOrderKey(cx, a.clone(), float, loc);
+        let y = this.totalOrderKey(cx, values[0].clone(), float, loc);
+
+        return Result.Ok { value: this.scalarCmp(cx, move x, move y, result.clone(), loc) };
+      }
+
+      return Result.Ok {
+        value: this.scalarCmp(cx, a.clone(), values[0].clone(), result.clone(), loc);
+      };
+    }
+
+    if (kind is .Some { value: intKind }) {
+      if ((name == "rotateLeft" || name == "rotateRight") && count == 1) {
+        return Result.Ok {
+          value: this.rotate(cx, intKind, a.clone(), values[0].clone(), name == "rotateLeft", loc);
+        };
+      }
+
+      if (name == "wrappingNeg" && count == 0) {
+        return Result.Ok {
+          value: this.temp(cx, ty.clone(), Rvalue.Binary {
+            op: BinOp.Sub;
+            left: intOperand(0i128, intKind);
+            right: a.clone();
+          }, loc);
+        };
+      }
+
+      if (name == "checkedNeg" && count == 0) {
+        return Result.Ok {
+          value: this.checkedOption(cx, BinOp.Sub, intKind, intOperand(0i128, intKind), a.clone(), result.clone(), loc);
+        };
+      }
+
+      if (count == 1) {
+        let named = FnLowerer.namedOperation(name);
+
+        let .Some { value: found } = named else {
+          return Result.Err {
+            error: this.error(checked, cx, span, "unsupported: the method `{name}` of an integer");
+          };
+        };
+
+        let (family, op) = found;
+
+        if (family == "wrapping") {
+          return Result.Ok {
+            value: this.temp(cx, ty.clone(), Rvalue.Binary {
+              op: op;
+              left: a.clone();
+              right: values[0].clone();
+            }, loc);
+          };
+        }
+
+        if (family == "saturating") {
+          return Result.Ok {
+            value: this.saturating(cx, op, intKind, a.clone(), values[0].clone(), loc);
+          };
+        }
+
+        return Result.Ok {
+          value: this.checkedOption(cx, op, intKind, a.clone(), values[0].clone(), result.clone(), loc);
+        };
+      }
+    }
+
+    return Result.Err {
+      error: this.error(checked, cx, span, "unsupported: the method `{name}` of a builtin type");
+    };
+  }
+
+  // `wrappingAdd` is (`wrapping`, `Add`), and so on.
+  let namedOperation(name: str): Option<(String, BinOp)> {
+    let families: Array<str, 3> = ["wrapping", "saturating", "checked"];
+
+    let operations: Array<(str, BinOp), 5> = [
+      ("Add", BinOp.Add),
+      ("Sub", BinOp.Sub),
+      ("Mul", BinOp.Mul),
+      ("Div", BinOp.Div),
+      ("Rem", BinOp.Rem),
+    ];
+
+    for (let family in families) {
+      for (let (operationName, op) in operations) {
+        let division = op == BinOp.Div || op == BinOp.Rem;
+
+        if (!division || family == "checked") {
+          let full = "{family}{operationName}";
+
+          if (name == full) {
+            return Option.Some { value: (String.from(family), op) };
+          }
+        }
+      }
+    }
+
+    return Option.None;
+  }
+
+  // A local set to `yes` when `condition` holds and to `no` otherwise.
+  let pick(mut this, move ty: IrType, move condition: Operand, move yes: Rvalue, move no: Rvalue, loc: Loc): Operand {
+    let destination = this.local(move ty, Option.None);
+    let then = this.newBlock();
+    let otherwise = this.newBlock();
+    let join = this.newBlock();
+
+    this.terminate(TerminatorKind.Branch {
+      condition: condition;
+      then: then;
+      otherwise: otherwise;
+    }, loc);
+
+    this.switchTo(then);
+    this.assign(IrPlace.ofLocal(destination), move yes, loc);
+    this.goto(join, loc);
+    this.switchTo(otherwise);
+    this.assign(IrPlace.ofLocal(destination), move no, loc);
+    this.goto(join, loc);
+    this.switchTo(join);
+
+    return Operand.Copy { place: IrPlace.ofLocal(destination) };
+  }
+
+  // The integer whose signed order is how `cmp` orders `value`, a float
+  // of `kind`: IEEE 754 `totalOrder` with every NaN taken as the positive
+  // quiet NaN (04 §11.02.13). The bits below the sign are flipped when
+  // the sign is set.
+  let totalOrderKey(mut this, cx: Lowerer, move value: Operand, kind: FloatKind, loc: Loc): Operand {
+    let mut int: IntKind = IntKind.I64;
+    let mut unsigned: IntKind = IntKind.U64;
+    let mut nan: i128 = 9221120237041090560i128;
+
+    if (kind == FloatKind.F16) {
+      int = IntKind.I16;
+      unsigned = IntKind.U16;
+      nan = 32256i128;
+    }
+    else if (kind == FloatKind.F32) {
+      int = IntKind.I32;
+      unsigned = IntKind.U32;
+      nan = 2143289344i128;
+    }
+
+    let signedType = IrType.Int { kind: int };
+    let unsignedType = IrType.Int { kind: unsigned };
+
+    let bits = this.temp(cx, signedType.clone(), Rvalue.Cast {
+      kind: CastKind.Bits;
+      operand: value.clone();
+      target: signedType.clone();
+    }, loc);
+
+    let width = i128.from(int.bits());
+
+    let sign = this.temp(cx, signedType.clone(), Rvalue.Binary {
+      op: BinOp.Shr;
+      left: bits.clone();
+      right: intOperand(width - 1i128, int);
+    }, loc);
+
+    let signBits = this.temp(cx, unsignedType.clone(), Rvalue.Cast {
+      kind: CastKind.IntToInt;
+      operand: sign.clone();
+      target: unsignedType.clone();
+    }, loc);
+
+    let shifted = this.temp(cx, unsignedType.clone(), Rvalue.Binary {
+      op: BinOp.Shr;
+      left: signBits.clone();
+      right: intOperand(1i128, unsigned);
+    }, loc);
+
+    let mask = this.temp(cx, signedType.clone(), Rvalue.Cast {
+      kind: CastKind.IntToInt;
+      operand: shifted.clone();
+      target: signedType.clone();
+    }, loc);
+
+    let key = this.temp(cx, signedType.clone(), Rvalue.Binary {
+      op: BinOp.Xor;
+      left: bits.clone();
+      right: mask.clone();
+    }, loc);
+
+    let isNan = this.temp(cx, IrType.Bool, Rvalue.Compare {
+      op: CmpOp.Ne;
+      left: value.clone();
+      right: value.clone();
+    }, loc);
+
+    return this.pick(signedType.clone(), move isNan, Rvalue.Use {
+      operand: intOperand(nan, int);
+    }, Rvalue.Use { operand: key.clone() }, loc);
+  }
+
+  // `a.cmp(&b)`: `Less`, `Equal` or `Greater`.
+  let scalarCmp(mut this, cx: Lowerer, move a: Operand, move b: Operand, move ordering: IrType, loc: Loc): Operand {
+    let .Named { index: union } = ordering.clone() else {
+      return Operand.Const { value: Constant.Unit };
+    };
+
+    let equalIndex = Option.unwrapOr(cx.variant(ordering.clone(), "Equal"), 0u32);
+    let greaterIndex = Option.unwrapOr(cx.variant(ordering.clone(), "Greater"), 0u32);
+    let lessIndex = Option.unwrapOr(cx.variant(ordering.clone(), "Less"), 0u32);
+
+    let equal = this.temp(cx, IrType.Bool, Rvalue.Compare {
+      op: CmpOp.Eq;
+      left: a.clone();
+      right: b.clone();
+    }, loc);
+
+    let other = this.local(ordering.clone(), Option.None);
+
+    let less = this.temp(cx, IrType.Bool, Rvalue.Compare {
+      op: CmpOp.Lt;
+      left: a.clone();
+      right: b.clone();
+    }, loc);
+
+    let unequal = this.pick(ordering.clone(), move less, variantRvalue(union, lessIndex, Vec.new()), variantRvalue(union, greaterIndex, Vec.new()), loc);
+
+    this.assign(IrPlace.ofLocal(other), Rvalue.Use { operand: unequal.clone() }, loc);
+
+    return this.pick(ordering.clone(), move equal, variantRvalue(union, equalIndex, Vec.new()), Rvalue.Use {
+      operand: Operand.Copy { place: IrPlace.ofLocal(other) };
+    }, loc);
+  }
+
+  // `(result, overflowed)` of `a op b`.
+  let withOverflow(mut this, op: BinOp, kind: IntKind, move a: Operand, move b: Operand, loc: Loc): (Operand, Operand) {
+    let pair = this.local(IrType.Tuple {
+      elements: Vec.from([IrType.Int { kind: kind }, IrType.Bool]);
+    }, Option.None);
+
+    this.assign(IrPlace.ofLocal(pair), Rvalue.Checked {
+      op: op;
+      left: a.clone();
+      right: b.clone();
+    }, loc);
+
+    let mut first = IrPlace.ofLocal(pair);
+    Vec.push(mut first.projections, IrProjection.Field { index: 0u32 });
+
+    let mut second = IrPlace.ofLocal(pair);
+    Vec.push(mut second.projections, IrProjection.Field { index: 1u32 });
+
+    return (Operand.Copy { place: first }, Operand.Copy { place: second });
+  }
+
+  // `a.saturatingAdd(b)` and the like: on overflow, the bound the
+  // exact result passed (`b`'s sign says which, or the operands' signs
+  // for `Mul`), as the interpreter clamps.
+  let saturating(mut this, cx: Lowerer, op: BinOp, kind: IntKind, move a: Operand, move b: Operand, loc: Loc): Operand {
+    let ty = IrType.Int { kind: kind };
+    let (result, overflowed) = this.withOverflow(op, kind, a.clone(), b.clone(), loc);
+    let zero = intOperand(0i128, kind);
+    let mut upward = overflowed.clone();
+
+    if (op == BinOp.Add) {
+      upward = this.temp(cx, IrType.Bool, Rvalue.Compare {
+        op: CmpOp.Gt;
+        left: b.clone();
+        right: zero.clone();
+      }, loc);
+    }
+    else if (op == BinOp.Sub) {
+      upward = this.temp(cx, IrType.Bool, Rvalue.Compare {
+        op: CmpOp.Lt;
+        left: b.clone();
+        right: zero.clone();
+      }, loc);
+    }
+    else {
+      let aNegative = this.temp(cx, IrType.Bool, Rvalue.Compare {
+        op: CmpOp.Lt;
+        left: a.clone();
+        right: zero.clone();
+      }, loc);
+
+      let bNegative = this.temp(cx, IrType.Bool, Rvalue.Compare {
+        op: CmpOp.Lt;
+        left: b.clone();
+        right: zero.clone();
+      }, loc);
+
+      upward = this.temp(cx, IrType.Bool, Rvalue.Compare {
+        op: CmpOp.Eq;
+        left: aNegative.clone();
+        right: bNegative.clone();
+      }, loc);
+    }
+
+    let (least, most) = bounds(kind);
+
+    let bound = this.pick(ty.clone(), move upward, Rvalue.Use {
+      operand: intOperand(most, kind);
+    }, Rvalue.Use { operand: intOperand(least, kind) }, loc);
+
+    return this.pick(ty.clone(), move overflowed, Rvalue.Use {
+      operand: bound.clone();
+    }, Rvalue.Use { operand: result.clone() }, loc);
+  }
+
+  // `a.checkedAdd(b)` and the like: `None` where the operator would
+  // abort (overflow, or division by zero), `Some` of the result
+  // otherwise.
+  let checkedOption(mut this, cx: Lowerer, op: BinOp, kind: IntKind, move a: Operand, move b: Operand, move option: IrType, loc: Loc): Operand {
+    let .Named { index: union } = option.clone() else {
+      return Operand.Const { value: Constant.Unit };
+    };
+
+    let some = Option.unwrapOr(cx.variant(option.clone(), "Some"), 0u32);
+    let none = Option.unwrapOr(cx.variant(option.clone(), "None"), 0u32);
+    let mut result = a.clone();
+    let mut failed = a.clone();
+
+    if (op == BinOp.Div || op == BinOp.Rem) {
+      let zero = intOperand(0i128, kind);
+
+      failed = this.temp(cx, IrType.Bool, Rvalue.Compare {
+        op: CmpOp.Eq;
+        left: b.clone();
+        right: zero.clone();
+      }, loc);
+
+      if (kind.signed()) {
+        let (least, _) = bounds(kind);
+
+        let isMin = this.temp(cx, IrType.Bool, Rvalue.Compare {
+          op: CmpOp.Eq;
+          left: a.clone();
+          right: intOperand(least, kind);
+        }, loc);
+
+        let isMinusOne = this.temp(cx, IrType.Bool, Rvalue.Compare {
+          op: CmpOp.Eq;
+          left: b.clone();
+          right: intOperand(-1i128, kind);
+        }, loc);
+
+        let both = this.temp(cx, IrType.Bool, Rvalue.Binary {
+          op: BinOp.And;
+          left: isMin.clone();
+          right: isMinusOne.clone();
+        }, loc);
+
+        failed = this.temp(cx, IrType.Bool, Rvalue.Binary {
+          op: BinOp.Or;
+          left: failed.clone();
+          right: both.clone();
+        }, loc);
+      }
+
+      // Divide only where it can't trap: by one otherwise.
+      let divisor = this.pick(IrType.Int { kind: kind }, failed.clone(), Rvalue.Use {
+        operand: intOperand(1i128, kind);
+      }, Rvalue.Use { operand: b.clone() }, loc);
+
+      result = this.temp(cx, IrType.Int { kind: kind }, Rvalue.Binary {
+        op: op;
+        left: a.clone();
+        right: divisor.clone();
+      }, loc);
+    }
+    else {
+      let (exact, overflowed) = this.withOverflow(op, kind, a.clone(), b.clone(), loc);
+
+      result = exact;
+      failed = overflowed;
+    }
+
+    return this.pick(option.clone(), move failed, variantRvalue(union, none, Vec.new()), variantRvalue(union, some, Vec.from([
+      result.clone(),
+    ])), loc);
+  }
+
+  // `T.tryFrom(x)` for an integer `T`: `Some` of the value when it is
+  // in `T`'s range, as the interpreter decides. An integer goes to `T`
+  // and back unchanged, its sign kept; a float is finite and its whole
+  // part lies in `T`'s range. `T`'s bounds are a power of two (or 0)
+  // away from a float, so they compare exactly.
+  //
+  // `value` is of type `source`, and `result` is the `Option` made.
+  let tryFrom(mut this, checked: CheckedProject, mut cx: Lowerer, span: Span, move value: Operand, move source: IrType, result: Type, loc: Loc): Lowered<LowerValue> {
+    let option = this.irType(checked, mut cx, result.clone(), span) |> try;
+
+    let .Named { index: union } = option.clone() else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("`tryFrom` that doesn't make an `Option`"));
+      };
+    };
+
+    let some = Option.unwrapOr(cx.variant(option.clone(), "Some"), 0u32);
+    let none = Option.unwrapOr(cx.variant(option.clone(), "None"), 0u32);
+
+    let .Named { key: _, arguments } = result.clone() else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("`tryFrom` with no target type"));
+      };
+    };
+
+    if (Vec.len(arguments) == 0) {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("`tryFrom` with no target type"));
+      };
+    }
+
+    let target = this.irType(checked, mut cx, arguments[0].clone(), span) |> try;
+
+    let .Int { kind } = target.clone() else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("`tryFrom` to a type that isn't an integer"));
+      };
+    };
+
+    let held = this.temp(cx, source.clone(), Rvalue.Use { operand: value.clone() }, loc);
+    let mut fits = held.clone();
+    let mut converted = held.clone();
+
+    if (source is .Int { kind: given }) {
+      converted = this.temp(cx, target.clone(), Rvalue.Cast {
+        kind: CastKind.IntToInt;
+        operand: held.clone();
+        target: target.clone();
+      }, loc);
+
+      let back = this.temp(cx, source.clone(), Rvalue.Cast {
+        kind: CastKind.IntToInt;
+        operand: converted.clone();
+        target: source.clone();
+      }, loc);
+
+      fits = this.temp(cx, IrType.Bool, Rvalue.Compare {
+        op: CmpOp.Eq;
+        left: back.clone();
+        right: held.clone();
+      }, loc);
+
+      if (given.signed() != kind.signed()) {
+        // The one whose type is signed must not be negative.
+        let signedValue = if (given.signed()) {
+          held.clone()
+        }
+        else {
+          converted.clone()
+        };
+
+        let signedKind = if (given.signed()) {
+          given
+        }
+        else {
+          kind
+        };
+
+        let positive = this.temp(cx, IrType.Bool, Rvalue.Compare {
+          op: CmpOp.Ge;
+          left: signedValue.clone();
+          right: intOperand(0i128, signedKind);
+        }, loc);
+
+        fits = this.temp(cx, IrType.Bool, Rvalue.Binary {
+          op: BinOp.And;
+          left: fits.clone();
+          right: positive.clone();
+        }, loc);
+      }
+    }
+    else if (source is .Float { kind: width }) {
+      let (inRange, whole) = this.floatInto(cx, held.clone(), width, target.clone(), kind, loc);
+
+      fits = inRange;
+      converted = whole;
+    }
+    else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("`tryFrom` of a value that isn't a number"));
+      };
+    }
+
+    let made = this.pick(option.clone(), move fits, variantRvalue(union, some, Vec.from([
+      converted.clone(),
+    ])), variantRvalue(union, none, Vec.new()), loc);
+
+    return Result.Ok { value: Option.Some { value: made } };
+  }
+
+  // Whether the float `value` of `width`, truncated toward zero, is a
+  // value of the integer type `target` (of `kind`), and the conversion.
+  // `target`'s bounds are a power of two (or 0) away from a float, so
+  // they compare exactly.
+  let floatInto(mut this, cx: Lowerer, move value: Operand, width: FloatKind, target: IrType, kind: IntKind, loc: Loc): (Operand, Operand) {
+    let wideType = IrType.Float { kind: FloatKind.F64 };
+    let mut wide = value.clone();
+
+    if (width != FloatKind.F64) {
+      wide = this.temp(cx, wideType.clone(), Rvalue.Cast {
+        kind: CastKind.FloatToFloat;
+        operand: value.clone();
+        target: wideType.clone();
+      }, loc);
+    }
+
+    let bits = kind.bits();
+    // The whole part is at least the minimum.
+    let mut lowOp: CmpOp = CmpOp.Ge;
+    let mut low: f64 = -powerOfTwoFloat(bits - 1u32);
+    let mut high: f64 = powerOfTwoFloat(bits - 1u32);
+
+    if (!kind.signed()) {
+      lowOp = CmpOp.Gt;
+      low = -1.0;
+      high = powerOfTwoFloat(bits);
+    }
+    else if (bits - 1u32 <= 52u32) {
+      lowOp = CmpOp.Gt;
+      low = -powerOfTwoFloat(bits - 1u32) - 1.0;
+    }
+
+    // It is below the maximum plus one.
+    let above = this.temp(cx, IrType.Bool, Rvalue.Compare {
+      op: lowOp;
+      left: wide.clone();
+      right: floatOperand(low);
+    }, loc);
+
+    let below = this.temp(cx, IrType.Bool, Rvalue.Compare {
+      op: CmpOp.Lt;
+      left: wide.clone();
+      right: floatOperand(high);
+    }, loc);
+
+    let fits = this.temp(cx, IrType.Bool, Rvalue.Binary {
+      op: BinOp.And;
+      left: above.clone();
+      right: below.clone();
+    }, loc);
+
+    let converted = this.temp(cx, target.clone(), Rvalue.Cast {
+      kind: CastKind.FloatToInt;
+      operand: value.clone();
+      target: target.clone();
+    }, loc);
+
+    return (fits, converted);
+  }
+
+  // `T.floor(x)` and the other roundings (06 §15.09 "Float to integer"):
+  // the float rounded to a whole float, then converted to the integer
+  // type `T` when it is in range, as `tryFrom` decides. The `try` form
+  // gives `None` out of range and the plain form panics.
+  //
+  // `value` is of type `source`, and `result` is the type made.
+  let rounding(mut this, checked: CheckedProject, mut cx: Lowerer, span: Span, name: str, move value: Operand, move source: IrType, result: Type, loc: Loc): Lowered<LowerValue> {
+    let named = roundingName(name);
+
+    let .Some { value: found } = named else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("a rounding with no name"));
+      };
+    };
+
+    let (rounded, tries) = found.clone();
+    let mut op: UnOp = UnOp.Trunc;
+
+    if (rounded == "floor") {
+      op = UnOp.Floor;
+    }
+    else if (rounded == "ceil") {
+      op = UnOp.Ceil;
+    }
+    else if (rounded == "round") {
+      op = UnOp.Round;
+    }
+
+    let mut targetType = result.clone();
+
+    if (tries) {
+      let .Named { key: _, arguments } = result.clone() else {
+        return Result.Err {
+          error: this.error(checked, cx, span, String.from("a rounding with no target type"));
+        };
+      };
+
+      if (Vec.len(arguments) == 0) {
+        return Result.Err {
+          error: this.error(checked, cx, span, String.from("a rounding with no target type"));
+        };
+      }
+
+      targetType = arguments[0].clone();
+    }
+
+    let target = this.irType(checked, mut cx, targetType.clone(), span) |> try;
+
+    let .Int { kind } = target.clone() else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("a rounding to a type that isn't an integer"));
+      };
+    };
+
+    let .Float { kind: width } = source.clone() else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("a rounding of a value that isn't a float"));
+      };
+    };
+
+    let whole = this.temp(cx, source.clone(), Rvalue.Unary { op: op; operand: value.clone() }, loc);
+    let (fits, converted) = this.floatInto(cx, whole.clone(), width, target.clone(), kind, loc);
+
+    if (tries) {
+      let option = this.irType(checked, mut cx, result.clone(), span) |> try;
+
+      let .Named { index: union } = option.clone() else {
+        return Result.Err {
+          error: this.error(checked, cx, span, String.from("a rounding that doesn't make an `Option`"));
+        };
+      };
+
+      let some = Option.unwrapOr(cx.variant(option.clone(), "Some"), 0u32);
+      let none = Option.unwrapOr(cx.variant(option.clone(), "None"), 0u32);
+
+      let made = this.pick(option.clone(), move fits, variantRvalue(union, some, Vec.from([
+        converted.clone(),
+      ])), variantRvalue(union, none, Vec.new()), loc);
+
+      return Result.Ok { value: Option.Some { value: made } };
+    }
+
+    let outside = this.temp(cx, IrType.Bool, Rvalue.Unary {
+      op: UnOp.Not;
+      operand: fits.clone();
+    }, loc);
+
+    let message = roundingPanic(name, targetType.clone());
+
+    this.abortIf(move outside, AbortKind.Panic {
+      message: Operand.Const { value: Constant.Str { value: message } };
+    }, loc);
+
+    return Result.Ok { value: Option.Some { value: converted } };
+  }
+}

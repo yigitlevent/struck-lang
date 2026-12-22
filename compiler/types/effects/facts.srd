@@ -1,0 +1,277 @@
+// What a body does, kept as data once its tree is walked: each call, each
+// function value taken and each drop. Functions and closures are named by
+// their index in `EffectsFacts`.
+
+// What the type passed for a type parameter adds at a call, when the callee
+// calls that parameter.
+type EffectsPassed = {
+  // Effects the type states, and `panic` where it can't say.
+  pub effects: EffectSet;
+  // The closure passed.
+  pub closure: Option<usize>;
+  // The caller's own type parameter passed.
+  pub called: Option<NodeKey>;
+  // The methods the callee may run through the bound: only their `panic`
+  // counts, which a bound never states.
+  pub methods: Vec<usize>;
+}
+
+// A type argument of a call: the callee's type parameter and what is passed.
+type EffectsArgument = {
+  pub parameter: NodeKey;
+  pub ty: Type;
+  // What dropping a `ty` runs, in `EffectsFacts.drops`.
+  pub drops: usize;
+  // The parameter has an `Fn` bound: what it is given counts at the call,
+  // whether or not the callee calls it (03 §09.03.03, 03 §09.04.04).
+  pub callable: bool;
+  pub passed: EffectsPassed;
+}
+
+// One place in a body its effects come from.
+type EffectsFact = {
+  pub span: Span;
+  // `calls \`log\``, `uses foreign data \`errno\``.
+  pub what: String;
+  // The fact's link in a chain of calls: `log`, `Bin.drop`.
+  pub name: String;
+  // The function whose effects it has, and whether it is a link to that
+  // function in a chain: a method taken as a value is none.
+  pub function: Option<usize>;
+  pub linked: bool;
+  // The closure it calls, if its type says which.
+  pub closure: Option<usize>;
+  pub arguments: Vec<EffectsArgument>;
+  // The effects that depend on no other body.
+  pub effects: EffectSet;
+  pub parameters: OrderedSet<NodeKey>;
+  pub projections: OrderedSet<Type>;
+  pub called: OrderedSet<NodeKey>;
+  // The closures a call passes for `Fn` bounds: a callback is a link of the
+  // chain an error names (03 §09.03.05).
+  pub passed: Vec<usize>;
+  // A destructor's drop: no source at all when the destructor has no effect.
+  pub destructor: bool;
+}
+
+impl EffectsFact = {
+  // A fact at `span` with no effect.
+  let new(span: Span, move what: String, name: str): EffectsFact;
+}
+
+// A callable value: what says its effects.
+type EffectsCallable =
+  | Stated { effects: EffectSet }
+  | Function { function: usize }
+  | Closure { closure: usize }
+
+// The body a callable value runs.
+type EffectsRuns =
+  | Function { function: usize }
+  | Closure { closure: usize }
+
+// A callable expression, resolved.
+type EffectsValue = {
+  // `None` when nothing says which function it is.
+  pub callable: Option<EffectsCallable>;
+  pub runs: Option<EffectsRuns>;
+}
+
+// What dropping a value runs: the `drop` methods, by index in the order of
+// their types' keys, and the type parameters whose drop depends on the type
+// passed for them.
+type DropSet = {
+  pub destructors: OrderedSet<usize>;
+  pub parameters: OrderedSet<NodeKey>;
+  // The associated types of type parameters it drops, as `S.Item`
+  // (01 §05.06): what that runs is the instantiated type's drop.
+  pub projections: OrderedSet<Type>;
+  // The drop effects the `dyn` types it holds state (03 §09.03).
+  pub effects: EffectSet;
+  // The named types already walked into this set: walking one again adds
+  // nothing, so a part shared by many fields is walked once.
+  pub walked: OrderedSet<Type>;
+}
+
+impl DropSet = {
+  let new(): DropSet;
+}
+
+// A record's or union's type parameters, each with its default, and the
+// types of its fields, every variant's included.
+type EffectsContents = {
+  pub parameters: Vec<(NodeKey, Option<Type>)>;
+  pub fields: Vec<Type>;
+}
+
+// A function or method some code names.
+type EffectsFunction = {
+  pub key: SymbolKey;
+  // The effects its declarations state, for one that states them.
+  pub stated: Option<EffectSet>;
+  // `alloc`, `block` and `unsafe` of a prelude operation or a foreign item.
+  pub operation: EffectSet;
+  // For a derived method (01 §05.04.07), its own effects and the methods it
+  // calls on the parts.
+  pub derived: Option<EffectSet>;
+  pub parts: Vec<usize>;
+  // Its first body, in `EffectsFacts.bodies`.
+  pub body: Option<usize>;
+  // The type of the body's `this`.
+  pub receiver: Option<Type>;
+  // The type parameter each parameter is declared with, when its type is a
+  // bare type parameter (`f: F`), from the declaration that writes the types,
+  // and whether the first is `this`.
+  pub parameters: Vec<Option<NodeKey>>;
+  pub takesThis: bool;
+  // Whether `parameters` is filled, and from a declaration that types each.
+  pub declared: bool;
+  pub typed: bool;
+}
+
+// A place where a body instantiates a generic function: a call, or the
+// generic named as a value (`let f = boxed;`).
+type EffectsInstantiation = {
+  pub span: Span;
+  pub name: String;
+  // The function called; none for a value.
+  pub function: Option<usize>;
+  pub arguments: Vec<EffectsArgument>;
+}
+
+// A callable passed for an `Fn` bound that states its effects (O0016).
+type EffectsBounded = {
+  pub span: Span;
+  // The bounded type parameter's name.
+  pub parameter: String;
+  pub allowed: EffectSet;
+  pub value: EffectsValue;
+}
+
+type EffectsBody = {
+  pub function: usize;
+  pub member: EffectsMember;
+  pub module: ModuleId;
+  // A prelude operation the compiler implements: its body is a placeholder.
+  pub builtIn: bool;
+  pub skipped: bool;
+  pub facts: Vec<EffectsFact>;
+  // Lambdas included, as are those below.
+  pub instantiations: Vec<EffectsInstantiation>;
+  pub bounded: Vec<EffectsBounded>;
+}
+
+// A lambda or a partial application `f($, 1)`: its effects happen where it
+// is called.
+type EffectsClosure = {
+  pub node: NodeKey;
+  pub span: Span;
+  // The walk reached it; a type may name one before that.
+  pub found: bool;
+  pub lambda: bool;
+  pub skipped: bool;
+  pub facts: Vec<EffectsFact>;
+}
+
+// An expression that becomes a `dyn Fn` (O0017).
+type EffectsCoercion = {
+  pub value: EffectsValue;
+  // The lambda, partial application or function name it is.
+  pub identity: Option<NodeKey>;
+}
+
+// The facts of one function or lambda being walked: its calls, then the
+// values it takes.
+type EffectsFrame = {
+  pub calls: Vec<EffectsFact>;
+  pub values: Vec<EffectsFact>;
+}
+
+type EffectsFacts = {
+  // The prelude operations the compiler knows (`knownTable`).
+  pub catalog: Vec<ProjectKnown>;
+  // Functions declared inside other function bodies.
+  pub nested: OrderedSet<NodeKey>;
+  pub functionIds: OrderedMap<SymbolKey, usize>;
+  pub functions: Vec<EffectsFunction>;
+  // The destructors are the first functions, in the order of their types.
+  pub destructorCount: usize;
+  // The functions the declarations name, before the walk adds the rest.
+  pub declaredCount: usize;
+  pub closureIds: OrderedMap<NodeKey, usize>;
+  pub closures: Vec<EffectsClosure>;
+  // The closures the walk reached, in order.
+  pub closureOrder: Vec<usize>;
+  pub bodies: Vec<EffectsBody>;
+  // The bodies of methods, by name (`File.show`).
+  pub methodBodies: OrderedMap<String, Vec<usize>>;
+  pub typeIds: OrderedMap<Type, usize>;
+  pub drops: Vec<DropSet>;
+  pub contents: OrderedMap<SymbolKey, EffectsContents>;
+  // The `@effects` of each type parameter's `Fn` bound, `None` where the
+  // bound states none and so takes any function.
+  pub fnBounds: OrderedMap<NodeKey, Option<EffectSet>>;
+  // The traits each type parameter is bounded by.
+  pub traitBounds: OrderedMap<NodeKey, Vec<SymbolKey>>;
+  // Each trait's methods with their stated effects.
+  pub traitMethods: OrderedMap<SymbolKey, OrderedMap<String, EffectSet>>;
+  // Immutable `let` bindings, so a function value stored in a local keeps
+  // its effects.
+  pub bindings: OrderedMap<NodeKey, EffectsValue>;
+  // The expressions that become a `dyn`, and those of them found.
+  pub coerced: OrderedSet<NodeKey>;
+  pub coercions: OrderedMap<NodeKey, EffectsCoercion>;
+  pub chains: Vec<ChainFact>;
+  pub sites: Vec<ThreadSiteCall>;
+  // The body being walked: the functions and lambdas around the place, the
+  // instantiations and bounded arguments so far, the generics named with
+  // their nodes, the nodes that are callees, the `let`s bound to a chain's
+  // step, and whether the body's chains are decided.
+  pub frames: Vec<EffectsFrame>;
+  pub instantiations: Vec<EffectsInstantiation>;
+  pub bounded: Vec<EffectsBounded>;
+  pub named: Vec<(NodeId, EffectsInstantiation)>;
+  pub callees: OrderedSet<NodeId>;
+  pub steps: OrderedMap<NodeKey, ChainBinding>;
+  pub decides: bool;
+}
+
+impl EffectsFacts = {
+  // Every fact of `project`; after a body edit, the walk of the modules
+  // outside `reuse`'s taken from its kept facts.
+  let collect(lookups: Lookups, project: ResolvedProject, types: TypeCheckOutput, drops: Drops, reuse: Option<EffectsReuse>): EffectsFacts;
+  // Every body of `members`, walked, or only those of `modules`.
+  let walkBodies(mut this, lookups: Lookups, project: ResolvedProject, types: TypeCheckOutput, members: Vec<EffectsMember>, modules: Option<OrderedSet<usize>>): unit;
+  // The walk of every module outside `reuse.modules` from `reuse.kept`,
+  // and a fresh walk of those: `this` holds the declarations.
+  let reuseWalk(mut this, lookups: Lookups, project: ResolvedProject, types: TypeCheckOutput, members: Vec<EffectsMember>, drops: Drops, reuse: EffectsReuse): unit;
+  // The index of the function `key`, added when it is new.
+  let functionId(mut this, key: SymbolKey): usize;
+  // The index of the closure made at `node`, added when it is new.
+  let closureId(mut this, node: NodeKey): usize;
+  // Adds to what `key` states.
+  let state(mut this, key: SymbolKey, effects: EffectSet): unit;
+  // What the declaration of `member` says: its parameters, its body and its
+  // stated effects.
+  let declare(mut this, project: ResolvedProject, types: TypeCheckOutput, member: EffectsMember): unit;
+  // The `Fn` and trait bounds of the type parameters declared in `module`,
+  // and the effects of its traits' methods.
+  let collectBounds(mut this, project: ResolvedProject, module: ResolvedModule): unit;
+  let addParameters(mut this, project: ResolvedProject, module: ResolvedModule, parameters: Vec<TypeParameter>): unit;
+  let addPredicates(mut this, project: ResolvedProject, module: ResolvedModule, predicates: Vec<WherePredicate>): unit;
+  let addBounds(mut this, project: ResolvedProject, module: ResolvedModule, parameter: NodeKey, bounds: Vec<TypeExpression>): unit;
+  // Fills in `derived` and `parts` of each derived method.
+  let collectDerived(mut this, types: TypeCheckOutput): unit;
+}
+
+// The kept facts of the check before a body edit, and the modules whose
+// bodies it changed, with their mirrors (04 §11.01.03 "Incremental
+// checking"): a module's facts are a function of its own bodies and the
+// declarations, which the edit left alone.
+type EffectsReuse = {
+  pub kept: Arc<EffectsFacts>;
+  pub modules: OrderedSet<usize>;
+  // The skipped code of the kept check: a module whose skipped code changed
+  // is walked again too.
+  pub broken: Broken;
+}

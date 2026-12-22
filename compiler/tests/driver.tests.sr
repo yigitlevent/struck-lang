@@ -1,5 +1,104 @@
+import driver(check, checkProject);
+import driver:test_helpers(codes, freshRoot, writeFile);
+import driver:tree_text(quoted);
+import project:scan(loadProject);
+
+
 test "an empty file has no diagnostics" {
   let source = Result.unwrap(SourceFile.new(String.from("main.sr"), String.from("")));
   let result = check(source);
   assert(Vec.len(result.diagnostics) == 0);
+}
+
+// One group of functions of the sized project: loops, records, collections,
+// chains, lambdas and matches.
+let sizedGroup(i: usize, k: usize): String {
+  let sum = "let sum{k}(n: i64): i64 \{\n    let mut total = 0i64;\n    for (let mut j = 0i64; j < n; j = j + 1) \{\n        if (j % 2 == 0) \{ total = total + j * {k}; } else \{ total = total - 1; }\n    }\n    return total;\n}\n";
+  let build = "let build{k}(n: i64): Vec<P{i}> \{\n    let mut v: Vec<P{i}> = Vec.new();\n    for (let mut j = 0i64; j < n; j = j + 1) \{\n        Vec.push(mut v, P{i} \{ x: j; y: j * 2; });\n    }\n    return v;\n}\n";
+  let total = "let total{k}(n: i64): i64 \{\n    let v = build{k}(n);\n    let doubled = v |> Slice.map((p: P{i}) => \{ return p.x + p.y; });\n    let kept = doubled |> Vec.filter(move $, (x: i64) => \{ return x > 3; });\n    return kept |> Vec.fold(move $, sum{k}(n), (a: i64, x: i64) => \{ return a + x; });\n}\n";
+  let pick = "let pick{k}(o: Option<i64>): i64 \{\n    return match (o) \{ Some \{ value: x } => \{ x + {k} } None => \{ 0 } };\n}\n";
+  return "{sum}{build}{total}{pick}";
+}
+
+// Two pure tests per function group, which `struck check` runs (05 §13.08).
+let sizedTests(k: usize): String {
+  return "test \"sum{k}\" \{\n    assert(sum{k}(200) == sum{k}(200));\n}\ntest \"pick{k}\" \{\n    assert(pick{k}(Option.Some \{ value: 1i64 }) == 1 + {k});\n}\n";
+}
+
+// The generated project is valid Struck, so the measurement is of real work.
+test "acceptsTheSizedProjectWithoutErrors" {
+  let root = freshRoot("the sized project");
+  writeFile(root, "src/main.sr", "let main(): i32 \{ return 0; }");
+
+  for (let i in 0..2usize) {
+    let mut text = String.new();
+    let mut tests = String.new();
+
+    for (let k in 0..10usize) {
+      String.push(mut text, sizedGroup(i, k));
+      String.push(mut tests, sizedTests(k));
+    }
+
+    writeFile(root, "types/m{i}.srd", "type P{i} = \{ x: i64; y: i64; }\n");
+    writeFile(root, "src/m{i}.sr", text);
+    writeFile(root, "tests/m{i}.tests.sr", tests);
+  }
+
+  let checked = checkProject(Result.unwrap(loadProject(root)));
+
+  for (let diagnostic in checked.analysis.diagnostics) {
+    assert(diagnostic.severity != Severity.Error);
+  }
+}
+
+// printsCheckTimeOfEachPass: not ported, it measures the Rust passes;
+// `scripts/test-all.sh --slow` times each stage of both (04 §11.01.03).
+
+test "acceptsQuotedNamesWithAControlCharacter" {
+  assert(quoted("a\"b\\c\u{1}") == "\"a\\\"b\\\\c\\u1;\"");
+}
+
+// The diagnostics of the project at `root` as sorted lines, checked through
+// `cache`.
+let cachedLines(cache: CheckCache, root: str): Vec<String> {
+  let project = Result.unwrap(loadProject(root));
+  let work = (move loaded: Project) => Option.Some(checkProject(move loaded));
+  let checked = Option.unwrap(cache.check(move project, String.from("snapshot"), work));
+  let mut lines: Vec<String> = Vec.new();
+
+  for (let diagnostic in checked.model.diagnostics) {
+    let path = diagnostic.primary.path.clone();
+    let start = diagnostic.primary.startByte;
+    Vec.push(mut lines, "{diagnostic.code} {path}:{start} {diagnostic.message}");
+  }
+
+  Vec.sortBy(mut lines, (line: String) => line.clone());
+  return lines;
+}
+
+// Edits reach the check through a cache that already holds the project's
+// earlier check; the diagnostics must be those of a check with no cache
+// (04 §11.01.03 "Incremental checking").
+test "acceptsAnEditedProjectCheckedThroughTheCacheLikeAFreshCheck" {
+  let root = freshRoot("the edited project through the cache");
+  writeFile(root, "src/main.sr", "let main(): i32 \{ return 0; }");
+  writeFile(root, "src/other.sr", "let helper(): i32 \{ let x: i32 = true; return x; }");
+  writeFile(root, "src/third.sr", "let third(): i32 \{ return 3; }");
+
+  let cache = CheckCache.new();
+  let before = cachedLines(cache, root);
+  assert(Vec.len(before) > 0);
+  assert(cachedLines(cache, root) == before);
+
+  writeFile(root, "src/other.sr", "let helper(): i32 \{ let y: i32 = 1; return y; }");
+  let after = cachedLines(cache, root);
+  let fresh = cachedLines(CheckCache.new(), root);
+
+  assert(after != before);
+  assert(after == fresh);
+
+  writeFile(root, "src/third.sr", "let third(): i32 \{ let z: bool = 3; return 3; }");
+  let again = cachedLines(cache, root);
+  assert(again == cachedLines(CheckCache.new(), root));
+  assert(Vec.len(again) > Vec.len(after));
 }

@@ -1,0 +1,161 @@
+import project:known(chainRole);
+
+
+// The shape of an eager transformation chain (03 §09.04): which calls are
+// steps and consumers of `Slice` and `Vec`, and what each takes its
+// elements from. The type checker binds a `for` loop over a step by value,
+// the effects pass decides whether a chain fuses, and the interpreter runs
+// a fused chain one element at a time.
+
+impl ChainsStage = {
+  let isStep(this, catalog: Vec<ProjectKnown>): bool {
+    return chainRole(catalog, this.namespace, this.operation) == Chain.Step;
+  }
+
+  let isConsumer(this, catalog: Vec<ProjectKnown>): bool {
+    return chainRole(catalog, this.namespace, this.operation) == Chain.Consumer;
+  }
+
+  let name(this): String { return "{this.namespace}.{this.operation}"; }
+}
+
+// The call itself of the stage `expression`: the call, or the right side of
+// the pipeline that pipes into it.
+export let stageCall(expression: Expression): View<Expression> {
+  let kind: View<ExpressionKind> = expression.kind;
+
+  if (kind is .Binary { operator, left: _, right }) {
+    if (operator == BinaryOperator.Pipeline) {
+      return right;
+    }
+  }
+
+  return expression;
+}
+
+// The value a pipeline stage pipes, or nothing for a call written whole.
+let pipedValue(expression: Expression): Option<View<Expression>> {
+  let kind: View<ExpressionKind> = expression.kind;
+
+  if (kind is .Binary { operator, left, right: _ }) {
+    if (operator == BinaryOperator.Pipeline) {
+      return Option.Some { value: left };
+    }
+  }
+
+  return Option.None;
+}
+
+// The callee of a call, past the type arguments of a turbofish.
+let calleeOf(callee: Expression): View<Expression> {
+  let kind: View<ExpressionKind> = callee.kind;
+
+  if (kind is .Turbofish { value, arguments: _ }) {
+    return value;
+  }
+
+  return callee;
+}
+
+// `expression` as a step or consumer. A stage with a `$` placeholder is not
+// one: it is an ordinary call.
+export let stage(catalog: Vec<ProjectKnown>, expression: Expression): Option<ChainsStage> {
+  let call = stageCall(expression);
+  let callKind: View<ExpressionKind> = call.kind;
+  let .Call { callee: written, arguments } = callKind else { return Option.None; };
+  let callee = calleeOf(written);
+  let calleeKind: View<ExpressionKind> = callee.kind;
+  let .Field { value, name } = calleeKind else { return Option.None; };
+  let valueKind: View<ExpressionKind> = value.kind;
+  let .Name { name: qualifier } = valueKind else { return Option.None; };
+
+  if (qualifier != "Slice" && qualifier != "Vec") {
+    return Option.None;
+  }
+
+  let role = chainRole(catalog, qualifier, name);
+
+  if (role != Chain.Step && role != Chain.Consumer) {
+    return Option.None;
+  }
+
+  let mut placeholder = false;
+
+  for (let argument in arguments) {
+    let argumentKind: View<ExpressionKind> = argument.kind;
+
+    if (argumentKind is .Placeholder) {
+      placeholder = true;
+    }
+  }
+
+  if (placeholder) {
+    return Option.None;
+  }
+
+  if (Option.isNone(pipedValue(expression)) && Vec.len(arguments) == 0) {
+    return Option.None;
+  }
+
+  return Option.Some {
+    value: ChainsStage { namespace: String.from(qualifier); operation: String.from(name) };
+  };
+}
+
+// What the elements of the stage `expression` come from: the piped value,
+// or the first argument. The caller has found the stage.
+export let stageSource(expression: Expression): View<Expression> {
+  if (pipedValue(expression) is .Some { value: left }) {
+    return left;
+  }
+
+  let call = stageCall(expression);
+  let callKind: View<ExpressionKind> = call.kind;
+  let .Call { callee: _, arguments } = callKind else { return expression; };
+  return arguments[0];
+}
+
+// The other arguments of the stage `expression`, in order. The caller has
+// found the stage.
+export let stageArguments(expression: Expression): Vec<View<Expression>> {
+  let mut found: Vec<View<Expression>> = Vec.new();
+  let call = stageCall(expression);
+  let callKind: View<ExpressionKind> = call.kind;
+  let .Call { callee: _, arguments } = callKind else { return found; };
+  let piped = Option.isSome(pipedValue(expression));
+  let mut index: usize = 0;
+
+  if (!piped) {
+    index = 1;
+  }
+
+  while (index < Vec.len(arguments)) {
+    Vec.push(mut found, arguments[index]);
+    index = index + 1;
+  }
+
+  return found;
+}
+
+// The steps a consumer or `for` loop takes its elements through, from the
+// last to the first: empty when `source` is not a step. Each is the stage's
+// names; `stageSource` of the step reads what it takes its elements from.
+export let stepsOf(catalog: Vec<ProjectKnown>, source: Expression): Vec<ChainsStage> {
+  let mut steps: Vec<ChainsStage> = Vec.new();
+  let mut next: View<Expression> = source;
+  let mut more = true;
+
+  while (more) {
+    more = false;
+
+    if (stage(catalog, next) is .Some { value: found }) {
+      if (found.isStep(catalog)) {
+        next = stageSource(next);
+        Vec.push(mut steps, found.clone());
+        more = true;
+      }
+    }
+  }
+
+  return steps;
+}

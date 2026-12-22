@@ -1,0 +1,101 @@
+import driver(checkProject);
+import driver:test_helpers(eachInParallel, mainRoot);
+import native(buildFor, clangAvailable);
+import project:scan(loadProject);
+
+
+// Tasks (03 §10.04), each program built once and run 200 times natively:
+// a run with real threads gives the same result every time.
+
+// The conformance fixtures of tasks that run, and two programs that only a
+// native run runs, as the interpreter runs a pool's work when it is
+// queued: work that stops when it is cancelled, and work cancelled before
+// it starts, behind work that waits for `main`. Each with what `main`
+// returns.
+let taskPrograms(): Vec<(String, String, i32)> {
+  let fixtures = "../tests/fixtures/conformance/tasks/valid";
+  let mut all: Vec<(String, String, i32)> = Vec.new();
+  Vec.push(mut all, fixture("{fixtures}/spawn-and-join-one", 42));
+  Vec.push(mut all, fixture("{fixtures}/thousand-tasks-on-four-threads", 332833500));
+  Vec.push(mut all, fixture("{fixtures}/task-returns-an-err", 804));
+  Vec.push(mut all, fixture("{fixtures}/join-waits-for-queued-work", 50));
+  Vec.push(mut all, fixture("{fixtures}/thread-pool-alone", 499500));
+  Vec.push(mut all, fixture("{fixtures}/scope-borrows-a-slice", 21));
+  Vec.push(mut all, (String.new(), String.from("let main(): i32 \{\n  let pool = Executor.new(1);\n  let limit: u64 = 10_000_000_000;\n\n  let task = pool.spawn(move (cancel) => \{\n    let mut count: u64 = 0;\n\n    while (!cancel.isCancelled() && count < limit) \{\n      count = count + 1;\n    }\n\n    if (count < limit) \{\n      return 1;\n    }\n\n    return 0;\n  });\n\n  task.cancel();\n  let stopped = Task.join(move task);\n  Executor.join(move pool);\n  return stopped;\n}\n"), 1));
+  Vec.push(mut all, (String.new(), String.from("let main(): i32 \{\n  let pool = Executor.new(1);\n  let (go, wait) = Channel.bounded::<i32>(1);\n\n  let first = pool.spawn(move (cancel) => \{\n    let got = wait.receive();\n    return 0;\n  });\n\n  let second = pool.spawn(move (cancel) => \{\n    if (cancel.isCancelled()) \{\n      return 1;\n    }\n\n    return 0;\n  });\n\n  second.cancel();\n  let _ = go.send(1);\n  let a = Task.join(move first);\n  let b = Task.join(move second);\n  Executor.join(move pool);\n  return a + b;\n}\n"), 1));
+  return all;
+}
+
+// A fixture's types and source, with what its `main` returns.
+let fixture(folder: str, code: i32): (String, String, i32) {
+  let types = Result.unwrapOr(File.readText("{folder}/types/main.srd"), String.new());
+  let source = Result.expect(File.readText("{folder}/src/main.sr"), "the fixture's source");
+  return (types, source, code);
+}
+
+// What is wrong with 200 runs of the program `(types, source, code)`.
+let runMany(program: (String, String, i32)): Option<String> {
+  let (types, source, code) = program.clone();
+  let root = mainRoot(types, source);
+  let project = Result.expect(loadProject(root), "the project loads");
+  let checked = checkProject(move project);
+  let exe = Path.of(root).join("program").text;
+
+  if (buildFor(checked, Option.Some {
+    value: String.from("main");
+  }, BuildOptions.standard(), exe) is .Err(error)) {
+    return Option.Some { value: "{root}: does not build: {error.text()}" };
+  }
+
+  let mut first = String.new();
+
+  for (let attempt in 0..200) {
+    let finished = Result.expect(Command.new(exe).output(), "the program runs");
+    let printed = String.fromUtf8Lossy(finished.stdout);
+
+    if (!finished.status.success()) {
+      return Option.Some { value: "{root}: run {attempt} failed: {printed}" };
+    }
+
+    if (attempt == 0) {
+      if (!printed.contains("{code}")) {
+        return Option.Some { value: "{root}: the run gives `{printed}`, not {code}" };
+      }
+
+      first = printed.clone();
+    }
+    else if (printed != first) {
+      return Option.Some { value: "{root}: run {attempt} gives `{printed}`, not `{first}`" };
+    }
+  }
+
+  let _ = Directory.remove(root);
+  return Option.None;
+}
+
+test "acceptsEachTaskProgramTheSameEveryRun" {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  let programs = taskPrograms();
+  let found = eachInParallel(Vec.len(programs), (index) => runMany(programs[index].clone()));
+  let mut failures: Vec<String> = Vec.new();
+
+  for (let problem in found) {
+    if (problem is .Some(text)) {
+      Vec.push(mut failures, text.clone());
+    }
+  }
+
+  if (Vec.len(failures) > 0) {
+    let mut joined = String.new();
+
+    for (let failure in failures) {
+      String.push(mut joined, failure);
+      String.push(mut joined, "\n");
+    }
+
+    panic(joined);
+  }
+}

@@ -1,0 +1,246 @@
+import driver:test_helpers(freshRoot, writeFile);
+import sai:test_helpers(at, atSource, atTypes, call, callError, canonicalAt, inheritedSource, inheritedTypes, jsonText, lenAt, parsed, readAt, saiAt, saiProject, textAt);
+
+
+// `refactor.rename`.
+
+let renameSymbol(sai: Sai, module: str, name: str, kind: str, newName: str): Result<Json, SaiCallError> {
+  let quoted = jsonText(newName);
+  return sai.dispatch("refactor.rename", parsed("\{\"symbol\": \{\"module\": \"{module}\", \"name\": \"{name}\", \"kind\": \"{kind}\"}, \"new_name\": {quoted}}"));
+}
+
+// A rename that must succeed: its result.
+let renamed(sai: Sai, module: str, name: str, kind: str, newName: str): Json {
+  return Result.expect(renameSymbol(sai, module, name, kind, newName), "the rename succeeds");
+}
+
+let renameError(sai: Sai, module: str, name: str, kind: str, newName: str): SaiError {
+  let .Err(error) = renameSymbol(sai, module, name, kind, newName) else {
+    panic("expected a refused rename");
+  };
+
+  let .Operation { error: failed } = error else { panic("expected a refused rename"); };
+  return failed;
+}
+
+// How often `needle` is in `text`.
+let occurrences(text: str, needle: str): usize {
+  let mut found: usize = 0;
+  let mut rest = String.from(text);
+
+  while (Option.isSome(rest.find(needle))) {
+    let position = Option.unwrap(rest.find(needle));
+
+    let after = String.from(Option.unwrap(rest.slice(position
+      + String.len(needle), String.len(rest))));
+
+    rest = after;
+    found = found + 1;
+  }
+
+  return found;
+}
+
+let isObject(value: Json): bool { return value is .Object { fields: _ }; }
+
+// `refactor.rename` renames a type in its `.srd` declaration, its `impl`
+// blocks in `.srd` and `.sr`, and every use.
+test "acceptsRenamingATypeAcrossSrdAndSr" {
+  let root = saiProject("type Point = \{ x: i32; } impl Point = \{ let len(this): i32; }type Shape = | Dot \{ at: Point } | Empty;", "impl Point = \{ let len(this): i32 \{ return this.x; } }let make(): Point \{ return Point \{ x: 1; }; }let size(move s: Shape): i32 \{ return match (s) \{ Shape.Dot d => \{ 1 } Shape.Empty => \{ 0 } }; }");
+  let sai = saiAt(root);
+  let result = renamed(sai, "main", "Point", "type", "Vec2");
+  let types = readAt(root, "types/main.srd");
+  let source = readAt(root, "src/main.sr");
+  assert(!types.contains("Point") && !source.contains("Point"));
+  assert(occurrences(types, "Vec2") == 3);
+  assert(occurrences(source, "Vec2") == 3);
+  assert(lenAt(result, "edits") == 6);
+  assert(String.len(textAt(result, "snapshot")) > 0);
+  let checked = call(sai, "code.check", "\{}");
+  assert(canonicalAt(checked, "diagnostics") == "[]");
+}
+
+test "acceptsRenamingAFunctionAndItsImports" {
+  let root = freshRoot("sai-rename-imports");
+  writeFile(root, "src/main.sr", "export let add(a: i32, b: i32): i32 \{ return a + b; }let twice(n: i32): i32 \{ return add(n, n); }");
+  writeFile(root, "src/other.sr", "import main(add); let three(): i32 \{ return add(1, 2); }");
+  writeFile(root, "src/aliased.sr", "import main(add as plus); let four(): i32 \{ return plus(2, 2); }");
+  let sai = saiAt(root);
+  let _ = renamed(sai, "main", "add", "function", "sum");
+
+  assert(readAt(root, "src/main.sr")
+    == "export let sum(a: i32, b: i32): i32 \{ return a + b; }let twice(n: i32): i32 \{ return sum(n, n); }");
+
+  assert(readAt(root, "src/other.sr")
+    == "import main(sum); let three(): i32 \{ return sum(1, 2); }");
+
+  // An alias keeps its own name.
+  assert(readAt(root, "src/aliased.sr")
+    == "import main(sum as plus); let four(): i32 \{ return plus(2, 2); }");
+
+  let checked = call(sai, "code.check", "\{}");
+  assert(canonicalAt(checked, "diagnostics") == "[]");
+}
+
+test "rejectsARenameThatCollidesOrIsShadowed" {
+  let source = "let add(a: i32, b: i32): i32 \{ return a + b; }let twice(n: i32): i32 \{ let sum = 1; return add(n, n); }let stop() \{ panic(\"stop\"); }";
+  let root = saiProject("", source);
+  let sai = saiAt(root);
+
+  let collision = renameError(sai, "main", "add", "function", "twice");
+  assert(collision.saiCode == "rename.collision");
+  assert(isObject(at(collision.details, "range")));
+
+  // A local may not shadow a function (R0010), so a local's name collides.
+  let local = renameError(sai, "main", "add", "function", "sum");
+  assert(local.saiCode == "rename.collision");
+
+  // A project function hides the prelude's `panic`, so `stop` would call
+  // the renamed `add` instead.
+  let shadowed = renameError(sai, "main", "add", "function", "panic");
+  assert(shadowed.saiCode == "rename.shadowed");
+  let start = Option.unwrap(at(shadowed.details, "range.start_byte").asU64());
+  assert(usize.fromLossy(start) == Option.unwrap(source.find("panic")));
+
+  let names: Array<str, 6> = ["let", "1add", "two words", "", "_", "_x"];
+
+  for (let name in names) {
+    let invalid = renameError(sai, "main", "add", "function", name);
+    assert(invalid.saiCode == "rename.invalid_name");
+  }
+
+  assert(readAt(root, "src/main.sr") == source);
+}
+
+test "rejectsRenamingAVariantMethodOrPreludeSymbol" {
+  let root = saiProject("type Shape = | Empty | Dot;", "let f(): i32 \{ return 1; }");
+  let sai = saiAt(root);
+  let variant = renameError(sai, "main", "Shape.Dot", "variant", "Point");
+  assert(variant.saiCode == "rename.unsupported");
+  let missing = renameError(sai, "main", "g", "function", "h");
+  assert(missing.saiCode == "symbol.not_found");
+  let builtin = renameError(sai, "builtin", "i32", "type", "int");
+  assert(builtin.saiCode == "rename.unsupported" || builtin.saiCode == "symbol.not_found");
+}
+
+// The C symbol of an `extern` item defaults to its Struck name, so renaming
+// it would change what is linked.
+test "rejectsRenamingAFunctionWithACName" {
+  let source = "extern \"C\" \{ import let make(x: i32): i32; export let double(n: i32): i32; }let double(n: i32): i32 \{ return n + n; }";
+  let root = saiProject("", source);
+  let sai = saiAt(root);
+  let names: Array<str, 2> = ["double", "make"];
+
+  for (let name in names) {
+    let error = renameError(sai, "main", name, "function", "renamed");
+    assert(error.saiCode == "rename.unsupported");
+  }
+
+  assert(readAt(root, "src/main.sr") == source);
+}
+
+// Each method call says what it resolved to, an inherent method, a trait's
+// impl, a bound or a `dyn`, and through which trait.
+test "acceptsInspectingHowEachMethodCallResolves" {
+  let root = saiProject("type Counter = \{ count: i32; }impl Counter = \{ let get(this): i32; }@dyn trait Echo = \{ let echo(this): i32; }impl Counter = \{ when Echo; }type Pair<T> = \{ a: T; b: T; }impl<T: Echo> Pair<T> = \{ when Echo; }", "impl Counter = \{ let get(this) \{ return this.count; } }impl Counter = \{ when Echo \{ let echo(this) \{ return this.count; } } }impl<T: Echo> Pair<T> = \{ when Echo \{ let echo(this) \{ return this.a.echo(); } } }let total<T: Echo>(c: Counter, t: T, d: dyn Echo, p: Pair<Counter>): i32 \{return c.get() + c.echo() + t.echo() + d.echo() + p.echo();}");
+  let sai = saiAt(root);
+  let inspected = call(sai, "symbol.inspect", "\{\"symbol\": \{\"module\": \"main\", \"name\": \"total\", \"kind\": \"function\"}}");
+  let count = lenAt(inspected, "method_calls");
+  let mut resolved = String.new();
+  let mut index: usize = 0;
+
+  while (index < count) {
+    let name = textAt(inspected, "method_calls.{index}.name");
+    let via = textAt(inspected, "method_calls.{index}.via");
+
+    let through = match (at(inspected, "method_calls.{index}.trait").asText()) {
+      | Some(text) => { String.from(text) }
+      | None       => { String.from("-") }
+    };
+
+    String.push(mut resolved, "{name} {via} {through}|");
+    index = index + 1;
+  }
+
+  assert(resolved == "get inherent -|echo impl Echo|echo bound Echo|echo dyn Echo|echo impl Echo|");
+  let source = readAt(root, "src/main.sr");
+  let start = Option.unwrap(at(inspected, "method_calls.0.range.start_byte").asU64());
+  let end = Option.unwrap(at(inspected, "method_calls.0.range.end_byte").asU64());
+  assert(Option.unwrap(source.slice(usize.fromLossy(start), usize.fromLossy(end))) == "c.get");
+  let plain = call(sai, "symbol.inspect", "\{\"symbol\": \{\"module\": \"main\", \"name\": \"Counter.get\", \"kind\": \"method\"}}");
+  assert(!Option.isSome(plain.get("method_calls")));
+}
+
+// The error's kind and everything it says.
+let errorWords(error: SaiCallError): String {
+  return match (error) {
+    | MethodNotFound => {
+        String.from("method not found")
+      }
+    | .InvalidParams { message } => {
+        message.clone()
+      }
+    | .Operation { error: failed } => {
+        let details = Result.expect(failed.details.write(), "the details write");
+        let code = failed.saiCode.clone();
+        "{code} {details}"
+      }
+    | .Internal { message } => {
+        message.clone()
+      }
+    | Cancelled => {
+        String.from("cancelled")
+      }
+  };
+}
+
+test "acceptsRenameDryRunWithOverlaysWritingNothing" {
+  let root = saiProject(atTypes(), atSource());
+  let sai = saiAt(root);
+  let edited = jsonText(atSource().replace("helper(s + p.x)", "helper(s + p.y)"));
+  let result = call(sai, "refactor.rename", "\{\"symbol\": \{\"module\": \"main\", \"name\": \"helper\", \"kind\": \"function\"}, \"new_name\": \"assist\", \"dry_run\": true, \"sources\": [\{\"path\": \"src/main.sr\", \"source\": {edited}}]}");
+  // The declaration and the call.
+  assert(lenAt(result, "edits") == 2);
+  assert(textAt(result, "edits.0.replacement") == "assist");
+  assert(textAt(result, "edits.1.replacement") == "assist");
+  // A dry run writes nothing.
+  assert(readAt(root, "src/main.sr") == atSource());
+  // Overlays only with a dry run.
+  let error = callError(sai, "refactor.rename", "\{\"symbol\": \{\"module\": \"main\", \"name\": \"helper\", \"kind\": \"function\"}, \"new_name\": \"assist\", \"sources\": [\{\"path\": \"src/main.sr\", \"source\": {edited}}]}");
+  assert(errorWords(error).contains("dry_run"));
+}
+
+test "rejectsRenamingAnInheritedMethodAsAnyMethod" {
+  // An inherited method is refused as any method is, at the impl and at
+  // the trait.
+  let root = saiProject(inheritedTypes(), inheritedSource());
+  let sai = saiAt(root);
+  let names: Array<str, 2> = ["Square.doubled", "Measure.doubled"];
+
+  for (let name in names) {
+    let error = renameError(sai, "main", name, "method", "twice");
+    assert(error.saiCode == "rename.unsupported");
+  }
+}
+
+// A method named as a value is renamed as one in a call is: so the rename
+// is refused and no file changes (03 §09.01).
+test "rejectsRenamingAMethodNamedAsAValue" {
+  let source = "impl Square = \{ let area(this) \{ return this.side * this.side; } }let main(): i32 \{ let s = Square \{ side: 2; }; let f = Square.area; return f(s); }";
+  let root = saiProject("type Square = \{ side: i32; } impl Square = \{ let area(this): i32; }", source);
+  let sai = saiAt(root);
+  let error = renameError(sai, "main", "Square.area", "method", "size");
+  assert(error.saiCode == "rename.unsupported");
+  assert(readAt(root, "src/main.sr") == source);
+}
+
+// A `.sr` body that leaves out its types takes them from the `.srd`
+// signature: a rename of the type edits the signature's text, which the
+// body copies (06 §15.06 "Signatures in `.srd`, bodies in `.sr`").
+test "acceptsRenamingATypeNamedInASignatureTheBodyCopies" {
+  let root = saiProject("type Square = \{ side: f64; }\nimpl Square = \{ let double(): Square; }\n", "impl Square = \{\n  let double() \{ return Square \{ side: 2.0 }; }\n}\n");
+  let sai = saiAt(root);
+  let _ = renamed(sai, "main", "Square", "type", "Block");
+  let types = readAt(root, "types/main.srd");
+  assert(!types.contains("Square") && occurrences(types, "Block") == 3);
+}

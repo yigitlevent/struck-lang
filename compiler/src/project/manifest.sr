@@ -1,0 +1,1189 @@
+import lexer:helpers(digitValue, isAlpha, isAlphanumeric, isDigit);
+import project:manifest:json(parseJson);
+import target(defaultTarget, supportedTriples, target);
+
+
+// `struck.json`, the project manifest (05 §14.01.08), and the requirements
+// of its `dependencies` (05 §14.01.09).
+
+// The manifest's file name, at the project root.
+export let manifestFile(): str { return "struck.json"; }
+
+// The manifest's fields, in the order `struck init` writes them.
+export let manifestFields(): Vec<String> {
+  let mut names: Vec<String> = Vec.new();
+  Vec.push(mut names, String.from("name"));
+  Vec.push(mut names, String.from("version"));
+  Vec.push(mut names, String.from("struck"));
+  Vec.push(mut names, String.from("kind"));
+  Vec.push(mut names, String.from("target"));
+  Vec.push(mut names, String.from("author"));
+  Vec.push(mut names, String.from("git_repo"));
+  Vec.push(mut names, String.from("stl"));
+  Vec.push(mut names, String.from("assets"));
+  Vec.push(mut names, String.from("dependencies"));
+  Vec.push(mut names, String.from("dev_dependencies"));
+  Vec.push(mut names, String.from("scripts"));
+  Vec.push(mut names, String.from("links"));
+  Vec.push(mut names, String.from("c_sources"));
+  return names;
+}
+
+// The fields of `author`.
+export let authorFields(): Vec<String> {
+  let mut names: Vec<String> = Vec.new();
+  Vec.push(mut names, String.from("name"));
+  Vec.push(mut names, String.from("email"));
+  return names;
+}
+
+// The fields of a requirement (05 §14.01.09 "Requirements").
+export let requirementFields(): Vec<String> {
+  let mut names: Vec<String> = Vec.new();
+  Vec.push(mut names, String.from("url"));
+  Vec.push(mut names, String.from("folder"));
+  Vec.push(mut names, String.from("version"));
+  Vec.push(mut names, String.from("commit"));
+  Vec.push(mut names, String.from("path"));
+  return names;
+}
+
+// The folder an asset's path is relative to, at the project root.
+export let assetsFolder(): str { return "assets"; }
+
+impl StlLayer = {
+  let all(): Vec<StlLayer> {
+    let mut layers: Vec<StlLayer> = Vec.new();
+    Vec.push(mut layers, StlLayer.Alloc);
+    Vec.push(mut layers, StlLayer.Collections);
+    Vec.push(mut layers, StlLayer.Io);
+    Vec.push(mut layers, StlLayer.Platform);
+    Vec.push(mut layers, StlLayer.Concurrent);
+    Vec.push(mut layers, StlLayer.Net);
+    Vec.push(mut layers, StlLayer.Json);
+    return layers;
+  }
+
+  let name(this): str {
+    return match (this) {
+      | Alloc       => { "alloc" }
+      | Collections => { "collections" }
+      | Io          => { "io" }
+      | Platform    => { "platform" }
+      | Concurrent  => { "concurrent" }
+      | Net         => { "net" }
+      | Json        => { "json" }
+    };
+  }
+}
+
+// Parses and validates a manifest. Every problem found is reported, each
+// with a code and the range of the key or value at fault.
+export let parseManifest(text: str): Result<Manifest, Vec<Diagnostic>> {
+  let parsed = parseJson(text);
+
+  if (parsed is .Err(error)) {
+    let mut found: Vec<Diagnostic> = Vec.new();
+    let message = "`{manifestFile()}` isn't valid JSON: {error.message}";
+    Vec.push(mut found, Diagnostic.error("M0001", move message, rangeOf(error.start, error.end)));
+    return Result.Err { error: found };
+  }
+
+  let root = Result.unwrap(move parsed);
+  let mut checker = Checker { diagnostics: Vec.new() };
+  let manifest = checker.manifest(root);
+
+  if (Option.isSome(manifest) && Vec.len(checker.diagnostics) == 0) {
+    return Result.Ok { value: Option.unwrap(move manifest) };
+  }
+
+  return Result.Err { error: checker.diagnostics };
+}
+
+let rangeOf(start: u32, end: u32): SourceRange {
+  return SourceRange { path: String.from(manifestFile()); startByte: start; endByte: end };
+}
+
+let nodeRange(node: JsonNode): SourceRange { return rangeOf(node.start, node.end); }
+
+let keyRange(member: JsonMember): SourceRange { return rangeOf(member.keyStart, member.keyEnd); }
+
+// Whether `name` is one of `names`.
+let listed(names: Vec<String>, name: str): bool {
+  for (let known in names) {
+    if (known == name) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The names in backticks with `, ` between them.
+let quotedList(names: Vec<String>): String {
+  let mut out = String.new();
+  let mut index: usize = 0;
+
+  for (let name in names) {
+    if (index > 0) {
+      String.push(mut out, ", ");
+    }
+
+    String.push(mut out, "`");
+    String.push(mut out, name);
+    String.push(mut out, "`");
+    index = index + 1;
+  }
+
+  return out;
+}
+
+// The index of the first member named `name`.
+let memberIndex(members: Vec<JsonMember>, name: str): Option<usize> {
+  let mut index: usize = 0;
+
+  while (index < Vec.len(members)) {
+    if (members[index].key == name) {
+      return Option.Some { value: index };
+    }
+
+    index = index + 1;
+  }
+
+  return Option.None;
+}
+
+let requirementValue(fields: Vec<RequirementField>, name: str): Option<String> {
+  for (let field in fields) {
+    if (field.key == name) {
+      return Option.Some { value: field.value.clone() };
+    }
+  }
+
+  return Option.None;
+}
+
+impl Checker = {
+  // Reports the error `code` at `range`.
+  let error(mut this, code: str, move message: String, move range: SourceRange): unit {
+    Vec.push(mut this.diagnostics, Diagnostic.error(code, move message, move range));
+  }
+
+  let invalid(mut this, node: JsonNode, move message: String): unit {
+    this.error("M0004", move message, nodeRange(node));
+  }
+
+  // Reports the keys of an object not in `known`.
+  let unknownKeys(mut this, members: Vec<JsonMember>, what: str, known: Vec<String>): unit {
+    for (let member in members) {
+      if (!listed(known, member.key)) {
+        this.error("M0002", "`{member.key}` isn't a field of {what}; the fields are {quotedList(known)}", keyRange(member));
+      }
+    }
+  }
+
+  let string(mut this, node: JsonNode, field: str): Option<String> {
+    let value: View<ManifestJson> = node.value;
+
+    if (value is String { value: text }) {
+      return Option.Some { value: text.clone() };
+    }
+
+    this.invalid(node, "`{field}` must be a string, not {value.kind()}");
+    return Option.None;
+  }
+
+  // `dependencies` or `dev_dependencies`: package names mapped to
+  // requirement objects (05 §14.01.09). A wrong one is M0010.
+  let dependencies(mut this, node: JsonNode, field: str): Vec<Dependency> {
+    let mut dependencies: Vec<Dependency> = Vec.new();
+    let value: View<ManifestJson> = node.value;
+
+    let .Object { members: members } = value else {
+      this.invalid(node, "`{field}` must be an object, not {value.kind()}");
+      return dependencies;
+    };
+
+    for (let member in members) {
+      let entry = "{field}.{member.key}";
+      let source = this.requirement(member.value, entry);
+
+      if (Option.isSome(source)) {
+        Vec.push(mut dependencies, Dependency {
+          name: member.key.clone();
+          source: Option.unwrap(move source);
+          keyRange: keyRange(member);
+          range: nodeRange(member.value);
+        });
+      }
+    }
+
+    return dependencies;
+  }
+
+  // Reports a requirement that is wrong as a whole.
+  let wrong(mut this, node: JsonNode, entry: str, message: str): Option<Source> {
+    this.error("M0010", "`{entry}` {message}", nodeRange(node));
+    return Option.None;
+  }
+
+  // One member of a requirement; whether it is valid. The string fields
+  // that are not empty join `fields`.
+  let requirementMember(mut this, member: JsonMember, entry: str, mut fields: Vec<RequirementField>): bool {
+    if (!listed(requirementFields(), member.key)) {
+      this.error("M0010", "`{member.key}` isn't a field of a requirement; the fields are `url`, `folder`, `version`, `commit` and `path`", keyRange(member));
+      return false;
+    }
+
+    let value: View<ManifestJson> = member.value.value;
+
+    if (value is String { value: text }) {
+      if (String.len(text.trim()) != 0) {
+        Vec.push(mut fields, RequirementField { key: member.key.clone(); value: text.clone() });
+        return true;
+      }
+
+      this.error("M0010", "`{entry}.{member.key}` is empty", nodeRange(member.value));
+      return false;
+    }
+
+    this.error("M0010", "`{entry}.{member.key}` must be a string, not {value.kind()}", nodeRange(member.value));
+    return false;
+  }
+
+  // One requirement: `{ "url", "folder"?, "version" | "commit" }` or
+  // `{ "path" }`.
+  let requirement(mut this, node: JsonNode, entry: str): Option<Source> {
+    let value: View<ManifestJson> = node.value;
+
+    let .Object { members: members } = value else {
+      this.error("M0010", "`{entry}` must be an object such as `\{ \"url\": \"https://…\", \"version\": \"1.0.0\" }` or `\{ \"path\": \"../shapes\" }`, not {value.kind()}", nodeRange(node));
+      return Option.None;
+    };
+
+    let mut fields: Vec<RequirementField> = Vec.new();
+    let mut valid = true;
+
+    for (let member in members) {
+      if (!this.requirementMember(member, entry, mut fields)) {
+        valid = false;
+      }
+    }
+
+    if (!valid) {
+      return Option.None;
+    }
+
+    let path = requirementValue(fields, "path");
+
+    if (Option.isSome(path)) {
+      if (Vec.len(fields) > 1) {
+        return this.wrong(node, entry, "has `path` and other fields: a path requirement has `path` alone");
+      }
+
+      return Option.Some { value: Source.Path { path: Option.unwrap(move path) } };
+    }
+
+    let urlField = requirementValue(fields, "url");
+
+    if (Option.isNone(urlField)) {
+      return this.wrong(node, entry, "needs `url` and a `version` or a `commit`, or `path` alone");
+    }
+
+    let url = Option.unwrap(move urlField);
+
+    if (!isRepositoryUrl(url)) {
+      let at = memberIndex(members, "url") |> try;
+      this.error("M0010", "`{entry}.url` is `{url}`, which isn't a repository: write an `https://`, `ssh://`, `file://` or `git@host:path` URL", nodeRange(members[at].value));
+      return Option.None;
+    }
+
+    let version = requirementValue(fields, "version");
+    let commit = requirementValue(fields, "commit");
+
+    if (Option.isSome(version) && Option.isSome(commit)) {
+      return this.wrong(node, entry, "has both `version` and `commit`: keep one");
+    }
+
+    if (Option.isNone(version) && Option.isNone(commit)) {
+      return this.wrong(node, entry, "needs a `version` or a `commit` beside `url`");
+    }
+
+    let mut pin: Pin = Pin.Version { version: String.new() };
+
+    if (Option.isSome(version)) {
+      let release = Option.unwrap(move version);
+
+      if (!isRelease(release)) {
+        let at = memberIndex(members, "version") |> try;
+        this.error("M0010", "`{entry}.version` is `{release}`, which isn't a version such as `1.2.0`", nodeRange(members[at].value));
+        return Option.None;
+      }
+
+      pin = Pin.Version { version: release };
+    }
+    else {
+      let id = Option.unwrap(move commit);
+
+      if (!isCommit(id)) {
+        let at = memberIndex(members, "commit") |> try;
+        this.error("M0010", "`{entry}.commit` is `{id}`, which isn't a full commit id (40 hexadecimal digits)", nodeRange(members[at].value));
+        return Option.None;
+      }
+
+      pin = Pin.Commit { commit: id };
+    }
+
+    let folderField = requirementValue(fields, "folder");
+    let mut folder: Option<String> = Option.None;
+
+    if (Option.isSome(folderField)) {
+      let rawFolder = Option.unwrap(move folderField);
+      let trimmed = trimSlashes(rawFolder);
+
+      if (folderLeaves(trimmed)) {
+        let at = memberIndex(members, "folder") |> try;
+        this.error("M0010", "`{entry}.folder` is `{trimmed}`: write a folder below the repository's root, such as `packages/color`", nodeRange(members[at].value));
+        return Option.None;
+      }
+
+      folder = Option.Some { value: trimmed };
+    }
+
+    return Option.Some { value: Source.Git { url: url; folder: folder; pin: pin } };
+  }
+
+  // A string-to-string object: `scripts`.
+  let scriptTable(mut this, node: JsonNode, field: str): Vec<(String, String)> {
+    let mut entries: Vec<(String, String)> = Vec.new();
+    let value: View<ManifestJson> = node.value;
+
+    let .Object { members: members } = value else {
+      this.invalid(node, "`{field}` must be an object, not {value.kind()}");
+      return entries;
+    };
+
+    for (let member in members) {
+      this.script(member, field, mut entries);
+    }
+
+    return entries;
+  }
+
+  // One script of `scripts`: its name and its command.
+  let script(mut this, member: JsonMember, field: str, mut entries: Vec<(String, String)>): unit {
+    let entry = "{field}.{member.key}";
+    let text = this.string(member.value, entry);
+
+    if (Option.isNone(text)) {
+      return;
+    }
+
+    let command = Option.unwrap(move text);
+
+    if (String.len(command.trim()) == 0) {
+      this.invalid(member.value, "`{entry}` is empty");
+      return;
+    }
+
+    Vec.push(mut entries, (member.key.clone(), command));
+  }
+
+  let manifest(mut this, root: JsonNode): Option<Manifest> {
+    let value: View<ManifestJson> = root.value;
+
+    let .Object { members: members } = value else {
+      this.invalid(root, "the manifest must be an object, not {value.kind()}");
+      return Option.None;
+    };
+
+    this.unknownKeys(members, "the manifest", manifestFields());
+
+    let mut name: Option<String> = Option.None;
+
+    if (this.required(root, members, "name") is .Some(at)) {
+      name = this.name(members[at].value);
+    }
+
+    let mut version: Option<String> = Option.None;
+
+    if (this.required(root, members, "version") is .Some(at)) {
+      version = this.version(members[at].value);
+    }
+
+    let mut struckLine: Option<(String, SourceRange)> = Option.None;
+
+    if (memberIndex(members, "struck") is .Some(at)) {
+      struckLine = this.releaseLineOf(members[at].value);
+    }
+
+    let mut kind: Option<ProjectKind> = Option.Some { value: ProjectKind.Binary };
+
+    if (memberIndex(members, "kind") is .Some(at)) {
+      kind = this.kind(members[at].value);
+    }
+
+    let mut targetTriple: Option<String> = Option.Some { value: defaultTarget().triple };
+
+    if (memberIndex(members, "target") is .Some(at)) {
+      targetTriple = this.target(members[at].value);
+    }
+
+    let mut author: Option<Author> = Option.None;
+
+    if (memberIndex(members, "author") is .Some(at)) {
+      author = this.author(members[at].value);
+    }
+
+    let mut gitRepo: Option<String> = Option.None;
+
+    if (memberIndex(members, "git_repo") is .Some(at)) {
+      gitRepo = this.gitRepo(members[at].value);
+    }
+
+    let mut stl: Vec<StlLayer> = StlLayer.all();
+
+    if (memberIndex(members, "stl") is .Some(at)) {
+      stl = this.stl(members[at].value);
+    }
+
+    let mut assets: Vec<ManifestAsset> = Vec.new();
+
+    if (memberIndex(members, "assets") is .Some(at)) {
+      assets = this.assets(members[at].value);
+    }
+
+    let mut dependencies: Vec<Dependency> = Vec.new();
+
+    if (memberIndex(members, "dependencies") is .Some(at)) {
+      dependencies = this.dependencies(members[at].value, "dependencies");
+    }
+
+    let mut devDependencies: Vec<Dependency> = Vec.new();
+
+    if (memberIndex(members, "dev_dependencies") is .Some(at)) {
+      devDependencies = this.dependencies(members[at].value, "dev_dependencies");
+    }
+
+    let mut scripts: Vec<(String, String)> = Vec.new();
+
+    if (memberIndex(members, "scripts") is .Some(at)) {
+      scripts = this.scriptTable(members[at].value, "scripts");
+    }
+
+    let mut links: Vec<(String, SourceRange)> = Vec.new();
+
+    if (memberIndex(members, "links") is .Some(at)) {
+      links = this.links(members[at].value);
+    }
+
+    let mut cSources: Vec<(String, SourceRange)> = Vec.new();
+
+    if (memberIndex(members, "c_sources") is .Some(at)) {
+      cSources = this.cSources(members[at].value);
+    }
+
+    if (Option.isNone(name) || Option.isNone(version) || Option.isNone(kind) || Option.isNone(targetTriple)) {
+      return Option.None;
+    }
+
+    return Option.Some {
+      value: Manifest {
+        name: Option.unwrap(move name);
+        version: Option.unwrap(move version);
+        struckLine: struckLine;
+        kind: Option.unwrap(move kind);
+        target: Option.unwrap(move targetTriple);
+        author: author;
+        gitRepo: gitRepo;
+        stl: stl;
+        assets: assets;
+        dependencies: dependencies;
+        devDependencies: devDependencies;
+        scripts: scripts;
+        links: links;
+        cSources: cSources;
+      };
+    };
+  }
+
+  // `links`: the system libraries the package links (05 §14.01.08 "Linking
+  // C code"), each a name as `-l` takes it.
+  let links(mut this, node: JsonNode): Vec<(String, SourceRange)> {
+    let mut found: Vec<(String, SourceRange)> = Vec.new();
+    let value: View<ManifestJson> = node.value;
+
+    let .Array { items: items } = value else {
+      this.invalid(node, "`links` must be a list of library names, not {value.kind()}");
+      return found;
+    };
+
+    for (let item in items) {
+      this.link(item, mut found);
+    }
+
+    return found;
+  }
+
+  let link(mut this, item: JsonNode, mut found: Vec<(String, SourceRange)>): unit {
+    let text = this.string(item, "links");
+
+    if (Option.isNone(text)) {
+      return;
+    }
+
+    let name = Option.unwrap(move text);
+
+    if (!libraryName(name)) {
+      this.invalid(item, "`{name}` isn't a library name: write the name `-l` takes, such as `sqlite3` or `m`");
+    }
+    else if (entryListed(found, name)) {
+      this.invalid(item, "`{name}` is listed twice");
+    }
+    else {
+      Vec.push(mut found, (name, nodeRange(item)));
+    }
+  }
+
+  // `c_sources`: C files below the package's folder. A path that leaves it
+  // is M0022; whether the file is there is the resolver's check.
+  let cSources(mut this, node: JsonNode): Vec<(String, SourceRange)> {
+    let mut found: Vec<(String, SourceRange)> = Vec.new();
+    let value: View<ManifestJson> = node.value;
+
+    let .Array { items: items } = value else {
+      this.invalid(node, "`c_sources` must be a list of C files, not {value.kind()}");
+      return found;
+    };
+
+    for (let item in items) {
+      this.cSource(item, mut found);
+    }
+
+    return found;
+  }
+
+  let cSource(mut this, item: JsonNode, mut found: Vec<(String, SourceRange)>): unit {
+    let text = this.string(item, "c_sources");
+
+    if (Option.isNone(text)) {
+      return;
+    }
+
+    let path = Option.unwrap(move text);
+
+    if (String.len(path.trim()) == 0) {
+      this.invalid(item, String.from("a `c_sources` entry is empty"));
+    }
+    else if (assetLeaves(path)) {
+      this.error("M0022", "the C file `{path}` is outside the package's folder: write a path below it, such as `c/shim.c`", nodeRange(item));
+    }
+    else if (!path.endsWith(".c")) {
+      this.invalid(item, "`{path}` isn't a C file: a `c_sources` entry ends in `.c`");
+    }
+    else if (entryListed(found, path)) {
+      this.invalid(item, "`{path}` is listed twice");
+    }
+    else {
+      Vec.push(mut found, (path, nodeRange(item)));
+    }
+  }
+
+  // The index of the member `name`, or M0003 when the manifest has none.
+  let required(mut this, root: JsonNode, members: Vec<JsonMember>, name: str): Option<usize> {
+    let found = memberIndex(members, name);
+
+    if (Option.isNone(found)) {
+      this.error("M0003", "the manifest has no `{name}`", rangeOf(root.start, root.start + 1));
+    }
+
+    return found;
+  }
+
+  // `struck`: a release line, or a release whose line is kept.
+  let releaseLineOf(mut this, node: JsonNode): Option<(String, SourceRange)> {
+    let text = this.string(node, "struck") |> try;
+    let mut line = String.new();
+
+    if (isReleaseLine(text)) {
+      line = text;
+    }
+    else if (isRelease(text)) {
+      line = releaseLine(text);
+    }
+    else {
+      this.invalid(node, "`struck` is `{text}`, which isn't a compiler release line such as `0.5` or `1`, or a release such as `0.5.1`");
+      return Option.None;
+    }
+
+    return Option.Some { value: (line, nodeRange(node)) };
+  }
+
+  let gitRepo(mut this, node: JsonNode): Option<String> {
+    let text = this.string(node, "git_repo") |> try;
+
+    if (String.len(text.trim()) == 0) {
+      this.invalid(node, String.from("`git_repo` is empty"));
+    }
+
+    return Option.Some { value: text };
+  }
+
+  // `assets`: names mapped to paths below `assets/`. A path that leaves
+  // the folder is M0008; whether the file is there is the resolver's
+  // check, which knows the project root.
+  let assets(mut this, node: JsonNode): Vec<ManifestAsset> {
+    let mut assets: Vec<ManifestAsset> = Vec.new();
+    let value: View<ManifestJson> = node.value;
+
+    let .Object { members: members } = value else {
+      this.invalid(node, "`assets` must be an object, not {value.kind()}");
+      return assets;
+    };
+
+    for (let member in members) {
+      this.asset(member, mut assets);
+    }
+
+    return assets;
+  }
+
+  let asset(mut this, member: JsonMember, mut assets: Vec<ManifestAsset>): unit {
+    let entry = "assets.{member.key}";
+    let found = this.string(member.value, entry);
+
+    if (Option.isNone(found)) {
+      return;
+    }
+
+    let path = Option.unwrap(move found);
+
+    if (String.len(path.trim()) == 0) {
+      this.invalid(member.value, "`{entry}` is empty");
+      return;
+    }
+
+    if (assetLeaves(path)) {
+      this.error("M0008", "the asset `{member.key}` is at `{path}`, outside the `{assetsFolder()}/` folder: write a path below it, such as `fonts/inter.ttf`", nodeRange(member.value));
+      return;
+    }
+
+    Vec.push(mut assets, ManifestAsset {
+      name: member.key.clone();
+      path: path;
+      range: nodeRange(member.value);
+    });
+  }
+
+  // A letter, then letters, digits, `-` and `_`.
+  let name(mut this, node: JsonNode): Option<String> {
+    let text = this.string(node, "name") |> try;
+    let mut valid = String.len(text) > 0 && isAlpha(String.byteAt(text, 0));
+    let mut at: usize = 1;
+
+    while (valid && at < String.len(text)) {
+      let byte = String.byteAt(text, at);
+      valid = isAlphanumeric(byte) || byte == b'-' || byte == b'_';
+      at = at + 1;
+    }
+
+    if (!valid) {
+      let problem = if (String.len(text) == 0) {
+        String.from("is empty")
+      }
+      else {
+        "`{text}` isn't a project name"
+      };
+
+      this.invalid(node, "the project name {problem}: it starts with a letter and holds letters, digits, `-` and `_`");
+      return Option.None;
+    }
+
+    return Option.Some { value: text };
+  }
+
+  let version(mut this, node: JsonNode): Option<String> {
+    let text = this.string(node, "version") |> try;
+
+    if (!isSemver(text)) {
+      this.invalid(node, "`{text}` isn't a semantic version such as `0.1.0` or `1.0.0-beta.1`");
+      return Option.None;
+    }
+
+    return Option.Some { value: text };
+  }
+
+  let kind(mut this, node: JsonNode): Option<ProjectKind> {
+    let text = this.string(node, "kind") |> try;
+
+    if (text == "binary") {
+      return Option.Some { value: ProjectKind.Binary };
+    }
+
+    if (text == "library") {
+      return Option.Some { value: ProjectKind.Library };
+    }
+
+    this.invalid(node, "`{text}` isn't a project kind; use `binary` or `library`");
+    return Option.None;
+  }
+
+  let target(mut this, node: JsonNode): Option<String> {
+    let text = this.string(node, "target") |> try;
+
+    if (Option.isNone(target(text))) {
+      this.error("A0002", "the target `{text}` isn't supported; the supported targets are {joinedList(supportedTriples())}", nodeRange(node));
+      return Option.None;
+    }
+
+    return Option.Some { value: text };
+  }
+
+  let author(mut this, node: JsonNode): Option<Author> {
+    let value: View<ManifestJson> = node.value;
+
+    let .Object { members: members } = value else {
+      this.invalid(node, "`author` must be an object, not {value.kind()}");
+      return Option.None;
+    };
+
+    this.unknownKeys(members, "`author`", authorFields());
+    let mut author = Author { name: Option.None; email: Option.None };
+
+    for (let member in members) {
+      let entry = "author.{member.key}";
+      let text = this.string(member.value, entry);
+
+      if (member.key == "name") {
+        author.name = text;
+      }
+      else if (member.key == "email") {
+        author.email = text;
+      }
+    }
+
+    return Option.Some { value: author };
+  }
+
+  let stl(mut this, node: JsonNode): Vec<StlLayer> {
+    let value: View<ManifestJson> = node.value;
+
+    if (value is String { value: text }) {
+      if (text == "default") {
+        return StlLayer.all();
+      }
+    }
+
+    let .Array { items: items } = value else {
+      this.invalid(node, "`stl` must be `\"default\"` or a list of layers, not {value.kind()}");
+      return Vec.new();
+    };
+
+    let mut layers: Vec<StlLayer> = Vec.new();
+
+    for (let item in items) {
+      this.stlItem(item, mut layers);
+    }
+
+    return layers;
+  }
+
+  // One layer of the `stl` list; `core` is always on and names nothing.
+  let stlItem(mut this, item: JsonNode, mut layers: Vec<StlLayer>): unit {
+    let found = this.string(item, "stl");
+
+    if (Option.isNone(found)) {
+      return;
+    }
+
+    let name = Option.unwrap(move found);
+
+    if (name == "core") {
+      return;
+    }
+
+    let layer = layerNamed(name);
+
+    if (Option.isSome(layer)) {
+      let known = Option.unwrap(layer);
+
+      if (hasLayer(layers, known)) {
+        this.error("M0005", "`{name}` is listed twice", nodeRange(item));
+      }
+      else {
+        Vec.push(mut layers, known);
+      }
+
+      return;
+    }
+
+    if (name == "wasm") {
+      this.error("M0005", String.from("`wasm` isn't set in the manifest: the target triple selects it"), nodeRange(item));
+    }
+    else {
+      this.error("M0005", "`{name}` isn't a standard-library layer; the layers are {layerList()}", nodeRange(item));
+    }
+  }
+}
+
+let layerNamed(name: str): Option<StlLayer> {
+  let layers = StlLayer.all();
+
+  for (let layer in layers) {
+    if (layer.name() == name) {
+      return Option.Some { value: layer };
+    }
+  }
+
+  return Option.None;
+}
+
+let hasLayer(layers: Vec<StlLayer>, layer: StlLayer): bool {
+  for (let known in layers) {
+    if (known.name() == layer.name()) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The layers' names in backticks with `, ` between them.
+let layerList(): String {
+  let mut names: Vec<String> = Vec.new();
+  let layers = StlLayer.all();
+
+  for (let layer in layers) {
+    Vec.push(mut names, String.from(layer.name()));
+  }
+
+  return quotedList(names);
+}
+
+// The names with `, ` between them.
+let joinedList(names: Vec<String>): String {
+  let mut out = String.new();
+  let mut index: usize = 0;
+
+  for (let name in names) {
+    if (index > 0) {
+      String.push(mut out, ", ");
+    }
+
+    String.push(mut out, name);
+    index = index + 1;
+  }
+
+  return out;
+}
+
+// The bytes `begin` to `end` of `text`, which a separator bounds, so they
+// are whole characters.
+let piece(text: str, begin: usize, end: usize): String {
+  return String.from(Option.expect(text.slice(begin, end), "a piece between ASCII separators is whole characters"));
+}
+
+// The parts of `text` between each `a`, `b` or `c`, empty ones kept.
+let splitOn(text: str, a: u8, b: u8, c: u8): Vec<String> {
+  let mut parts: Vec<String> = Vec.new();
+  let mut begin: usize = 0;
+  let mut at: usize = 0;
+
+  while (at < String.len(text)) {
+    let byte = String.byteAt(text, at);
+
+    if (byte == a || byte == b || byte == c) {
+      Vec.push(mut parts, piece(text, begin, at));
+      begin = at + 1;
+    }
+
+    at = at + 1;
+  }
+
+  Vec.push(mut parts, piece(text, begin, String.len(text)));
+  return parts;
+}
+
+// `text` split at its first `separator`.
+let splitOnce(text: str, separator: u8): Option<(String, String)> {
+  let mut at: usize = 0;
+
+  while (at < String.len(text)) {
+    if (String.byteAt(text, at) == separator) {
+      return Option.Some { value: (piece(text, 0, at), piece(text, at + 1, String.len(text))) };
+    }
+
+    at = at + 1;
+  }
+
+  return Option.None;
+}
+
+let containsByte(text: str, byte: u8): bool {
+  for (let found in String.bytes(text)) {
+    if (found == byte) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+let hasPart(parts: Vec<String>, first: str, second: str): bool {
+  for (let part in parts) {
+    if (part == first || part == second) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// `text` without the `/` at its ends.
+let trimSlashes(text: str): String {
+  let mut first: usize = 0;
+  let mut last = String.len(text);
+
+  while (first < last && String.byteAt(text, first) == b'/') {
+    first = first + 1;
+  }
+
+  while (last > first && String.byteAt(text, last - 1) == b'/') {
+    last = last - 1;
+  }
+
+  return piece(text, first, last);
+}
+
+// Whether a git requirement's folder leaves the repository's root.
+let folderLeaves(folder: str): bool {
+  return
+    (String.len(folder) > 0 && String.byteAt(folder, 0) == b'\\')
+    || hasPart(splitOn(folder, b'/', b'\\', b'\\'), "..", ".")
+    || containsByte(folder, b':');
+}
+
+// Whether an asset's path leaves the `assets/` folder.
+let assetLeaves(path: str): bool {
+  return
+    (String.len(path) > 0 && (String.byteAt(path, 0) == b'/' || String.byteAt(path, 0) == b'\\'))
+    || hasPart(splitOn(path, b'/', b'\\', b'\\'), "..", "..")
+    || containsByte(path, b':');
+}
+
+let isNumeric(part: str): bool {
+  if (String.len(part) == 0) {
+    return false;
+  }
+
+  for (let byte in String.bytes(part)) {
+    if (!isDigit(byte)) {
+      return false;
+    }
+  }
+
+  return part == "0" || String.byteAt(part, 0) != b'0';
+}
+
+let allDigits(part: str): bool {
+  for (let byte in String.bytes(part)) {
+    if (!isDigit(byte)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+let isIdentifier(part: str): bool {
+  if (String.len(part) == 0) {
+    return false;
+  }
+
+  for (let byte in String.bytes(part)) {
+    if (!isAlphanumeric(byte) && byte != b'-') {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+// A compiler release line: `MAJOR.MINOR` below 1.0, `MAJOR` from 1.0
+// (05 §14.01.09 "The compiler and the layers").
+export let isReleaseLine(text: str): bool {
+  let split = splitOnce(text, b'.');
+
+  if (Option.isNone(split)) {
+    return isNumeric(text) && text != "0";
+  }
+
+  let (major, minor) = Option.unwrap(move split);
+  return major == "0" && isNumeric(minor);
+}
+
+// The release line of a compiler version: `0.5` for `0.5.1`, `1` for
+// `1.2.0`.
+export let releaseLine(version: str): String {
+  let parts = splitOn(version, b'.', b'-', b'+');
+
+  if (parts[0] == "0") {
+    if (Vec.len(parts) > 1) {
+      return "0.{parts[1]}";
+    }
+
+    return String.from("0.0");
+  }
+
+  return parts[0].clone();
+}
+
+// `MAJOR.MINOR.PATCH` with no pre-release and no build part: a version a
+// requirement or a tag names.
+export let isRelease(text: str): bool {
+  return isSemver(text) && !containsByte(text, b'-') && !containsByte(text, b'+');
+}
+
+// A full commit id: 40 hexadecimal digits (or 64, for a SHA-256 repository).
+export let isCommit(text: str): bool {
+  if (String.len(text) != 40 && String.len(text) != 64) {
+    return false;
+  }
+
+  for (let byte in String.bytes(text)) {
+    if (Option.isNone(digitValue(byte))) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+let hasPrefixAndMore(text: str, prefix: str): bool {
+  return text.startsWith(prefix) && String.len(text) - String.len(prefix) > 1;
+}
+
+// A repository URL: `https://`, `ssh://`, `file://` or `git@host:path`
+// (05 §14.01.09 "Requirements").
+export let isRepositoryUrl(text: str): bool {
+  if (hasPrefixAndMore(text, "https://") || hasPrefixAndMore(text, "ssh://") || hasPrefixAndMore(text, "file://")) {
+    return true;
+  }
+
+  if (!text.startsWith("git@")) {
+    return false;
+  }
+
+  let split = splitOnce(piece(text, 4, String.len(text)), b':');
+
+  if (Option.isNone(split)) {
+    return false;
+  }
+
+  let (host, path) = Option.unwrap(move split);
+  return String.len(host) > 0 && String.len(path) > 0;
+}
+
+// `MAJOR.MINOR.PATCH`, then an optional `-pre.release` and `+build`
+// (semver.org 2.0.0).
+let isSemver(text: str): bool {
+  let mut rest = String.from(text);
+  let mut build: Option<String> = Option.None;
+  let plus = splitOnce(text, b'+');
+
+  if (Option.isSome(plus)) {
+    let (before, after) = Option.unwrap(move plus);
+    rest = before;
+    build = Option.Some { value: after };
+  }
+
+  let mut core = rest.clone();
+  let mut pre: Option<String> = Option.None;
+  let dash = splitOnce(rest, b'-');
+
+  if (Option.isSome(dash)) {
+    let (before, after) = Option.unwrap(move dash);
+    core = before;
+    pre = Option.Some { value: after };
+  }
+
+  let coreParts = splitOn(core, b'.', b'.', b'.');
+
+  if (Vec.len(coreParts) != 3) {
+    return false;
+  }
+
+  for (let part in coreParts) {
+    if (!isNumeric(part)) {
+      return false;
+    }
+  }
+
+  if (Option.isSome(pre)) {
+    let preText = Option.unwrap(move pre);
+
+    if (!preReleaseValid(preText)) {
+      return false;
+    }
+  }
+
+  if (Option.isSome(build)) {
+    let buildText = Option.unwrap(move build);
+    let buildParts = splitOn(buildText, b'.', b'.', b'.');
+
+    for (let part in buildParts) {
+      if (!isIdentifier(part)) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+// The dot-separated identifiers of a pre-release part: a number has no
+// leading zero.
+let preReleaseValid(pre: str): bool {
+  let parts = splitOn(pre, b'.', b'.', b'.');
+
+  for (let part in parts) {
+    if (!isIdentifier(part)) {
+      return false;
+    }
+
+    if (allDigits(part) && !isNumeric(part)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+// Whether `name` is a library name as `-l` takes it: letters, digits, `_`,
+// `-`, `.` and `+`, not starting with `-`.
+let libraryName(name: str): bool {
+  if (String.len(name) == 0 || String.byteAt(name, 0) == b'-') {
+    return false;
+  }
+
+  for (let byte in String.bytes(name)) {
+    if (!(isAlpha(byte) || isDigit(byte) || byte == b'_' || byte == b'-' || byte == b'.' || byte == b'+')) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+// Whether `entries` holds `text`.
+let entryListed(entries: Vec<(String, SourceRange)>, text: str): bool {
+  for (let entry in entries) {
+    if (entry is (written, _)) {
+      if (written == text) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}

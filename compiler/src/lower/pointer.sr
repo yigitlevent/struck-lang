@@ -1,0 +1,181 @@
+import lower:common(isPrelude, usizeType);
+import lower:memory(lowerValue, noValue, unitOperand);
+
+
+// `Pointer` and `PointerMut` (02 §06.06): a pointer lowers to a reference
+// the checker doesn't track, `read` and `write` to a load and a store
+// through it, and `offset` to an element of the memory it points into.
+
+// `place` with the borrows written around it taken off, borrowed as
+// `mutable` says: the place itself, whether or not the checker added a
+// borrow.
+let borrowedPlace(mut lowerer: FnLowerer, checked: CheckedProject, mut cx: Lowerer, place: Expression, mutable: bool, loc: Loc): Lowered<LowerValue> {
+  let kind: View<ExpressionKind> = place.kind;
+
+  if (kind is .Unary { operator, operand }) {
+    if (operator == UnaryOperator.BorrowShared || operator == UnaryOperator.BorrowMutable) {
+      return borrowedPlace(mut lowerer, checked, mut cx, operand, mutable, loc);
+    }
+  }
+
+  return lowerer.borrow(checked, mut cx, place, mutable, false, loc);
+}
+
+// Whether `ty` is a `Pointer` or a `PointerMut`.
+let isRawPointerType(ty: Type): bool {
+  if (ty is .Named { key, arguments: _ }) {
+    return isPrelude(key) && (key.name == "Pointer" || key.name == "PointerMut");
+  }
+
+  return false;
+}
+
+impl FnLowerer = {
+  // `Pointer.name(arguments)` or `PointerMut.name(arguments)`.
+  let rawPointer(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, op: PointerOp, arguments: Vec<Expression>, loc: Loc): Lowered<LowerValue> {
+    if (Vec.len(arguments) == 0) {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, String.from("a pointer operation without its arguments"));
+      };
+    }
+
+    if (op == PointerOp.Of) {
+      let given = this.typeOf(checked, mut cx, call) |> try;
+
+      let .Ptr { mutable: mutable, target: _ } = given.clone() else {
+        return Result.Err {
+          error: this.error(checked, cx, call.span, String.from("`of` that doesn't give a pointer"));
+        };
+      };
+
+      return borrowedPlace(mut this, checked, mut cx, arguments[0], mutable, loc);
+    }
+
+    let mut pointerType = this.typeOf(checked, mut cx, arguments[0]) |> try;
+    let evaluated = this.expression(checked, mut cx, arguments[0]) |> try;
+    let .Some { value: given } = evaluated else { return noValue(); };
+    let mut pointer = given.clone();
+
+    // The checker may lend the place that holds the pointer to the call
+    // (`RawReflect.at(this.data)`, 01 §05.09): the pointer is read out of
+    // it.
+    let written = this.checkedType(checked, cx, this.key(checked, arguments[0].id));
+
+    if (written is .Some(checkedType)) {
+      if (checkedType is .Reference { mutable: _, target }) {
+        if (isRawPointerType(target)) {
+          let lent = this.local(pointerType.clone(), Option.None);
+          this.assign(IrPlace.ofLocal(lent), Rvalue.Use { operand: given.clone() }, loc);
+          let mut held = IrPlace.ofLocal(lent);
+          Vec.push(mut held.projections, IrProjection.Deref);
+          pointer = Operand.Copy { place: held };
+          let own = cx.irType(checked, target);
+
+          if (own is .Err(message)) {
+            return Result.Err { error: this.error(checked, cx, call.span, message.clone()) };
+          }
+
+          pointerType = Result.unwrap(move own);
+        }
+      }
+    }
+
+    let mut second: Option<Operand> = Option.None;
+
+    if (Vec.len(arguments) > 1) {
+      let value = this.expression(checked, mut cx, arguments[1]) |> try;
+
+      if (value is .None) {
+        return noValue();
+      }
+
+      second = value;
+    }
+
+    let result = this.typeOf(checked, mut cx, call) |> try;
+
+    return this.pointerOp(checked, cx, call.span, op, pointer.clone(), pointerType.clone(), second.clone(), result.clone(), loc);
+  }
+
+  // The pointer operation `op` on `pointer` and, for `write` and
+  // `offset`, its `second` operand, giving `result` (02 §06.06). `of`
+  // takes a place, so it is never one of these.
+  let pointerOp(mut this, checked: CheckedProject, cx: Lowerer, span: Span, op: PointerOp, move pointer: Operand, move pointerType: IrType, move second: Option<Operand>, move result: IrType, loc: Loc): Lowered<LowerValue> {
+    let .Ptr { mutable: mutable, target } = pointerType.clone() else {
+      return Result.Err {
+        error: this.error(checked, cx, span, String.from("a pointer operation on a value that isn't one"));
+      };
+    };
+
+    let targetType: IrType = target.clone();
+    let holder = this.local(pointerType.clone(), Option.None);
+    this.assign(IrPlace.ofLocal(holder), Rvalue.Use { operand: pointer.clone() }, loc);
+
+    let mut pointee = IrPlace.ofLocal(holder);
+    Vec.push(mut pointee.projections, IrProjection.Deref);
+
+    if (op == PointerOp.Read) {
+      return lowerValue(this.temp(cx, targetType.clone(), Rvalue.Use {
+        operand: Operand.Copy { place: pointee.clone() };
+      }, loc));
+    }
+
+    if (op == PointerOp.Write) {
+      let .Some { value: written } = second.clone() else {
+        return Result.Err {
+          error: this.error(checked, cx, span, String.from("`write` without its value"));
+        };
+      };
+
+      this.assign(pointee.clone(), Rvalue.Use { operand: written.clone() }, loc);
+
+      return lowerValue(unitOperand());
+    }
+
+    if (op == PointerOp.Cast) {
+      let cast = this.temp(cx, result.clone(), Rvalue.Cast {
+        kind: CastKind.Address;
+        operand: Operand.Copy { place: IrPlace.ofLocal(holder) };
+        target: result.clone();
+      }, loc);
+
+      return lowerValue(cast);
+    }
+
+    // The memory as a buffer, and the address of its slot `n`.
+    if (op == PointerOp.Offset) {
+      let .Some { value: count } = second.clone() else {
+        return Result.Err {
+          error: this.error(checked, cx, span, String.from("`offset` without its count"));
+        };
+      };
+
+      let index = this.local(usizeType(), Option.None);
+
+      this.assign(IrPlace.ofLocal(index), Rvalue.Cast {
+        kind: CastKind.IntToInt;
+        operand: count.clone();
+        target: usizeType();
+      }, loc);
+
+      let bufferType = IrType.Buffer { element: Box.new(targetType.clone()) };
+      let buffer = this.local(bufferType.clone(), Option.None);
+
+      this.assign(IrPlace.ofLocal(buffer), Rvalue.Cast {
+        kind: CastKind.Address;
+        operand: Operand.Copy { place: IrPlace.ofLocal(holder) };
+        target: bufferType.clone();
+      }, loc);
+
+      let mut slot = IrPlace.ofLocal(buffer);
+      Vec.push(mut slot.projections, IrProjection.Index { local: index });
+
+      return lowerValue(this.temp(cx, pointerType.clone(), Rvalue.Ref {
+        mutable: mutable;
+        place: slot.clone();
+      }, loc));
+    }
+
+    return Result.Err { error: this.error(checked, cx, span, String.from("`of` as an operand")) };
+  }
+}

@@ -1,0 +1,155 @@
+// The parser's declarations, types and module.
+impl Parser = {
+  let new(source: SourceFile, move lexical: LexOutput): Parser;
+  // Enters one more level of nesting. Past `maxNesting()` it reports
+  // `P0010` (once per file) and returns `false`; the caller then gives up
+  // on the construct, and `leave` must still be called.
+  let enter(mut this): bool;
+  // Enters `levels` levels at once; on failure none stay entered.
+  let enterLevels(mut this, levels: usize): bool;
+  let leave(mut this, levels: usize): unit;
+  let nested<T, F: Fn(mut Parser) -> Option<T>>(mut this, move parse: F): Option<T>;
+  // A new node id, unique within this module, in the current slot.
+  let nodeId(mut this): NodeId;
+  // Starts numbering a top-level body in a slot of its own (04 §11.01.01
+  // "Query-based architecture" rule 1); a body nested in another stays in
+  // that one's. Gives the slot to go back to.
+  let enterBody(mut this): u32;
+  let isSrd(this): bool;
+  // Reports `message` at `span`.
+  let errorAt(mut this, code: str, message: str, span: Span): unit;
+  // `from a, b` after a result: no clause of the grammar, as what a
+  // view views is inferred from the body (02 §06.01.01 rule 1). A
+  // syntax error, and the names after it are skipped.
+  let skipFromClause(mut this): unit;
+  // Parses `<T: Bound + Bound = Default, U>` (06 §15.16 `type_parameters`), or
+  // nothing when the next token is not `<`.
+  let parseTypeParameters(mut this): Vec<TypeParameter>;
+  let parseConstantParameters(mut this, move parameters: Vec<TypeParameter>): Vec<TypeParameter>;
+  let parseConstantParameter(mut this): Option<TypeParameter>;
+  // Parses `Bound + Bound` (06 §15.16 `trait_bound`).
+  let parseBounds(mut this): Vec<TypeExpression>;
+  // Parses a `where` clause after a function's result (06
+  // §15.16 `where_clause`).
+  let parseWhereClause(mut this): Vec<WherePredicate>;
+  // One `where` predicate, `T: Bound + Bound`; `None`, after its error,
+  // where none is written.
+  let parseWherePredicate(mut this): Option<WherePredicate>;
+  let parseModule(move this): ParseOutput;
+  // Takes a table declaration's `@handles` out of its attributes.
+  let takeHandles(mut this, mut attributes: Vec<Attribute>): bool;
+  // Takes a table declaration's `@sorted(column, …)` out of its
+  // attributes: the key columns and the attribute's span (02 §07.02.06).
+  // A second `@sorted` or an argument that is not a name is P0001; the
+  // type checker judges the names.
+  let takeSorted(mut this, mut attributes: Vec<Attribute>): (Vec<SortColumn>, Option<Span>);
+  // `@handles` or `@sorted` on anything but a table declaration
+  // (02 §07.01).
+  let rejectTableOption(mut this, mut attributes: Vec<Attribute>, name: str): unit;
+  // `table Player { … };`: the row record, with `@flatten` allowed on
+  // its fields; `table Shape | Circle { … } | Dot;`: a union, one
+  // sub-table per variant (02 §07.01).
+  let parseTableDeclaration(mut this, move options: TableOptions): Option<DeclarationKind>;
+  // Moves a function's `@effects` attribute into the function. On any
+  // other declaration `@effects` is an error: an extern item takes it
+  // inside the block (03 §09.03).
+  let takeEffects(mut this, move kind: DeclarationKind, mut attributes: Vec<Attribute>, attributeStart: u32): DeclarationKind;
+  // The attributes before a method in an `impl` or `trait` block: only
+  // `@effects`, and only on an `.srd` signature (06 §15.06).
+  let parseMemberEffects(mut this): Option<Effects>;
+  // `@effects(io, unsafe)`: each argument must be an effect name.
+  let effectsAttribute(mut this, attribute: Attribute): Effects;
+  // The effect `name` names. Any other name is P0012: the one place an
+  // effect's name is read (`effect`).
+  let effectNamed(mut this, name: str, span: Span): Option<Effect>;
+  let parseAttributes(mut this): Vec<Attribute>;
+  // One attribute, from its `@`; `None` where no name follows.
+  let parseAttribute(mut this): Option<Attribute>;
+  let parseAttributeArgument(mut this): Option<AttributeArgument>;
+  let parseTypeDeclaration(mut this): Option<DeclarationKind>;
+  let parseFields(mut this, allowFinalSeparatorOmission: bool): Option<Vec<FieldDeclaration>>;
+  // A record body. `@flatten` is allowed only in a table declaration.
+  let parseFieldList(mut this, allowFinalSeparatorOmission: bool, inTable: bool): Option<Vec<FieldDeclaration>>;
+  // A field's attributes: `@flatten` in a table, nothing elsewhere.
+  let fieldAttributes(mut this, inTable: bool): bool;
+  let parseVariants(mut this): Option<Vec<VariantDeclaration>>;
+  // A union body; in a table declaration a variant's field may take
+  // `@flatten` (02 §07.01).
+  let parseVariantList(mut this, inTable: bool): Option<Vec<VariantDeclaration>>;
+  let parseLetDeclaration(mut this): Option<DeclarationKind>;
+  let parseBindingAfterName(mut this, start: u32, mutable: bool, mode: BindingMode, move name: String, local: bool): Option<Binding>;
+  // A local `let`'s value: `move place` states that the `let` moves the
+  // place (02 §06.01.04 "A `let` from a place", rule 5), as the `move`
+  // mark on an argument does; `move` before a lambda is a `move` lambda.
+  let parseBindingValue(mut this): Option<Expression>;
+  // `test "name" { … }` (05 §13.08): a function with no parameters and a
+  // `unit` result, named `test#N` in file order.
+  let parseTestDeclaration(mut this): Option<DeclarationKind>;
+  let parseFunctionAfterName(mut this, start: u32, recursive: bool, move name: String): Option<Function>;
+  // `impl …`, after `unsafe` when `unsafeStart` gives where it starts.
+  // Each `when Trait` section of the block becomes its own impl, queued
+  // in `sections` (01 §05.04).
+  let parseImplDeclaration(mut this, unsafeStart: Option<u32>): Option<DeclarationKind>;
+  // One member of an impl block or a `when` section: an associated type
+  // or a method. `None` stops the block.
+  let parseImplMember(mut this, mut associatedTypes: Vec<AssociatedTypeBinding>, mut methods: Vec<Function>): Option<unit>;
+  // `impl Type = { when Trait { … } }`: an impl is a `when` section of its
+  // type's block (01 §05.04.06), so the long form is P0028, whose proven
+  // repair writes the section in a block of its own. A blanket impl's
+  // block is on its type parameter: `impl<T: Show> T = { when Loud; }`.
+  let longFormImpl(mut this, start: u32, isUnsafe: bool, head: usize, traitRef: TypeExpression, target: TypeExpression, close: Span): unit;
+  // `when Trait;` or `when Trait { … }` (01 §05.04). `block` gives where
+  // the type's block writes its type parameters and its target; `None`
+  // in an `impl Trait for Type`, where a section is P0001.
+  let parseWhenSection(mut this, block: Option<(usize, usize)>): Option<unit>;
+  // Parses `let name(...)...;` inside an `impl` or `trait` block. `None`
+  // stops the block; `Some(None)` skips a member that is not a function.
+  let parseMemberFunction(mut this, notFunction: str): Option<Option<Function>>;
+  // `type Item = i32;` in an impl. It declares a type, so it belongs in
+  // the `.srd` file (P0003).
+  let parseAssociatedTypeBinding(mut this): Option<AssociatedTypeBinding>;
+  // Parses `trait Name<T> = { type Item: Bound; let f(this): R; };` (06
+  // §15.16 `trait_declaration`). Only `.srd` files reach here.
+  let parseTraitDeclaration(mut this): Option<DeclarationKind>;
+  // Method bodies belong in the mirrored `.sr` file, not in `.srd`.
+  let checkMethodBodyPlacement(mut this, method: Function): unit;
+  let parseImportDeclaration(mut this): Option<DeclarationKind>;
+  let parseExternDeclaration(mut this): Option<DeclarationKind>;
+  let parseExternItem(mut this): Option<ExternItem>;
+  let parseExternParameters(mut this): Option<Vec<Parameter>>;
+  // Whether a type expression can start at the current token.
+  let atTypeStart(this): bool;
+  let parseTypeExpression(mut this): Option<TypeExpression>;
+  // `(A, B, …)` (06 §15.16 `tuple_type`): two or more elements.
+  let parseTupleType(mut this, start: u32, move references: Vec<ReferenceKind>): Option<TypeExpression>;
+  // Parses `<A, B, Item = C>` (06 §15.16 `type_arguments`). Associated-type
+  // arguments come after the others; a turbofish takes none
+  // (`associated` false). Constant arguments are P0002: arrays
+  // build them. `None` after an error, with the arguments skipped.
+  let parseTypeArguments(mut this, associated: bool): Option<(Vec<TypeExpression>, Vec<AssociatedTypeArgument>)>;
+  let parseTypeArgumentList(mut this, allowAssociated: bool): Option<(Vec<TypeExpression>, Vec<AssociatedTypeArgument>)>;
+  // A constant argument, the `4` of `Array<f32, 4>` (02 §07.03): a plain
+  // decimal literal. The checker decides where one may stand.
+  let atArithmetic(this): bool;
+  let parseConstantTypeArgument(mut this): Option<TypeExpression>;
+  // `Fn(A, B) -> R @effects(io)` after `dyn` (06 §15.16 `function_type`).
+  let parseCallableType(mut this, start: u32, move references: Vec<ReferenceKind>, dynamic: bool): Option<TypeExpression>;
+  // Parses `Fn(A, B) -> R @effects(e)`. On failure, gives how many
+  // parentheses it left open.
+  // After `dyn`, `+ Send` may follow the result (03 §10.01); in a bound,
+  // `+` starts the next bound.
+  let parseCallableParts(mut this, dynamic: bool): Result<(CallableType, Capabilities), usize>;
+  // `+ Send + Sync` after a `dyn` type (03 §10.01): a `+` there always
+  // extends the `dyn` type. Any other name is P0022.
+  let parseDynCapabilities(mut this): Capabilities;
+  // `@effects(a, b)` after a `dyn` type; any other attribute is P0001
+  // with `other`. On failure, gives how many parentheses it left open.
+  let parseTypeEffects(mut this, other: str): Result<EffectSet, usize>;
+  let atIdentifier(this, text: str): bool;
+  let skipTypeExpressionTail(mut this): unit;
+  // Like `skipTypeExpressionTail`, starting `parentheses` deep.
+  let skipTypeTailWithin(mut this, parentheses: usize): unit;
+  // Skips to just past the `>` that closes `depth` open `<`, stopping
+  // early at a `;` or `{`.
+  let skipAngleArgumentsWithin(mut this, depth: usize): unit;
+}

@@ -1,0 +1,190 @@
+import driver(checkProject, onLargeStack);
+import lower(lower);
+import ownership(analyzeSafety);
+import project:scan(loadProject);
+
+
+// The comparison of the two move analyses (04 §11.02): the ownership pass
+// finds moves on its own control-flow graph, and drop elaboration finds
+// them again on the typed IR. For each named local both passes drop, the
+// two must agree on whether it is whole there. A local only the ownership
+// pass found moved would be destroyed twice; one only drop elaboration
+// found moved can be used after its value is gone.
+
+// Whether the local is whole at some drop, and whether it isn't at some
+// drop. The passes name the parts of a value differently (a spread moves
+// the whole value for one and the fields it takes for the other; a value
+// taken out of a box is a part for one and the box for the other), so
+// `Partial` and `Moved` compare as the same.
+let summary(states: OrderedSet<DropState>): (bool, bool) {
+  let mut whole = false;
+  let mut notWhole = false;
+
+  for (let state in OrderedSet.items(states)) {
+    if (state == DropState.Whole) {
+      whole = true;
+    }
+    else {
+      notWhole = true;
+    }
+  }
+
+  return (whole, notWhole);
+}
+
+// The smallest of `ranges` that holds `at`.
+let innermost(ranges: OrderedSet<(u32, u32)>, at: u32): Option<(u32, u32)> {
+  let mut best: Option<(u32, u32)> = Option.None;
+  let mut width = 4294967295u32;
+
+  for (let (start, end) in OrderedSet.items(ranges)) {
+    if (start <= at && at < end && end - start < width) {
+      best = Option.Some { value: (start, end) };
+      width = end - start;
+    }
+  }
+
+  return best;
+}
+
+// Each named local the two passes disagree on; empty when they agree.
+//
+// A local is compared when both passes drop it: one of a type with no
+// destructor has no drop in the IR, and a function nothing calls is not
+// lowered. Each local's states are those at all its drops in all the
+// instantiations of its function.
+export let dropDisagreements(checked: CheckedProject, program: Program): Vec<Disagreement> {
+  let mut lowered: OrderedMap<CrosscheckLocal, Elaborated> = OrderedMap.new();
+  let mut names: OrderedMap<CrosscheckLocal, String> = OrderedMap.new();
+  let mut functions: OrderedMap<String, OrderedSet<(u32, u32)>> = OrderedMap.new();
+
+  for (let drop in program.localDrops) {
+    let range: View<SourceRange> = drop.function;
+    let mut ranges: OrderedSet<(u32, u32)> = OrderedSet.new();
+
+    if (OrderedMap.get(functions, range.path.clone()) is .Some { value: known }) {
+      ranges = known.clone();
+    }
+
+    let _ = OrderedSet.insert(mut ranges, (range.startByte, range.endByte));
+    let _ = OrderedMap.insert(mut functions, range.path.clone(), move ranges);
+
+    for (let declaration in drop.declarations) {
+      let local: CrosscheckLocal = (range.path.clone(), range.startByte, range.endByte, declaration.clone());
+      let _ = OrderedMap.insert(mut names, local.clone(), drop.name.clone());
+
+      let mut states: OrderedSet<DropState> = OrderedSet.new();
+      let mut generic = false;
+      let mut calledOnce = false;
+
+      if (OrderedMap.get(lowered, local.clone()) is .Some { value: entry }) {
+        let (known, inGeneric, once) = entry.clone();
+        states = known;
+        generic = inGeneric;
+        calledOnce = once;
+      }
+
+      let _ = OrderedSet.insert(mut states, drop.state);
+
+      let _ = OrderedMap.insert(mut lowered, local.clone(), (states, generic
+        || drop.generic, calledOnce || drop.calledOnce));
+    }
+  }
+
+  let safety = analyzeSafety(checked.resolved, checked.analysis.types);
+  let mut owned: OrderedMap<CrosscheckLocal, OrderedSet<DropState>> = OrderedMap.new();
+
+  for (let drop in safety.localDrops) {
+    let (path, at) = drop.declaredAt.clone();
+
+    // The innermost lowered function that declares it: a lambda's
+    // locals are the lambda's.
+    if (OrderedMap.get(functions, path.clone()) is .Some { value: ranges }) {
+      if (innermost(ranges, at) is .Some((start, end))) {
+        let local: CrosscheckLocal = (path.clone(), start, end, drop.declaration.clone());
+        let mut states: OrderedSet<DropState> = OrderedSet.new();
+
+        if (OrderedMap.get(owned, local.clone()) is .Some { value: known }) {
+          states = known.clone();
+        }
+
+        let _ = OrderedSet.insert(mut states, drop.state);
+        let _ = OrderedMap.insert(mut owned, move local, move states);
+      }
+    }
+  }
+
+  let mut differences: Vec<Disagreement> = Vec.new();
+
+  for (let entry in OrderedMap.entries(lowered)) {
+    let local: CrosscheckLocal = entry.key.clone();
+    let (functionPath, functionStart, _, _) = entry.key.clone();
+    let (elaboration, generic, calledOnce) = entry.value.clone();
+
+    if (OrderedMap.get(owned, local.clone()) is .Some { value: ownership }) {
+      let (graphWhole, graphMoved) = summary(ownership.clone());
+      let (irWhole, irMoved) = summary(elaboration.clone());
+      // Generic code is checked once and lowered for each instantiation.
+      // A move of a `T` is a copy where `T` is `i32`, so there the IR
+      // may find whole what the ownership pass found moved, never the
+      // reverse, unless a call there consumed a closure called once.
+      let mut agree = graphWhole == irWhole && graphMoved == irMoved;
+
+      if (generic) {
+        agree = !irMoved || graphMoved || calledOnce;
+      }
+
+      if (!agree) {
+        let mut name = String.new();
+
+        if (OrderedMap.get(names, local.clone()) is .Some { value: found }) {
+          name = found.clone();
+        }
+
+        Vec.push(mut differences, Disagreement {
+          name: name;
+          function: "{functionPath}:{functionStart}";
+          ownership: ownership.clone();
+          elaboration: elaboration.clone();
+        });
+      }
+    }
+  }
+
+  return differences;
+}
+
+// `dropDisagreements` of the project at `root`, entered at `main`. `None`
+// when the project has errors or can't be lowered: there is nothing to
+// compare.
+export let projectDropDisagreements(root: str): Option<Vec<Disagreement>> {
+  let path = String.from(root);
+
+  return onLargeStack(move () => disagreementsAt(path));
+}
+
+let disagreementsAt(root: String): Option<Vec<Disagreement>> {
+  let loaded = loadProject(root);
+
+  if (loaded is .Err { error: _ }) {
+    return Option.None;
+  }
+
+  let checked = checkProject(Result.unwrap(move loaded));
+
+  for (let diagnostic in checked.analysis.diagnostics) {
+    if (diagnostic.severity == Severity.Error) {
+      return Option.None;
+    }
+  }
+
+  let lowered = lower(checked, "main");
+
+  if (lowered is .Err { error: _ }) {
+    return Option.None;
+  }
+
+  let program = Result.unwrap(move lowered);
+
+  return Option.Some { value: dropDisagreements(checked, program) };
+}

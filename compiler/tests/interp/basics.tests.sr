@@ -1,0 +1,166 @@
+import driver:test_helpers(freshRoot, writeFile);
+import interp:run_pins(checkPinnedRun, runPinProblem);
+import interp:test_helpers(drops, returns, runMain);
+
+
+// Unions, calls, globals, destruction order and run inputs, run
+// (04 §11.01.06).
+
+// The inputs of the fixture in `dir`: its `inputs.json`, or `None` when it
+// has none. A field the file doesn't know is an error.
+let fixtureInputs(dir: str): Result<Option<RunInputs>, String> {
+  let path = Path.of(dir).join("inputs.json").text;
+  let .Ok(text) = File.readText(path) else { return Result.Ok { value: Option.None }; };
+
+  return match (Json.parse(text)) {
+    | Ok { value } => {
+        match (RunInputs.fromJson(value)) {
+          | Ok { value: inputs } => { Result.Ok { value: Option.Some(inputs) } }
+          | Err { error }        => { Result.Err { error: "{path}: {error}" } }
+        }
+      }
+    | Err { error: _ } => {
+        Result.Err { error: "{path}: not JSON" }
+      }
+  };
+}
+
+// A run that returned `0` and did nothing else, but for what a test fills in.
+let plainRun(printed: Vec<String>, output: str, errors: Vec<String>, changed: Vec<(String, String)>): Run {
+  return Run {
+    outcome: InterpOutcome.Returned { value: String.from("0") };
+    report: Option.None;
+    destroyed: Vec.new();
+    printed: printed.clone();
+    output: String.from(output);
+    errors: errors.clone();
+    shortOfMemory: Option.None;
+    stepsLeft: Option.None;
+    changedFiles: changed.clone();
+  };
+}
+
+let pinOf(text: str): Json { return Result.expect(Json.parse(text), "the pin is JSON"); }
+
+// Whether the pin gives no problem for `run`.
+let pinHolds(pin: str, run: Run): bool {
+  return Option.isNone(checkPinnedRun("pin", pinOf(pin), run));
+}
+
+// Whether the pin's problem for `run` names `part`.
+let pinFailsOn(pin: str, run: Run, part: str): bool {
+  return match (checkPinnedRun("pin", pinOf(pin), run)) {
+    | Some { value } => { value.contains(part) }
+    | None           => { false }
+  };
+}
+
+test "acceptsUnionMatchesWithPayloadsAndLiterals" {
+  let got = returns("type Shape = | Circle \{ radius: i32 } | Square \{ side: i32 } | Empty;", "let area(move shape: Shape): i32 \{return match (shape) \{Circle \{ radius } => \{ 3 * radius * radius }Square s => \{ s.side * s.side }Empty => \{ 0 }};}let main(): i32 \{return area(Shape.Circle \{ radius: 2; }) + area(Shape.Square \{ side: 3; }) + area(Shape.Empty);}");
+  assert(got == "21");
+}
+
+test "acceptsPartialApplication" {
+  let got = returns("", "let sub(a: i32, b: i32): i32 \{ return a - b; }let main(): i32 \{ let fromTen = sub(10, $); return fromTen(3); }");
+  assert(got == "7");
+}
+
+test "acceptsRecursionAndReferences" {
+  let got = returns("", "let fact(n: i64): i64 \{ return if (n <= 1) \{ 1 } else \{ n * fact(n - 1) }; }let bump(mut slot: i64) \{ slot = slot + 1; }let main(): i64 \{ let mut n = fact(10); bump(mut n); let r: View<i64> = n; return r; }");
+  assert(got == "3628801");
+}
+
+test "acceptsGlobalsNestedFunctionsWrappingAndAnonymousVariants" {
+  let got = returns("type Shape = | Circle \{ radius: i32 } | \{ side: i32 }", "let BASE = 100;let measure(move shape: Shape): i32 \{ return match (shape) \{ Circle c => \{ c.radius } \{ side } => \{ side } }; }let main(): i32 \{let twice(n: i32): i32 \{ return n * 2; }let w = Wrapping \{ value: 250u8; } + Wrapping \{ value: 10u8; };let square: Shape = \{ side: 3; };let four = 4u8;return BASE + twice(measure(move square)) + rank(w.value.cmp(four));}let rank(move order: Ordering): i32 \{ return match (order) \{ Less => \{ 1 } Equal => \{ 2 } Greater => \{ 3 } }; }");
+  assert(got == "108");
+}
+
+test "acceptsNestedValuesDestroyedAfterTheirOwnerInReverseDeclarationOrder" {
+  let (_, log) = drops("type Pair = \{ a: Guard; b: Guard; } impl Pair = \{ let drop(mut this): unit; }", "impl Pair = \{ let drop(this) \{ } }let main(): i32 \{ let pair = Pair \{ b: Guard \{ id: 1; }; a: Guard \{ id: 2; }; }; return 0; }");
+
+  assert(log
+    == Vec.from([
+      String.from("Pair \{ a: Guard \{ id: 2 }, b: Guard \{ id: 1 } }"),
+      String.from("Guard \{ id: 1 }"),
+      String.from("Guard \{ id: 2 }"),
+    ]));
+}
+
+test "acceptsAMovedValueDestroyedByItsNewOwnerOnly" {
+  let (_, log) = drops("", "let consume(move guard: Guard) \{ }let main(): i32 \{ let a = Guard \{ id: 1; }; let b = Guard \{ id: 2; }; consume(move a); return 0; }");
+  assert(log == Vec.from([String.from("Guard \{ id: 1 }"), String.from("Guard \{ id: 2 }")]));
+}
+
+test "acceptsAFixtureWithRunInputs" {
+  let root = freshRoot("acceptsAFixtureWithRunInputs");
+  writeFile(root, "inputs.json", "\{ \"lines\": [\"4\", \"quit\"], \"files\": \{ \"data/orbits.txt\": \"mercury 0.39\\n\" }, \"arguments\": [\"--fast\"], \"environment\": \{ \"HOME\": \"/home/test\" }, \"clock\": \{ \"start\": 0, \"step\": 1000 }, \"entropy\": 7 }");
+  let inputs = fixtureInputs(root);
+  let mut lines: Option<Vec<String>> = Option.None;
+
+  if (inputs is .Ok(given)) {
+    if (given is .Some(found)) {
+      lines = Option.Some(found.lines.clone());
+    }
+  }
+
+  assert(lines == Option.Some(Vec.from([String.from("4"), String.from("quit")])));
+  let empty = freshRoot("acceptsAFixtureWithRunInputs-none");
+  let none = fixtureInputs(empty);
+  assert(none is .Ok(.None));
+}
+
+test "rejectsRunInputsWithAnUnknownField" {
+  let root = freshRoot("rejectsRunInputsWithAnUnknownField");
+  writeFile(root, "inputs.json", "\{ \"lines\": [], \"stdin\": \"4\" }");
+
+  let error = match (fixtureInputs(root)) {
+    | Ok { value: _ } => { String.new() }
+    | Err { error }   => { error }
+  };
+
+  assert(error.contains("inputs.json") && error.contains("unknown field `stdin`"));
+}
+
+test "acceptsAnEmptyRunPinForBlessingToFill" {
+  assert(Option.isNone(runPinProblem("empty", pinOf("\{}"))));
+}
+
+test "acceptsAPipelineStageWhosePlaceholderTakesThePipedValue" {
+  let got = returns("type Scale = \{ by: i32; }impl Scale = \{ let apply(this, a: i32, b: i32): i32; }", "impl Scale = \{ let apply(this, a, b) \{ return (a - b) * this.by; } }let sub(a: i32, b: i32): i32 \{ return a - b; }let main(): i32 \{let scale = Scale \{ by: 10; };let a = 3 |> sub(10, $);let b = 3 |> sub(10);let c = 2 |> scale.apply(5, $);return a * 100 + b + c;}");
+  assert(got == "723");
+}
+
+// A fixture whose `printed` pin differs from the run fails.
+test "rejectsARunPinWithTheWrongPrintedMessages" {
+  let run = plainRun(Vec.from([String.from("hello")]), "", Vec.new(), Vec.new());
+  assert(pinHolds("\{ \"returns\": \"0\", \"printed\": [\"hello\"] }", run));
+  assert(pinFailsOn("\{ \"returns\": \"0\", \"printed\": [\"bye\"] }", run, "printed"));
+}
+
+// A fixture whose `output` or `errors` pin differs from the run fails:
+// standard output and standard error are pinned apart from `print`.
+test "rejectsARunPinWithTheWrongStandardOutputOrError" {
+  let run = plainRun(Vec.new(), "hi\n", Vec.from([String.from("bad input")]), Vec.new());
+  assert(pinHolds("\{ \"returns\": \"0\", \"output\": \"hi\\n\", \"errors\": [\"bad input\"] }", run));
+  assert(pinFailsOn("\{ \"returns\": \"0\", \"output\": \"hi\", \"errors\": [\"bad input\"] }", run, "standard output"));
+  assert(pinFailsOn("\{ \"returns\": \"0\", \"output\": \"hi\\n\", \"errors\": [] }", run, "standard error"));
+}
+
+// A fixture whose `changed_files` pin differs from the files the run made
+// or changed fails (04 §11.01.06 "Run inputs").
+test "rejectsARunPinWithTheWrongChangedFiles" {
+  let mut changed: Vec<(String, String)> = Vec.new();
+  Vec.push(mut changed, (String.from("out.txt"), String.from("done")));
+  let run = plainRun(Vec.new(), "", Vec.new(), changed);
+  assert(pinHolds("\{ \"returns\": \"0\", \"changed_files\": \{ \"out.txt\": \"done\" } }", run));
+  assert(pinFailsOn("\{ \"returns\": \"0\", \"changed_files\": \{ \"out.txt\": \"half\" } }", run, "changed files"));
+  assert(pinFailsOn("\{ \"returns\": \"0\", \"changed_files\": \{} }", run, "changed files"));
+}
+
+// A raw pointer is a place the interpreter made (02 §06.06): an address
+// from C can't reach it, because a foreign call doesn't run here.
+test "rejectsRunningAForeignCallThatGivesAPointer" {
+  let run = runMain("", "extern \"C\" \{ @effects() import let cGive(): Option<Pointer<i32>>; }\n        let main(): i32 \{\n            unsafe \{\n                if (cGive() is .Some(p)) \{ return Pointer.read(p); }\n            }\n            return 0;\n        }");
+  let outcome: View<InterpOutcome> = run.outcome;
+  assert(outcome is .Unsupported(what) && String.len(what) >= 0);
+}

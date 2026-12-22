@@ -1,0 +1,522 @@
+import ir:layout(irLayout);
+import lower:common(isPrelude);
+import lower:compare(preludeNamed);
+import lower:memory(lowerValue);
+import project(mirroredModule);
+import typecheck(displayType);
+import typecheck:fingerprint(shapeOf);
+import typecheck:nominals(zipArguments);
+
+
+// Type descriptors (01 §05.09): each is static data, made the first time a
+// `TypeInfo.of` asks for it. A `TypeData` image points at its name's
+// bytes and at arrays of `FieldInfo` and `VariantInfo` images, each
+// `FieldInfo` at the `TypeData` of its field's type, made before it, so
+// every global an image names is laid out before the image.
+
+// `value`'s `width` bytes, little-endian, at `at`.
+let putWord(mut bytes: Vec<u8>, at: u64, value: u64, width: u64): unit {
+  let mut rest = value;
+
+  for (let index in 0..usize.fromLossy(width)) {
+    bytes[usize.fromLossy(at) + index] = u8.fromLossy(rest & 255);
+    rest = rest >> 8;
+  }
+}
+
+// An image of `size` bytes, all zero.
+let zeroes(size: u64): Vec<u8> {
+  let mut bytes: Vec<u8> = Vec.new();
+
+  for (let index in 0..usize.fromLossy(size)) {
+    Vec.push(mut bytes, 0);
+  }
+
+  return bytes;
+}
+
+let joined(parts: Vec<String>): String {
+  let mut text = String.new();
+
+  for (let part in parts) {
+    if (String.len(text) > 0) {
+      String.push(mut text, ":");
+    }
+
+    String.push(mut text, part);
+  }
+
+  return text;
+}
+
+// The fields of `declaration` when it declares the record `name`.
+let recordFieldsOf(declaration: Declaration, name: str): Option<Vec<FieldDeclaration>> {
+  let kind: View<DeclarationKind> = declaration.kind;
+  let .Type { declaration: typeDeclaration } = kind else { return Option.None; };
+
+  if (typeDeclaration.name != name) {
+    return Option.None;
+  }
+
+  let definition: View<TypeDefinition> = typeDeclaration.definition;
+  let .Record { fields } = definition else { return Option.None; };
+  return Option.Some(fields.clone());
+}
+
+// The declaration of the record `key`, when it is one.
+let recordDeclaration(checked: CheckedProject, key: SymbolKey): Option<Vec<FieldDeclaration>> {
+  for (let module in checked.resolved.modules) {
+    if (module.modulePath == key.module) {
+      for (let declaration in module.ast.declarations) {
+        let found = recordFieldsOf(declaration, key.name);
+
+        if (Option.isSome(found)) {
+          return found;
+        }
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// Whether the field `name` of the record `key` is `pub`; a field that
+// isn't found counts as one.
+let isPublicField(checked: CheckedProject, key: SymbolKey, name: str): bool {
+  let .Some(fields) = recordDeclaration(checked, key) else { return true; };
+
+  for (let field in fields) {
+    if (field.name == name) {
+      return field.isPub;
+    }
+  }
+
+  return true;
+}
+
+// Whether the module `asking` may name the private fields of `key`: its
+// own module, or the test module that mirrors it (05 §13.08).
+let seesPrivateFields(key: SymbolKey, asking: Vec<String>): bool {
+  if (key.module == asking) {
+    return true;
+  }
+
+  if (mirroredModule(asking.clone()) is .Some(mirror)) {
+    return key.module == mirror;
+  }
+
+  return false;
+}
+
+impl FnLowerer = {
+  let typeInfoOf(mut this, checked: CheckedProject, mut cx: Lowerer, call: Expression, facts: Expression, loc: Loc): Lowered<LowerValue> {
+    let arguments = this.typeArguments(checked, this.key(checked, facts.id));
+
+    if (Vec.len(arguments) == 0) {
+      return Result.Err {
+        error: this.error(checked, cx, call.span, String.from("`TypeInfo.of` without its type"));
+      };
+    }
+
+    let module: View<ResolvedModule> = checked.resolved.modules[usize.fromLossy(u32.from(this.module))];
+    let found = cx.descriptor(checked, arguments[0], module.modulePath.clone());
+
+    if (found is .Err(message)) {
+      return Result.Err { error: this.error(checked, cx, call.span, message.clone()) };
+    }
+
+    let symbol = Result.unwrap(move found);
+    let infoType = cx.irType(checked, preludeNamed("TypeInfo", Vec.new()));
+
+    if (infoType is .Err(message)) {
+      return Result.Err { error: this.error(checked, cx, call.span, message.clone()) };
+    }
+
+    let place = IrPlace { root: Root.Global { symbol: symbol }; projections: Vec.new() };
+    let ty = Result.unwrap(move infoType);
+
+    return lowerValue(this.temp(cx, move ty, Rvalue.Use {
+      operand: Operand.Copy { place: place };
+    }, loc));
+  }
+}
+
+impl Lowerer = {
+  let descriptor(mut this, checked: CheckedProject, ty: Type, asking: Vec<String>): Result<String, String> {
+    let name = displayType(ty);
+    let memo = "{joined(asking)}|{name}";
+
+    if (OrderedMap.get(this.descriptors, memo.clone()) is .Some(found)) {
+      return Result.Ok { value: found.clone() };
+    }
+
+    let ir = this.irType(checked, ty) |> try;
+    let layout = irLayout(this.module, ir) |> try;
+    let mut hides = false;
+    let fields = this.describedFields(checked, ty, asking, mut hides) |> try;
+    let variants = this.describedVariants(checked, ty, asking) |> try;
+
+    let symbol = "_S.type.{OrderedMap.len(this.descriptors)}";
+    let fieldsSymbol = this.fieldArray(checked, fields, "{symbol}.fields") |> try;
+
+    // Each variant's fields, then the array of the variants.
+    let variantType = this.irType(checked, preludeNamed("VariantInfo", Vec.new())) |> try;
+    let variantLayout = irLayout(this.module, variantType) |> try;
+    let variantName = this.offsetIn(variantType, "name") |> try;
+    let variantFields = this.offsetIn(variantType, "fields") |> try;
+    let variantCount = this.offsetIn(variantType, "fieldCount") |> try;
+    let mut variantBytes = zeroes(variantLayout.size * u64.fromLossy(Vec.len(variants)));
+    let mut variantRelocations: Vec<Relocation> = Vec.new();
+
+    for (let index in 0..Vec.len(variants)) {
+      let variant: View<DescribedVariant> = variants[index];
+      let at = variantLayout.size * u64.fromLossy(index);
+      let listed = this.fieldArray(checked, variant.fields, "{symbol}.v{index}.fields") |> try;
+
+      this.writeText(checked, variant.name, "{symbol}.v{index}.name", at
+        + variantName, mut variantBytes, mut variantRelocations) |> try;
+
+      Vec.push(mut variantRelocations, Relocation {
+        offset: at + variantFields;
+        symbol: listed;
+        addend: 0;
+      });
+
+      putWord(mut variantBytes, at + variantCount, u64.fromLossy(Vec.len(variant.fields)), 8);
+    }
+
+    let mut variantsSymbol = this.emptyBlock();
+
+    if (Vec.len(variants) > 0) {
+      variantsSymbol = "{symbol}.variants";
+
+      Vec.push(mut this.module.globals, IrGlobal {
+        symbol: variantsSymbol.clone();
+        ty: IrType.Array {
+          element: Box.new(variantType.clone());
+          length: u64.fromLossy(Vec.len(variants));
+        };
+        mutable: false;
+        linkage: Linkage.Internal;
+        init: Option.Some {
+          value: Constant.Image { bytes: variantBytes; relocations: variantRelocations };
+        };
+      });
+    }
+
+    // The `TypeData` itself.
+    let dataType = this.irType(checked, preludeNamed("TypeData", Vec.new())) |> try;
+    let dataLayout = irLayout(this.module, dataType) |> try;
+    let mut bytes = zeroes(dataLayout.size);
+    let mut relocations: Vec<Relocation> = Vec.new();
+    let nameAt = this.offsetIn(dataType, "name") |> try;
+    this.writeText(checked, name, "{symbol}.name", nameAt, mut bytes, mut relocations) |> try;
+    putWord(mut bytes, this.offsetIn(dataType, "size") |> try, layout.size, 8);
+    putWord(mut bytes, this.offsetIn(dataType, "alignment") |> try, layout.align, 8);
+    putWord(mut bytes, this.offsetIn(dataType, "shape") |> try, shapeOf(checked.analysis.types, ty), 8);
+
+    Vec.push(mut relocations, Relocation {
+      offset: this.offsetIn(dataType, "fields") |> try;
+      symbol: fieldsSymbol;
+      addend: 0;
+    });
+
+    putWord(mut bytes, this.offsetIn(dataType, "fieldCount") |> try, u64.fromLossy(Vec.len(fields)), 8);
+
+    Vec.push(mut relocations, Relocation {
+      offset: this.offsetIn(dataType, "variants") |> try;
+      symbol: variantsSymbol;
+      addend: 0;
+    });
+
+    putWord(mut bytes, this.offsetIn(dataType, "variantCount") |> try, u64.fromLossy(Vec.len(variants)), 8);
+
+    if (hides) {
+      putWord(mut bytes, this.offsetIn(dataType, "hides") |> try, 1, 1);
+    }
+
+    let dataSymbol = "{symbol}.data";
+
+    Vec.push(mut this.module.globals, IrGlobal {
+      symbol: dataSymbol.clone();
+      ty: dataType;
+      mutable: false;
+      linkage: Linkage.Internal;
+      init: Option.Some { value: Constant.Image { bytes: bytes; relocations: relocations } };
+    });
+
+    // The `TypeInfo`: the address of the data.
+    let infoType = this.irType(checked, preludeNamed("TypeInfo", Vec.new())) |> try;
+    let infoLayout = irLayout(this.module, infoType) |> try;
+    let dataAt = this.offsetIn(infoType, "data") |> try;
+
+    Vec.push(mut this.module.globals, IrGlobal {
+      symbol: symbol.clone();
+      ty: infoType;
+      mutable: false;
+      linkage: Linkage.Internal;
+      init: Option.Some {
+        value: Constant.Image {
+          bytes: zeroes(infoLayout.size);
+          relocations: Vec.from([Relocation { offset: dataAt; symbol: dataSymbol; addend: 0 }]);
+        };
+      };
+    });
+
+    let _ = OrderedMap.insert(mut this.descriptors, move memo, symbol.clone());
+    return Result.Ok { value: symbol };
+  }
+
+  // A record's fields the module `asking` may name (01 §05.09 rules 6 to
+  // 9); `hides` is set when some are left out.
+  let describedFields(mut this, checked: CheckedProject, ty: Type, asking: Vec<String>, mut hides: bool): Result<Vec<DescribedField>, String> {
+    let mut described: Vec<DescribedField> = Vec.new();
+    let .Named { key, arguments } = ty else { return Result.Ok { value: described }; };
+
+    // The standard library's fields are its own.
+    if (isPrelude(key)) {
+      hides = true;
+      return Result.Ok { value: described };
+    }
+
+    let types: View<TypeCheckOutput> = checked.analysis.types;
+
+    // A nominal type has its base's fields.
+    if (OrderedMap.get(types.copyTypes.nominalBases, key.clone()) is .Some(found)) {
+      let (parameters, base) = found.clone();
+      let instantiated = types.instantiate(base, zipArguments(parameters, arguments));
+      return this.describedFields(checked, instantiated, asking, mut hides);
+    }
+
+    let .Some(shape) = OrderedMap.get(types.declaredShapes, key.clone()) else {
+      return Result.Ok { value: described };
+    };
+
+    let body: View<ShapeBody> = shape.body;
+    let .Record { fields } = body else { return Result.Ok { value: described }; };
+    let map = zipArguments(shape.parameters, arguments);
+    let ir = this.irType(checked, ty) |> try;
+    let layout = irLayout(this.module, ir) |> try;
+    let shown: View<LayoutShape> = layout.shape;
+    let .Fields { offsets } = shown else { return Result.Ok { value: described }; };
+    let private = seesPrivateFields(key, asking);
+
+    for (let field in fields) {
+      if (!private && !isPublicField(checked, key, field.name)) {
+        hides = true;
+      }
+      else {
+        let .Some(found) = this.field(ir, Option.None, field.name) else {
+          return Result.Err { error: "no field `{field.name}` in the record `{displayType(ty)}`" };
+        };
+
+        let (index, _) = found.clone();
+
+        let offset = offsets[usize.fromLossy(index)];
+        let fieldType = types.instantiate(field.ty, map);
+        Vec.push(mut described, this.describedField(checked, field.name.clone(), fieldType, offset, asking) |> try);
+      }
+    }
+
+    return Result.Ok { value: described };
+  }
+
+  // A union's variants, each with its payload's fields, offsets from the
+  // start of the union.
+  let describedVariants(mut this, checked: CheckedProject, ty: Type, asking: Vec<String>): Result<Vec<DescribedVariant>, String> {
+    let mut described: Vec<DescribedVariant> = Vec.new();
+    let .Named { key, arguments } = ty else { return Result.Ok { value: described }; };
+
+    if (isPrelude(key)) {
+      return Result.Ok { value: described };
+    }
+
+    let types: View<TypeCheckOutput> = checked.analysis.types;
+
+    if (OrderedMap.get(types.copyTypes.nominalBases, key.clone()) is .Some(found)) {
+      let (parameters, base) = found.clone();
+      let instantiated = types.instantiate(base, zipArguments(parameters, arguments));
+      return this.describedVariants(checked, instantiated, asking);
+    }
+
+    let .Some(shape) = OrderedMap.get(types.declaredShapes, key.clone()) else {
+      return Result.Ok { value: described };
+    };
+
+    let body: View<ShapeBody> = shape.body;
+    let .Union { variants } = body else { return Result.Ok { value: described }; };
+    let map = zipArguments(shape.parameters, arguments);
+    let ir = this.irType(checked, ty) |> try;
+    let layout = irLayout(this.module, ir) |> try;
+
+    for (let variant in variants) {
+      if (variant is (name, payload)) {
+        let fields = this.payloadFields(checked, ty, ir, layout, name, payload, map, asking) |> try;
+        Vec.push(mut described, DescribedVariant { name: name.clone(); fields: fields });
+      }
+    }
+
+    return Result.Ok { value: described };
+  }
+
+  let payloadFields(mut this, checked: CheckedProject, ty: Type, ir: IrType, layout: Layout, name: str, payload: Option<Vec<ShapeField>>, map: UnorderedMap<NodeKey, Type>, asking: Vec<String>): Result<Vec<DescribedField>, String> {
+    let mut fields: Vec<DescribedField> = Vec.new();
+    let .Some(listed) = payload else { return Result.Ok { value: fields }; };
+
+    let .Some(index) = this.variant(ir, name) else {
+      return Result.Err { error: "no variant `{name}` in the union `{displayType(ty)}`" };
+    };
+
+    let shown: View<LayoutShape> = layout.shape;
+
+    let .Union { layout: form } = shown else {
+      return Result.Err { error: "the union `{displayType(ty)}` laid out as no union" };
+    };
+
+    let offsets: View<Vec<u64>> = form.variants[usize.fromLossy(index)];
+
+    for (let field in listed) {
+      let .Some(found) = this.field(ir, Option.Some(index), field.name) else {
+        return Result.Err { error: "no field `{field.name}` in the variant `{name}`" };
+      };
+
+      let (at, _) = found.clone();
+      let offset = form.payloadOffset + offsets[usize.fromLossy(at)];
+      let fieldType = checked.analysis.types.instantiate(field.ty, map);
+      Vec.push(mut fields, this.describedField(checked, field.name.clone(), fieldType, offset, asking) |> try);
+    }
+
+    return Result.Ok { value: fields };
+  }
+
+  let describedField(mut this, checked: CheckedProject, name: String, ty: Type, offset: u64, asking: Vec<String>): Result<DescribedField, String> {
+    let ir = this.irType(checked, ty) |> try;
+    let layout = irLayout(this.module, ir) |> try;
+    let descriptor = this.descriptor(checked, ty, asking) |> try;
+
+    return Result.Ok {
+      value: DescribedField {
+        name: name.clone();
+        offset: offset;
+        size: layout.size;
+        descriptor: descriptor;
+      };
+    };
+  }
+
+  let offsetIn(mut this, ty: IrType, name: str): Result<u64, String> {
+    let layout = irLayout(this.module, ty) |> try;
+    let shown: View<LayoutShape> = layout.shape;
+
+    let .Some(found) = this.field(ty, Option.None, name) else {
+      return Result.Err { error: "a descriptor without its field `{name}`" };
+    };
+
+    let (index, _) = found.clone();
+
+    let .Fields { offsets } = shown else {
+      return Result.Err { error: String.from("a descriptor laid out as no record") };
+    };
+
+    return Result.Ok { value: offsets[usize.fromLossy(index)] };
+  }
+
+  let writeText(mut this, checked: CheckedProject, text: str, symbol: String, at: u64, mut bytes: Vec<u8>, mut relocations: Vec<Relocation>): Result<unit, String> {
+    let mut content: Vec<u8> = Vec.new();
+
+    for (let byte in String.bytes(text)) {
+      Vec.push(mut content, byte);
+    }
+
+    let count = u64.fromLossy(Vec.len(content));
+    let mut target = symbol.clone();
+
+    if (count == 0) {
+      target = this.emptyBlock();
+    }
+    else {
+      Vec.push(mut this.module.globals, IrGlobal {
+        symbol: symbol.clone();
+        ty: IrType.Array { element: Box.new(IrType.Int { kind: IntKind.U8 }); length: count };
+        mutable: false;
+        linkage: Linkage.Internal;
+        init: Option.Some { value: Constant.Bytes { value: content } };
+      });
+    }
+
+    // `String` is its buffer's address, its count and its capacity.
+    let stringType = this.irType(checked, preludeNamed("String", Vec.from([
+      preludeNamed("Global", Vec.new()),
+    ]))) |> try;
+
+    let bytesAt = this.offsetIn(stringType, "bytes") |> try;
+    let countAt = this.offsetIn(stringType, "count") |> try;
+    let capacityAt = this.offsetIn(stringType, "capacity") |> try;
+    Vec.push(mut relocations, Relocation { offset: at + bytesAt; symbol: target; addend: 0 });
+    putWord(mut bytes, at + countAt, count, 8);
+    putWord(mut bytes, at + capacityAt, count, 8);
+    return Result.Ok { value: () };
+  }
+
+  let fieldArray(mut this, checked: CheckedProject, fields: Vec<DescribedField>, symbol: String): Result<String, String> {
+    if (Vec.len(fields) == 0) {
+      return Result.Ok { value: this.emptyBlock() };
+    }
+
+    let fieldType = this.irType(checked, preludeNamed("FieldInfo", Vec.new())) |> try;
+    let fieldLayout = irLayout(this.module, fieldType) |> try;
+    let infoType = this.irType(checked, preludeNamed("TypeInfo", Vec.new())) |> try;
+    let nameAt = this.offsetIn(fieldType, "name") |> try;
+    let offsetAt = this.offsetIn(fieldType, "offset") |> try;
+    let sizeAt = this.offsetIn(fieldType, "size") |> try;
+    let infoAt = this.offsetIn(fieldType, "info") |> try;
+    let dataAt = this.offsetIn(infoType, "data") |> try;
+    let mut bytes = zeroes(fieldLayout.size * u64.fromLossy(Vec.len(fields)));
+    let mut relocations: Vec<Relocation> = Vec.new();
+
+    for (let index in 0..Vec.len(fields)) {
+      let field: View<DescribedField> = fields[index];
+      let at = fieldLayout.size * u64.fromLossy(index);
+
+      this.writeText(checked, field.name, "{symbol}.{index}.name", at
+        + nameAt, mut bytes, mut relocations) |> try;
+
+      putWord(mut bytes, at + offsetAt, field.offset, 8);
+      putWord(mut bytes, at + sizeAt, field.size, 8);
+
+      Vec.push(mut relocations, Relocation {
+        offset: at + infoAt + dataAt;
+        symbol: "{field.descriptor}.data";
+        addend: 0;
+      });
+    }
+
+    Vec.push(mut this.module.globals, IrGlobal {
+      symbol: symbol.clone();
+      ty: IrType.Array { element: Box.new(move fieldType); length: u64.fromLossy(Vec.len(fields)) };
+      mutable: false;
+      linkage: Linkage.Internal;
+      init: Option.Some { value: Constant.Image { bytes: bytes; relocations: relocations } };
+    });
+
+    return Result.Ok { value: symbol.clone() };
+  }
+
+  let emptyBlock(mut this): String {
+    let symbol = String.from("_S.type.empty");
+
+    if (!this.hasEmptyDescriptorBlock) {
+      this.hasEmptyDescriptorBlock = true;
+
+      Vec.push(mut this.module.globals, IrGlobal {
+        symbol: symbol.clone();
+        ty: IrType.Array { element: Box.new(IrType.Int { kind: IntKind.U8 }); length: 8 };
+        mutable: false;
+        linkage: Linkage.Internal;
+        init: Option.Some { value: Constant.Bytes { value: zeroes(8) } };
+      });
+    }
+
+    return symbol;
+  }
+}

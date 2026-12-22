@@ -9,3 +9,4 @@ When a generic declaration is instantiated, the compiler builds a substitution m
 3. [Bounds](./05.06.03-bounds.md): what a bound may be, `Fn` bounds, `where` predicates, generic methods, and several impls of one generic trait.
 4. [Projection types](./05.06.04-projection-types.md): `S.Item`, the associated type of a type parameter.
 5. [Local inference](./05.06.05-local-inference.md): how expected types flow, ambiguity, and explicit public signatures.
+6. [Constant parameters](./05.06.06-constant-parameters.md): `const N: usize`, a number a declaration is instantiated with.

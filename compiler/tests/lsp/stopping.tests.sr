@@ -1,0 +1,296 @@
+import driver(checkProjectWith);
+import driver:test_helpers(mainRoot);
+import lsp(cancelTarget, finishRun, putJob, sameRequestId, takeJobs);
+import lsp:position(positionOf);
+import lsp:protocol(lspNumber, lspObject, lspPut, lspText);
+import lsp:test_helpers(ask, changeText, documentParams, field, itemsOf, lspProject, mainUri, merged, noteMessage, notify, openText, positionParams, resultOf, succeeded);
+import project:scan(loadProject);
+import sai:handlers(checkWithOverlays);
+import sai:test_helpers(parsed);
+import verify(checkProjectProgress);
+
+
+// A check whose result is no longer wanted stops before its next pass
+// (05 §14.01.06 "Stopping a check").
+
+let attached(root: str): (Server, SaiSession, Arc<CheckShared>) {
+  let mut server = Server.new(Encoding.Utf16);
+  server.attach(Arc.new(Mutex.new(())));
+  openText(mut server, mainUri(root), "let main(): i32 \{ return 1; }");
+  let session = server.sessionOf(root);
+  let shared = Option.unwrap(server.shared.clone());
+  return (server, session, shared);
+}
+
+// Marks a check of `root` running, as `takeJobs` does.
+let markRunning(shared: Arc<CheckShared>, root: str): unit {
+  let mut held = shared.state.lock();
+  OrderedSet.insert(mut held.running, String.from(root));
+}
+
+let tokenParams(): Json {
+  let mut token: Vec<JsonField> = Vec.new();
+  lspPut(mut token, "token", lspText("struck-check-0"));
+  return lspObject(move token);
+}
+
+test "acceptsACheckStoppedBeforeItsNextPass" {
+  let root = mainRoot("", "let main(): i32 \{ return 1; }");
+  let progress = Arc.new(CheckProgress.new());
+  progress.cancel();
+  assert(Option.isNone(checkProjectWith(Result.unwrap(loadProject(root)), Option.None, progress.clone())));
+
+  progress.resetCancel();
+  assert(Option.isSome(checkProjectWith(Result.unwrap(loadProject(root)), Option.None, progress.clone())));
+}
+
+test "rejectsKeepingAStoppedCheck" {
+  let root = mainRoot("", "let main(): i32 \{ return 1; }");
+  let cache = CheckCache.new();
+
+  let work = (move given: Project) => {
+    let none: Option<CheckedProject> = Option.None;
+    return none;
+  };
+
+  assert(Option.isNone(cache.check(Result.unwrap(loadProject(root)), String.from("s"), work)));
+  assert(Option.isNone(cache.kept(Result.unwrap(loadProject(root)))));
+}
+
+// A session keeps its newest check only (04 §11.03.03 "The session").
+test "acceptsKeepingOnlyTheNewestCheck" {
+  let first = mainRoot("", "let main(): i32 \{ return 1; }");
+  let second = mainRoot("", "let main(): i32 \{ return 2; }");
+  let cache = CheckCache.new();
+  let progress = cache.progress.clone();
+
+  let work = (move given: Project) => checkProjectProgress(move given, progress.clone());
+
+  assert(Option.isSome(cache.check(Result.unwrap(loadProject(first)), String.from("first"), work)));
+  assert(Option.isSome(cache.check(Result.unwrap(loadProject(second)), String.from("second"), work)));
+  assert(Option.isNone(cache.kept(Result.unwrap(loadProject(first)))));
+  assert(Option.isSome(cache.kept(Result.unwrap(loadProject(second)))));
+}
+
+test "acceptsANewerEditStoppingTheRunningCheck" {
+  let root = lspProject("lsp-stop-edit", "", "let main(): i32 \{ return 1; }");
+  let (server, session, shared) = attached(root);
+  let progress = session.cache.progress.clone();
+
+  // A job put in while no check of the project runs stops nothing.
+  putJob(shared, CheckJob {
+    root: root.clone();
+    open: server.openIn(root);
+    session: session.clone();
+  });
+
+  assert(!progress.isCancelled());
+
+  // Taken, it runs; a newer job stops it.
+  let taken = takeJobs(shared);
+  assert(Vec.len(taken) == 1);
+
+  putJob(shared, CheckJob {
+    root: root.clone();
+    open: server.openIn(root);
+    session: session.clone();
+  });
+
+  assert(progress.isCancelled());
+
+  // The newer job starts wanted, and a finished check leaves none stopped.
+  let _ = takeJobs(shared);
+  assert(!progress.isCancelled());
+  progress.cancel();
+  finishRun(shared, root, progress.clone(), Option.None, false);
+  assert(!progress.isCancelled());
+}
+
+test "acceptsAProgressCancelStoppingTheRunningCheck" {
+  let root = lspProject("lsp-stop-progress", "", "let main(): i32 \{ return 1; }");
+  let (server, session, shared) = attached(root);
+  let mut client = server;
+  // No check runs: nothing to stop.
+  notify(mut client, "window/workDoneProgress/cancel", tokenParams());
+  assert(!session.cache.progress.isCancelled());
+
+  markRunning(shared, root);
+  notify(mut client, "window/workDoneProgress/cancel", tokenParams());
+  assert(session.cache.progress.isCancelled());
+}
+
+test "acceptsACancelRequestNamingItsRequest" {
+  let mut byNumber: Vec<JsonField> = Vec.new();
+  lspPut(mut byNumber, "id", lspNumber(7));
+  let cancel = noteMessage("$/cancelRequest", lspObject(move byNumber));
+  let target = Option.expect(cancelTarget(cancel), "a cancel names its request");
+  assert(sameRequestId(target, LspRequestId.Number { value: 7 }));
+  assert(!sameRequestId(target, LspRequestId.Number { value: 8 }));
+  assert(!sameRequestId(target, LspRequestId.Text { value: String.from("7") }));
+
+  let mut byText: Vec<JsonField> = Vec.new();
+  lspPut(mut byText, "id", lspText("a"));
+  let named = Option.unwrap(cancelTarget(noteMessage("$/cancelRequest", lspObject(move byText))));
+  assert(sameRequestId(named, LspRequestId.Text { value: String.from("a") }));
+
+  let mut other: Vec<JsonField> = Vec.new();
+  lspPut(mut other, "id", lspNumber(7));
+  assert(Option.isNone(cancelTarget(noteMessage("$/progress", lspObject(move other)))));
+}
+
+// Formatting reads no check, so it answers while one runs (05 §14.01.06
+// "Format Document"); the check marked here never ends.
+test "acceptsFormattingWhileACheckRuns" {
+  let root = lspProject("lsp-format-busy", "", "let main(): i32 \{ return 1; }");
+  let (server, session, shared) = attached(root);
+  let mut client = server;
+  let uri = mainUri(root);
+  openText(mut client, uri, "let main(): i32 \{   return 2; }\n");
+  markRunning(shared, root);
+  let params = merged(documentParams(uri), parsed("\{\"options\": \{\"tabSize\": 4, \"insertSpaces\": true}}"));
+  let response = ask(mut client, 1, "textDocument/formatting", move params);
+  assert(succeeded(response));
+  assert(Vec.len(itemsOf(resultOf(response))) == 1);
+}
+
+// Quick fixes of text no check has finished answer with none, and run no
+// check themselves (05 §14.01.06 "Quick fixes").
+test "acceptsNoQuickFixesWhileTheTextIsUnchecked" {
+  let root = lspProject("lsp-actions-busy", "", "let main(): i32 \{ return true; }");
+  let (server, session, shared) = attached(root);
+  let mut client = server;
+  let uri = mainUri(root);
+  markRunning(shared, root);
+  let params = merged(documentParams(uri), parsed("\{\"range\": \{\"start\": \{\"line\": 0, \"character\": 0}, \"end\": \{\"line\": 0, \"character\": 40}}, \"context\": \{\"diagnostics\": []}}"));
+  let response = ask(mut client, 2, "textDocument/codeAction", move params);
+  assert(succeeded(response));
+  assert(Vec.len(itemsOf(resultOf(response))) == 0);
+  assert(client.checks == 0);
+}
+
+// Completion answers from the last check, without a check of the newest
+// text, when the `match` it completes is newer than that check (05 §14.01.06
+// "Completion"). The schema is gone from the disk afterward, so a check of
+// the newest text would know no `Kind`.
+test "acceptsCompletionOfAMatchArmFromTheLastCheck" {
+  let types = "type Kind =\n  | Field \{ name: i32 }\n  | Index \{ at: i32 }\n  | Unary;\n";
+  let before = "let f(kind: Kind): i32 \{\n  let k: View<Kind> = kind;\n\n  return 0;\n}\n\nlet main(): i32 \{ return f(Kind.Unary); }\n";
+  let root = lspProject("lsp-quick-completion", types, before);
+  let (server, session, shared) = attached(root);
+  let mut client = server;
+  let uri = mainUri(root);
+  openText(mut client, uri, before);
+
+  let .Ok(found) = checkWithOverlays(session, Vec.new()) else { panic("the project checks"); };
+
+  let (checked, snapshot) = found;
+
+  let last = LastCheck {
+    checked: checked;
+    snapshot: snapshot;
+    texts: client.openIn(root).texts.clone();
+    folders: Vec.new();
+  };
+
+  finishRun(shared, root, session.cache.progress.clone(), Option.Some((OrderedSet.new(), last)), false);
+  let typesFile = Path.of(root).join("types/main.srd");
+  Result.expect(File.remove(typesFile.text), "the schema is removed");
+  let typings: Array<str, 2> = ["| .", "| .In"];
+  let mut version: u32 = 2;
+
+  for (let typed in typings) {
+    let text = "let f(kind: Kind): i32 \{\n  let k: View<Kind> = kind;\n\n  match (k) \{\n    | .Field \{ name } => \{ return name; }\n    {typed}\n  }\n\n  return 0;\n}\n\nlet main(): i32 \{ return f(Kind.Unary); }\n";
+    changeText(mut client, uri, version, text);
+    version = version + 1;
+    let line = "{typed}\n";
+    let offset = Option.unwrap(text.find(line)) + String.len(typed);
+    let response = ask(mut client, 3, "textDocument/completion", positionParams(uri, positionOf(text, offset, Encoding.Utf16)));
+    assert(succeeded(response));
+    let mut labels: Vec<String> = Vec.new();
+
+    let items = itemsOf(resultOf(response));
+
+    for (let item in items) {
+      if (field(item, "label").asText() is .Some(label)) {
+        Vec.push(mut labels, String.from(label));
+      }
+    }
+
+    // The variants no arm lists, by name.
+    assert(Vec.len(labels) == 2);
+    assert(labels[0] == "Index" && labels[1] == "Unary");
+  }
+}
+
+// The labels completion gives at `typed`'s end, after a change puts `text`
+// in `main.sr`.
+let labelsAt(mut client: Server, uri: str, version: u32, text: str, typed: str): Vec<String> {
+  changeText(mut client, uri, version, text);
+  let line = "{typed}\n";
+  let offset = Option.unwrap(text.find(line)) + String.len(typed);
+  let response = ask(mut client, 4, "textDocument/completion", positionParams(uri, positionOf(text, offset, Encoding.Utf16)));
+  assert(succeeded(response));
+  let items = itemsOf(resultOf(response));
+  let mut labels: Vec<String> = Vec.new();
+
+  for (let item in items) {
+    if (field(item, "label").asText() is .Some(label)) {
+      Vec.push(mut labels, String.from(label));
+    }
+  }
+
+  return labels;
+}
+
+let hasLabel(labels: Vec<String>, wanted: str): bool {
+  for (let label in labels) {
+    if (label == wanted) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Names in scope and a local's members come from the last check too,
+// after statements typed since it (05 §14.01.06 "Completion"); the schema
+// is gone from the disk, as above.
+test "acceptsCompletionOfNamesFromTheLastCheckAfterAnEdit" {
+  let types = "type Point = \{\n  x: i32;\n  y: i32;\n}\n\nimpl Point = \{\n  let sum(this): i32;\n}\n";
+  let before = "impl Point = \{\n  let sum(this): i32 \{ return this.x + this.y; }\n}\n\nlet f(p: Point): i32 \{\n  let total = 1;\n\n  return total;\n}\n\nlet main(): i32 \{ return f(Point \{ x: 1; y: 2 }); }\n";
+  let root = lspProject("lsp-quick-names", types, before);
+  let (server, session, shared) = attached(root);
+  let mut client = server;
+  let uri = mainUri(root);
+  openText(mut client, uri, before);
+
+  let .Ok(found) = checkWithOverlays(session, Vec.new()) else { panic("the project checks"); };
+
+  let (checked, snapshot) = found;
+
+  let last = LastCheck {
+    checked: checked;
+    snapshot: snapshot;
+    texts: client.openIn(root).texts.clone();
+    folders: Vec.new();
+  };
+
+  finishRun(shared, root, session.cache.progress.clone(), Option.Some((OrderedSet.new(), last)), false);
+  let typesFile = Path.of(root).join("types/main.srd");
+  Result.expect(File.remove(typesFile.text), "the schema is removed");
+  let start = "impl Point = \{\n  let sum(this): i32 \{ return this.x + this.y; }\n}\n\nlet f(p: Point): i32 \{\n  let total = 1;\n  let a = 2;\n";
+  let end = "\n\n  return total;\n}\n\nlet main(): i32 \{ return f(Point \{ x: 1; y: 2 }); }\n";
+
+  // After `p.`: its fields and methods.
+  let members = labelsAt(mut client, uri, 2, "{start}  let b = p.{end}", "p.");
+  assert(Vec.len(members) == 3);
+  assert(hasLabel(members, "x") && hasLabel(members, "y") && hasLabel(members, "sum"));
+
+  // A word: the locals, the module's names and the prelude's.
+  let names = labelsAt(mut client, uri, 3, "{start}  let b = to{end}", "to");
+
+  assert(hasLabel(names, "total")
+    && hasLabel(names, "p")
+    && hasLabel(names, "f")
+    && hasLabel(names, "Vec"));
+}

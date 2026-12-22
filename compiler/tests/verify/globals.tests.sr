@@ -1,0 +1,200 @@
+import driver:test_helpers(freshRoot, writeFile);
+import lower(lowerFrom);
+import project:scan(loadProject);
+import verify(checkProject);
+
+
+// Globals computed during compilation (01 §04.01 "Globals"): which are
+// computed, and why the others are initialized on first use.
+
+// The checked project of `types/main.srd` (left out when empty) and
+// `src/main.sr`, with the asset `names` holding `names`.
+let checkedWith(types: str, source: str, names: str): CheckedProject {
+  let root = freshRoot("globals\u{0}{types}\u{0}{source}\u{0}{names}");
+
+  if (String.len(types) > 0) {
+    writeFile(root, "types/main.srd", types);
+  }
+
+  writeFile(root, "src/main.sr", source);
+
+  if (String.len(names) > 0) {
+    writeFile(root, "struck.json", "\{ \"name\": \"demo\", \"version\": \"0.1.0\", \"assets\": \{ \"names\": \"names.txt\" } }");
+    writeFile(root, "assets/names.txt", names);
+  }
+
+  let project = Result.expect(loadProject(root), "the project loads");
+  let checked = checkProject(move project);
+  let _ = Directory.remove(root);
+  return checked;
+}
+
+// What computing the global `name` of module `main` found.
+let outcomeOf(checked: CheckedProject, name: str): GlobalOutcome {
+  let key = SymbolKey {
+    module: Vec.from([String.from("main")]);
+    name: String.from(name);
+    kind: SymbolKind.Value;
+  };
+
+  let found = OrderedMap.get(checked.globals, key);
+  return Option.expect(found, "`{name}` has an outcome; the diagnostics: {codesOf(checked)}").clone();
+}
+
+let codesOf(checked: CheckedProject): String {
+  let mut joined = String.new();
+
+  for (let diagnostic in checked.analysis.diagnostics) {
+    String.push(mut joined, "{diagnostic.code} {diagnostic.message}; ");
+  }
+
+  return joined;
+}
+
+// The reason `name` is initialized on first use, and the text its range
+// covers in `source`; panics when it is computed.
+let fallbackOf(checked: CheckedProject, source: str, name: str): (String, String) {
+  let outcome = outcomeOf(checked, name);
+
+  let .OnFirstUse { reason, range } = outcome else { panic("`{name}` is computed"); };
+
+  let mut covered = String.new();
+
+  if (range is .Some(at)) {
+    let start = usize.fromLossy(at.startByte);
+    let end = usize.fromLossy(at.endByte);
+    covered = String.from(source[start..end]);
+  }
+
+  return (reason.clone(), covered);
+}
+
+let isComputed(outcome: GlobalOutcome): bool {
+  return outcome is .Computed { image: _, value: _, blocks: _, size: _, steps: _ };
+}
+
+test "acceptsATableBuiltByALoopAsComputed" {
+  let source = "let SQUARES: Vec<u32> = build();\n\nlet build(): Vec<u32> \{\n  let mut built: Vec<u32> = Vec.new();\n\n  for (let i in 0..16) \{\n    Vec.push(mut built, u32.fromLossy(i * i));\n  }\n\n  return built;\n}\n\nlet main(): i32 \{\n  return i32.fromLossy(SQUARES[3]);\n}\n";
+  let checked = checkedWith("", source, "");
+  let outcome = outcomeOf(checked, "SQUARES");
+
+  let .Computed { image, value: _, blocks, size, steps } = outcome else {
+    panic("`squares` falls back: {codesOf(checked)}");
+  };
+
+  // The header points into one block: the buffer of the 16 squares.
+  assert(Vec.len(blocks) == 1);
+  assert(size >= 24 + 64);
+  assert(steps > 0);
+
+  let .Image { bytes: _, relocations } = image else { panic("the value isn't an image"); };
+
+  assert(Vec.len(relocations) == 1);
+  assert(relocations[0].symbol == blocks[0].symbol);
+  let block: View<Option<Constant>> = blocks[0].init;
+
+  let .Some(init) = block else { panic("the block has no value"); };
+
+  let .Image { bytes, relocations: _ } = init else { panic("the block isn't an image"); };
+
+  // `3 * 3`, little-endian.
+  assert(bytes[12] == 9);
+}
+
+test "acceptsAListOfStringsFromAnAssetAsComputed" {
+  let source = "let NAMES: Vec<String> = linesOf(Asset.bytes(\"names\"));\n\nlet linesOf(bytes: Slice<u8>): Vec<String> \{\n  let mut found: Vec<String> = Vec.new();\n  let mut start: usize = 0;\n\n  for (let at in 0..Slice.len(bytes)) \{\n    if (bytes[at] == 10) \{\n      Vec.push(mut found, String.fromUtf8Lossy(bytes[start..at]));\n      start = at + 1;\n    }\n  }\n\n  return found;\n}\n\nlet main(): i32 \{\n  return i32.fromLossy(Vec.len(NAMES));\n}\n";
+  let checked = checkedWith("", source, "ada\nbob\ncy\n");
+  let outcome = outcomeOf(checked, "NAMES");
+
+  let .Computed { image: _, value: _, blocks, size: _, steps: _ } = outcome else {
+    panic("`names` falls back: {codesOf(checked)}");
+  };
+
+  // The list's buffer and each name's bytes.
+  assert(Vec.len(blocks) == 4);
+}
+
+test "rejectsReadingTheEnvironmentWithItsCall" {
+  let source = "let HOME: String = Env.get(\"HOME\") |> Option.unwrapOr($, String.new());\n\nlet main(): i32 \{\n  return i32.fromLossy(String.len(HOME));\n}\n";
+  let checked = checkedWith("", source, "");
+  let (reason, covered) = fallbackOf(checked, source, "HOME");
+  assert(reason.contains("reaches the host"));
+  assert(covered.contains("Env.get"));
+}
+
+test "rejectsInexactMathWithItsCall" {
+  let source = "let WAVE: f64 = Math.sin(0.5);\n\nlet main(): i32 \{\n  return i32.fromLossy(WAVE);\n}\n";
+  let checked = checkedWith("", source, "");
+  let (reason, covered) = fallbackOf(checked, source, "WAVE");
+  assert(reason.contains("sin"));
+  assert(reason.contains("last bit"));
+  assert(String.len(covered) > 0);
+}
+
+test "acceptsExactMathAsComputed" {
+  let source = "let ROOT: f64 = Math.sqrt(2.0);\n\nlet main(): i32 \{\n  return i32.fromLossy(ROOT);\n}\n";
+  let checked = checkedWith("", source, "");
+  assert(isComputed(outcomeOf(checked, "ROOT")));
+}
+
+test "rejectsAGlobalThatPanicsWithAWarning" {
+  let source = "let BROKEN: u32 = fail();\n\nlet fail(): u32 \{\n  if (true) \{\n    panic(\"no table\");\n  }\n\n  return 1;\n}\n\nlet main(): i32 \{\n  return i32.fromLossy(BROKEN);\n}\n";
+  let checked = checkedWith("", source, "");
+  let (reason, covered) = fallbackOf(checked, source, "BROKEN");
+  assert(reason.contains("no table"));
+  assert(covered.contains("panic"));
+  let mut warned = false;
+
+  for (let diagnostic in checked.analysis.diagnostics) {
+    if (diagnostic.code == "W0010") {
+      warned = diagnostic.message.contains("`BROKEN`") && Vec.len(diagnostic.related) == 1;
+    }
+  }
+
+  assert(warned);
+}
+
+test "rejectsAGlobalPastTheStepLimit" {
+  let source = "let TOTAL: u64 = count();\n\nlet count(): u64 \{\n  let mut sum: u64 = 0;\n\n  for (let i in 0..100_000_000) \{\n    sum = sum + 1;\n  }\n\n  return sum;\n}\n\nlet main(): i32 \{\n  return i32.fromLossy(TOTAL);\n}\n";
+  let checked = checkedWith("", source, "");
+  let (reason, _) = fallbackOf(checked, source, "TOTAL");
+  assert(reason.contains("steps"));
+}
+
+test "rejectsAMutexAnRcAndACustomDrop" {
+  let types = "type Bin = \{\n  pub size: u32;\n}\n\nimpl Bin = \{\n  let drop(mut this): unit;\n}\n";
+  let source = "let LOCK: Mutex<u32> = Mutex.new(1);\n\nlet SHARED: Rc<u32> = Rc.new(1);\n\nlet BIN: Bin = Bin \{ size: 1 + 1 };\n\nimpl Bin = \{\n  let drop(mut this) \{ }\n}\n\nlet main(): i32 \{\n  return i32.fromLossy(BIN.size);\n}\n";
+  let checked = checkedWith(types, source, "");
+  let (locked, _) = fallbackOf(checked, source, "LOCK");
+  let (counted, _) = fallbackOf(checked, source, "SHARED");
+  let (dropped, _) = fallbackOf(checked, source, "BIN");
+  assert(locked.contains("cell") || locked.contains("change"));
+  assert(counted.contains("change"));
+  assert(dropped.contains("destructor"));
+}
+
+test "acceptsAComputedGlobalLoweredWithNoInitializerOrFlag" {
+  let source = "let SQUARES: Vec<u32> = build();\n\nlet build(): Vec<u32> \{\n  let mut built: Vec<u32> = Vec.new();\n  Vec.push(mut built, 7);\n  return built;\n}\n\nlet main(): i32 \{\n  return i32.fromLossy(SQUARES[0]);\n}\n";
+  let checked = checkedWith("", source, "");
+
+  let program = Result.expect(lowerFrom(checked, Option.Some {
+    value: String.from("main");
+  }), "the program lowers");
+
+  for (let function in program.module.functions) {
+    assert(!function.symbol.endsWith(".init"));
+  }
+
+  let mut image = false;
+
+  for (let global in program.module.globals) {
+    assert(!global.symbol.endsWith(".ready"));
+
+    if (global.symbol.endsWith("SQUARES")) {
+      let init: View<Option<Constant>> = global.init;
+      image = !global.mutable && init is .Some(.Image { bytes: _, relocations: _ });
+    }
+  }
+
+  assert(image);
+}

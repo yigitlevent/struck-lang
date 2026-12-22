@@ -1,0 +1,177 @@
+// `tree` laid out on a screen `width` by `height`, measured in cells.
+let laidOut(tree: Element<i32>, width: f32, height: f32, snap: bool): Laid {
+  let laid = Laid.of(tree, Rect.of(0.0, 0.0, width, height), CellMeasure.new());
+
+  if (snap) {
+    return laid.snapped();
+  }
+
+  return laid;
+}
+
+// The widths of the root's children.
+let widths(laid: Laid): Vec<f32> {
+  let mut out: Vec<f32> = Vec.new();
+
+  for (let child in laid.children) {
+    Vec.push(mut out, child.rect.width);
+  }
+
+  return out;
+}
+
+let filler(weight: f32): Element<i32> { return Element.spacer().width(Length.fill(weight)); }
+
+let fixed(units: f32): Element<i32> { return Element.spacer().width(Length.fixed(units)); }
+
+test "fills share the row by weight" {
+  let row = Element.row(Vec.from([filler(1.0), filler(2.0), filler(1.0)]));
+  let laid = laidOut(row, 40.0, 1.0, false);
+  assert(widths(laid) == Vec.from([10.0, 20.0, 10.0]));
+  assert(laid.children[2].rect.x == 30.0);
+}
+
+test "a percent and a fixed length leave the rest to a fill" {
+  let row = Element.row(Vec.from([
+    Element.spacer().width(Length.percent(25.0)),
+    fixed(5.0),
+    filler(1.0),
+  ]));
+
+  assert(widths(laidOut(row, 40.0, 1.0, false)) == Vec.from([10.0, 5.0, 25.0]));
+}
+
+test "a fill its maximum holds gives the rest of its share back" {
+  let row = Element.row(Vec.from([filler(1.0).maxWidth(10.0), filler(1.0)]));
+  assert(widths(laidOut(row, 40.0, 1.0, false)) == Vec.from([10.0, 30.0]));
+}
+
+test "a fill its minimum holds takes its minimum from the others" {
+  let row = Element.row(Vec.from([filler(1.0).minWidth(30.0), filler(1.0)]));
+  assert(widths(laidOut(row, 40.0, 1.0, false)) == Vec.from([30.0, 10.0]));
+}
+
+test "a row that overflows shrinks each child, none below its minimum" {
+  let row = Element.row(Vec.from([fixed(8.0).minWidth(6.0), fixed(8.0)]));
+  assert(widths(laidOut(row, 10.0, 1.0, false)) == Vec.from([6.0, 4.0]));
+}
+
+test "a content length doesn't shrink below its content" {
+  let column = Element.column(Vec.from([
+    Element.text("one"),
+    Element.text("two"),
+    Element.text("three"),
+  ]));
+
+  let laid = laidOut(column, 10.0, 2.0, false);
+  assert(laid.children[2].rect == Rect.of(0.0, 2.0, 10.0, 1.0));
+}
+
+test "gaps and padding come off what the children share" {
+  let row = Element.row(Vec.from([filler(1.0), filler(1.0)])).gap(2.0).padding(1.0);
+  let laid = laidOut(row, 20.0, 5.0, false);
+  assert(widths(laid) == Vec.from([8.0, 8.0]));
+  assert(laid.children[0].rect == Rect.of(1.0, 1.0, 8.0, 3.0));
+  assert(laid.children[1].rect.x == 11.0);
+}
+
+test "children sit where the main alignment puts them" {
+  let start = laidOut(Element.row(Vec.from([fixed(2.0), fixed(2.0)])).gap(1.0), 11.0, 1.0, false);
+  assert(start.children[1].rect.x == 3.0);
+
+  let center = laidOut(Element.row(Vec.from([
+    fixed(2.0),
+    fixed(2.0),
+  ])).gap(1.0).align(MainAlign.Center, CrossAlign.Stretch), 11.0, 1.0, false);
+
+  assert(center.children[0].rect.x == 3.0);
+
+  let end = laidOut(Element.row(Vec.from([
+    fixed(2.0),
+    fixed(2.0),
+  ])).gap(1.0).align(MainAlign.End, CrossAlign.Stretch), 11.0, 1.0, false);
+
+  assert(end.children[0].rect.x == 6.0);
+
+  let between = laidOut(Element.row(Vec.from([
+    fixed(2.0),
+    fixed(2.0),
+    fixed(2.0),
+  ])).align(MainAlign.SpaceBetween, CrossAlign.Stretch), 12.0, 1.0, false);
+
+  assert(between.children[1].rect.x == 5.0);
+  assert(between.children[2].rect.x == 10.0);
+}
+
+test "children sit across where the cross alignment puts them" {
+  let child = Element.text("ab");
+  let stretched = laidOut(Element.row(Vec.from([child])), 10.0, 5.0, false);
+  assert(stretched.children[0].rect == Rect.of(0.0, 0.0, 2.0, 5.0));
+
+  let centered = laidOut(Element.row(Vec.from([
+    Element.text("ab"),
+  ])).align(MainAlign.Start, CrossAlign.Center), 10.0, 5.0, false);
+
+  assert(centered.children[0].rect == Rect.of(0.0, 2.0, 2.0, 1.0));
+
+  let ended = laidOut(Element.column(Vec.from([
+    Element.text("ab"),
+  ])).align(MainAlign.Start, CrossAlign.End), 10.0, 5.0, false);
+
+  assert(ended.children[0].rect == Rect.of(8.0, 0.0, 2.0, 1.0));
+}
+
+test "a text wraps to its width and is as tall as its lines" {
+  let column = Element.column(Vec.from([Element.text("the quick brown fox"), Element.text("end")]));
+  let laid = laidOut(column, 10.0, 6.0, false);
+  assert(laid.children[0].rect == Rect.of(0.0, 0.0, 10.0, 2.0));
+  assert(laid.children[1].rect.y == 2.0);
+}
+
+test "a scroll's content may be taller than the scroll" {
+  let lines: Vec<Element<i32>> = Vec.from([
+    Element.text("1"),
+    Element.text("2"),
+    Element.text("3"),
+    Element.text("4"),
+    Element.text("5"),
+  ]);
+
+  let scroll = Element.scroll(Element.column(move lines)).height(Length.fixed(3.0));
+  let laid = laidOut(Element.column(Vec.from([scroll])), 10.0, 6.0, false);
+  let shown: View<Laid> = laid.children[0];
+  assert(shown.rect == Rect.of(0.0, 0.0, 10.0, 3.0));
+  assert(shown.extent == Size.of(10.0, 5.0));
+  assert(shown.children[0].rect == Rect.of(0.0, 0.0, 10.0, 5.0));
+}
+
+test "layers fill the parent, the last one on top" {
+  let layers = Element.layers(Vec.from([
+    Element.text("under"),
+    Element.text("on").width(Length.fixed(2.0)),
+  ]));
+
+  let laid = laidOut(layers, 8.0, 2.0, false);
+  assert(laid.children[0].rect == Rect.of(0.0, 0.0, 8.0, 2.0));
+  assert(laid.children[1].rect == Rect.of(0.0, 0.0, 2.0, 2.0));
+}
+
+test "thirds of 10 snap to 3, 4 and 3 with no gap" {
+  let row = Element.row(Vec.from([filler(1.0), filler(1.0), filler(1.0)]));
+  let laid = laidOut(row, 10.0, 1.0, true);
+  assert(widths(laid) == Vec.from([3.0, 4.0, 3.0]));
+  assert(laid.children[1].rect.x == 3.0);
+  assert(laid.children[2].rect.x == 7.0);
+}
+
+test "a tree laid out twice gives the same rectangles" {
+  let tree = Element.column(Vec.from([
+    Element.text("a b c d e f"),
+    Element.row(Vec.from([filler(1.0), fixed(3.0)])).gap(1.0),
+  ])).padding(1.0);
+
+  let first = laidOut(tree, 9.0, 7.0, true);
+  let again = laidOut(tree, 9.0, 7.0, true);
+  assert(first.children[0].rect == again.children[0].rect);
+  assert(first.children[1].children[0].rect == again.children[1].children[0].rect);
+}

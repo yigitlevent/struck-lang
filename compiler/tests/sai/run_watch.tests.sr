@@ -1,0 +1,65 @@
+import driver:test_helpers(freshRoot, writeFile);
+import sai:test_helpers(assertAbout, call, jsonText, lenAt, saiAt, sameJson, textAt);
+
+
+// `run.watch` (04 §11.03, 05 §14.01.04 "Watching"): one cycle of the watch
+// loop.
+
+let watchSource(): str {
+  return "let square(x: i32): i32 \{\n    return x * x;\n}\n\nlet cube(x: i32): i32 \{\n    return x * x * x;\n}\n\nlet main(): i32 \{\n    print(\"square \{square(3)}\");\n    return 4;\n}\n";
+}
+
+let watchTests(): str {
+  return "test \"squares\" \{\n    assert(square(2) == 4);\n}\n\ntest \"cubes\" \{\n    assert(cube(2) == 9);\n}\n";
+}
+
+let watchProject(label: str, source: str): String {
+  let root = freshRoot("sai-run-watch-{label}");
+  writeFile(root, "src/main.sr", source);
+  writeFile(root, "tests/main.tests.sr", watchTests());
+  return root;
+}
+
+// A project of `source` alone, with no tests.
+let bareProject(label: str, source: str): String {
+  let root = freshRoot("sai-run-watch-{label}");
+  writeFile(root, "src/main.sr", source);
+  return root;
+}
+
+test "acceptsAFirstCycleThatRunsMainAndNoTests" {
+  let root = watchProject("first", watchSource());
+  let result = call(saiAt(root), "run.watch", "\{}");
+  assertAbout(textAt(result, "cycle") == "restarted", result);
+  assertAbout(textAt(result, "cause") == "the first run", result);
+  assertAbout(textAt(result, "run.output") == "square 9\n", result);
+  assertAbout(sameJson(result, "run.status", "4"), result);
+  assertAbout(sameJson(result, "run.stopped", "false"), result);
+  assertAbout(sameJson(result, "tests", "null"), result);
+}
+
+test "acceptsACycleThatRunsTheTestsReachingAChangedBody" {
+  let root = watchProject("changed", watchSource());
+  let before = watchSource().replace("x * x * x", "x * x * 1");
+  let params = "\{\"changed\": [\{\"path\": \"src/main.sr\", \"previous\": {jsonText(before)}}]}";
+  let result = call(saiAt(root), "run.watch", params);
+  assertAbout(textAt(result, "cause") == "`src/main.sr` changed", result);
+  assertAbout(lenAt(result, "tests.tests") == 1, result);
+  assertAbout(textAt(result, "tests.tests.0.name") == "cubes", result);
+  assertAbout(sameJson(result, "tests.failed", "1"), result);
+}
+
+test "acceptsACycleWithErrorsThatRunsNothing" {
+  let root = bareProject("broken", "let main(): i32 \{ return true; }\n");
+  let result = call(saiAt(root), "run.watch", "\{}");
+  assertAbout(textAt(result, "cycle") == "not_run", result);
+  assertAbout(lenAt(result, "diagnostics") == 1, result);
+  assertAbout(sameJson(result, "run", "null"), result);
+}
+
+test "acceptsACycleWhoseRunTheTimeLimitStops" {
+  let root = bareProject("endless", "let main(): i32 \{\n    while (true) \{ }\n    return 0;\n}\n");
+  let result = call(saiAt(root), "run.watch", "\{\"timeout_ms\": 200}");
+  assertAbout(sameJson(result, "run.stopped", "true"), result);
+  assertAbout(sameJson(result, "run.status", "1"), result);
+}

@@ -1,0 +1,510 @@
+// `struck build`: checks the project, then compiles it with `native:compile`
+// into `<root>/.out/<triple>/<mode>/` (05 §14.01.05).
+//
+// The build is incremental: next to the artifact, a stamp records the
+// compiler and `clang` versions, the target, the build mode and its
+// optimization level, the output kind and a hash of everything `clang`
+// reads (the LLVM IR, the runtime, the link inputs). A build whose stamp
+// matches, with the artifact present, skips `clang`; any difference
+// rebuilds. Artifacts of other targets and levels live in their own
+// folders, so they are never reused.
+import command_line(projectRoot, usageError, writeStdout);
+import command_line:check(render, summary as checkSummary);
+import driver(onLargeStack);
+import native(buildIr, cSourceFlags, compileIr);
+import native:runtime_object(cSourceDigest, clangVersion, hexSixteen);
+import project:packages(compilerVersion);
+import project:packages:strings(ioMessage, joinPath, joinStrings, textBytes);
+import project:scan(loadProject);
+import runtime(runtimeSource);
+import sai(jsonDiagnostics, jsonFlag, jsonObject, jsonPut, jsonPutOptText, jsonTexts);
+import target(defaultTarget, supportedTriples, target as findTarget);
+import verify(checkProjectFor);
+
+
+// The build output folder under the project root.
+export let outDir(): str { return ".out"; }
+
+// `struck build`: the exit status.
+export let runBuild(request: Request): i32 {
+  let located = projectRoot(request.root.clone(), "build");
+
+  if (located is .Err(code)) {
+    return code;
+  }
+
+  let root = Result.unwrap(move located);
+  let loaded = loadProject(root);
+
+  if (loaded is .Err(error)) {
+    Console.error("struck build: {error.message()}");
+    return usageError();
+  }
+
+  let project = Result.unwrap(move loaded);
+  let asJson = request.json;
+  let buildRoot = root.clone();
+  let buildRequest = request.clone();
+  let outcome = onLargeStack(move () => buildOn(buildRoot.clone(), project.clone(), buildRequest.clone()));
+  let failed = Vec.len(outcome.errors) > 0 || hasErrors(outcome.diagnostics);
+
+  if (asJson) {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "diagnostics", jsonDiagnostics(outcome.diagnostics));
+    jsonPut(mut fields, "errors", jsonTexts(outcome.errors));
+    jsonPutOptText(mut fields, "artifact", outcome.artifact.clone());
+    jsonPut(mut fields, "rebuilt", jsonFlag(outcome.rebuilt));
+    jsonPutOptText(mut fields, "note", outcome.note.clone());
+    let text = Result.expect(jsonObject(move fields).write(), "the build result holds no float");
+    writeStdout("{text}\n");
+  }
+  else {
+    for (let diagnostic in outcome.diagnostics) {
+      let shown = render(root, diagnostic);
+      writeStdout("{shown}\n");
+    }
+
+    for (let error in outcome.errors) {
+      writeStdout("error: {error}\n");
+    }
+
+    if (failed || Vec.len(outcome.diagnostics) > 0) {
+      let counts = buildSummary(outcome);
+      writeStdout("{counts}\n");
+    }
+
+    if (outcome.artifact is .Some(artifact)) {
+      let verb = if (outcome.rebuilt) {
+        "built"
+      }
+      else {
+        "up to date"
+      };
+
+      writeStdout("{verb} {artifact}\n");
+    }
+
+    if (outcome.note is .Some(note)) {
+      writeStdout("{note}\n");
+    }
+  }
+
+  if (failed) {
+    return 1;
+  }
+
+  return 0;
+}
+
+// Whether one of `diagnostics` is an error.
+let hasErrors(diagnostics: Vec<Diagnostic>): bool {
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.severity == Severity.Error) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The summary line: the diagnostics' counts, with build errors counted as
+// errors.
+export let buildSummary(outcome: Outcome): String {
+  if (Vec.len(outcome.errors) == 0) {
+    return checkSummary(outcome.diagnostics);
+  }
+
+  let mut errors = Vec.len(outcome.errors);
+
+  for (let diagnostic in outcome.diagnostics) {
+    if (diagnostic.severity == Severity.Error) {
+      errors = errors + 1;
+    }
+  }
+
+  if (errors == 1) {
+    return String.from("1 error");
+  }
+
+  return "{errors} errors";
+}
+
+// A build that ended with no artifact.
+let outcomeFailed(diagnostics: Vec<Diagnostic>, errors: Vec<String>): Outcome {
+  return Outcome {
+    diagnostics: diagnostics.clone();
+    errors: errors.clone();
+    artifact: Option.None;
+    rebuilt: false;
+    note: Option.None;
+  };
+}
+
+// A diagnostic about the command line, which has no source file.
+let commandLine(code: str, message: String): Diagnostic {
+  let nowhere = SourceRange { path: String.new(); startByte: 0; endByte: 0 };
+  return Diagnostic.error(code, message.clone(), move nowhere);
+}
+
+// One message as a list of build errors.
+let oneError(message: String): Vec<String> {
+  let mut errors: Vec<String> = Vec.new();
+  Vec.push(mut errors, message.clone());
+  return errors;
+}
+
+let buildOn(root: String, move project: Project, request: Request): Outcome {
+  let mut requested: Option<TargetEntry> = Option.None;
+
+  if (request.target is .Some(triple)) {
+    let found = findTarget(triple);
+
+    if (Option.isNone(found)) {
+      let supported = joinStrings(supportedTriples(), ", ");
+      let message = "the target `{triple}` isn't supported; the supported targets are {supported}";
+      let mut listed: Vec<Diagnostic> = Vec.new();
+      Vec.push(mut listed, commandLine("A0002", message));
+      return outcomeFailed(listed, Vec.new());
+    }
+
+    requested = found;
+  }
+
+  if (request.clean) {
+    let out = joinPath(root, outDir());
+
+    if (Directory.exists(out)) {
+      if (Directory.remove(out) is .Err(error)) {
+        let message = "couldn't remove `{out}`: {ioMessage(error)}";
+        return outcomeFailed(Vec.new(), oneError(message));
+      }
+    }
+  }
+
+  let checked = checkProjectFor(move project, requested.clone());
+  let diagnostics = checked.analysis.diagnostics.clone();
+
+  if (hasErrors(diagnostics)) {
+    return outcomeFailed(diagnostics, Vec.new());
+  }
+
+  let written: View<Option<Manifest>> = checked.resolved.manifest;
+  let mut chosen: TargetEntry = defaultTarget();
+
+  if (requested is .Some(given)) {
+    chosen = given.clone();
+  }
+  else if (written is .Some(manifest)) {
+    if (findTarget(manifest.target) is .Some(named)) {
+      chosen = named.clone();
+    }
+  }
+
+  let mut library = false;
+
+  if (written is .Some(manifest)) {
+    library = manifest.kind == ProjectKind.Library;
+  }
+
+  // 05 §14.01.05: a library ships as source.
+  if (library && Option.isNone(request.emit)) {
+    return Outcome {
+      diagnostics: diagnostics;
+      errors: Vec.new();
+      artifact: Option.None;
+      rebuilt: false;
+      note: Option.Some {
+        value: String.from("a library ships as source, so there is nothing to build; `--emit obj` writes an object file for a C program");
+      };
+    };
+  }
+
+  let mut emit: Emit = Emit.Exe;
+
+  if (request.emit is .Some(given)) {
+    emit = given;
+  }
+
+  let mut options = BuildOptions.forMode(request.mode);
+  options.target = chosen.clone();
+
+  options.output = if (emit == Emit.Obj) {
+    NativeOutput.Object
+  }
+  else {
+    NativeOutput.Executable
+  };
+
+  options.link = Link {
+    files: request.link.clone();
+    libraries: request.libraries.clone();
+    sources: Vec.new();
+  } .withManifests(checked.project, written.clone());
+
+  options.standalone = true;
+  options.parts = emit == Emit.Exe;
+
+  let name = checked.programName();
+  let mut artifact = String.new();
+
+  if (request.out is .Some(given)) {
+    artifact = given.clone();
+  }
+  else {
+    let profile = request.mode.name();
+    let mut file = name.clone();
+
+    if (emit == Emit.Obj) {
+      file = "{name}.o";
+    }
+    else if (emit == Emit.Ll) {
+      file = "{name}.ll";
+    }
+    else if (chosen.triple.contains("-windows-")) {
+      // A Windows program is `<name>.exe` (05 §14.01.05).
+      file = "{name}.exe";
+    }
+
+    artifact = joinPath(joinPath(joinPath(joinPath(root, outDir()), chosen.triple), profile), file);
+  }
+
+  let mut entry: Option<String> = Option.None;
+
+  if (emit != Emit.Obj) {
+    entry = Option.Some { value: String.from("main") };
+  }
+
+  let built = buildIr(checked, entry, options);
+
+  if (built is .Err(error)) {
+    return outcomeFailed(diagnostics, oneError(error.located(root)));
+  }
+
+  let ir = Result.unwrap(move built);
+
+  if (emit == Emit.Ll) {
+    return writeLl(diagnostics, ir.text, artifact);
+  }
+
+  let stampPath = stampFile(artifact);
+  let stamped = stampText(ir, options, request.mode, emit, root);
+  let mut current = false;
+
+  if (File.exists(artifact)) {
+    if (File.readText(stampPath) is .Ok(previous)) {
+      current = previous == stamped;
+    }
+  }
+
+  if (current) {
+    return Outcome {
+      diagnostics: diagnostics;
+      errors: Vec.new();
+      artifact: Option.Some { value: artifact.clone() };
+      rebuilt: false;
+      note: Option.None;
+    };
+  }
+
+  let folder = parentOf(artifact);
+
+  if (String.len(folder) > 0) {
+    if (Directory.create(folder) is .Err(error)) {
+      let message = "couldn't create `{folder}`: {ioMessage(error)}";
+      return outcomeFailed(diagnostics, oneError(message));
+    }
+  }
+
+  // A stale stamp must not survive a failed build.
+  let _ = File.remove(stampPath);
+  let linked = withRootLinks(options, root);
+  let compiled = compileIr(ir, linked, artifact);
+
+  if (compiled is .Err(error)) {
+    if (error is .Link { error: failure }) {
+      let mut all = diagnostics.clone();
+      let extra = linkDiagnostics(failure, checked.project, written.clone());
+
+      for (let one in extra) {
+        Vec.push(mut all, one.clone());
+      }
+
+      return outcomeFailed(all, Vec.new());
+    }
+
+    return outcomeFailed(diagnostics, oneError(error.located(root)));
+  }
+
+  if (File.writeText(stampPath, stamped) is .Err(error)) {
+    let message = "couldn't write `{stampPath}`: {ioMessage(error)}";
+    return outcomeFailed(diagnostics, oneError(message));
+  }
+
+  return Outcome {
+    diagnostics: diagnostics;
+    errors: Vec.new();
+    artifact: Option.Some { value: artifact.clone() };
+    rebuilt: true;
+    note: Option.None;
+  };
+}
+
+// The folder of `path`; the empty text for none.
+let parentOf(path: str): String {
+  if (Path.parent(Path.of(path)) is .Some(parent)) {
+    return parent.text.clone();
+  }
+
+  return String.new();
+}
+
+// `options` with relative link files taken from the project root.
+let withRootLinks(options: BuildOptions, root: str): BuildOptions {
+  let mut linked = options.clone();
+  let mut files: Vec<String> = Vec.new();
+
+  for (let file in options.link.files) {
+    Vec.push(mut files, joinPath(root, file));
+  }
+
+  linked.link.files = files;
+  return linked;
+}
+
+// The stamp next to `artifact`: `demo` gives `demo.stamp`.
+let stampFile(artifact: str): String { return "{artifact}.stamp"; }
+
+// Writes the LLVM text `text` to `artifact`, its folder made first.
+let writeLl(diagnostics: Vec<Diagnostic>, text: str, artifact: str): Outcome {
+  let folder = parentOf(artifact);
+
+  if (String.len(folder) > 0) {
+    if (Directory.create(folder) is .Err(error)) {
+      return outcomeFailed(diagnostics, oneError("couldn't create `{folder}`: {ioMessage(error)}"));
+    }
+  }
+
+  if (File.writeText(artifact, text) is .Err(error)) {
+    return outcomeFailed(diagnostics, oneError("couldn't write `{artifact}`: {ioMessage(error)}"));
+  }
+
+  return Outcome {
+    diagnostics: diagnostics.clone();
+    errors: Vec.new();
+    artifact: Option.Some { value: String.from(artifact) };
+    rebuilt: true;
+    note: Option.None;
+  };
+}
+
+// The stamp of a build: one `key value` line each, the inputs `clang` reads
+// folded into one hash.
+let stampText(ir: NativeIr, options: BuildOptions, mode: NativeMode, emit: Emit, root: str): String {
+  let mut hash = Fnv.new();
+  let irBytes = textBytes(ir.text);
+  hash.add(irBytes);
+
+  for (let part in ir.parts) {
+    let partBytes = textBytes(part);
+    hash.add(partBytes);
+  }
+
+  let runtimeBytes = textBytes(runtimeSource());
+  hash.add(runtimeBytes);
+
+  for (let file in options.link.files) {
+    let nameBytes = textBytes(file);
+    hash.add(nameBytes);
+    let content = Result.unwrapOr(File.readBytes(joinPath(root, file)), Vec.new());
+    hash.add(content);
+  }
+
+  for (let library in options.link.libraries) {
+    let libraryBytes = textBytes(library);
+    hash.add(libraryBytes);
+  }
+
+  // A package's C file by its text after the preprocessor, so an edited
+  // header rebuilds too (05 §14.01.08 "Linking C code").
+  for (let source in options.link.sources) {
+    let digest = Result.unwrapOr(cSourceDigest(source, cSourceFlags(options, source)), String.from(source.path));
+    let digestBytes = textBytes(digest);
+    hash.add(digestBytes);
+  }
+
+  let kind = match (emit) {
+    | Exe => { "exe" }
+    | Obj => { "obj" }
+    | Ll  => { "ll" }
+  };
+
+  // `clang`'s own version line: a new `clang` rebuilds too.
+  let clang = clangVersion();
+  let digest = hexSixteen(hash.value);
+  let modeName = mode.name();
+  return "compiler {compilerVersion()}\nclang {clang}\ntarget {options.target.triple}\nmode {modeName}\noptimize {options.optimize}\nemit {kind}\ninputs {digest}\n";
+}
+
+// A failed link as diagnostics: F0001 for each undefined symbol, at the
+// `extern` item importing it when there is one; F0002 for each library the
+// linker didn't find.
+let linkDiagnostics(error: LinkError, project: Project, manifest: Option<Manifest>): Vec<Diagnostic> {
+  let mut diagnostics: Vec<Diagnostic> = Vec.new();
+
+  for (let entry in error.missing) {
+    if (entry is (symbol, declared)) {
+      let message = "no linked object defines `{symbol}`; pass the C file or library that defines it with `--link` or `-l`";
+
+      if (declared is .Some(range)) {
+        Vec.push(mut diagnostics, Diagnostic.error("F0001", message.clone(), range.clone()));
+      }
+      else {
+        Vec.push(mut diagnostics, commandLine("F0001", message));
+      }
+    }
+  }
+
+  for (let library in error.libraries) {
+    let message = match (libraryOwner(project, manifest, library)) {
+      | Some { value } => {
+          "the linker didn't find the library `{library}`, which {value} links (`-l {library}`)"
+        }
+      | None => {
+          "the linker didn't find the library `{library}` (`-l {library}`)"
+        }
+    };
+
+    Vec.push(mut diagnostics, commandLine("F0002", message));
+  }
+
+  return diagnostics;
+}
+
+// Who names `library` in a manifest: the first package that links it, as
+// "package `name`", or "the project's manifest"; `None` when only the
+// command line names it.
+let libraryOwner(project: Project, manifest: Option<Manifest>, library: str): Option<String> {
+  for (let package in project.packages.packages) {
+    if (linksLibrary(package.manifest, library)) {
+      return Option.Some { value: "package `{package.manifest.name}`" };
+    }
+  }
+
+  if (manifest is .Some(own) && linksLibrary(own, library)) {
+    return Option.Some { value: String.from("the project's manifest") };
+  }
+
+  return Option.None;
+}
+
+let linksLibrary(manifest: Manifest, library: str): bool {
+  for (let entry in manifest.links) {
+    if (entry is (name, _)) {
+      if (name == library) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}

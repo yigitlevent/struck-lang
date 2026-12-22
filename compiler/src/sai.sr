@@ -1,0 +1,2196 @@
+// The JSON shapes of the semantic API (05 §13.04): each type's fields in
+// the order its schema states them, snake_case, as serde writes and reads
+// them.
+
+import sai:imports(jsonReadOptionalText);
+import sai:json(copyJson);
+
+
+// JSON helpers: values, objects, and the fields of an object read as serde
+// reads them.
+
+export let jsonText(text: str): Json { return Json.Text { value: String.from(text) }; }
+
+export let jsonFlag(flag: bool): Json { return Json.Bool { value: flag }; }
+
+export let jsonU64(count: u64): Json { return Json.UInt { value: count }; }
+
+export let jsonPut(mut fields: Vec<JsonField>, key: str, move value: Json): unit {
+  Vec.push(mut fields, JsonField { key: String.from(key); value: value });
+}
+
+export let jsonObject(move fields: Vec<JsonField>): Json { return Json.Object { fields: fields }; }
+
+export let jsonTexts(texts: Vec<String>): Json {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let text in texts) {
+    Vec.push(mut items, jsonText(text));
+  }
+
+  return Json.Array { items: items };
+}
+
+// `text`, or `null`.
+export let jsonOptText(text: Option<String>): Json {
+  if (text is .Some(stated)) {
+    return jsonText(stated);
+  }
+
+  return Json.Null;
+}
+
+// `key` with `text`, left out when there is none.
+export let jsonPutOptText(mut fields: Vec<JsonField>, key: str, text: Option<String>): unit {
+  if (text is .Some(stated)) {
+    jsonPut(mut fields, key, jsonText(stated));
+  }
+}
+
+// The fields of an object; none for any other value.
+export let jsonFieldsOf(move value: Json): Vec<JsonField> {
+  return match (value) {
+    | Object { fields }  => { fields }
+    | Null               => { Vec.new() }
+    | Bool { value: _ }  => { Vec.new() }
+    | Int { value: _ }   => { Vec.new() }
+    | UInt { value: _ }  => { Vec.new() }
+    | Float { value: _ } => { Vec.new() }
+    | Text { value: _ }  => { Vec.new() }
+    | Array { items: _ } => { Vec.new() }
+  };
+}
+
+// The items of an array; none for any other value.
+export let jsonItemsIn(move value: Json): Vec<Json> {
+  return match (value) {
+    | Array { items }      => { items }
+    | Null                 => { Vec.new() }
+    | Bool { value: _ }    => { Vec.new() }
+    | Int { value: _ }     => { Vec.new() }
+    | UInt { value: _ }    => { Vec.new() }
+    | Float { value: _ }   => { Vec.new() }
+    | Text { value: _ }    => { Vec.new() }
+    | Object { fields: _ } => { Vec.new() }
+  };
+}
+
+// `object` with its field `key` set to `value`: in place when it is there,
+// else last. A value that isn't an object is left alone.
+export let jsonSet(move object: Json, key: str, move value: Json): Json {
+  if (!(object is .Object { fields: _ })) {
+    return object;
+  }
+
+  let mut fields = jsonFieldsOf(move object);
+  let mut at: Option<usize> = Option.None;
+
+  for (let index in 0..Vec.len(fields)) {
+    if (Option.isNone(at) && fields[index].key == key) {
+      at = Option.Some { value: index };
+    }
+  }
+
+  if (at is .Some(index)) {
+    let _ = Vec.remove(mut fields, index);
+    Vec.insert(mut fields, index, JsonField { key: String.from(key); value: value });
+  }
+  else {
+    jsonPut(mut fields, key, move value);
+  }
+
+  return Json.Object { fields: fields };
+}
+
+// `object` without its field `key`. A value that isn't an object is left
+// alone.
+export let jsonWithout(move object: Json, key: str): Json {
+  if (!(object is .Object { fields: _ })) {
+    return object;
+  }
+
+  let mut fields = jsonFieldsOf(move object);
+  let mut kept: Vec<JsonField> = Vec.new();
+
+  for (let field in Vec.drain(mut fields)) {
+    if (field.key != key) {
+      Vec.push(mut kept, move field);
+    }
+  }
+
+  return Json.Object { fields: kept };
+}
+
+// How serde names a value it didn't expect.
+let unexpectedJson(value: Json): String {
+  if (value.isNull()) {
+    return String.from("null");
+  }
+
+  if (value.asBool() is .Some(flag)) {
+    return "boolean `{flag}`";
+  }
+
+  if (value is .Int { value: number }) {
+    return "integer `{number}`";
+  }
+
+  if (value is .UInt { value: number }) {
+    return "integer `{number}`";
+  }
+
+  if (value is .Float { value: number }) {
+    return "floating point `{number}`";
+  }
+
+  if (value.asText() is .Some(text)) {
+    return "string \"{text}\"";
+  }
+
+  if (value is .Array { items: _ }) {
+    return String.from("sequence");
+  }
+
+  return String.from("map");
+}
+
+// serde's error for a value of the wrong kind.
+export let jsonInvalidType(value: Json, expected: str): String {
+  return "invalid type: {unexpectedJson(value)}, expected {expected}";
+}
+
+// serde's error for a text that names no variant.
+export let jsonUnknownVariant(text: str, known: str): String {
+  return "unknown variant `{text}`, {expectedNames(known)}";
+}
+
+// The tail of an unknown-name error: the space-separated `known` names,
+// as serde lists them.
+export let expectedNames(known: str): String {
+  let mut listed: Vec<String> = Vec.new();
+  let names = String.split(known, " ");
+
+  for (let name in names) {
+    if (String.len(name) > 0) {
+      Vec.push(mut listed, "`{name}`");
+    }
+  }
+
+  if (Vec.len(listed) == 0) {
+    return String.from("there are no fields");
+  }
+
+  if (Vec.len(listed) == 1) {
+    return "expected {listed[0]}";
+  }
+
+  if (Vec.len(listed) == 2) {
+    return "expected {listed[0]} or {listed[1]}";
+  }
+
+  let mut text = String.from("expected one of ");
+
+  for (let index in 0..Vec.len(listed)) {
+    if (index > 0) {
+      String.push(mut text, ", ");
+    }
+
+    String.push(mut text, listed[index]);
+  }
+
+  return text;
+}
+
+// That `value` is an object whose keys are all among the space-separated
+// `known` (serde's `deny_unknown_fields`); `what` names the type in an
+// error.
+export let jsonCheck(value: Json, what: str, known: str): Result<unit, String> {
+  if (value is .Object { fields }) {
+    for (let field in fields) {
+      let mut found = false;
+      let names = String.split(known, " ");
+
+      for (let name in names) {
+        if (field.key == name) {
+          found = true;
+        }
+      }
+
+      if (!found) {
+        return Result.Err { error: "unknown field `{field.key}`, {expectedNames(known)}" };
+      }
+    }
+
+    return Result.Ok { value: () };
+  }
+
+  return Result.Err { error: jsonInvalidType(value, what) };
+}
+
+// The field `key` of `value`, which must be there.
+export let jsonRequired(value: Json, key: str): Result<Json, String> {
+  if (value.get(key) is .Some(found)) {
+    return Result.Ok { value: copyJson(found) };
+  }
+
+  return Result.Err { error: "missing field `{key}`" };
+}
+
+// The field `key` of `value`; `None` when it is missing or `null`, as
+// serde reads an `Option`.
+export let jsonOptional(value: Json, key: str): Option<Json> {
+  if (value.get(key) is .Some(found)) {
+    if (!found.isNull()) {
+      return Option.Some { value: copyJson(found) };
+    }
+  }
+
+  return Option.None;
+}
+
+export let jsonTextOf(value: Json): Result<String, String> {
+  if (value.asText() is .Some(text)) {
+    return Result.Ok { value: String.from(text) };
+  }
+
+  return Result.Err { error: jsonInvalidType(value, "a string") };
+}
+
+export let jsonReadText(value: Json, key: str): Result<String, String> {
+  let found = jsonRequired(value, key) |> try;
+  return jsonTextOf(found);
+}
+
+export let jsonReadOptText(value: Json, key: str): Result<Option<String>, String> {
+  let found = jsonOptional(value, key);
+
+  if (found is .Some(inner)) {
+    let text = jsonTextOf(inner) |> try;
+    return Result.Ok { value: Option.Some { value: text } };
+  }
+
+  return Result.Ok { value: Option.None };
+}
+
+export let jsonFlagOf(value: Json): Result<bool, String> {
+  if (value.asBool() is .Some(flag)) {
+    return Result.Ok { value: flag };
+  }
+
+  return Result.Err { error: jsonInvalidType(value, "a boolean") };
+}
+
+export let jsonReadFlag(value: Json, key: str): Result<bool, String> {
+  let found = jsonRequired(value, key) |> try;
+  return jsonFlagOf(found);
+}
+
+// A `#[serde(default)]` flag: `false` when missing.
+export let jsonReadFlagOr(value: Json, key: str): Result<bool, String> {
+  if (value.get(key) is .Some(found)) {
+    return jsonFlagOf(found);
+  }
+
+  return Result.Ok { value: false };
+}
+
+export let jsonOptFlag(value: Json, key: str): Result<Option<bool>, String> {
+  let found = jsonOptional(value, key);
+
+  if (found is .Some(inner)) {
+    let flag = jsonFlagOf(inner) |> try;
+    return Result.Ok { value: Option.Some { value: flag } };
+  }
+
+  return Result.Ok { value: Option.None };
+}
+
+export let jsonU64Of(value: Json, what: str): Result<u64, String> {
+  if (value.asU64() is .Some(number)) {
+    return Result.Ok { value: number };
+  }
+
+  return Result.Err { error: jsonInvalidType(value, what) };
+}
+
+export let jsonReadU64(value: Json, key: str): Result<u64, String> {
+  let found = jsonRequired(value, key) |> try;
+  return jsonU64Of(found, "u64");
+}
+
+export let jsonU32Of(value: Json): Result<u32, String> {
+  let number = jsonU64Of(value, "u32") |> try;
+
+  if (number > 4294967295) {
+    return Result.Err { error: "invalid value: integer `{number}`, expected u32" };
+  }
+
+  return Result.Ok { value: u32.fromLossy(number) };
+}
+
+export let jsonReadU32(value: Json, key: str): Result<u32, String> {
+  let found = jsonRequired(value, key) |> try;
+  return jsonU32Of(found);
+}
+
+export let jsonReadOptU32(value: Json, key: str): Result<Option<u32>, String> {
+  let found = jsonOptional(value, key);
+
+  if (found is .Some(inner)) {
+    let number = jsonU32Of(inner) |> try;
+    return Result.Ok { value: Option.Some { value: number } };
+  }
+
+  return Result.Ok { value: Option.None };
+}
+
+export let jsonReadUsize(value: Json, key: str): Result<usize, String> {
+  let found = jsonRequired(value, key) |> try;
+  let number = jsonU64Of(found, "usize") |> try;
+  return Result.Ok { value: usize.fromLossy(number) };
+}
+
+export let jsonItemsOf(value: Json): Result<Vec<Json>, String> {
+  if (value is .Array { items }) {
+    let mut copied: Vec<Json> = Vec.new();
+
+    for (let item in items) {
+      Vec.push(mut copied, copyJson(item));
+    }
+
+    return Result.Ok { value: copied };
+  }
+
+  return Result.Err { error: jsonInvalidType(value, "a sequence") };
+}
+
+// The items of the array `key`; with `required` false, none when it is
+// missing (`#[serde(default)]`).
+export let jsonReadItems(value: Json, key: str, required: bool): Result<Vec<Json>, String> {
+  if (value.get(key) is .Some(found)) {
+    return jsonItemsOf(found);
+  }
+
+  if (required) {
+    return Result.Err { error: "missing field `{key}`" };
+  }
+
+  return Result.Ok { value: Vec.new() };
+}
+
+export let jsonReadTexts(value: Json, key: str, required: bool): Result<Vec<String>, String> {
+  let mut items = jsonReadItems(value, key, required) |> try;
+  let mut texts: Vec<String> = Vec.new();
+
+  for (let item in Vec.drain(mut items)) {
+    Vec.push(mut texts, jsonTextOf(item) |> try);
+  }
+
+  return Result.Ok { value: texts };
+}
+
+// The shared field types of the requests and results.
+
+export let jsonBudget(budget: Option<OutputBudgetRequest>): Json {
+  if (budget is .Some(stated)) {
+    return stated.toJson();
+  }
+
+  return Json.Null;
+}
+
+export let jsonReadBudget(value: Json): Result<Option<OutputBudgetRequest>, String> {
+  let found = jsonOptional(value, "output_budget");
+
+  if (found is .Some(inner)) {
+    let budget = OutputBudgetRequest.fromJson(inner) |> try;
+    return Result.Ok { value: Option.Some { value: budget } };
+  }
+
+  return Result.Ok { value: Option.None };
+}
+
+export let jsonOverlays(overlays: Option<Vec<SourceOverlay>>): Json {
+  if (overlays is .Some(stated)) {
+    let mut items: Vec<Json> = Vec.new();
+
+    for (let overlay in stated) {
+      Vec.push(mut items, overlay.toJson());
+    }
+
+    return Json.Array { items: items };
+  }
+
+  return Json.Null;
+}
+
+export let jsonReadOverlays(value: Json): Result<Option<Vec<SourceOverlay>>, String> {
+  let found = jsonOptional(value, "sources");
+
+  if (found is .Some(inner)) {
+    let mut items = jsonItemsOf(inner) |> try;
+    let mut overlays: Vec<SourceOverlay> = Vec.new();
+
+    for (let item in Vec.drain(mut items)) {
+      Vec.push(mut overlays, SourceOverlay.fromJson(item) |> try);
+    }
+
+    return Result.Ok { value: Option.Some { value: overlays } };
+  }
+
+  return Result.Ok { value: Option.None };
+}
+
+export let jsonDiagnostics(diagnostics: Vec<Diagnostic>): Json {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let diagnostic in diagnostics) {
+    Vec.push(mut items, diagnostic.toJson());
+  }
+
+  return Json.Array { items: items };
+}
+
+export let jsonReadDiagnostics(value: Json, key: str, required: bool): Result<Vec<Diagnostic>, String> {
+  let mut items = jsonReadItems(value, key, required) |> try;
+  let mut diagnostics: Vec<Diagnostic> = Vec.new();
+
+  for (let item in Vec.drain(mut items)) {
+    Vec.push(mut diagnostics, Diagnostic.fromJson(item) |> try);
+  }
+
+  return Result.Ok { value: diagnostics };
+}
+
+export let jsonEdits(edits: Vec<TextEdit>): Json {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let edit in edits) {
+    Vec.push(mut items, edit.toJson());
+  }
+
+  return Json.Array { items: items };
+}
+
+export let jsonReadEdits(value: Json, key: str): Result<Vec<TextEdit>, String> {
+  let mut items = jsonReadItems(value, key, true) |> try;
+  let mut edits: Vec<TextEdit> = Vec.new();
+
+  for (let item in Vec.drain(mut items)) {
+    Vec.push(mut edits, TextEdit.fromJson(item) |> try);
+  }
+
+  return Result.Ok { value: edits };
+}
+
+export let jsonRange(range: Option<SourceRange>): Json {
+  if (range is .Some(stated)) {
+    return stated.toJson();
+  }
+
+  return Json.Null;
+}
+
+export let jsonReadRange(value: Json, key: str): Result<Option<SourceRange>, String> {
+  let found = jsonOptional(value, key);
+
+  if (found is .Some(inner)) {
+    let range = SourceRange.fromJson(inner) |> try;
+    return Result.Ok { value: Option.Some { value: range } };
+  }
+
+  return Result.Ok { value: Option.None };
+}
+
+export let jsonSymbol(symbol: Option<SymbolRef>): Json {
+  if (symbol is .Some(stated)) {
+    return stated.toJson();
+  }
+
+  return Json.Null;
+}
+
+export let jsonReadSymbol(value: Json, key: str): Result<Option<SymbolRef>, String> {
+  let found = jsonOptional(value, key);
+
+  if (found is .Some(inner)) {
+    let symbol = SymbolRef.fromJson(inner) |> try;
+    return Result.Ok { value: Option.Some { value: symbol } };
+  }
+
+  return Result.Ok { value: Option.None };
+}
+
+export let jsonReadMeta(value: Json): Result<ResultMeta, String> {
+  let found = jsonRequired(value, "meta") |> try;
+  return ResultMeta.fromJson(found);
+}
+
+let typeExprOrNull(ty: Option<TypeExpr>): Json {
+  if (ty is .Some(stated)) {
+    return stated.toJson();
+  }
+
+  return Json.Null;
+}
+
+let readTypeExpr(value: Json, key: str): Result<Option<TypeExpr>, String> {
+  let found = jsonOptional(value, key);
+
+  if (found is .Some(inner)) {
+    let ty = TypeExpr.fromJson(inner) |> try;
+    return Result.Ok { value: Option.Some { value: ty } };
+  }
+
+  return Result.Ok { value: Option.None };
+}
+
+impl SaiError = {
+  let new(code: str, details: Json): SaiError {
+    return SaiError { saiCode: String.from(code); details: copyJson(details) };
+  }
+
+  let notFound(code: str, key: str, value: Json): SaiError {
+    let mut details: Vec<JsonField> = Vec.new();
+    jsonPut(mut details, key, copyJson(value));
+    return SaiError.new(code, Json.Object { fields: details });
+  }
+
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "sai_code", jsonText(this.saiCode));
+    jsonPut(mut fields, "details", copyJson(this.details));
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<SaiError, String> {
+    jsonCheck(value, "struct SaiError", "sai_code details") |> try;
+    let saiCode = jsonReadText(value, "sai_code") |> try;
+    let details = jsonRequired(value, "details") |> try;
+    return Result.Ok { value: SaiError { saiCode: saiCode; details: details } };
+  }
+}
+
+impl ResultMeta = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "truncated", jsonFlag(this.truncated));
+    jsonPut(mut fields, "continuation", jsonOptText(this.continuation));
+    jsonPutOptText(mut fields, "snapshot", this.snapshot);
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<ResultMeta, String> {
+    jsonCheck(value, "struct ResultMeta", "truncated continuation snapshot") |> try;
+    let truncated = jsonReadFlag(value, "truncated") |> try;
+    let continuation = jsonReadOptText(value, "continuation") |> try;
+    let snapshot = jsonReadOptText(value, "snapshot") |> try;
+
+    return Result.Ok {
+      value: ResultMeta { truncated: truncated; continuation: continuation; snapshot: snapshot };
+    };
+  }
+}
+
+impl OutputBudget = {
+  let defaultBudget(): OutputBudget {
+    return OutputBudget { maxBytes: defaultMaxBytes(); maxItems: defaultMaxItems() };
+  }
+
+  let maximumBudget(): OutputBudget {
+    return OutputBudget { maxBytes: maximumMaxBytes(); maxItems: maximumMaxItems() };
+  }
+
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "max_bytes", jsonU64(u64.from(this.maxBytes)));
+    jsonPut(mut fields, "max_items", jsonU64(u64.from(this.maxItems)));
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<OutputBudget, String> {
+    jsonCheck(value, "struct OutputBudget", "max_bytes max_items") |> try;
+    let maxBytes = jsonReadU32(value, "max_bytes") |> try;
+    let maxItems = jsonReadU32(value, "max_items") |> try;
+    return Result.Ok { value: OutputBudget { maxBytes: maxBytes; maxItems: maxItems } };
+  }
+}
+
+impl OutputBudgetRequest = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+
+    let maxBytes = if (this.maxBytes is .Some(stated)) {
+      jsonU64(u64.from(stated))
+    }
+    else {
+      Json.Null
+    };
+
+    let maxItems = if (this.maxItems is .Some(stated)) {
+      jsonU64(u64.from(stated))
+    }
+    else {
+      Json.Null
+    };
+
+    jsonPut(mut fields, "max_bytes", move maxBytes);
+    jsonPut(mut fields, "max_items", move maxItems);
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<OutputBudgetRequest, String> {
+    jsonCheck(value, "struct OutputBudgetRequest", "max_bytes max_items") |> try;
+    let maxBytes = jsonReadOptU32(value, "max_bytes") |> try;
+    let maxItems = jsonReadOptU32(value, "max_items") |> try;
+    return Result.Ok { value: OutputBudgetRequest { maxBytes: maxBytes; maxItems: maxItems } };
+  }
+}
+
+impl InitializeParams = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "supported_schema_versions", jsonTexts(this.supportedSchemaVersions));
+
+    let client = if (this.client is .Some(stated)) {
+      stated.toJson()
+    }
+    else {
+      Json.Null
+    };
+
+    jsonPut(mut fields, "client", move client);
+    jsonPutOptText(mut fields, "project_root", this.projectRoot);
+    jsonPutOptText(mut fields, "expected_snapshot", this.expectedSnapshot);
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<InitializeParams, String> {
+    jsonCheck(value, "struct InitializeParams", "supported_schema_versions client project_root expected_snapshot") |> try;
+    let versions = jsonReadTexts(value, "supported_schema_versions", true) |> try;
+    let found = jsonOptional(value, "client");
+    let mut client: Option<ClientInfo> = Option.None;
+
+    if (found is .Some(inner)) {
+      client = Option.Some { value: ClientInfo.fromJson(inner) |> try };
+    }
+
+    let projectRoot = jsonReadOptText(value, "project_root") |> try;
+    let expectedSnapshot = jsonReadOptText(value, "expected_snapshot") |> try;
+
+    return Result.Ok {
+      value: InitializeParams {
+        supportedSchemaVersions: versions;
+        client: client;
+        projectRoot: projectRoot;
+        expectedSnapshot: expectedSnapshot;
+      };
+    };
+  }
+}
+
+impl ClientInfo = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "name", jsonText(this.name));
+    jsonPut(mut fields, "version", jsonText(this.version));
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<ClientInfo, String> {
+    jsonCheck(value, "struct ClientInfo", "name version") |> try;
+    let name = jsonReadText(value, "name") |> try;
+    let version = jsonReadText(value, "version") |> try;
+    return Result.Ok { value: ClientInfo { name: name; version: version } };
+  }
+}
+
+impl SymbolResolveParams = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "module", jsonText(this.module));
+    jsonPut(mut fields, "name", jsonText(this.name));
+    jsonPut(mut fields, "output_budget", jsonBudget(this.outputBudget));
+    jsonPut(mut fields, "continuation", jsonOptText(this.continuation));
+    jsonPutOptText(mut fields, "expected_snapshot", this.expectedSnapshot);
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<SymbolResolveParams, String> {
+    jsonCheck(value, "struct SymbolResolveParams", "module name output_budget continuation expected_snapshot") |> try;
+    let module = jsonReadText(value, "module") |> try;
+    let name = jsonReadText(value, "name") |> try;
+    let outputBudget = jsonReadBudget(value) |> try;
+    let continuation = jsonReadOptText(value, "continuation") |> try;
+    let expectedSnapshot = jsonReadOptText(value, "expected_snapshot") |> try;
+
+    return Result.Ok {
+      value: SymbolResolveParams {
+        module: module;
+        name: name;
+        outputBudget: outputBudget;
+        continuation: continuation;
+        expectedSnapshot: expectedSnapshot;
+      };
+    };
+  }
+}
+
+impl SymbolInspectParams = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "symbol", this.symbol.toJson());
+
+    if (this.examples) {
+      jsonPut(mut fields, "examples", jsonFlag(true));
+    }
+
+    jsonPut(mut fields, "output_budget", jsonBudget(this.outputBudget));
+    jsonPut(mut fields, "continuation", jsonOptText(this.continuation));
+    jsonPutOptText(mut fields, "expected_snapshot", this.expectedSnapshot);
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<SymbolInspectParams, String> {
+    jsonCheck(value, "struct SymbolInspectParams", "symbol examples output_budget continuation expected_snapshot") |> try;
+    let symbolJson = jsonRequired(value, "symbol") |> try;
+    let symbol = SymbolRef.fromJson(symbolJson) |> try;
+    let examples = jsonReadFlagOr(value, "examples") |> try;
+    let outputBudget = jsonReadBudget(value) |> try;
+    let continuation = jsonReadOptText(value, "continuation") |> try;
+    let expectedSnapshot = jsonReadOptText(value, "expected_snapshot") |> try;
+
+    return Result.Ok {
+      value: SymbolInspectParams {
+        symbol: symbol;
+        examples: examples;
+        outputBudget: outputBudget;
+        continuation: continuation;
+        expectedSnapshot: expectedSnapshot;
+      };
+    };
+  }
+}
+
+impl TypeInspectParams = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "type", this.typeRef.toJson());
+    jsonPut(mut fields, "output_budget", jsonBudget(this.outputBudget));
+    jsonPut(mut fields, "continuation", jsonOptText(this.continuation));
+    jsonPutOptText(mut fields, "expected_snapshot", this.expectedSnapshot);
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<TypeInspectParams, String> {
+    jsonCheck(value, "struct TypeInspectParams", "type output_budget continuation expected_snapshot") |> try;
+    let typeRefJson = jsonRequired(value, "type") |> try;
+    let typeRef = TypeRef.fromJson(typeRefJson) |> try;
+    let outputBudget = jsonReadBudget(value) |> try;
+    let continuation = jsonReadOptText(value, "continuation") |> try;
+    let expectedSnapshot = jsonReadOptText(value, "expected_snapshot") |> try;
+
+    return Result.Ok {
+      value: TypeInspectParams {
+        typeRef: typeRef;
+        outputBudget: outputBudget;
+        continuation: continuation;
+        expectedSnapshot: expectedSnapshot;
+      };
+    };
+  }
+}
+
+impl LayoutInspectParams = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "type", this.typeRef.toJson());
+    jsonPut(mut fields, "target", jsonText(this.target));
+    jsonPut(mut fields, "output_budget", jsonBudget(this.outputBudget));
+    jsonPut(mut fields, "continuation", jsonOptText(this.continuation));
+    jsonPutOptText(mut fields, "expected_snapshot", this.expectedSnapshot);
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<LayoutInspectParams, String> {
+    jsonCheck(value, "struct LayoutInspectParams", "type target output_budget continuation expected_snapshot") |> try;
+    let typeRefJson = jsonRequired(value, "type") |> try;
+    let typeRef = TypeRef.fromJson(typeRefJson) |> try;
+    let target = jsonReadText(value, "target") |> try;
+    let outputBudget = jsonReadBudget(value) |> try;
+    let continuation = jsonReadOptText(value, "continuation") |> try;
+    let expectedSnapshot = jsonReadOptText(value, "expected_snapshot") |> try;
+
+    return Result.Ok {
+      value: LayoutInspectParams {
+        typeRef: typeRef;
+        target: target;
+        outputBudget: outputBudget;
+        continuation: continuation;
+        expectedSnapshot: expectedSnapshot;
+      };
+    };
+  }
+}
+
+impl CodeCheckParams = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPutOptText(mut fields, "project_root", this.projectRoot);
+    jsonPut(mut fields, "sources", jsonOverlays(this.sources));
+    jsonPutOptText(mut fields, "since_snapshot", this.sinceSnapshot);
+    jsonPut(mut fields, "output_budget", jsonBudget(this.outputBudget));
+    jsonPut(mut fields, "continuation", jsonOptText(this.continuation));
+    jsonPutOptText(mut fields, "expected_snapshot", this.expectedSnapshot);
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<CodeCheckParams, String> {
+    jsonCheck(value, "struct CodeCheckParams", "project_root sources since_snapshot output_budget continuation expected_snapshot") |> try;
+    let projectRoot = jsonReadOptText(value, "project_root") |> try;
+    let sources = jsonReadOverlays(value) |> try;
+    let sinceSnapshot = jsonReadOptText(value, "since_snapshot") |> try;
+    let outputBudget = jsonReadBudget(value) |> try;
+    let continuation = jsonReadOptText(value, "continuation") |> try;
+    let expectedSnapshot = jsonReadOptText(value, "expected_snapshot") |> try;
+
+    return Result.Ok {
+      value: CodeCheckParams {
+        projectRoot: projectRoot;
+        sources: sources;
+        sinceSnapshot: sinceSnapshot;
+        outputBudget: outputBudget;
+        continuation: continuation;
+        expectedSnapshot: expectedSnapshot;
+      };
+    };
+  }
+}
+
+impl CodeFixParams = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPutOptText(mut fields, "project_root", this.projectRoot);
+    jsonPutOptText(mut fields, "expected_snapshot", this.expectedSnapshot);
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<CodeFixParams, String> {
+    jsonCheck(value, "struct CodeFixParams", "project_root expected_snapshot") |> try;
+    let projectRoot = jsonReadOptText(value, "project_root") |> try;
+    let expectedSnapshot = jsonReadOptText(value, "expected_snapshot") |> try;
+
+    return Result.Ok {
+      value: CodeFixParams { projectRoot: projectRoot; expectedSnapshot: expectedSnapshot };
+    };
+  }
+}
+
+impl CodeFormatParams = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPutOptText(mut fields, "path", this.path);
+
+    if (this.dryRun) {
+      jsonPut(mut fields, "dry_run", jsonFlag(true));
+    }
+
+    if (Option.isSome(this.sources)) {
+      jsonPut(mut fields, "sources", jsonOverlays(this.sources));
+    }
+
+    jsonPutOptText(mut fields, "project_root", this.projectRoot);
+    jsonPutOptText(mut fields, "expected_snapshot", this.expectedSnapshot);
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<CodeFormatParams, String> {
+    jsonCheck(value, "struct CodeFormatParams", "path dry_run sources project_root expected_snapshot") |> try;
+    let path = jsonReadOptText(value, "path") |> try;
+    let dryRun = jsonReadFlagOr(value, "dry_run") |> try;
+    let sources = jsonReadOverlays(value) |> try;
+    let projectRoot = jsonReadOptText(value, "project_root") |> try;
+    let expectedSnapshot = jsonReadOptText(value, "expected_snapshot") |> try;
+
+    return Result.Ok {
+      value: CodeFormatParams {
+        path: path;
+        dryRun: dryRun;
+        sources: sources;
+        projectRoot: projectRoot;
+        expectedSnapshot: expectedSnapshot;
+      };
+    };
+  }
+}
+
+impl RenameParams = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "symbol", this.symbol.toJson());
+    jsonPut(mut fields, "new_name", jsonText(this.newName));
+
+    if (this.dryRun) {
+      jsonPut(mut fields, "dry_run", jsonFlag(true));
+    }
+
+    if (Option.isSome(this.sources)) {
+      jsonPut(mut fields, "sources", jsonOverlays(this.sources));
+    }
+
+    jsonPutOptText(mut fields, "project_root", this.projectRoot);
+    jsonPutOptText(mut fields, "expected_snapshot", this.expectedSnapshot);
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<RenameParams, String> {
+    jsonCheck(value, "struct RenameParams", "symbol new_name dry_run sources project_root expected_snapshot") |> try;
+    let symbolJson = jsonRequired(value, "symbol") |> try;
+    let symbol = SymbolRef.fromJson(symbolJson) |> try;
+    let newName = jsonReadText(value, "new_name") |> try;
+    let dryRun = jsonReadFlagOr(value, "dry_run") |> try;
+    let sources = jsonReadOverlays(value) |> try;
+    let projectRoot = jsonReadOptText(value, "project_root") |> try;
+    let expectedSnapshot = jsonReadOptText(value, "expected_snapshot") |> try;
+
+    return Result.Ok {
+      value: RenameParams {
+        symbol: symbol;
+        newName: newName;
+        dryRun: dryRun;
+        sources: sources;
+        projectRoot: projectRoot;
+        expectedSnapshot: expectedSnapshot;
+      };
+    };
+  }
+}
+
+impl SourceOverlay = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "path", jsonText(this.path));
+    jsonPut(mut fields, "source", jsonText(this.source));
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<SourceOverlay, String> {
+    jsonCheck(value, "struct SourceOverlay", "path source") |> try;
+    let path = jsonReadText(value, "path") |> try;
+    let source = jsonReadText(value, "source") |> try;
+    return Result.Ok { value: SourceOverlay { path: path; source: source } };
+  }
+}
+
+impl ExplainParams = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "diagnostic_code", jsonText(this.diagnosticCode));
+
+    let context = if (this.context is .Some(stated)) {
+      stated.toJson()
+    }
+    else {
+      Json.Null
+    };
+
+    jsonPut(mut fields, "context", move context);
+    jsonPut(mut fields, "output_budget", jsonBudget(this.outputBudget));
+    jsonPut(mut fields, "continuation", jsonOptText(this.continuation));
+    jsonPutOptText(mut fields, "expected_snapshot", this.expectedSnapshot);
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<ExplainParams, String> {
+    jsonCheck(value, "struct ExplainParams", "diagnostic_code context output_budget continuation expected_snapshot") |> try;
+    let diagnosticCode = jsonReadText(value, "diagnostic_code") |> try;
+    let found = jsonOptional(value, "context");
+    let mut context: Option<ExplainContext> = Option.None;
+
+    if (found is .Some(inner)) {
+      context = Option.Some { value: ExplainContext.fromJson(inner) |> try };
+    }
+
+    let outputBudget = jsonReadBudget(value) |> try;
+    let continuation = jsonReadOptText(value, "continuation") |> try;
+    let expectedSnapshot = jsonReadOptText(value, "expected_snapshot") |> try;
+
+    return Result.Ok {
+      value: ExplainParams {
+        diagnosticCode: diagnosticCode;
+        context: context;
+        outputBudget: outputBudget;
+        continuation: continuation;
+        expectedSnapshot: expectedSnapshot;
+      };
+    };
+  }
+}
+
+impl ExplainContext = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "source", jsonText(this.source));
+    jsonPut(mut fields, "range", this.range.toJson());
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<ExplainContext, String> {
+    jsonCheck(value, "struct ExplainContext", "source range") |> try;
+    let source = jsonReadText(value, "source") |> try;
+    let rangeJson = jsonRequired(value, "range") |> try;
+    let range = SourceRange.fromJson(rangeJson) |> try;
+    return Result.Ok { value: ExplainContext { source: source; range: range } };
+  }
+}
+
+impl InitializeLimits = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "default_output_budget", this.defaultOutputBudget.toJson());
+    jsonPut(mut fields, "maximum_output_budget", this.maximumOutputBudget.toJson());
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<InitializeLimits, String> {
+    jsonCheck(value, "struct InitializeLimits", "default_output_budget maximum_output_budget") |> try;
+    let defaultOutputBudgetJson = jsonRequired(value, "default_output_budget") |> try;
+    let defaultOutputBudget = OutputBudget.fromJson(defaultOutputBudgetJson) |> try;
+    let maximumOutputBudgetJson = jsonRequired(value, "maximum_output_budget") |> try;
+    let maximumOutputBudget = OutputBudget.fromJson(maximumOutputBudgetJson) |> try;
+
+    return Result.Ok {
+      value: InitializeLimits {
+        defaultOutputBudget: defaultOutputBudget;
+        maximumOutputBudget: maximumOutputBudget;
+      };
+    };
+  }
+}
+
+impl InitializeResult = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "schema_version", jsonText(this.schemaVersion));
+    jsonPut(mut fields, "compiler_version", jsonText(this.compilerVersion));
+    jsonPut(mut fields, "methods", jsonTexts(this.methods));
+    jsonPut(mut fields, "limits", this.limits.toJson());
+    jsonPut(mut fields, "meta", this.meta.toJson());
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<InitializeResult, String> {
+    jsonCheck(value, "struct InitializeResult", "schema_version compiler_version methods limits meta") |> try;
+    let schemaVersion = jsonReadText(value, "schema_version") |> try;
+    let compilerVersion = jsonReadText(value, "compiler_version") |> try;
+    let listed = jsonReadTexts(value, "methods", true) |> try;
+    let limitsJson = jsonRequired(value, "limits") |> try;
+    let limits = InitializeLimits.fromJson(limitsJson) |> try;
+    let meta = jsonReadMeta(value) |> try;
+
+    return Result.Ok {
+      value: InitializeResult {
+        schemaVersion: schemaVersion;
+        compilerVersion: compilerVersion;
+        methods: listed;
+        limits: limits;
+        meta: meta;
+      };
+    };
+  }
+}
+
+impl SymbolResolveResult = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "symbol", this.symbol.toJson());
+    jsonPut(mut fields, "declaration", jsonRange(this.declaration));
+    jsonPut(mut fields, "meta", this.meta.toJson());
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<SymbolResolveResult, String> {
+    jsonCheck(value, "struct SymbolResolveResult", "symbol declaration meta") |> try;
+    let symbolJson = jsonRequired(value, "symbol") |> try;
+    let symbol = SymbolRef.fromJson(symbolJson) |> try;
+    let declaration = jsonReadRange(value, "declaration") |> try;
+    let meta = jsonReadMeta(value) |> try;
+
+    return Result.Ok {
+      value: SymbolResolveResult { symbol: symbol; declaration: declaration; meta: meta };
+    };
+  }
+}
+
+impl GlobalInfo = {
+  let of(outcome: GlobalOutcome): GlobalInfo {
+    return match (outcome) {
+      | Computed { image: _, value, blocks: _, size, steps } => {
+          GlobalInfo {
+            status: String.from("computed");
+            value: Option.Some { value: value.clone() };
+            size: Option.Some { value: size };
+            steps: Option.Some { value: steps };
+            reason: Option.None;
+            range: Option.None;
+          }
+        }
+      | OnFirstUse { reason, range } => {
+          GlobalInfo {
+            status: String.from("on_first_use");
+            value: Option.None;
+            size: Option.None;
+            steps: Option.None;
+            reason: Option.Some { value: reason.clone() };
+            range: range.clone();
+          }
+        }
+    };
+  }
+
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "status", jsonText(this.status));
+
+    if (this.value is .Some(text)) {
+      jsonPut(mut fields, "value", jsonText(text));
+    }
+
+    if (this.size is .Some(size)) {
+      jsonPut(mut fields, "size", jsonU64(size));
+    }
+
+    if (this.steps is .Some(steps)) {
+      jsonPut(mut fields, "steps", jsonU64(steps));
+    }
+
+    if (this.reason is .Some(text)) {
+      jsonPut(mut fields, "reason", jsonText(text));
+    }
+
+    if (this.range is .Some(range)) {
+      jsonPut(mut fields, "range", range.toJson());
+    }
+
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<GlobalInfo, String> {
+    jsonCheck(value, "struct GlobalInfo", "status value size steps reason range") |> try;
+    let status = jsonReadText(value, "status") |> try;
+
+    if (status != "computed" && status != "on_first_use") {
+      return Result.Err { error: "unknown global status `{status}`" };
+    }
+
+    let mut size: Option<u64> = Option.None;
+    let mut steps: Option<u64> = Option.None;
+    let mut range: Option<SourceRange> = Option.None;
+
+    if (jsonOptional(value, "size") is .Some(_)) {
+      size = Option.Some { value: jsonReadU64(value, "size") |> try };
+    }
+
+    if (jsonOptional(value, "steps") is .Some(_)) {
+      steps = Option.Some { value: jsonReadU64(value, "steps") |> try };
+    }
+
+    if (jsonOptional(value, "range") is .Some(inner)) {
+      range = Option.Some { value: SourceRange.fromJson(inner) |> try };
+    }
+
+    return Result.Ok {
+      value: GlobalInfo {
+        status: status;
+        value: jsonReadOptionalText(value, "value") |> try;
+        size: size;
+        steps: steps;
+        reason: jsonReadOptionalText(value, "reason") |> try;
+        range: range;
+      };
+    };
+  }
+}
+
+impl SymbolInspectResult = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "symbol", this.symbol.toJson());
+    jsonPut(mut fields, "type", typeExprOrNull(this.typeExpr));
+
+    let signature = if (this.signature is .Some(stated)) {
+      stated.toJson()
+    }
+    else {
+      Json.Null
+    };
+
+    jsonPut(mut fields, "signature", move signature);
+    jsonPut(mut fields, "ownership", this.ownership.toJson());
+    jsonPut(mut fields, "effects", this.effects.toJson());
+
+    if (this.effectsDeclared is .Some(declared)) {
+      jsonPut(mut fields, "effects_declared", jsonFlag(declared));
+    }
+
+    jsonPut(mut fields, "constraints", jsonTexts(this.constraints));
+    jsonPut(mut fields, "declaration", jsonRange(this.declaration));
+
+    if (Option.isSome(this.inheritedFrom)) {
+      jsonPut(mut fields, "inherited_from", jsonSymbol(this.inheritedFrom));
+    }
+
+    if (Option.isSome(this.signatureFrom)) {
+      jsonPut(mut fields, "signature_from", jsonSymbol(this.signatureFrom));
+    }
+
+    if (Vec.len(this.closures) > 0) {
+      let mut items: Vec<Json> = Vec.new();
+
+      for (let item in this.closures) {
+        Vec.push(mut items, item.toJson());
+      }
+
+      jsonPut(mut fields, "closures", Json.Array { items: items });
+    }
+
+    if (Vec.len(this.methodCalls) > 0) {
+      let mut items: Vec<Json> = Vec.new();
+
+      for (let item in this.methodCalls) {
+        Vec.push(mut items, item.toJson());
+      }
+
+      jsonPut(mut fields, "method_calls", Json.Array { items: items });
+    }
+
+    if (Vec.len(this.allocations) > 0) {
+      let mut items: Vec<Json> = Vec.new();
+
+      for (let item in this.allocations) {
+        Vec.push(mut items, item.toJson());
+      }
+
+      jsonPut(mut fields, "allocations", Json.Array { items: items });
+    }
+
+    if (Vec.len(this.assets) > 0) {
+      let mut items: Vec<Json> = Vec.new();
+
+      for (let item in this.assets) {
+        Vec.push(mut items, item.toJson());
+      }
+
+      jsonPut(mut fields, "assets", Json.Array { items: items });
+    }
+
+    if (Vec.len(this.pipelines) > 0) {
+      let mut items: Vec<Json> = Vec.new();
+
+      for (let item in this.pipelines) {
+        Vec.push(mut items, item.toJson());
+      }
+
+      jsonPut(mut fields, "pipelines", Json.Array { items: items });
+    }
+
+    if (Vec.len(this.indexDisjointness) > 0) {
+      let mut items: Vec<Json> = Vec.new();
+
+      for (let item in this.indexDisjointness) {
+        Vec.push(mut items, item.toJson());
+      }
+
+      jsonPut(mut fields, "index_disjointness", Json.Array { items: items });
+    }
+
+    if (Vec.len(this.spawns) > 0) {
+      let mut items: Vec<Json> = Vec.new();
+
+      for (let item in this.spawns) {
+        Vec.push(mut items, item.toJson());
+      }
+
+      jsonPut(mut fields, "spawns", Json.Array { items: items });
+    }
+
+    if (Vec.len(this.locks) > 0) {
+      let mut items: Vec<Json> = Vec.new();
+
+      for (let item in this.locks) {
+        Vec.push(mut items, item.toJson());
+      }
+
+      jsonPut(mut fields, "locks", Json.Array { items: items });
+    }
+
+    if (Vec.len(this.parallelLoops) > 0) {
+      let mut items: Vec<Json> = Vec.new();
+
+      for (let item in this.parallelLoops) {
+        Vec.push(mut items, item.toJson());
+      }
+
+      jsonPut(mut fields, "parallel_loops", Json.Array { items: items });
+    }
+
+    if (this.usage is .Some(usage)) {
+      jsonPut(mut fields, "usage", usage.toJson());
+    }
+
+    if (this.global is .Some(global)) {
+      jsonPut(mut fields, "global", global.toJson());
+    }
+
+    if (this.descriptor is .Some(descriptor)) {
+      jsonPut(mut fields, "descriptor", descriptor.toJson());
+    }
+
+    if (Vec.len(this.fieldLoops) > 0) {
+      let mut items: Vec<Json> = Vec.new();
+
+      for (let item in this.fieldLoops) {
+        Vec.push(mut items, item.toJson());
+      }
+
+      jsonPut(mut fields, "field_loops", Json.Array { items: items });
+    }
+
+    jsonPut(mut fields, "meta", this.meta.toJson());
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<SymbolInspectResult, String> {
+    jsonCheck(value, "struct SymbolInspectResult", "symbol type signature ownership effects effects_declared constraints declaration inherited_from signature_from closures method_calls allocations assets pipelines index_disjointness spawns locks parallel_loops usage global descriptor field_loops meta") |> try;
+    let symbolJson = jsonRequired(value, "symbol") |> try;
+    let symbol = SymbolRef.fromJson(symbolJson) |> try;
+    let typeExpr = readTypeExpr(value, "type") |> try;
+    let mut signature: Option<SemanticSignature> = Option.None;
+    let foundSignature = jsonOptional(value, "signature");
+
+    if (foundSignature is .Some(inner)) {
+      signature = Option.Some { value: SemanticSignature.fromJson(inner) |> try };
+    }
+
+    let ownershipJson = jsonRequired(value, "ownership") |> try;
+
+    let ownership = OwnershipInfo.fromJson(ownershipJson) |> try;
+    let effectsJson = jsonRequired(value, "effects") |> try;
+    let effects = EffectInfo.fromJson(effectsJson) |> try;
+    let effectsDeclared = jsonOptFlag(value, "effects_declared") |> try;
+    let constraints = jsonReadTexts(value, "constraints", true) |> try;
+    let declaration = jsonReadRange(value, "declaration") |> try;
+    let inheritedFrom = jsonReadSymbol(value, "inherited_from") |> try;
+    let signatureFrom = jsonReadSymbol(value, "signature_from") |> try;
+    let mut closures: Vec<ClosureInfo> = Vec.new();
+    let mut items = jsonReadItems(value, "closures", false) |> try;
+
+    for (let item in Vec.drain(mut items)) {
+      Vec.push(mut closures, ClosureInfo.fromJson(item) |> try);
+    }
+
+    let mut methodCalls: Vec<MethodCallInfo> = Vec.new();
+    items = jsonReadItems(value, "method_calls", false) |> try;
+
+    for (let item in Vec.drain(mut items)) {
+      Vec.push(mut methodCalls, MethodCallInfo.fromJson(item) |> try);
+    }
+
+    let mut allocations: Vec<AllocationInfo> = Vec.new();
+    items = jsonReadItems(value, "allocations", false) |> try;
+
+    for (let item in Vec.drain(mut items)) {
+      Vec.push(mut allocations, AllocationInfo.fromJson(item) |> try);
+    }
+
+    let mut assets: Vec<AssetInfo> = Vec.new();
+    items = jsonReadItems(value, "assets", false) |> try;
+
+    for (let item in Vec.drain(mut items)) {
+      Vec.push(mut assets, AssetInfo.fromJson(item) |> try);
+    }
+
+    let mut pipelines: Vec<PipelineInfo> = Vec.new();
+    items = jsonReadItems(value, "pipelines", false) |> try;
+
+    for (let item in Vec.drain(mut items)) {
+      Vec.push(mut pipelines, PipelineInfo.fromJson(item) |> try);
+    }
+
+    let mut indexDisjointness: Vec<DisjointnessFact> = Vec.new();
+    items = jsonReadItems(value, "index_disjointness", false) |> try;
+
+    for (let item in Vec.drain(mut items)) {
+      Vec.push(mut indexDisjointness, DisjointnessFact.fromJson(item) |> try);
+    }
+
+    let mut spawns: Vec<ThreadSiteInfo> = Vec.new();
+    items = jsonReadItems(value, "spawns", false) |> try;
+
+    for (let item in Vec.drain(mut items)) {
+      Vec.push(mut spawns, ThreadSiteInfo.fromJson(item) |> try);
+    }
+
+    let mut locks: Vec<ThreadSiteInfo> = Vec.new();
+    items = jsonReadItems(value, "locks", false) |> try;
+
+    for (let item in Vec.drain(mut items)) {
+      Vec.push(mut locks, ThreadSiteInfo.fromJson(item) |> try);
+    }
+
+    let mut parallelLoops: Vec<ParallelLoopInfo> = Vec.new();
+    items = jsonReadItems(value, "parallel_loops", false) |> try;
+
+    for (let item in Vec.drain(mut items)) {
+      Vec.push(mut parallelLoops, ParallelLoopInfo.fromJson(item) |> try);
+    }
+
+    let mut usage: Option<UsageInfo> = Option.None;
+    let foundUsage = jsonOptional(value, "usage");
+
+    if (foundUsage is .Some(inner)) {
+      usage = Option.Some { value: UsageInfo.fromJson(inner) |> try };
+    }
+
+    let mut global: Option<GlobalInfo> = Option.None;
+
+    if (jsonOptional(value, "global") is .Some(inner)) {
+      global = Option.Some { value: GlobalInfo.fromJson(inner) |> try };
+    }
+
+    let mut descriptor: Option<DescriptorInfo> = Option.None;
+
+    if (jsonOptional(value, "descriptor") is .Some(inner)) {
+      descriptor = Option.Some { value: DescriptorInfo.fromJson(inner) |> try };
+    }
+
+    let mut fieldLoops: Vec<FieldLoopInfo> = Vec.new();
+
+    if (jsonOptional(value, "field_loops") is .Some(inner)) {
+      let listed = jsonItemsIn(copyJson(inner));
+
+      for (let item in listed) {
+        Vec.push(mut fieldLoops, FieldLoopInfo.fromJson(copyJson(item)) |> try);
+      }
+    }
+
+    let meta = jsonReadMeta(value) |> try;
+
+    return Result.Ok {
+      value: SymbolInspectResult {
+        symbol: symbol;
+        typeExpr: typeExpr;
+        signature: signature;
+        ownership: ownership;
+        effects: effects;
+        effectsDeclared: effectsDeclared;
+        constraints: constraints;
+        declaration: declaration;
+        inheritedFrom: inheritedFrom;
+        signatureFrom: signatureFrom;
+        closures: closures;
+        methodCalls: methodCalls;
+        allocations: allocations;
+        assets: assets;
+        pipelines: pipelines;
+        indexDisjointness: indexDisjointness;
+        spawns: spawns;
+        locks: locks;
+        parallelLoops: parallelLoops;
+        usage: usage;
+        global: global;
+        descriptor: descriptor;
+        fieldLoops: fieldLoops;
+        meta: meta;
+      };
+    };
+  }
+}
+
+impl TypeInspectResult = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "type", this.typeRef.toJson());
+
+    if (Vec.len(this.typeParameters) > 0) {
+      jsonPut(mut fields, "type_parameters", jsonTexts(this.typeParameters));
+    }
+
+    if (Vec.len(this.constantParameters) > 0) {
+      jsonPut(mut fields, "constant_parameters", jsonTexts(this.constantParameters));
+    }
+
+    jsonPut(mut fields, "kind", this.kind.toJson());
+    let mut items: Vec<Json> = Vec.new();
+
+    for (let item in this.fields) {
+      Vec.push(mut items, item.toJson());
+    }
+
+    jsonPut(mut fields, "fields", Json.Array { items: items });
+    let mut variants: Vec<Json> = Vec.new();
+
+    for (let item in this.variants) {
+      Vec.push(mut variants, item.toJson());
+    }
+
+    jsonPut(mut fields, "variants", Json.Array { items: variants });
+
+    if (Vec.len(this.associatedTypes) > 0) {
+      jsonPut(mut fields, "associated_types", jsonTexts(this.associatedTypes));
+    }
+
+    if (Vec.len(this.traits) > 0) {
+      let mut traits: Vec<Json> = Vec.new();
+
+      for (let item in this.traits) {
+        Vec.push(mut traits, item.toJson());
+      }
+
+      jsonPut(mut fields, "traits", Json.Array { items: traits });
+    }
+
+    if (this.tableOptions is .Some(options)) {
+      jsonPut(mut fields, "table", options.toJson());
+    }
+
+    if (this.threadSafety is .Some(safety)) {
+      jsonPut(mut fields, "thread_safety", safety.toJson());
+    }
+
+    if (Vec.len(this.derivedTraits) > 0) {
+      let mut derived: Vec<Json> = Vec.new();
+
+      for (let item in this.derivedTraits) {
+        Vec.push(mut derived, item.toJson());
+      }
+
+      jsonPut(mut fields, "derived_traits", Json.Array { items: derived });
+    }
+
+    if (this.base is .Some(base)) {
+      jsonPut(mut fields, "base", base.toJson());
+    }
+
+    jsonPut(mut fields, "meta", this.meta.toJson());
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<TypeInspectResult, String> {
+    jsonCheck(value, "struct TypeInspectResult", "type type_parameters constant_parameters kind fields variants associated_types traits table thread_safety derived_traits base meta") |> try;
+    let typeRefJson = jsonRequired(value, "type") |> try;
+    let typeRef = TypeRef.fromJson(typeRefJson) |> try;
+    let typeParameters = jsonReadTexts(value, "type_parameters", false) |> try;
+    let constantParameters = jsonReadTexts(value, "constant_parameters", false) |> try;
+    let kindJson = jsonRequired(value, "kind") |> try;
+    let kind = TypeDefinitionKind.fromJson(kindJson) |> try;
+    let mut infos: Vec<SemanticFieldInfo> = Vec.new();
+    let mut items = jsonReadItems(value, "fields", true) |> try;
+
+    for (let item in Vec.drain(mut items)) {
+      Vec.push(mut infos, SemanticFieldInfo.fromJson(item) |> try);
+    }
+
+    let mut variants: Vec<SemanticVariantInfo> = Vec.new();
+    items = jsonReadItems(value, "variants", true) |> try;
+
+    for (let item in Vec.drain(mut items)) {
+      Vec.push(mut variants, SemanticVariantInfo.fromJson(item) |> try);
+    }
+
+    let associatedTypes = jsonReadTexts(value, "associated_types", false) |> try;
+    let mut traits: Vec<TypeExpr> = Vec.new();
+    items = jsonReadItems(value, "traits", false) |> try;
+
+    for (let item in Vec.drain(mut items)) {
+      Vec.push(mut traits, TypeExpr.fromJson(item) |> try);
+    }
+
+    let mut tableOptions: Option<TableInfo> = Option.None;
+    let foundTable = jsonOptional(value, "table");
+
+    if (foundTable is .Some(inner)) {
+      tableOptions = Option.Some { value: TableInfo.fromJson(inner) |> try };
+    }
+
+    let mut threadSafety: Option<ThreadSafetyInfo> = Option.None;
+    let foundSafety = jsonOptional(value, "thread_safety");
+
+    if (foundSafety is .Some(inner)) {
+      threadSafety = Option.Some { value: ThreadSafetyInfo.fromJson(inner) |> try };
+    }
+
+    let mut derivedTraits: Vec<DerivedTraitInfo> = Vec.new();
+    items = jsonReadItems(value, "derived_traits", false) |> try;
+
+    for (let item in Vec.drain(mut items)) {
+      Vec.push(mut derivedTraits, DerivedTraitInfo.fromJson(item) |> try);
+    }
+
+    let base = readTypeExpr(value, "base") |> try;
+    let meta = jsonReadMeta(value) |> try;
+
+    return Result.Ok {
+      value: TypeInspectResult {
+        typeRef: typeRef;
+        typeParameters: typeParameters;
+        constantParameters: constantParameters;
+        kind: kind;
+        fields: infos;
+        variants: variants;
+        associatedTypes: associatedTypes;
+        traits: traits;
+        tableOptions: tableOptions;
+        threadSafety: threadSafety;
+        derivedTraits: derivedTraits;
+        base: base;
+        meta: meta;
+      };
+    };
+  }
+}
+
+impl LayoutInspectResult = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "type", this.typeRef.toJson());
+    jsonPut(mut fields, "target", jsonText(this.target));
+    jsonPut(mut fields, "representation", this.representation.toJson());
+    jsonPut(mut fields, "size", jsonU64(this.size));
+    jsonPut(mut fields, "alignment", jsonU64(this.alignment));
+    let mut items: Vec<Json> = Vec.new();
+
+    for (let item in this.fields) {
+      Vec.push(mut items, item.toJson());
+    }
+
+    jsonPut(mut fields, "fields", Json.Array { items: items });
+    jsonPut(mut fields, "padding", jsonU64(this.padding));
+
+    if (this.unionFacts is .Some(facts)) {
+      jsonPut(mut fields, "union", facts.toJson());
+    }
+
+    if (this.tableFacts is .Some(facts)) {
+      jsonPut(mut fields, "table", facts.toJson());
+    }
+
+    jsonPutOptText(mut fields, "c_declaration", this.cDeclaration);
+    jsonPut(mut fields, "meta", this.meta.toJson());
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<LayoutInspectResult, String> {
+    jsonCheck(value, "struct LayoutInspectResult", "type target representation size alignment fields padding union table c_declaration meta") |> try;
+    let typeRefJson = jsonRequired(value, "type") |> try;
+    let typeRef = TypeRef.fromJson(typeRefJson) |> try;
+    let target = jsonReadText(value, "target") |> try;
+    let representationJson = jsonRequired(value, "representation") |> try;
+    let representation = Representation.fromJson(representationJson) |> try;
+    let size = jsonReadU64(value, "size") |> try;
+    let alignment = jsonReadU64(value, "alignment") |> try;
+    let mut infos: Vec<LayoutFieldInfo> = Vec.new();
+    let mut items = jsonReadItems(value, "fields", true) |> try;
+
+    for (let item in Vec.drain(mut items)) {
+      Vec.push(mut infos, LayoutFieldInfo.fromJson(item) |> try);
+    }
+
+    let padding = jsonReadU64(value, "padding") |> try;
+    let mut unionFacts: Option<UnionFacts> = Option.None;
+    let foundUnion = jsonOptional(value, "union");
+
+    if (foundUnion is .Some(inner)) {
+      unionFacts = Option.Some { value: UnionFacts.fromJson(inner) |> try };
+    }
+
+    let mut tableFacts: Option<TableFacts> = Option.None;
+    let foundTable = jsonOptional(value, "table");
+
+    if (foundTable is .Some(inner)) {
+      tableFacts = Option.Some { value: TableFacts.fromJson(inner) |> try };
+    }
+
+    let cDeclaration = jsonReadOptText(value, "c_declaration") |> try;
+    let meta = jsonReadMeta(value) |> try;
+
+    return Result.Ok {
+      value: LayoutInspectResult {
+        typeRef: typeRef;
+        target: target;
+        representation: representation;
+        size: size;
+        alignment: alignment;
+        fields: infos;
+        padding: padding;
+        unionFacts: unionFacts;
+        tableFacts: tableFacts;
+        cDeclaration: cDeclaration;
+        meta: meta;
+      };
+    };
+  }
+}
+
+impl LayoutFieldInfo = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "name", jsonText(this.name));
+    jsonPut(mut fields, "offset", jsonU64(this.offset));
+    jsonPut(mut fields, "size", jsonU64(this.size));
+    jsonPut(mut fields, "padding", jsonU64(this.padding));
+    jsonPut(mut fields, "alignment", jsonU64(this.alignment));
+    jsonPut(mut fields, "type", this.typeField.toJson());
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<LayoutFieldInfo, String> {
+    jsonCheck(value, "struct LayoutFieldInfo", "name offset size padding alignment type") |> try;
+    let name = jsonReadText(value, "name") |> try;
+    let offset = jsonReadU64(value, "offset") |> try;
+    let size = jsonReadU64(value, "size") |> try;
+    let padding = jsonReadU64(value, "padding") |> try;
+    let alignment = jsonReadU64(value, "alignment") |> try;
+    let typeFieldJson = jsonRequired(value, "type") |> try;
+    let typeField = LayoutFieldType.fromJson(typeFieldJson) |> try;
+
+    return Result.Ok {
+      value: LayoutFieldInfo {
+        name: name;
+        offset: offset;
+        size: size;
+        padding: padding;
+        alignment: alignment;
+        typeField: typeField;
+      };
+    };
+  }
+}
+
+export let jsonCheckedPackages(packages: Vec<CheckedPackage>): Json {
+  let mut items: Vec<Json> = Vec.new();
+
+  for (let package in packages) {
+    Vec.push(mut items, package.toJson());
+  }
+
+  return Json.Array { items: items };
+}
+
+impl CheckedPackage = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "name", jsonText(this.name));
+    jsonPut(mut fields, "folder", jsonText(this.folder));
+
+    let source = if (this.fromPath) {
+      "path"
+    }
+    else {
+      "git"
+    };
+
+    jsonPut(mut fields, "source", jsonText(source));
+
+    if (this.links is .Some(links)) {
+      jsonPut(mut fields, "links", jsonTexts(links));
+    }
+
+    if (this.cSources is .Some(sources)) {
+      jsonPut(mut fields, "c_sources", jsonTexts(sources));
+    }
+
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<CheckedPackage, String> {
+    jsonCheck(value, "struct CheckedPackage", "name folder source links c_sources") |> try;
+    let source = jsonReadText(value, "source") |> try;
+
+    return Result.Ok {
+      value: CheckedPackage {
+        name: jsonReadText(value, "name") |> try;
+        folder: jsonReadText(value, "folder") |> try;
+        fromPath: source == "path";
+        links: optionalTexts(value, "links") |> try;
+        cSources: optionalTexts(value, "c_sources") |> try;
+      };
+    };
+  }
+}
+
+impl CodeCheckResult = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "diagnostics", jsonDiagnostics(this.diagnostics));
+    let mut facts: Vec<Json> = Vec.new();
+
+    for (let fact in this.safetyFacts) {
+      Vec.push(mut facts, fact.toJson());
+    }
+
+    jsonPut(mut fields, "safety_facts", Json.Array { items: facts });
+    let mut externs: Vec<Json> = Vec.new();
+
+    for (let item in this.externItems) {
+      Vec.push(mut externs, item.toJson());
+    }
+
+    jsonPut(mut fields, "extern_items", Json.Array { items: externs });
+    jsonPut(mut fields, "checked_files", jsonTexts(this.checkedFiles));
+
+    if (this.packages is .Some(listed)) {
+      jsonPut(mut fields, "packages", jsonCheckedPackages(listed.clone()));
+    }
+
+    if (!isZero(this.testsLeft)) {
+      jsonPut(mut fields, "tests_left", jsonU64(u64.fromLossy(this.testsLeft)));
+    }
+
+    if (this.fixed is .Some(fixed)) {
+      jsonPut(mut fields, "fixed", jsonDiagnostics(fixed));
+    }
+
+    jsonPut(mut fields, "meta", this.meta.toJson());
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<CodeCheckResult, String> {
+    jsonCheck(value, "struct CodeCheckResult", "diagnostics safety_facts extern_items checked_files packages tests_left fixed meta") |> try;
+    let diagnostics = jsonReadDiagnostics(value, "diagnostics", true) |> try;
+    let mut safetyFacts: Vec<SafetyFact> = Vec.new();
+    let mut items = jsonReadItems(value, "safety_facts", false) |> try;
+
+    for (let item in Vec.drain(mut items)) {
+      Vec.push(mut safetyFacts, SafetyFact.fromJson(item) |> try);
+    }
+
+    let mut externItems: Vec<ExternItemInfo> = Vec.new();
+    items = jsonReadItems(value, "extern_items", false) |> try;
+
+    for (let item in Vec.drain(mut items)) {
+      Vec.push(mut externItems, ExternItemInfo.fromJson(item) |> try);
+    }
+
+    let checkedFiles = jsonReadTexts(value, "checked_files", true) |> try;
+    let mut packages: Option<Vec<CheckedPackage>> = Option.None;
+
+    if (Option.isSome(jsonOptional(value, "packages"))) {
+      let mut listed: Vec<CheckedPackage> = Vec.new();
+      let mut entries = jsonReadItems(value, "packages", true) |> try;
+
+      for (let entry in Vec.drain(mut entries)) {
+        Vec.push(mut listed, CheckedPackage.fromJson(entry) |> try);
+      }
+
+      packages = Option.Some { value: listed };
+    }
+
+    let mut testsLeft: usize = 0;
+
+    if (value.get("tests_left") is .Some(found)) {
+      testsLeft = usize.fromLossy(jsonU64Of(found, "usize") |> try);
+    }
+
+    let mut fixed: Option<Vec<Diagnostic>> = Option.None;
+
+    if (Option.isSome(jsonOptional(value, "fixed"))) {
+      fixed = Option.Some { value: jsonReadDiagnostics(value, "fixed", true) |> try };
+    }
+
+    let meta = jsonReadMeta(value) |> try;
+
+    return Result.Ok {
+      value: CodeCheckResult {
+        diagnostics: diagnostics;
+        safetyFacts: safetyFacts;
+        externItems: externItems;
+        checkedFiles: checkedFiles;
+        packages: packages;
+        testsLeft: testsLeft;
+        fixed: fixed;
+        meta: meta;
+      };
+    };
+  }
+}
+
+impl CodeFixResult = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "edits", jsonEdits(this.edits));
+    jsonPut(mut fields, "fixed", jsonDiagnostics(this.fixed));
+    jsonPut(mut fields, "diagnostics", jsonDiagnostics(this.diagnostics));
+    jsonPut(mut fields, "snapshot", jsonText(this.snapshot));
+    jsonPut(mut fields, "meta", this.meta.toJson());
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<CodeFixResult, String> {
+    jsonCheck(value, "struct CodeFixResult", "edits fixed diagnostics snapshot meta") |> try;
+    let edits = jsonReadEdits(value, "edits") |> try;
+    let fixed = jsonReadDiagnostics(value, "fixed", true) |> try;
+    let diagnostics = jsonReadDiagnostics(value, "diagnostics", true) |> try;
+    let snapshot = jsonReadText(value, "snapshot") |> try;
+    let meta = jsonReadMeta(value) |> try;
+
+    return Result.Ok {
+      value: CodeFixResult {
+        edits: edits;
+        fixed: fixed;
+        diagnostics: diagnostics;
+        snapshot: snapshot;
+        meta: meta;
+      };
+    };
+  }
+}
+
+impl CodeFormatResult = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "edits", jsonEdits(this.edits));
+    let mut skipped: Vec<Json> = Vec.new();
+
+    for (let item in this.skipped) {
+      Vec.push(mut skipped, item.toJson());
+    }
+
+    jsonPut(mut fields, "skipped", Json.Array { items: skipped });
+    jsonPut(mut fields, "snapshot", jsonText(this.snapshot));
+    jsonPut(mut fields, "meta", this.meta.toJson());
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<CodeFormatResult, String> {
+    jsonCheck(value, "struct CodeFormatResult", "edits skipped snapshot meta") |> try;
+    let edits = jsonReadEdits(value, "edits") |> try;
+    let mut skipped: Vec<FormatSkipped> = Vec.new();
+    let mut items = jsonReadItems(value, "skipped", true) |> try;
+
+    for (let item in Vec.drain(mut items)) {
+      Vec.push(mut skipped, FormatSkipped.fromJson(item) |> try);
+    }
+
+    let snapshot = jsonReadText(value, "snapshot") |> try;
+    let meta = jsonReadMeta(value) |> try;
+
+    return Result.Ok {
+      value: CodeFormatResult { edits: edits; skipped: skipped; snapshot: snapshot; meta: meta };
+    };
+  }
+}
+
+impl FormatSkipped = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "path", jsonText(this.path));
+    jsonPut(mut fields, "reason", jsonText(this.reason));
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<FormatSkipped, String> {
+    jsonCheck(value, "struct FormatSkipped", "path reason") |> try;
+    let path = jsonReadText(value, "path") |> try;
+    let reason = jsonReadText(value, "reason") |> try;
+    return Result.Ok { value: FormatSkipped { path: path; reason: reason } };
+  }
+}
+
+impl RenameResult = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "edits", jsonEdits(this.edits));
+    jsonPut(mut fields, "snapshot", jsonText(this.snapshot));
+    jsonPut(mut fields, "meta", this.meta.toJson());
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<RenameResult, String> {
+    jsonCheck(value, "struct RenameResult", "edits snapshot meta") |> try;
+    let edits = jsonReadEdits(value, "edits") |> try;
+    let snapshot = jsonReadText(value, "snapshot") |> try;
+    let meta = jsonReadMeta(value) |> try;
+    return Result.Ok { value: RenameResult { edits: edits; snapshot: snapshot; meta: meta } };
+  }
+}
+
+impl CodeExplainResult = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "code", jsonText(this.code));
+    jsonPut(mut fields, "summary", jsonText(this.summary));
+    jsonPut(mut fields, "rule", jsonText(this.rule));
+    jsonPut(mut fields, "cause", jsonText(this.cause));
+    let mut repairs: Vec<Json> = Vec.new();
+
+    for (let repair in this.repairs) {
+      Vec.push(mut repairs, repair.toJson());
+    }
+
+    jsonPut(mut fields, "repairs", Json.Array { items: repairs });
+    jsonPut(mut fields, "meta", this.meta.toJson());
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<CodeExplainResult, String> {
+    jsonCheck(value, "struct CodeExplainResult", "code summary rule cause repairs meta") |> try;
+    let code = jsonReadText(value, "code") |> try;
+    let summary = jsonReadText(value, "summary") |> try;
+    let rule = jsonReadText(value, "rule") |> try;
+    let cause = jsonReadText(value, "cause") |> try;
+    let mut repairs: Vec<Repair> = Vec.new();
+    let mut items = jsonReadItems(value, "repairs", true) |> try;
+
+    for (let item in Vec.drain(mut items)) {
+      Vec.push(mut repairs, Repair.fromJson(item) |> try);
+    }
+
+    let meta = jsonReadMeta(value) |> try;
+
+    return Result.Ok {
+      value: CodeExplainResult {
+        code: code;
+        summary: summary;
+        rule: rule;
+        cause: cause;
+        repairs: repairs;
+        meta: meta;
+      };
+    };
+  }
+}
+
+impl ContinuationState = {
+  let toJson(this): Json {
+    let mut fields: Vec<JsonField> = Vec.new();
+    jsonPut(mut fields, "method", jsonText(this.method));
+    jsonPut(mut fields, "fingerprint", jsonText(this.fingerprint));
+    let mut offsets: Vec<JsonField> = Vec.new();
+
+    for (let entry in OrderedMap.entries(this.offsets)) {
+      jsonPut(mut offsets, entry.key, jsonU64(u64.fromLossy(entry.value)));
+    }
+
+    jsonPut(mut fields, "offsets", Json.Object { fields: offsets });
+    jsonPutOptText(mut fields, "snapshot", this.snapshot);
+    return jsonObject(move fields);
+  }
+
+  let fromJson(value: Json): Result<ContinuationState, String> {
+    jsonCheck(value, "struct ContinuationState", "method fingerprint offsets snapshot") |> try;
+    let method = jsonReadText(value, "method") |> try;
+    let fingerprint = jsonReadText(value, "fingerprint") |> try;
+    let found = jsonRequired(value, "offsets") |> try;
+
+    if (!(found is .Object { fields: _ })) {
+      return Result.Err { error: jsonInvalidType(found, "a map") };
+    }
+
+    let mut offsets: OrderedMap<String, usize> = OrderedMap.new();
+    let mut entries = jsonFieldsOf(move found);
+
+    for (let entry in Vec.drain(mut entries)) {
+      let offset = jsonU64Of(entry.value, "usize") |> try;
+      OrderedMap.insert(mut offsets, entry.key.clone(), usize.fromLossy(offset));
+    }
+
+    let snapshot = jsonReadOptText(value, "snapshot") |> try;
+
+    return Result.Ok {
+      value: ContinuationState {
+        method: method;
+        fingerprint: fingerprint;
+        offsets: offsets;
+        snapshot: snapshot;
+      };
+    };
+  }
+}
+
+export let methods(): Vec<String> {
+  let names: Array<str, 29> = [
+    "sai.initialize",
+    "symbol.resolve",
+    "symbol.inspect",
+    "type.inspect",
+    "layout.inspect",
+    "code.check",
+    "code.explain",
+    "code.fix",
+    "code.format",
+    "refactor.rename",
+    "symbol.at",
+    "symbol.references",
+    "scope.names",
+    "symbol.outline",
+    "signature.help",
+    "symbol.search",
+    "symbol.implementations",
+    "tokens.classify",
+    "hints.list",
+    "module.imports",
+    "symbol.graph",
+    "performance.inspect",
+    "change.analyze",
+    "test.run",
+    "test.list",
+    "project.describe",
+    "context.render",
+    "signature.change",
+    "run.watch",
+  ];
+
+  let mut listed: Vec<String> = Vec.new();
+
+  for (let name in names) {
+    Vec.push(mut listed, String.from(name));
+  }
+
+  return listed;
+}
+
+export let defaultMaxBytes(): u32 { return 262144; }
+
+export let defaultMaxItems(): u32 { return 200; }
+
+export let maximumMaxBytes(): u32 { return 4194304; }
+
+export let maximumMaxItems(): u32 { return 2000; }
+
+// How many snapshots `History` keeps.
+export let historyLength(): usize { return 16; }
+
+// How an SAI error reads to a person: on the command line and in the
+// language server's messages.
+export let saiError(error: SaiCallError): String {
+  return match (error) {
+    | MethodNotFound => {
+        String.from("the SAI method doesn't exist")
+      }
+    | InvalidParams { message } => {
+        message.clone()
+      }
+    | Internal { message } => {
+        message.clone()
+      }
+    | Cancelled => {
+        String.from("the check was stopped for newer text")
+      }
+    | Operation { error: failure } => {
+        let details = Result.expect(failure.details.write(), "SAI details hold no float");
+        "{failure.saiCode} {details}"
+      }
+  };
+}
+
+export let isZero(count: usize): bool { return count == 0; }
+
+// The texts under `key`, `None` when the field is absent.
+let optionalTexts(value: Json, key: str): Result<Option<Vec<String>>, String> {
+  if (value.get(key) is .Some(_)) {
+    return Result.Ok { value: Option.Some { value: jsonReadTexts(value, key, true) |> try } };
+  }
+
+  return Result.Ok { value: Option.None };
+}

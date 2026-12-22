@@ -1,0 +1,114 @@
+import driver:test_helpers(analyzeSource, checkSource);
+import ownership:test_helpers(countCode, pTypes);
+
+
+// Allocation and dynamic dispatch are separate facts (03 §09.01).
+test "acceptsReportingBoxAllocationAndDynamicCallsAsSeparateFacts" {
+  let output = analyzeSource("type Bin = \{ value: i32; }", "let make(): Box<dyn Fn(i32) -> i32> \{ return Box.new((x: i32) => \{ return x + 1; }); }let main(): i32 \{ let f = make(); return f(1); }");
+  assert(Vec.len(output.diagnostics) == 0);
+  let mut allocations: usize = 0;
+  let mut dynamic: usize = 0;
+
+  for (let fact in output.safetyFacts) {
+    if (fact.operation is SafetyOperation.Allocate) {
+      allocations += 1;
+    }
+
+    if (fact.operation is SafetyOperation.DynamicCall) {
+      dynamic += 1;
+    }
+  }
+
+  assert(allocations == 1);
+  assert(dynamic == 1);
+}
+
+// A box owns its value (02 §07.06.02). `let x: Bin = b;` moves the
+// value out and frees the box, so `b` is moved; a `Copy` value is copied.
+test "rejectsUsingABoxAfterMovingItsValueOut" {
+  let types = "type Bin = \{ value: i32; }";
+
+  let bodies: Array<str, 3> = [
+    "let b = Box.new(Bin \{ value: 1; }); let x: Bin = b; return b.value;",
+    "let b = Box.new(Bin \{ value: 1; }); let x: Bin = b; let y: Bin = b; return 0;",
+    "let mut b = Box.new(Bin \{ value: 1; }); let x: Bin = b; b = Bin \{ value: 2; }; return 0;",
+  ];
+
+  for (let body in bodies) {
+    let diagnostics = checkSource(types, "let main(): i32 \{ {body} }");
+    assert(countCode(diagnostics, "O0001") == 1);
+  }
+
+  let copied = checkSource(types, "let main(): i32 \{ let mut b = Box.new(1); let x: i32 = b; b = x + 1; return b; }");
+  assert(Vec.len(copied) == 0);
+}
+
+// A box made with `Box.newIn(x, &arena)` borrows the arena (02 §06.03): it
+// can't outlive it, and the arena can't move while the box exists.
+test "rejectsAnArenaBoxOutlivingItsArena" {
+  let types = "type Bin = \{ value: i32; }";
+  let source = "let consume(move arena: Arena) \{ }";
+
+  let cases: Array<(str, str), 7> = [
+    ("let make(): Box<Bin, Arena> \{ let arena = Arena.new(); return Box.newIn(Bin \{ value: 1; }, arena); }", "O0005"),
+    ("let make(): Box<Bin, Arena> \{ let arena = Arena.new(); let b = Box.newIn(Bin \{ value: 1; }, arena); return b; }", "O0005"),
+    ("let main(): i32 \{ let arena = Arena.new(); let b = Box.newIn(Bin \{ value: 1; }, arena); consume(move arena); return b.value; }", "O0004"),
+    ("let main() \{ let arena = Arena.new(); let b = Box.newIn(Bin \{ value: 1; }, arena); consume(move arena); }", "O0004"),
+    // A box built in a branch holds the borrow too.
+    ("let main(): i32 \{ let arena = Arena.new(); let b = if (true) \{ Box.newIn(Bin \{ value: 1; }, arena) } else \{ Box.newIn(Bin \{ value: 2; }, arena) }; consume(move arena); return b.value; }", "O0004"),
+    ("let main(): i32 \{ let arena = Arena.new(); let b = if (true) \{ Box.newIn(Bin \{ value: 1; }, arena) } else \{ Box.newIn(Bin \{ value: 2; }, arena) }; consume(move arena); return b.value; }", "O0004"),
+    ("let keep(move b: Box<Bin, Arena>) \{ }let main() \{ let arena = Arena.new(); let b = Box.newIn(Bin \{ value: 1; }, arena); keep(move b); }", "O0005"),
+  ];
+
+  for (let (body, code) in cases) {
+    let diagnostics = checkSource(types, "{source} {body}");
+    assert(countCode(diagnostics, code) == 1);
+  }
+
+  let scoped = checkSource(types, "{source} let main(): i32 \{ let arena = Arena.new(); let b = Box.newIn(Bin \{ value: 1; }, arena); let v = b.value; let t = Box.tryNewIn(2, arena); return v; }let make(arena: Arena): Box<Bin, Arena> \{ return Box.newIn(Bin \{ value: 1; }, arena); }");
+  assert(Vec.len(scoped) == 0);
+}
+
+test "rejectsAVecInAnArenaOutlivingIt" {
+  let source = "let consume(move arena: Arena) \{ }";
+
+  let cases: Array<(str, str), 4> = [
+    ("let make(): Vec<i32, Arena> \{ let arena = Arena.new(); return Vec.newIn(arena); }", "O0005"),
+    ("let make(): Vec<i32, Arena> \{ let arena = Arena.new(); let v = Vec.newIn(arena); return v; }", "O0005"),
+    ("let main(): usize \{ let arena = Arena.new(); let v: Vec<i32, Arena> = Vec.newIn(arena); consume(move arena); return Vec.len(v); }", "O0004"),
+    ("let make(): String<Arena> \{ let arena = Arena.new(); return String.newIn(arena); }", "O0005"),
+  ];
+
+  for (let (body, code) in cases) {
+    let diagnostics = checkSource("", "{source} {body}");
+    assert(countCode(diagnostics, code) == 1);
+
+    if (code == "O0005") {
+      // The message names the collection.
+      let mut named = false;
+
+      for (let diagnostic in diagnostics) {
+        if (diagnostic.message.contains("` in an `Arena`") && !diagnostic.message.contains("box")) {
+          named = true;
+        }
+      }
+
+      assert(named);
+    }
+  }
+
+  let scoped = checkSource("", "let main(): usize \{ let arena = Arena.new(); let mut v: Vec<i32, Arena> = Vec.newIn(arena); Vec.push(mut v, 1); return Vec.len(v); }");
+  assert(Vec.len(scoped) == 0);
+}
+
+// A re-pointed box holds its new source: moving it while the box is used
+// is rejected.
+test "rejectsMovingTheSourceARepointedBoxHolds" {
+  let diagnostics = checkSource(pTypes(), "let take(move p: P) \{ } let main(): i32 \{ let p = P \{ x: 1; }; let q = P \{ x: 2; }; let mut b: Box<View<P>> = Box.new(p); b = q; take(move q); return b.x; }");
+  assert(countCode(diagnostics, "O0004") == 1);
+
+  // The box is re-pointed, not rejected.
+  for (let diagnostic in diagnostics) {
+    assert(!diagnostic.message.contains("only a reference local"));
+  }
+}

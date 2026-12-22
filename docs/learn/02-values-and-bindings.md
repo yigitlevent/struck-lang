@@ -243,7 +243,7 @@ Struck has no `break` or `continue`. A loop that must stop early becomes a funct
 
 ### How deep blocks go
 
-Each `if`, `else` and loop body inside another is one level deeper. A function whose blocks nest 4 or 5 levels deep gets the warning W0003, and one deeper than 5 is the error P0027. Join conditions with `&&`, return early, or move the inner part into its own function.
+Each `if`, `else` and loop body inside another is one level deeper. A function whose blocks nest 6 or 7 levels deep gets the warning W0003, and one deeper than 7 is the error P0027. Join conditions with `&&`, return early, or move the inner part into its own function.
 
 ## Exercise
 

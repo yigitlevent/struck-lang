@@ -1,0 +1,136 @@
+import driver(checkProject);
+import driver:test_helpers(mainRoot);
+import interp(runWithInputs);
+import interp:run_pins(assertPinnedRun, givenText);
+import project:scan(loadProject);
+import verify:globals(checkProgram);
+
+
+// The runs the interpreter's tests share (04 §11.01.06): a project written
+// to a fresh folder, checked, and its `main` run.
+
+// The schema and code of `Guard`, whose destructor logs it.
+export let guardSchema(): str {
+  return "type Guard = \{ id: i32; } impl Guard = \{ let drop(mut this): unit; }";
+}
+
+export let guardSource(): str { return "impl Guard = \{ let drop(this) \{ } }"; }
+
+// Checks a project of a schema and a code module and runs its `main`.
+export let runMain(types: str, source: str): Run { return runProject(mainRoot(types, source)); }
+
+// Checks the project at `root` and runs its `main`.
+export let runProject(root: str): Run { return runProjectWith(root, Limits.none()); }
+
+// `runProject` within `limits`.
+export let runProjectWith(root: str, limits: Limits): Run {
+  return runProjectGiven(root, limits, RunInputs.empty());
+}
+
+// `runProjectWith`, the run given `inputs` (04 §11.01.06 "Run inputs"). The
+// project must check without errors.
+export let runProjectGiven(root: str, limits: Limits, inputs: RunInputs): Run {
+  let run = runProjectUnpinned(root, limits, inputs);
+  assertPinnedRun(run, root, givenText(limits, inputs));
+  return run;
+}
+
+// `runProjectGiven` without the check against the run's pin: what the
+// conformance sweep runs, which pins its runs in the manifest.
+export let runProjectUnpinned(root: str, limits: Limits, inputs: RunInputs): Run {
+  let project = Result.expect(loadProject(root), "the project loads");
+  let checked = checkProgram(move project);
+
+  for (let diagnostic in checked.analysis.diagnostics) {
+    if (diagnostic.severity is .Error) {
+      panic("the program must check: {diagnostic.code} {diagnostic.message}");
+    }
+  }
+
+  return runWithInputs(checked, "main", limits, inputs);
+}
+
+// What `main` returned, rendered.
+export let returns(types: str, source: str): String {
+  let run = runMain(types, source);
+  let outcome: View<InterpOutcome> = run.outcome;
+
+  if (outcome is .Returned(value)) {
+    return value.clone();
+  }
+
+  panic("expected a return, got {outcomeText(run)}");
+}
+
+// The abort `main` ended with, and the report the hook recorded for it.
+export let aborts(types: str, source: str): (Abort, String) {
+  let run = runMain(types, source);
+
+  return match (run.outcome) {
+    | Aborted { abort }    => { (abort, Option.expect(move run.report, "an abort has a report")) }
+    | Returned { value }   => { panic("expected an abort, got a return of {value}") }
+    | Exited { code }      => { panic("expected an abort, got exit {code}") }
+    | Unsupported { what } => { panic("expected an abort, got unsupported {what}") }
+    | Fault { what }       => { panic("expected an abort, got fault {what}") }
+    | Limit { limit: _ }   => { panic("expected an abort, got a limit") }
+  };
+}
+
+// Runs `main` with `Guard` declared: how it ended and the destruction log.
+export let drops(types: str, source: str): (InterpOutcome, Vec<String>) {
+  let run = runMain("{guardSchema()}{types}", "{guardSource()}{source}");
+  return (run.outcome, run.destroyed);
+}
+
+// Runs `main` with an allocation budget: at most `budget` live allocations,
+// as a test or a fixture's `run` sets it.
+export let runWithBudget(types: str, source: str, budget: usize): Run {
+  let mut limits = Limits.none();
+  limits.budget = Option.Some(budget);
+  return runProjectWith(mainRoot(types, source), limits);
+}
+
+// How a run ended, as a failure names it.
+export let outcomeText(run: Run): String {
+  let outcome: View<InterpOutcome> = run.outcome;
+
+  return match (outcome) {
+    | Returned { value } => {
+        "returned {value}"
+      }
+    | Aborted { abort: _ } => {
+        let report = Option.unwrapOr(run.report.clone(), String.from("?"));
+        "aborted {report}"
+      }
+    | Exited { code } => {
+        "exited {code}"
+      }
+    | Unsupported { what } => {
+        "unsupported {what}"
+      }
+    | Fault { what } => {
+        "fault {what}"
+      }
+    | Limit { limit } => {
+        "limit {limitName(limit)}"
+      }
+  };
+}
+
+let limitName(limit: Limit): str {
+  return match (limit) {
+    | Steps   => { "Steps" }
+    | Depth   => { "Depth" }
+    | Stopped => { "Stopped" }
+  };
+}
+
+// The tables of the table tests (02 §07.02).
+export let tablesSchema(): str {
+  return "type Vec2 = \{ x: i32; y: i32; } impl Vec2 = \{ when Copy; }@handles table Player \{ id: i32; position: Vec2; health: i32; }table Particle \{ @flatten position: Vec2; mass: i32; }";
+}
+
+// The helpers of the table mutation tests (02 §07.04).
+export let tableIds(): str {
+  return "let id(found: Option<Row<Player>>): i32 \{return match (found) \{ Some \{ value: r } => \{ r.id } None => \{ 0 } };}let make(n: i32): Player \{ return Player \{ id: n; position: Vec2 \{ x: n; y: 0; }; health: n * 10; }; }";
+}

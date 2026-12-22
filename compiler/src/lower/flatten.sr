@@ -1,0 +1,419 @@
+// Flattened fields of tables in lowering (02 §07.01–§07.02): a row record's
+// `@flatten` field has no column of its own, only one per field of its
+// record. `t.f.x` is such a column, `t.f[i].x` and `row.f.x` its element,
+// and `t.f[i]` and `row.f` are read whole by gathering the subfields (the
+// checker allows it for `Copy` types) and written whole by scattering them.
+
+import lower:common(placeDeref, placeField, usizeConstant);
+import typecheck(isPreludeType);
+
+
+// `ty` with the references around it followed.
+let throughReferences(ty: Type): Type {
+  if (ty is .Reference { mutable: _, target }) {
+    let inner: View<Type> = target;
+
+    return throughReferences(inner);
+  }
+
+  return ty.clone();
+}
+
+// `ty` with the pointers around it followed.
+let throughPointers(ty: IrType): IrType {
+  if (ty is .Ptr { mutable: _, target }) {
+    let inner: View<IrType> = target;
+
+    return throughPointers(inner);
+  }
+
+  return ty.clone();
+}
+
+// Whether `field` is in `list`.
+let listsField(list: Vec<u32>, field: u32): bool {
+  for (let candidate in list) {
+    if (candidate == field) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The first field of the row record `row` named `name`, if it is flattened.
+let flattenedField(cx: Lowerer, row: u32, name: str): Option<u32> {
+  let fields = cx.rowFields(row);
+  let definition: View<TypeDef> = cx.module.types[usize.fromLossy(row)];
+  let wanted = String.from(name);
+  let mut found: Option<u32> = Option.None;
+
+  for (let position in 0..Vec.len(fields)) {
+    let entry = fields[position].clone();
+
+    if (entry is (fieldName, fieldType)) {
+      if (!Option.isSome(found) && fieldName == wanted) {
+        found = Option.Some { value: u32.fromLossy(position) };
+      }
+    }
+  }
+
+  if (found is .Some(field)) {
+    if (listsField(definition.flatten, field)) {
+      return found;
+    }
+  }
+
+  return Option.None;
+}
+
+// The names of the fields of the record type `record`.
+let recordFieldNames(cx: Lowerer, record: u32): Vec<String> {
+  let definition: View<TypeDef> = cx.module.types[usize.fromLossy(record)];
+  let kind: View<TypeDefKind> = definition.kind;
+  let mut names: Vec<String> = Vec.new();
+
+  if (kind is .Record { fields }) {
+    for (let field in fields) {
+      Vec.push(mut names, field.name.clone());
+    }
+  }
+
+  return names;
+}
+
+// `place[index]`.
+let indexedPlace(place: IrPlace, index: u32): IrPlace {
+  let mut inner = place.clone();
+  Vec.push(mut inner.projections, IrProjection.Index { local: index });
+
+  return inner;
+}
+
+impl FnLowerer = {
+  // The flattened field `name` of the table or row view `base`, with
+  // `base`'s place lowered; `None` when `name` isn't one.
+  let group(mut this, checked: CheckedProject, mut cx: Lowerer, base: Expression, name: str): Lowered<Option<FlattenGroup>> {
+    let nodeKey = this.key(checked, base.id);
+    let declared = this.checkedType(checked, cx, nodeKey);
+    let .Some(declaredType) = declared else { return Result.Ok { value: Option.None }; };
+    let peeled = throughReferences(declaredType);
+    let .Named { key, arguments } = peeled else { return Result.Ok { value: Option.None }; };
+    let inTable = isPreludeType(key, "Table");
+
+    if (!inTable && !isPreludeType(key, "Row") && !isPreludeType(key, "RowMut")) {
+      return Result.Ok { value: Option.None };
+    }
+
+    if (Vec.len(arguments) == 0) {
+      return Result.Ok { value: Option.None };
+    }
+
+    // The row record as the table's or view's IR type has it: a
+    // sub-table's is its variant's fields (02 §07.01).
+    let baseType = this.typeOf(checked, mut cx, base) |> try;
+    let ty = throughPointers(baseType);
+    let mut foundRow: Option<u32> = Option.None;
+
+    if (inTable) {
+      foundRow = cx.tableRow(ty.clone());
+    }
+    else if (ty is .Named { index: view }) {
+      let got = UnorderedMap.get(cx.rowViews, view);
+
+      if (got is .Some(rowOfView)) {
+        foundRow = Option.Some { value: rowOfView };
+      }
+    }
+
+    let .Some(row) = foundRow else { return Result.Ok { value: Option.None }; };
+    let foundField = flattenedField(cx, row, name);
+    let .Some(field) = foundField else { return Result.Ok { value: Option.None }; };
+
+    let loc = this.loc(checked, mut cx, base.span);
+    let placed = this.placeOrTemporary(checked, mut cx, base, loc) |> try;
+
+    let .Some(pair) = placed else {
+      return Result.Err {
+        error: this.error(checked, cx, base.span, String.from("a flattened field of a value that doesn't finish"));
+      };
+    };
+
+    let (place, placeType) = pair;
+    let (followed, followedType) = this.derefAll(move place, move placeType);
+
+    return Result.Ok {
+      value: Option.Some {
+        value: FlattenGroup { place: followed; inTable: inTable; row: row; field: field };
+      };
+    };
+  }
+
+  // The table column of `group`'s subfield `sub`, and its element type.
+  let subColumn(this, cx: Lowerer, group: FlattenGroup, sub: u32): (u32, IrType) {
+    let columns = cx.tableColumns(group.row);
+    let mut index = 0usize;
+    let mut found = false;
+
+    for (let position in 0..Vec.len(columns)) {
+      let column: View<TableColumn> = columns[position];
+
+      if (!found && column.field == group.field && column.sub == Option.Some { value: sub }) {
+        index = position;
+        found = true;
+      }
+    }
+
+    return (u32.fromLossy(index), columns[index].ty.clone());
+  }
+
+  // The subfields of `group`'s record: their indexes and names.
+  let subfields(this, cx: Lowerer, group: FlattenGroup): (u32, Vec<String>) {
+    let fields = cx.rowFields(group.row);
+    let entry = fields[usize.fromLossy(group.field)].clone();
+    let none: Vec<String> = Vec.new();
+
+    if (entry is (fieldName, fieldType)) {
+      if (fieldType is .Named { index: record }) {
+        return (record, recordFieldNames(cx, record));
+      }
+    }
+
+    return (0u32, none);
+  }
+
+  // The slot of subfield `sub` of `group` in row `index` (a local), or
+  // in the row view's own row when `index` is `None`.
+  let subSlot(mut this, cx: Lowerer, group: FlattenGroup, sub: u32, index: Option<u32>, loc: Loc): (IrPlace, IrType) {
+    let (column, element) = this.subColumn(cx, group, sub);
+
+    let .Some(rowIndex) = index else {
+      return this.viewSlot(cx, group.place, group.row, column, loc);
+    };
+
+    let items = this.column(cx, group.place, group.row, column, loc);
+
+    return (indexedPlace(items, rowIndex), element);
+  }
+
+  // `t.f[i]`'s index, checked against the table's length as the
+  // interpreter checks it.
+  let groupIndex(mut this, checked: CheckedProject, mut cx: Lowerer, group: FlattenGroup, index: Expression): Lowered<Option<u32>> {
+    let value = this.expression(checked, mut cx, index) |> try;
+    let .Some(operand) = value else { return Result.Ok { value: Option.None }; };
+    let local = this.usizeLocal(checked, mut cx, move operand, index.span);
+    let length = placeField(group.place, 1);
+
+    this.checkBounds(checked, mut cx, local, Operand.Copy { place: length }, true, index.span);
+
+    return Result.Ok { value: Option.Some { value: local } };
+  }
+
+  // `t.f.x` (a column, as an unsized slice place), `t.f[i].x` or
+  // `row.f.x` (an element of one): `value.name` reaching a subfield of
+  // a flattened field. `None` for any other field access.
+  let flattenedSubfield(mut this, checked: CheckedProject, mut cx: Lowerer, value: Expression, name: str, span: Span): Lowered<Option<(IrPlace, IrType)>> {
+    let loc = this.loc(checked, mut cx, span);
+    let kind: View<ExpressionKind> = value.kind;
+    let unindexed: Option<View<Expression>> = Option.None;
+
+    if (kind is .Field { value: base, name: groupName }) {
+      return this.subfieldOf(checked, mut cx, base, groupName, unindexed, name, loc, span);
+    }
+
+    if (kind is .Index { value: inner, index }) {
+      let innerKind: View<ExpressionKind> = inner.kind;
+
+      if (innerKind is .Field { value: base, name: groupName }) {
+        return this.subfieldOf(checked, mut cx, base, groupName, Option.Some {
+          value: index;
+        }, name, loc, span);
+      }
+    }
+
+    return Result.Ok { value: Option.None };
+  }
+
+  // The subfield `name` of the flattened field `groupName` of `base`,
+  // of row `index` when there is one.
+  let subfieldOf(mut this, checked: CheckedProject, mut cx: Lowerer, base: Expression, groupName: str, index: Option<View<Expression>>, name: str, loc: Loc, span: Span): Lowered<Option<(IrPlace, IrType)>> {
+    let found = this.group(checked, mut cx, base, groupName) |> try;
+    let .Some(group) = found else { return Result.Ok { value: Option.None }; };
+    let (recordType, names) = this.subfields(cx, group);
+    let wanted = String.from(name);
+    let mut sub = 0u32;
+    let mut hasSub = false;
+
+    for (let position in 0..Vec.len(names)) {
+      if (!hasSub && names[position] == wanted) {
+        sub = u32.fromLossy(position);
+        hasSub = true;
+      }
+    }
+
+    if (!hasSub) {
+      return Result.Err { error: this.error(checked, cx, span, "no subfield `{name}` to lower") };
+    }
+
+    if (index is .Some(indexExpression)) {
+      if (!group.inTable) {
+        return Result.Ok { value: Option.None };
+      }
+
+      let at = this.groupIndex(checked, mut cx, group, indexExpression) |> try;
+
+      let .Some(rowIndex) = at else {
+        return Result.Err {
+          error: this.error(checked, cx, span, String.from("an index that doesn't finish"));
+        };
+      };
+
+      let slotted = this.subSlot(cx, group, sub, Option.Some { value: rowIndex }, loc);
+
+      return Result.Ok { value: Option.Some { value: slotted } };
+    }
+
+    if (group.inTable) {
+      let (column, element) = this.subColumn(cx, group, sub);
+      let sliced = this.columnSlice(checked, mut cx, group.place, group.row, column, move element, span);
+
+      return Result.Ok { value: Option.Some { value: sliced } };
+    }
+
+    let viewed = this.subSlot(cx, group, sub, Option.None, loc);
+
+    return Result.Ok { value: Option.Some { value: viewed } };
+  }
+
+  // The subfield slots of a whole flattened element, `t.f[i]` or
+  // `row.f`, and its record; `None` for any other expression.
+  let flattenedWhole(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression): Lowered<Option<FlatPlaces>> {
+    let loc = this.loc(checked, mut cx, expression.span);
+    let kind: View<ExpressionKind> = expression.kind;
+    let unindexed: Option<View<Expression>> = Option.None;
+
+    if (kind is .Field { value: base, name: groupName }) {
+      return this.wholeOf(checked, mut cx, expression, base, groupName, unindexed, loc);
+    }
+
+    if (kind is .Index { value: inner, index }) {
+      let innerKind: View<ExpressionKind> = inner.kind;
+
+      if (innerKind is .Field { value: base, name: groupName }) {
+        return this.wholeOf(checked, mut cx, expression, base, groupName, Option.Some {
+          value: index;
+        }, loc);
+      }
+    }
+
+    return Result.Ok { value: Option.None };
+  }
+
+  // The subfield slots of the flattened field `groupName` of `base`, whole
+  // or of row `index`.
+  let wholeOf(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression, base: Expression, groupName: str, index: Option<View<Expression>>, loc: Loc): Lowered<Option<FlatPlaces>> {
+    let found = this.group(checked, mut cx, base, groupName) |> try;
+    let .Some(group) = found else { return Result.Ok { value: Option.None }; };
+    let mut rowIndex: Option<u32> = Option.None;
+
+    if (group.inTable) {
+      let .Some(indexExpression) = index else { return Result.Ok { value: Option.None }; };
+      let at = this.groupIndex(checked, mut cx, group, indexExpression) |> try;
+
+      if (!Option.isSome(at)) {
+        return Result.Err {
+          error: this.error(checked, cx, expression.span, String.from("an index that doesn't finish"));
+        };
+      }
+
+      rowIndex = at;
+    }
+    else if (Option.isSome(index)) {
+      return Result.Ok { value: Option.None };
+    }
+
+    let (recordType, names) = this.subfields(cx, group);
+    let mut slots: Vec<(IrPlace, IrType)> = Vec.new();
+
+    for (let sub in 0..Vec.len(names)) {
+      let slotted = this.subSlot(cx, group, u32.fromLossy(sub), rowIndex, loc);
+      Vec.push(mut slots, move slotted);
+    }
+
+    return Result.Ok { value: Option.Some { value: (recordType, slots) } };
+  }
+
+  // `t.f[i]` or `row.f` read whole: a new record of copies of its
+  // subfields.
+  let flattenedRead(mut this, checked: CheckedProject, mut cx: Lowerer, expression: Expression): Lowered<Option<(IrPlace, IrType)>> {
+    let found = this.flattenedWhole(checked, mut cx, expression) |> try;
+    let .Some(whole) = found else { return Result.Ok { value: Option.None }; };
+    let (recordType, slots) = whole;
+    let loc = this.loc(checked, mut cx, expression.span);
+    let ty = IrType.Named { index: recordType };
+    let local = this.local(ty.clone(), Option.None);
+    let mut parts: Vec<Operand> = Vec.new();
+
+    for (let entry in slots) {
+      if (entry is (slot, slotType)) {
+        Vec.push(mut parts, Operand.Copy { place: slot.clone() });
+      }
+    }
+
+    this.assign(IrPlace.ofLocal(local), Rvalue.Aggregate {
+      kind: AggregateKind.Record { ty: recordType };
+      operands: parts;
+    }, loc);
+
+    return Result.Ok { value: Option.Some { value: (IrPlace.ofLocal(local), ty) } };
+  }
+
+  // `t.f[i] = v` or `row.f = v`: each subfield of `v` replaces the
+  // one in its column, the old one dropped first. `false` when
+  // `target` isn't a whole flattened element.
+  let flattenedAssign(mut this, checked: CheckedProject, mut cx: Lowerer, target: Expression, move value: Operand, span: Span): Lowered<bool> {
+    let found = this.flattenedWhole(checked, mut cx, target) |> try;
+    let .Some(whole) = found else { return Result.Ok { value: false }; };
+    let (recordType, slots) = whole;
+    let loc = this.loc(checked, mut cx, span);
+    let source = this.operandPlace(move value, IrType.Named { index: recordType }, loc);
+
+    for (let sub in 0..Vec.len(slots)) {
+      let entry = slots[sub].clone();
+
+      if (entry is (slot, slotType)) {
+        if (cx.module.needsDrop(slotType)) {
+          this.pushDrop(slot.clone(), loc);
+        }
+
+        let part = placeField(source, u32.fromLossy(sub));
+        this.assign(slot.clone(), Rvalue.Use { operand: Operand.Move { place: part } }, loc);
+      }
+    }
+
+    return Result.Ok { value: true };
+  }
+
+  // Column `column` of the table at `table` as an unsized slice place
+  // over its rows.
+  let columnSlice(mut this, checked: CheckedProject, mut cx: Lowerer, tableArgument: IrPlace, row: u32, column: u32, move element: IrType, span: Span): (IrPlace, IrType) {
+    let loc = this.loc(checked, mut cx, span);
+    let items = this.column(cx, tableArgument, row, column, loc);
+    let zero = this.usizeLocal(checked, mut cx, usizeConstant(0), span);
+
+    let view = this.local(IrType.pointer(true, IrType.Slice {
+      element: Box.new(element.clone());
+    }), Option.None);
+
+    let start = indexedPlace(items, zero);
+    let length = placeField(tableArgument, 1);
+
+    this.assign(IrPlace.ofLocal(view), Rvalue.MakeSlice {
+      kind: SliceKind.Mutable;
+      start: start;
+      length: Operand.Copy { place: length };
+    }, loc);
+
+    return (placeDeref(IrPlace.ofLocal(view)), IrType.Slice { element: Box.new(move element) });
+  }
+}

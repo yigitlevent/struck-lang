@@ -1,0 +1,45 @@
+import driver:test_helpers(writeFile);
+import lsp:protocol(copyJson, lspPut, lspText);
+import lsp:test_helpers(ask, documentJson, ensure, lspProject, mainUri, notify, succeeded);
+import sai:test_helpers(textAt);
+
+
+// "Run on save" (05 §14.01.06): `struck/runOnSave` runs the project's first
+// cycle, then each save runs one, each sent as `struck/runCycle`.
+
+// The params of the last `struck/runCycle` in `sent`.
+let lastCycle(sent: Vec<LspNotification>): Option<Json> {
+  let mut found: Option<Json> = Option.None;
+
+  for (let notification in sent) {
+    if (notification.method == "struck/runCycle") {
+      found = Option.Some { value: copyJson(notification.params) };
+    }
+  }
+
+  return found;
+}
+
+test "acceptsRunOnSaveThatRunsOnEachSave" {
+  let root = lspProject("lsp-run-on-save", "", "let main(): i32 \{\n    print(\"one\");\n    return 0;\n}\n");
+  let mut server = Server.new(Encoding.Utf16);
+  let uri = mainUri(root);
+  let mut fields: Vec<JsonField> = Vec.new();
+  lspPut(mut fields, "uri", lspText(uri));
+  let answer = ask(mut server, 1, "struck/runOnSave", Json.Object { fields: fields });
+  ensure(succeeded(answer), "it turns on");
+
+  let .Some(first) = lastCycle(server.flush()) else { panic("no first cycle"); };
+  ensure(textAt(first, "result.cause") == "the first run", "the first cycle");
+  ensure(textAt(first, "result.run.output") == "one\n", "the first run's output");
+
+  writeFile(root, "src/main.sr", "let main(): i32 \{\n    print(\"two\");\n    return 0;\n}\n");
+  let mut saved: Vec<JsonField> = Vec.new();
+  lspPut(mut saved, "textDocument", documentJson(uri));
+  notify(mut server, "textDocument/didSave", Json.Object { fields: saved });
+
+  let .Some(second) = lastCycle(server.flush()) else { panic("no cycle on save"); };
+  ensure(textAt(second, "result.cause") == "`src/main.sr` changed", "the save's cycle");
+  ensure(textAt(second, "result.run.output") == "two\n", "the saved text runs");
+  let _ = Directory.remove(root);
+}

@@ -1,0 +1,1359 @@
+import project:packages:strings(joinStrings);
+import resolver:symbols(isBuiltinBound);
+import typecheck(displayType);
+import typecheck:bounds(substituteBound);
+import typecheck:broken(containsError);
+import typecheck:closures(isCopyType);
+import typecheck:constraints(takeItems);
+import typecheck:defaults(globalKeyOf);
+import typecheck:generics(genericArityMessage, substitute);
+import typecheck:operators(preludeTrait);
+
+
+// Whether two types are equal where both are known: an inference variable
+// matches anything.
+export let compatible(left: Type, right: Type): bool {
+  if (left is Variable { id: _ } || right is Variable { id: _ }) {
+    return true;
+  }
+
+  if (left is Error || right is Error) {
+    return true;
+  }
+
+  if (left is Named { key: leftKey, arguments: leftArguments }) {
+    if (right is Named { key: rightKey, arguments: rightArguments }) {
+      return leftKey == rightKey && compatibleAll(leftArguments, rightArguments);
+    }
+  }
+
+  if (left is Reference { mutable: leftMutable, target: leftTarget }) {
+    if (right is Reference { mutable: rightMutable, target: rightTarget }) {
+      let leftType: View<Type> = leftTarget;
+      let rightType: View<Type> = rightTarget;
+      return leftMutable == rightMutable && compatible(leftType.clone(), rightType.clone());
+    }
+  }
+
+  if (left is Function { parameters: leftParameters, result: leftResult }) {
+    if (right is Function { parameters: rightParameters, result: rightResult }) {
+      let leftType: View<Type> = leftResult;
+      let rightType: View<Type> = rightResult;
+
+      return
+        compatibleAll(leftParameters, rightParameters)
+        && compatible(leftType.clone(), rightType.clone());
+    }
+  }
+
+  if (left is Tuple { elements: leftElements }) {
+    if (right is Tuple { elements: rightElements }) {
+      return compatibleAll(leftElements, rightElements);
+    }
+  }
+
+  return left == right;
+}
+
+// Whether `left` and `right` are as long and each pair is compatible.
+let compatibleAll(left: Vec<Type>, right: Vec<Type>): bool {
+  if (Vec.len(left) != Vec.len(right)) {
+    return false;
+  }
+
+  let mut at: usize = 0;
+
+  while (at < Vec.len(left)) {
+    if (!compatible(left[at].clone(), right[at].clone())) {
+      return false;
+    }
+
+    at = at + 1;
+  }
+
+  return true;
+}
+
+// How a method takes its receiver, as the messages say it.
+let describeReceiver(receiver: Option<ReceiverMode>): str {
+  if (receiver is .Some(mode)) {
+    if (mode == ReceiverMode.Shared) {
+      return "`this`";
+    }
+
+    if (mode == ReceiverMode.Mutable) {
+      return "`mut this`";
+    }
+
+    return "`move this`";
+  }
+
+  return "no `this`";
+}
+
+// T0047: a second impl of one trait, at the same arguments, for one type.
+let repeatedImpl(traitWritten: str, target: str, range: SourceRange, first: SourceRange): Diagnostic {
+  let message = "`{target}` already implements `{traitWritten}`; a type has one impl of a trait at each set of arguments";
+  let mut diagnostic = Diagnostic.error("T0047", move message, move range.clone());
+
+  Vec.push(mut diagnostic.related, RelatedLocation {
+    message: String.from("the first impl is here");
+    range: first.clone();
+  });
+
+  return diagnostic;
+}
+
+// W0007 at a section signature that repeats the trait's, with a repair that
+// removes it with its attributes, or, for its section's one member,
+// rewrites the section as `when Trait;` (01 §05.04.06).
+let restatedSignature(schemaModule: ResolvedModule, name: str, site: SignatureSite, traitWritten: str): Diagnostic {
+  let range = schemaModule.source.range(site.span);
+  let message = "`{name}` is the signature `{traitWritten}` gives; leave it out";
+  let mut diagnostic = Diagnostic.error("W0007", move message, range.clone());
+  diagnostic.severity = Severity.Warning;
+  let mut label = String.from("remove the signature");
+  let mut edit = TextEdit { range: range; replacement: String.new() };
+
+  if (site.aloneIn is .Some(alone)) {
+    let (section, written) = alone.clone();
+    label = "write the section as `when {written};`";
+    edit = TextEdit { range: schemaModule.source.range(section); replacement: "when {written};" };
+  }
+
+  let mut edits: Vec<TextEdit> = Vec.new();
+  Vec.push(mut edits, move edit);
+
+  Vec.push(mut diagnostic.repairs, Repair {
+    label: label;
+    certainty: RepairCertainty.Proven;
+    edits: edits;
+  });
+
+  return diagnostic;
+}
+
+// A W0009 warning at `range` with a repair that replaces `edit` by
+// `replacement`.
+let restatedWarning(source: SourceFile, message: String, range: Span, edit: Span, replacement: str): Diagnostic {
+  let mut diagnostic = Diagnostic.error("W0009", move message.clone(), source.range(range));
+  diagnostic.severity = Severity.Warning;
+  let mut edits: Vec<TextEdit> = Vec.new();
+
+  Vec.push(mut edits, TextEdit {
+    range: source.range(edit);
+    replacement: String.from(replacement);
+  });
+
+  Vec.push(mut diagnostic.repairs, Repair {
+    label: String.from("leave it out");
+    certainty: RepairCertainty.Proven;
+    edits: edits;
+  });
+
+  return diagnostic;
+}
+
+// The text of `source` at `span`, empty when there is none.
+let sliceOf(source: SourceFile, span: Span): String {
+  return String.from(Option.unwrapOr(source.slice(span), ""));
+}
+
+// The text between two byte offsets, empty when they are out of range.
+let part(text: str, start: usize, end: usize): String {
+  return String.from(Option.unwrapOr(text.slice(start, end), ""));
+}
+
+// Whether `byte` is white space.
+let isSpaceByte(byte: u8): bool {
+  return byte == b' ' || byte == b'\t' || byte == b'\n' || byte == b'\r';
+}
+
+// The last place before `end` where `byte` is.
+let rfindByte(text: str, end: usize, byte: u8): Option<usize> {
+  let mut at = end;
+
+  while (at > 0) {
+    at = at - 1;
+
+    if (String.byteAt(text, at) == byte) {
+      return Option.Some(at);
+    }
+  }
+
+  return Option.None;
+}
+
+// W0009 at each parameter of a section's body that writes its type or mode,
+// and at its written result type, with a repair that removes them (01
+// §05.04.06). A `move mut` parameter is kept as written: its mode says the
+// body may change it.
+let restatedTypes(module: ResolvedModule, method: Function, traitWritten: str): Vec<Diagnostic> {
+  let source = module.source;
+  let text = source.text();
+  let mut found: Vec<Diagnostic> = Vec.new();
+
+  for (let parameter in method.parameters) {
+    let written = sliceOf(source, parameter.span);
+
+    if (!parameter.mutable && written.trim() != parameter.name) {
+      let message = "`{written}`: `{traitWritten}` gives `{parameter.name}` its type and mode; write `{parameter.name}`";
+      Vec.push(mut found, restatedWarning(source, message, parameter.span, parameter.span, parameter.name));
+    }
+  }
+
+  // A result the body leaves out is a copy anchored at the method's start.
+  let written: View<Option<TypeExpression>> = method.result;
+
+  if (written is .Some(result)) {
+    if (result.span.start < result.span.end) {
+      let mut close = result.span.start;
+
+      if (rfindByte(text, usize.fromLossy(result.span.start), b')') is .Some(at)) {
+        close = u32.fromLossy(at + 1);
+      }
+
+      let message = "`{method.name}`'s result type is the one `{traitWritten}` gives; leave it out";
+
+      Vec.push(mut found, restatedWarning(source, message, result.span, Span {
+        start: close;
+        end: result.span.end;
+      }, ""));
+    }
+  }
+
+  return found;
+}
+
+// The white space that starts the line holding byte `at`.
+let lineIndent(text: str, at: usize): String {
+  let mut lineStart: usize = 0;
+
+  if (rfindByte(text, at, b'\n') is .Some(found)) {
+    lineStart = found + 1;
+  }
+
+  let mut end = lineStart;
+
+  while (end < String.len(text) && isSpaceByte(String.byteAt(text, end))) {
+    end = end + 1;
+  }
+
+  return part(text, lineStart, end);
+}
+
+// Each non-empty line of `text` with `indent` in front.
+let indented(text: str, indent: str): String {
+  let mut lines: Vec<String> = Vec.new();
+  let all = String.lines(text);
+
+  for (let line in all) {
+    if (String.len(line) == 0) {
+      Vec.push(mut lines, String.new());
+    }
+    else {
+      Vec.push(mut lines, "{indent}{line}");
+    }
+  }
+
+  return joinStrings(lines, "\n");
+}
+
+// `member` placed as the last member of the braced block at `span`, one level
+// deeper than the line the block starts on: the byte range the edit replaces
+// and its text.
+let insertBeforeClose(text: str, span: Span, member: str): Option<(usize, usize, String)> {
+  let start = usize.fromLossy(span.start);
+  let end = usize.fromLossy(span.end);
+  let found = rfindByte(text, end, b'}');
+
+  if (Option.isNone(found)) {
+    return Option.None;
+  }
+
+  let close = Option.unwrap(move found);
+
+  if (close < start) {
+    return Option.None;
+  }
+
+  let indent = lineIndent(text, start);
+  let inner = "{indent}  ";
+  let mut lineStart: usize = 0;
+
+  if (rfindByte(text, close, b'\n') is .Some(newline)) {
+    lineStart = newline + 1;
+  }
+
+  let before = part(text, lineStart, close);
+
+  if (before.trim() == "") {
+    // The `}` is on its own line: the member goes on the lines above it,
+    // after a blank line when another member comes before it.
+    let head = part(text, 0, lineStart);
+    let afterOpen = head.trimEnd().endsWith("\{");
+    let mut gap = String.new();
+
+    if (!afterOpen) {
+      gap = String.from("\n");
+    }
+
+    return Option.Some((lineStart, lineStart, "{gap}{indented(member, inner)}\n"));
+  }
+
+  let opened = rfindByte(text, close, b'\{');
+
+  if (Option.isNone(opened)) {
+    return Option.None;
+  }
+
+  let open = Option.unwrap(move opened);
+
+  if (open < start) {
+    return Option.None;
+  }
+
+  let inside = part(text, open + 1, close);
+  let mut kept = String.new();
+
+  if (inside.trim() != "") {
+    kept = "{indented(inside.trim(), inner)}\n\n";
+  }
+
+  return Option.Some((open + 1, close, "\n{kept}{indented(member, inner)}\n{indent}"));
+}
+
+// `text` without any white space.
+let withoutSpaces(text: str): String {
+  let mut kept = String.new();
+  let mut at: usize = 0;
+
+  while (at < String.len(text)) {
+    let byte = String.byteAt(text, at);
+
+    if (!isSpaceByte(byte)) {
+      String.push(mut kept, part(text, at, at + 1));
+    }
+
+    at = at + 1;
+  }
+
+  return kept;
+}
+
+// The first block of an impl, which has the key a group is sorted by.
+let groupKey(group: ImplGroup): (usize, u32) {
+  let (index, block) = group.blocks[0].clone();
+  return (index, block.span.start);
+}
+
+impl TypeChecker = {
+  let collectTraits(mut this, project: ResolvedProject): unit {
+    let mut moduleIndex: usize = 0;
+
+    for (let module in project.modules) {
+      for (let item in module.ast.declarations) {
+        let kind: View<DeclarationKind> = item.kind;
+
+        if (kind is Trait { declaration: traitDecl }) {
+          let key = SymbolKey {
+            module: module.modulePath.clone();
+            name: traitDecl.name.clone();
+            kind: SymbolKind.Trait;
+          };
+
+          let mut isDyn = false;
+
+          for (let attribute in item.attributes) {
+            if (attribute.name == "dyn") {
+              isDyn = true;
+            }
+          }
+
+          if (isDyn) {
+            let declared = this.declared();
+            let _ = OrderedSet.insert(mut declared.dynTraits, key.clone());
+          }
+
+          let declared = this.declared();
+          let _ = OrderedMap.insert(mut declared.traitDefinitions, move key, (moduleIndex, traitDecl.clone()));
+        }
+        else if (kind is Impl { declaration: implementation }) {
+          let mut parameters: Vec<NodeKey> = Vec.new();
+
+          for (let parameter in implementation.typeParameters) {
+            Vec.push(mut parameters, module.key(parameter.id));
+          }
+
+          for (let binding in implementation.associatedTypes) {
+            let declared = this.declared();
+            let _ = UnorderedMap.insert(mut declared.associatedBindings, module.key(binding.ty.id), (moduleIndex, binding.ty.clone(), parameters.clone()));
+          }
+        }
+      }
+
+      moduleIndex = moduleIndex + 1;
+    }
+  }
+
+  let checkDynTraits(mut this, project: ResolvedProject): unit {
+    let mut dynTraits: Vec<SymbolKey> = Vec.new();
+
+    for (let key in OrderedSet.items(this.declarations.dynTraits)) {
+      Vec.push(mut dynTraits, key.clone());
+    }
+
+    for (let key in dynTraits) {
+      if (OrderedMap.get(this.declarations.traitDefinitions, key.clone()) is .Some(definition)) {
+        let (traitModule, traitDecl) = definition.clone();
+        let selfNode = project.modules[traitModule].key(traitDecl.id);
+
+        for (let method in traitDecl.methods) {
+          let reason = this.dynMethodProblem(project, traitModule, selfNode, method);
+
+          if (Option.isSome(reason)) {
+            let module = project.modules[traitModule];
+            let message = "`{method.name}` in `@dyn trait {traitDecl.name}` {Option.unwrap(move reason)}";
+            this.error("T0050", move message, module.source.range(method.span));
+          }
+        }
+      }
+    }
+  }
+
+  // Why `method` can't be called through a `dyn` value, if it can't.
+  let dynMethodProblem(mut this, project: ResolvedProject, traitModule: usize, selfNode: NodeKey, method: Function): Option<String> {
+    if (Vec.len(method.typeParameters) > 0) {
+      return Option.Some(String.from("is generic, and a `dyn` value's table holds one entry per method, not one per type argument"));
+    }
+
+    let receiver = method.declaredReceiver();
+
+    if (receiver is .Some(mode)) {
+      if (mode == ReceiverMode.Consume) {
+        return Option.Some(String.from("takes `this` by value, and a `dyn` value has no size of its own; take `this` or `mut this`"));
+      }
+
+      let declared = this.traitMethodType(project, traitModule, method);
+      let mut open: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+      let _ = UnorderedMap.insert(mut open, selfNode, Type.Error);
+
+      if (substitute(declared.clone(), open) != declared) {
+        return Option.Some(String.from("names `Self` outside `this`, and behind `dyn` the type `Self` stands for is unknown"));
+      }
+
+      return Option.None;
+    }
+
+    return Option.Some(String.from("takes no `this`, so there is no value to dispatch on"));
+  }
+
+  let associatedTypeAt(mut this, project: ResolvedProject, site: NodeKey): Option<Type> {
+    let found = NodeMap.get(project.associatedTypes, site);
+
+    if (Option.isNone(found)) {
+      return Option.None;
+    }
+
+    let binding: NodeKey = Option.unwrap(move found).clone();
+    let bound = UnorderedMap.get(this.declarations.associatedBindings, binding);
+
+    if (Option.isNone(bound)) {
+      return Option.None;
+    }
+
+    let (moduleIndex, expression, parameters) = Option.unwrap(move bound).clone();
+    let ty = this.declaredType(project, moduleIndex, expression);
+
+    // Written in a code module's generic impl, the schema impl's parameters
+    // stand for the code impl's.
+    let siteParameters = NodeMap.get(project.associatedTypeParameters, site);
+
+    if (Option.isNone(siteParameters)) {
+      return Option.Some(ty);
+    }
+
+    let written: Vec<NodeKey> = Option.unwrap(move siteParameters).clone();
+
+    if (Vec.len(written) != Vec.len(parameters)) {
+      return Option.Some(ty);
+    }
+
+    let mut map: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+    let mut at: usize = 0;
+
+    while (at < Vec.len(parameters)) {
+      let _ = UnorderedMap.insert(mut map, parameters[at], this.parameterType(project, written[at]));
+      at = at + 1;
+    }
+
+    return Option.Some(substitute(ty, map));
+  }
+
+  let checkTraitImpls(mut this, project: ResolvedProject): unit {
+    let mut groups: OrderedMap<(SymbolKey, String, String), ImplGroup> = OrderedMap.new();
+    let mut moduleIndex: usize = 0;
+
+    for (let module in project.modules) {
+      for (let item in module.ast.declarations) {
+        let kind: View<DeclarationKind> = item.kind;
+
+        if (kind is Impl { declaration: implementation }) {
+          this.collectImplBlock(project, moduleIndex, implementation, mut groups);
+        }
+      }
+
+      moduleIndex = moduleIndex + 1;
+    }
+
+    // In source order, so the later of two equal impls is the one reported.
+    let mut ordered: Vec<ImplGroup> = Vec.new();
+
+    for (let entry in OrderedMap.entries(groups)) {
+      Vec.push(mut ordered, entry.value.clone());
+    }
+
+    Vec.sortBy(mut ordered, (group) => groupKey(group));
+    let mut declared: OrderedMap<ImplKey, SourceRange> = OrderedMap.new();
+    let mut records: Vec<ImplRecord> = Vec.new();
+
+    for (let group in Vec.drain(mut ordered)) {
+      let checked = this.checkImplementation(project, group);
+
+      if (Option.isSome(checked)) {
+        let (key, written, range, parameters) = Option.unwrap(move checked);
+        let (traitKey, arguments, target) = key.clone();
+
+        Vec.push(mut records, ImplRecord {
+          traitKey: traitKey;
+          arguments: arguments;
+          target: target.clone();
+          parameters: parameters.clone();
+          written: written.clone();
+          range: range.clone();
+        });
+
+        if (Vec.len(parameters) == 0) {
+          if (OrderedMap.get(declared, key.clone()) is .Some(first)) {
+            // `Pair<i32>` and `Pair<i32, i32>` name one impl.
+            Vec.push(mut this.output.diagnostics, repeatedImpl(written, displayType(target), range, first.clone()));
+          }
+          else {
+            let _ = OrderedMap.insert(mut declared, move key, move range);
+          }
+        }
+      }
+    }
+
+    this.checkOverlappingImpls(project, records);
+    this.checkCopyImpls(project);
+    this.checkImplBounds(project);
+  }
+
+  // Adds the impl block `implementation` of module `moduleIndex` to its
+  // group, or reports what is wrong with the block itself.
+  let collectImplBlock(mut this, project: ResolvedProject, moduleIndex: usize, implementation: ImplDeclaration, mut groups: OrderedMap<(SymbolKey, String, String), ImplGroup>): unit {
+    let module = project.modules[moduleIndex];
+    let written: View<Option<TypeExpression>> = implementation.traitRef;
+
+    if (written is .None) {
+      if (implementation.isUnsafe) {
+        this.error("T0080", String.from("`unsafe` goes on a `when Send` or `when Sync` section; a block is written without it"), module.source.range(implementation.span));
+      }
+
+      // An inherent impl has no trait to take associated types from.
+      for (let binding in implementation.associatedTypes) {
+        let message = "`type {binding.name}` belongs to a trait; an `impl` without a trait has no associated types";
+        this.error("T0041", move message, module.source.range(binding.span));
+      }
+
+      return;
+    }
+
+    if (OrderedSet.contains(this.declarations.invalidImpls, (moduleIndex, implementation.span.start))) {
+      return;
+    }
+
+    if (written is .Some(traitRef)) {
+      // A blanket impl's target is its own type parameter.
+      let mut targetKnown = Option.isSome(globalKeyOf(this.references, project, module.key(implementation.target.id)));
+
+      if (this.references.get(project.referenceIndex, module.key(implementation.target.id)) is .Some(target)) {
+        if (target is Local { name: _, declaration: _, node: _ }) {
+          targetKnown = true;
+        }
+      }
+
+      let found = globalKeyOf(this.references, project, module.key(traitRef.id));
+
+      if (Option.isNone(found)) {
+        return;
+      }
+
+      let traitKey = Option.unwrap(move found);
+
+      if (traitKey.kind != SymbolKind.Trait || !targetKnown) {
+        return;
+      }
+
+      this.checkCapabilityImpl(project, moduleIndex, implementation, traitRef, traitKey.clone());
+      let targetName = implementation.target.written();
+      let groupId = (traitKey.clone(), targetName.clone(), traitRef.written());
+
+      if (!OrderedMap.contains(groups, groupId.clone())) {
+        let _ = OrderedMap.insert(mut groups, groupId.clone(), ImplGroup {
+          traitKey: traitKey.clone();
+          targetName: targetName.clone();
+          blocks: Vec.new();
+        });
+      }
+
+      if (OrderedMap.getMut(mut groups, groupId) is .Some(group)) {
+        let block = (moduleIndex, implementation.clone());
+
+        // The schema block declares the impl; it goes first.
+        if (module.kind == ModuleKind.Schema) {
+          let mut first: Option<(usize, ImplDeclaration)> = Option.None;
+
+          if (Vec.len(group.blocks) > 0) {
+            let (firstIndex, firstBlock) = group.blocks[0].clone();
+
+            if (project.modules[firstIndex].kind == ModuleKind.Schema) {
+              first = Option.Some((firstIndex, firstBlock));
+            }
+          }
+
+          if (first is .Some(existing)) {
+            let (firstModule, firstBlock) = existing.clone();
+
+            let firstSpan: Span = if (firstBlock.traitRef is .Some(firstRef)) {
+              firstRef.span
+            }
+            else {
+              firstBlock.span
+            };
+
+            let firstRange = project.modules[firstModule].source.range(firstSpan);
+            Vec.push(mut this.output.diagnostics, repeatedImpl(traitRef.written(), targetName, module.source.range(traitRef.span), firstRange));
+          }
+          else {
+            Vec.insert(mut group.blocks, 0, move block);
+          }
+        }
+        else {
+          Vec.push(mut group.blocks, move block);
+        }
+      }
+    }
+  }
+
+  // T0037 for a trait argument or an associated type binding that misses its
+  // declaration's bounds (`type Item: Copy;`).
+  let checkImplBounds(mut this, project: ResolvedProject): unit {
+    let mut checks = takeItems(mut this.deferred.implBoundChecks);
+
+    for (let check in Vec.drain(mut checks)) {
+      if (NodeMap.get(project.typeParameters, check.declaration) is .Some(info)) {
+        let mut missed: Vec<String> = Vec.new();
+
+        for (let bound in info.bounds) {
+          if (isBuiltinBound(bound) && !this.satisfiesBuiltinBound(project, check.ty.clone(), bound)) {
+            Vec.push(mut missed, bound.clone());
+          }
+        }
+
+        let mut traitBounds: Vec<Bound> = Vec.new();
+
+        if (UnorderedMap.get(this.declarations.parameterBounds, check.declaration) is .Some(found)) {
+          traitBounds = found.clone();
+        }
+
+        for (let declared in traitBounds) {
+          let bound = substituteBound(declared.clone(), check.map);
+
+          if (!this.satisfiesTraitBound(project, check.ty.clone(), bound.clone())) {
+            Vec.push(mut missed, this.boundText(project, bound));
+          }
+        }
+
+        for (let bound in missed) {
+          let shown = displayType(this.resolveType(project, check.ty.clone()));
+          let message = "`{shown}` does not satisfy the bound `{check.name}: {bound}` of trait `{check.traitName}`";
+          this.error("T0037", move message, check.range.clone());
+        }
+      }
+    }
+  }
+
+  // Checks one impl and records it. Returns its trait, arguments and target,
+  // the trait as written and where, and its type parameters, for the
+  // uniqueness and overlap checks.
+  let checkImplementation(mut this, project: ResolvedProject, group: ImplGroup): Option<(ImplKey, String, SourceRange, Vec<NodeKey>)> {
+    let definition = OrderedMap.get(this.declarations.traitDefinitions, group.traitKey.clone());
+
+    if (Option.isNone(definition)) {
+      return Option.None;
+    }
+
+    let (traitModule, traitDecl) = Option.unwrap(move definition).clone();
+    let (primaryModule, primary) = group.blocks[0].clone();
+    let module = project.modules[primaryModule];
+    let primaryRef: View<Option<TypeExpression>> = primary.traitRef;
+
+    let .Some(primaryTrait) = primaryRef else { return Option.None; };
+    let traitRef = primaryTrait.clone();
+
+    // An impl the orphan rule rejects (R0021) is one error: its missing methods
+    // aren't reported as well (01 §05.04.03).
+    let traitRange = module.source.range(traitRef.span);
+    let mut orphan = false;
+
+    for (let seen in project.diagnostics) {
+      if (seen.code == "R0021" && seen.primary == traitRange) {
+        orphan = true;
+      }
+    }
+
+    let mut written: Vec<Type> = Vec.new();
+
+    for (let argument in traitRef.arguments) {
+      Vec.push(mut written, this.typeFromExpression(project, module, argument));
+    }
+
+    let target = this.implTargetType(project, module, primary.target);
+    let mut parameters: Vec<NodeKey> = Vec.new();
+
+    for (let parameter in primary.typeParameters) {
+      Vec.push(mut parameters, module.key(parameter.id));
+    }
+
+    let thisType: (NodeKey, Type) = (project.modules[traitModule].key(traitDecl.id), target.clone());
+    let completed = this.completeArguments(project, traitModule, traitDecl.typeParameters, move written, Option.Some(thisType));
+
+    if (Option.isNone(completed)) {
+      this.error("T0035", genericArityMessage(traitDecl.name, traitDecl.typeParameters, Vec.len(traitRef.arguments)), module.source.range(traitRef.span));
+      return Option.None;
+    }
+
+    let arguments = Option.unwrap(move completed);
+    let declaring = project.modules[traitModule];
+    let implName = "`{traitRef.written()}` for `{group.targetName}`";
+
+    // `Self`, the trait's parameters and its associated types.
+    let mut map: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+    let _ = UnorderedMap.insert(mut map, declaring.key(traitDecl.id), target.clone());
+    let mut boundChecks: Vec<(NodeKey, String, Type)> = Vec.new();
+    let mut at: usize = 0;
+
+    while (at < Vec.len(traitDecl.typeParameters) && at < Vec.len(arguments)) {
+      let parameter = traitDecl.typeParameters[at].clone();
+      let _ = UnorderedMap.insert(mut map, declaring.key(parameter.id), arguments[at].clone());
+      Vec.push(mut boundChecks, (declaring.key(parameter.id), parameter.name.clone(), arguments[at].clone()));
+      at = at + 1;
+    }
+
+    let mut associatedTypes: Vec<(String, Type)> = Vec.new();
+
+    for (let binding in primary.associatedTypes) {
+      let mut declared: Option<usize> = Option.None;
+      let mut index: usize = 0;
+
+      while (index < Vec.len(traitDecl.associatedTypes)) {
+        if (traitDecl.associatedTypes[index].name == binding.name) {
+          declared = Option.Some(index);
+        }
+
+        index = index + 1;
+      }
+
+      if (declared is .Some(position)) {
+        let associated = traitDecl.associatedTypes[position].clone();
+        let ty = this.declaredType(project, primaryModule, binding.ty);
+        let _ = UnorderedMap.insert(mut map, declaring.key(associated.id), ty.clone());
+        Vec.push(mut boundChecks, (declaring.key(associated.id), associated.name.clone(), ty.clone()));
+        Vec.push(mut associatedTypes, (binding.name.clone(), ty));
+      }
+      else {
+        let message = "trait `{traitDecl.name}` declares no associated type `{binding.name}`";
+        this.error("T0041", move message, module.source.range(binding.span));
+      }
+    }
+
+    for (let associated in traitDecl.associatedTypes) {
+      let mut bound = false;
+
+      for (let binding in primary.associatedTypes) {
+        if (binding.name == associated.name) {
+          bound = true;
+        }
+      }
+
+      if (!bound) {
+        // Methods that mention it are not compared again.
+        let _ = UnorderedMap.insert(mut map, declaring.key(associated.id), Type.Error);
+        let message = "impl {implName} does not bind associated type `{associated.name}`; add `type {associated.name} = …;`";
+        this.error("T0040", move message, module.source.range(primary.target.span));
+      }
+    }
+
+    // Each method, from any block of the impl, with the block's own type
+    // parameters in place of the schema block's.
+    let mut methods: OrderedMap<String, (usize, Function, UnorderedMap<NodeKey, Type>)> = OrderedMap.new();
+
+    for (let blockEntry in group.blocks) {
+      let (blockIndex, block) = blockEntry.clone();
+      let blockModule = project.modules[blockIndex];
+      let mut renamed: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+      let mut paired: usize = 0;
+
+      while (paired < Vec.len(parameters) && paired < Vec.len(block.typeParameters)) {
+        let _ = UnorderedMap.insert(mut renamed, parameters[paired], this.parameterType(project, blockModule.key(block.typeParameters[paired].id)));
+        paired = paired + 1;
+      }
+
+      for (let method in block.methods) {
+        if (!OrderedMap.contains(methods, method.name.clone())) {
+          let _ = OrderedMap.insert(mut methods, method.name.clone(), (blockIndex, method.clone(), renamed.clone()));
+        }
+      }
+    }
+
+    for (let entry in OrderedMap.entries(methods)) {
+      let (methodModule, method, _) = entry.value.clone();
+      let mut expected = false;
+
+      for (let declared in traitDecl.methods) {
+        if (declared.name == entry.key) {
+          expected = true;
+        }
+      }
+
+      if (!expected) {
+        let message = "trait `{traitDecl.name}` declares no method `{entry.key}`; move it to an `impl {group.targetName}` block";
+        this.error("T0041", move message, project.modules[methodModule].source.range(method.span));
+      }
+    }
+
+    this.restatedSignatures(project, group, traitModule, traitDecl, parameters.clone(), map.clone());
+
+    for (let expected in traitDecl.methods) {
+      if (OrderedMap.get(methods, expected.name.clone()) is .Some(found)) {
+        let (methodModule, method, renamed) = found.clone();
+        let adopted = this.compareWithTrait(project, traitModule, expected, methodModule, method, map.clone(), renamed);
+
+        if (Option.isSome(adopted)) {
+          this.adoptMethodType(project, group, expected.name, Option.unwrap(move adopted));
+        }
+      }
+      else if (Option.isNone(expected.body) && !orphan) {
+        let message = "impl {implName} does not implement method `{expected.name}`";
+        let mut diagnostic = Diagnostic.error("T0040", move message, module.source.range(primary.target.span));
+
+        Vec.push(mut diagnostic.related, RelatedLocation {
+          message: String.from("the trait declares it here");
+          range: declaring.source.range(expected.span);
+        });
+
+        let repair = this.missingMethodRepair(project, group, traitRef.written(), expected);
+
+        if (Option.isSome(repair)) {
+          Vec.push(mut diagnostic.repairs, Option.unwrap(move repair));
+        }
+
+        Vec.push(mut this.output.diagnostics, move diagnostic);
+      }
+    }
+
+    for (let check in Vec.drain(mut boundChecks)) {
+      let (declaration, name, ty) = check;
+
+      Vec.push(mut this.deferred.implBoundChecks, ImplBoundCheck {
+        declaration: declaration;
+        name: name;
+        ty: ty;
+        traitName: traitDecl.name.clone();
+        map: map.clone();
+        range: module.source.range(traitRef.span);
+      });
+    }
+
+    Vec.sort(mut associatedTypes);
+
+    if (group.traitKey == preludeTrait("Copy")) {
+      Vec.push(mut this.deferred.copyImpls, (target.clone(), parameters.clone(), module.source.range(traitRef.span)));
+    }
+
+    let mut resolvedArguments: Vec<Type> = Vec.new();
+
+    for (let argument in arguments) {
+      Vec.push(mut resolvedArguments, this.resolveType(project, argument.clone()));
+    }
+
+    let mut resolvedAssociated: Vec<(String, Type)> = Vec.new();
+
+    for (let pair in associatedTypes) {
+      let (name, ty) = pair.clone();
+      Vec.push(mut resolvedAssociated, (name.clone(), this.resolveType(project, ty.clone())));
+    }
+
+    let declared = this.declared();
+
+    declared.declareImplementation(Implementation {
+      traitKey: group.traitKey.clone();
+      arguments: resolvedArguments.clone();
+      target: target.clone();
+      associated: resolvedAssociated;
+      parameters: parameters.clone();
+    });
+
+    let key: ImplKey = (group.traitKey.clone(), resolvedArguments, target);
+    return Option.Some((key, traitRef.written(), module.source.range(traitRef.span), parameters));
+  }
+
+  // Gives every block's `name` method the type `ty`.
+  let adoptMethodType(mut this, project: ResolvedProject, group: ImplGroup, name: str, ty: Type): unit {
+    for (let blockEntry in group.blocks) {
+      let (blockIndex, block) = blockEntry.clone();
+      let module = project.modules[blockIndex];
+
+      for (let method in block.methods) {
+        if (method.name == name) {
+          let node = module.key(method.id);
+          let declared = this.declared();
+          let _ = UnorderedMap.insert(mut declared.methodNodeTypes, node, ty.clone());
+          this.adoptImplMethod(name, node, ty.clone());
+        }
+      }
+    }
+  }
+
+  // Gives the entry of the method at `node` in the impl methods the type `ty`.
+  let adoptImplMethod(mut this, name: str, node: NodeKey, ty: Type): unit {
+    let mut changed: Vec<(Type, Type)> = Vec.new();
+
+    let declared = this.declared();
+
+    if (OrderedMap.getMut(mut declared.implMethods, String.from(name)) is .Some(entries)) {
+      for (let entry in entries) {
+        if (entry.node == node) {
+          let old = entry.ty.clone();
+          entry.ty = ty.clone();
+          Vec.push(mut changed, (entry.selfType.clone(), old));
+        }
+      }
+    }
+
+    let mut owners: Vec<SymbolKey> = Vec.new();
+
+    for (let change in changed) {
+      let (selfType, old) = change.clone();
+      this.collectAdoptedOwner(name, selfType, old, mut owners);
+    }
+
+    for (let key in owners) {
+      let _ = OrderedMap.insert(mut declared.globalTypes, key.clone(), ty.clone());
+    }
+  }
+
+  // The type a call by name finds, when it is the replaced `old` one's: the
+  // method's key under `selfType` goes to `owners`.
+  let collectAdoptedOwner(this, name: str, selfType: Type, old: Type, mut owners: Vec<SymbolKey>): unit {
+    if (selfType is Named { key: owner, arguments: _ }) {
+      let key = owner.member(name, SymbolKind.Method);
+
+      if (OrderedMap.get(this.declarations.globalTypes, key.clone()) is .Some(global)) {
+        if (global.clone() == old) {
+          Vec.push(mut owners, move key);
+        }
+      }
+    }
+  }
+
+  // T0042 when `method` does not take its receiver the trait's way or its
+  // type differs from the trait's signature under `map`. Gives the method's
+  // type when it takes the trait's reads of `Copy` types.
+  let compareWithTrait(mut this, project: ResolvedProject, traitModule: usize, expected: Function, moduleIndex: usize, method: Function, map: UnorderedMap<NodeKey, Type>, renamed: UnorderedMap<NodeKey, Type>): Option<Type> {
+    let mut adopted: Option<Type> = Option.None;
+    let declaring = project.modules[traitModule];
+    let module = project.modules[moduleIndex];
+    let expectedReceiver = expected.declaredReceiver();
+    let receiver = method.declaredReceiver();
+
+    // A generic trait method's parameters are the impl method's, in order.
+    let mut mapped = map.clone();
+    let mut at: usize = 0;
+
+    while (at < Vec.len(expected.typeParameters) && at < Vec.len(method.typeParameters)) {
+      let _ = UnorderedMap.insert(mut mapped, declaring.key(expected.typeParameters[at].id), this.parameterType(project, module.key(method.typeParameters[at].id)));
+      at = at + 1;
+    }
+
+    let mut reason: Option<String> = Option.None;
+
+    if (Vec.len(expected.typeParameters) != Vec.len(method.typeParameters)) {
+      reason = Option.Some("it takes {Vec.len(method.typeParameters)} type parameters, but the trait's takes {Vec.len(expected.typeParameters)}");
+    }
+    else if (expectedReceiver != receiver) {
+      reason = Option.Some("it takes {describeReceiver(receiver)}, but the trait's takes {describeReceiver(expectedReceiver)}");
+    }
+    else {
+      let declared = this.traitMethodType(project, traitModule, expected);
+      let wanted = this.resolveType(project, substitute(substitute(declared, mapped), renamed));
+      let mut actual: Type = Type.Error;
+
+      if (UnorderedMap.get(this.declarations.methodNodeTypes, module.key(method.id)) is .Some(found)) {
+        actual = this.resolveType(project, found.clone());
+      }
+
+      let reads = this.copyReadsOfTheTrait(wanted.clone(), actual.clone(), method);
+
+      if (Option.isSome(reads)) {
+        let ty = Option.unwrap(move reads);
+        adopted = Option.Some(ty.clone());
+        actual = ty;
+      }
+
+      if (compatible(wanted.clone(), actual.clone())) {
+        // Types the impl leaves out take the trait's.
+        this.unify(project, move wanted, move actual, module.source.range(method.span), "trait method");
+      }
+      else {
+        reason = Option.Some("it has type `{displayType(actual)}`, but the trait's signature is `{displayType(wanted)}`");
+      }
+    }
+
+    if (Option.isSome(reason)) {
+      let message = "method `{method.name}` does not match its trait: {Option.unwrap(move reason)}";
+      let mut diagnostic = Diagnostic.error("T0042", move message, module.source.range(method.span));
+
+      Vec.push(mut diagnostic.related, RelatedLocation {
+        message: String.from("the trait declares it here");
+        range: declaring.source.range(expected.span);
+      });
+
+      Vec.push(mut this.output.diagnostics, move diagnostic);
+    }
+
+    return adopted;
+  }
+
+  // W0007 at each signature a `.srd` section writes that T0042 accepts: once
+  // `Self`, the trait's arguments and the section's associated types are in
+  // place, it says what the trait's does; and W0009 at each type or mode the
+  // `.sr` section's body writes for such a method (01 §05.04.06).
+  let restatedSignatures(mut this, project: ResolvedProject, group: ImplGroup, traitModule: usize, traitDecl: TraitDeclaration, parameters: Vec<NodeKey>, map: UnorderedMap<NodeKey, Type>): unit {
+    for (let blockEntry in group.blocks) {
+      let (blockIndex, block) = blockEntry.clone();
+      let module = project.modules[blockIndex];
+
+      if (module.kind == ModuleKind.Code && block.section) {
+        this.restatedBlock(project, blockIndex, block, traitModule, traitDecl, parameters, map);
+      }
+    }
+  }
+
+  // `restatedSignatures` for one code block of the group.
+  let restatedBlock(mut this, project: ResolvedProject, blockIndex: usize, block: ImplDeclaration, traitModule: usize, traitDecl: TraitDeclaration, parameters: Vec<NodeKey>, map: UnorderedMap<NodeKey, Type>): unit {
+    let module = project.modules[blockIndex];
+    let mut renamed: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+    let mut paired: usize = 0;
+
+    while (paired < Vec.len(parameters) && paired < Vec.len(block.typeParameters)) {
+      let _ = UnorderedMap.insert(mut renamed, parameters[paired], this.parameterType(project, module.key(block.typeParameters[paired].id)));
+      paired = paired + 1;
+    }
+
+    for (let method in block.methods) {
+      this.restatedMethod(project, blockIndex, block, method, traitModule, traitDecl, map, renamed.clone());
+    }
+  }
+
+  // `restatedSignatures` for one method of a code block.
+  let restatedMethod(mut this, project: ResolvedProject, blockIndex: usize, block: ImplDeclaration, method: Function, traitModule: usize, traitDecl: TraitDeclaration, map: UnorderedMap<NodeKey, Type>, renamed: UnorderedMap<NodeKey, Type>): unit {
+    let module = project.modules[blockIndex];
+    let signature: View<Option<SignatureSite>> = method.signature;
+    let mut expected: Option<Function> = Option.None;
+
+    for (let declared in traitDecl.methods) {
+      if (declared.name == method.name && Option.isNone(expected)) {
+        expected = Option.Some(declared.clone());
+      }
+    }
+
+    let .Some(site) = signature else { return; };
+
+    if (Option.isNone(expected)) {
+      return;
+    }
+
+    let traitValue = Option.unwrap(move expected);
+
+    if (!this.saysWhatTheTraitDoes(project, traitModule, traitValue, blockIndex, method, map, renamed)) {
+      return;
+    }
+
+    let mut traitWritten = String.new();
+    let blockRef: View<Option<TypeExpression>> = block.traitRef;
+
+    if (blockRef is .Some(blockTrait)) {
+      traitWritten = blockTrait.written();
+    }
+
+    let bodyTypes = restatedTypes(module, method, traitWritten);
+
+    for (let diagnostic in bodyTypes) {
+      Vec.push(mut this.output.diagnostics, diagnostic.clone());
+    }
+
+    // A body whose `.srd` section writes its signature.
+    if (!site.derived) {
+      for (let schemaModule in project.modules) {
+        if (schemaModule.sourcePath == site.path) {
+          Vec.push(mut this.output.diagnostics, restatedSignature(schemaModule, method.name, site, traitWritten));
+        }
+      }
+    }
+  }
+
+  // Whether `method` has the type the trait's `expected` gives it, as T0042
+  // compares them, with no type parameters of its own.
+  let saysWhatTheTraitDoes(mut this, project: ResolvedProject, traitModule: usize, expected: Function, moduleIndex: usize, method: Function, map: UnorderedMap<NodeKey, Type>, renamed: UnorderedMap<NodeKey, Type>): bool {
+    if (Vec.len(expected.typeParameters) > 0 || Vec.len(method.typeParameters) > 0 || expected.declaredReceiver() != method.declaredReceiver()) {
+      return false;
+    }
+
+    let declared = this.traitMethodType(project, traitModule, expected);
+    let wanted = this.resolveType(project, substitute(substitute(declared, map), renamed));
+    let module = project.modules[moduleIndex];
+    let found = UnorderedMap.get(this.declarations.methodNodeTypes, module.key(method.id));
+
+    if (Option.isNone(found)) {
+      return false;
+    }
+
+    let mut actual = this.resolveType(project, Option.unwrap(move found).clone());
+    let reads = this.copyReadsOfTheTrait(wanted.clone(), actual.clone(), method);
+
+    if (Option.isSome(reads)) {
+      actual = Option.unwrap(move reads);
+    }
+
+    return
+      !containsError(wanted.clone())
+      && !containsError(actual.clone())
+      && compatible(wanted, actual);
+  }
+
+  // The impl method's type `actual` with each parameter written by value with
+  // no mode, where the trait reads a `Copy` type, taken as the trait's read:
+  // one trait method has one way to be called, through a bound, a `dyn` value
+  // or a method value (02 §06.01.06 "Modes"). `None` when there is none.
+  let copyReadsOfTheTrait(this, wanted: Type, actual: Type, method: Function): Option<Type> {
+    if (wanted is Function { parameters: wantedParameters, result: _ }) {
+      if (actual is Function { parameters: given, result: result }) {
+        let mut skip: usize = 0;
+
+        if (Option.isSome(method.declaredReceiver())) {
+          skip = 1;
+        }
+
+        let mut changed = false;
+        let mut parameters: Vec<Type> = Vec.new();
+        let mut index: usize = 0;
+
+        while (index < Vec.len(given)) {
+          let mut bare = false;
+
+          if (index + skip < Vec.len(method.parameters)) {
+            let parameter = method.parameters[index + skip];
+            let written: View<Option<TypeExpression>> = parameter.ty;
+
+            if (written is .Some(expression)) {
+              bare = parameter.mode == ParameterMode.Read && Vec.len(expression.references) == 0;
+            }
+          }
+
+          let mut read = false;
+
+          if (bare && index < Vec.len(wantedParameters)) {
+            if (wantedParameters[index] is Reference { mutable: false, target: target }) {
+              read =
+                target.clone() == given[index].clone()
+                && isCopyType(given[index].clone(), this.declarations.copyTypes);
+            }
+          }
+
+          if (read) {
+            changed = true;
+            Vec.push(mut parameters, wantedParameters[index].clone());
+          }
+          else {
+            Vec.push(mut parameters, given[index].clone());
+          }
+
+          index = index + 1;
+        }
+
+        if (changed) {
+          return Option.Some(Type.Function {
+            parameters: parameters;
+            result: Box.new(result.clone());
+          });
+        }
+      }
+    }
+
+    return Option.None;
+  }
+
+  // The repair of T0040 for a method the impl lacks: a stub in the `.sr` beside
+  // the `.srd` that holds the impl, with the trait's parameter names and a body
+  // that panics. It goes in the `when` section, which it adds with the `impl`
+  // block when the `.sr` has neither (01 §05.04.06). No `.sr` file, no repair.
+  let missingMethodRepair(this, project: ResolvedProject, group: ImplGroup, traitWritten: str, expected: Function): Option<Repair> {
+    let mut schemaFound: Option<(usize, ImplDeclaration)> = Option.None;
+
+    for (let blockEntry in group.blocks) {
+      let (blockIndex, block) = blockEntry.clone();
+
+      if (project.modules[blockIndex].kind == ModuleKind.Schema && Option.isNone(schemaFound)) {
+        schemaFound = Option.Some((blockIndex, block));
+      }
+    }
+
+    if (Option.isNone(schemaFound)) {
+      return Option.None;
+    }
+
+    let (schemaIndex, schemaBlock) = Option.unwrap(move schemaFound);
+    let schemaModule = project.modules[schemaIndex];
+    let mut codeFound: Option<usize> = Option.None;
+    let mut position: usize = 0;
+
+    while (position < Vec.len(project.modules)) {
+      let candidate = project.modules[position];
+
+      if (candidate.kind == ModuleKind.Code && candidate.modulePath == schemaModule.modulePath && Option.isNone(codeFound)) {
+        codeFound = Option.Some(position);
+      }
+
+      position = position + 1;
+    }
+
+    if (Option.isNone(codeFound)) {
+      return Option.None;
+    }
+
+    let codeIndex = Option.unwrap(move codeFound);
+    let code = project.modules[codeIndex];
+    let text = code.source.text();
+    let mut typeName = group.targetName.clone();
+
+    if (group.targetName.find("<") is .Some(open)) {
+      typeName = part(group.targetName, 0, open);
+    }
+
+    typeName = String.from(typeName.trim());
+    let mut names: Vec<String> = Vec.new();
+
+    for (let parameter in expected.parameters) {
+      Vec.push(mut names, parameter.name.clone());
+    }
+
+    let shown8 = joinStrings(names, ", ");
+    let stub = "let {expected.name}({shown8}) \{\n  panic(\"not implemented: {typeName}.{expected.name}\");\n}";
+    let shown9 = indented(stub, "  ");
+    let section = "when {traitWritten} \{\n{shown9}\n}";
+    let target = withoutSpaces(group.targetName);
+    let mut edit: Option<(usize, usize, String)> = Option.None;
+    let mut existing: Option<ImplDeclaration> = Option.None;
+
+    for (let blockEntry in group.blocks) {
+      let (blockIndex, block) = blockEntry.clone();
+
+      if (blockIndex == codeIndex && block.section && Option.isNone(existing)) {
+        existing = Option.Some(block);
+      }
+    }
+
+    if (existing is .Some(block)) {
+      if (part(text, 0, usize.fromLossy(block.span.end)).endsWith(";")) {
+        // `when Trait;` becomes a section with a body.
+        let indent = lineIndent(text, usize.fromLossy(block.span.start));
+        let end = usize.fromLossy(block.span.end);
+        let shown10 = indented(stub, "{indent}  ");
+        edit = Option.Some((end - 1, end, " \{\n{shown10}\n{indent}}"));
+      }
+      else {
+        edit = insertBeforeClose(text, block.span, stub);
+      }
+    }
+    else {
+      let mut plain: Option<ImplDeclaration> = Option.None;
+
+      for (let item in code.ast.declarations) {
+        let kind: View<DeclarationKind> = item.kind;
+
+        if (kind is Impl { declaration: block }) {
+          let blockRef: View<Option<TypeExpression>> = block.traitRef;
+
+          if (!block.section && Option.isNone(blockRef) && Option.isNone(plain)) {
+            if (withoutSpaces(sliceOf(code.source, block.target.span)) == target) {
+              plain = Option.Some(block.clone());
+            }
+          }
+        }
+      }
+
+      if (plain is .Some(block)) {
+        edit = insertBeforeClose(text, block.span, section);
+      }
+      else {
+        let mut generics = String.new();
+
+        if (Vec.len(schemaBlock.typeParameters) > 0) {
+          let first = schemaBlock.typeParameters[0].clone();
+          let last = schemaBlock.typeParameters[Vec.len(schemaBlock.typeParameters) - 1].clone();
+
+          let written = sliceOf(schemaModule.source, Span {
+            start: first.span.start;
+            end: last.span.end;
+          });
+
+          generics = "<{written}>";
+        }
+
+        let mut before = String.from("\n\n");
+
+        if (String.len(text) == 0) {
+          before = String.new();
+        }
+        else if (text.endsWith("\n")) {
+          before = String.from("\n");
+        }
+
+        let written = sliceOf(schemaModule.source, schemaBlock.target.span);
+        let shown11 = indented(section, "  ");
+        edit = Option.Some((String.len(text), String.len(text), "{before}impl{generics} {written} = \{\n{shown11}\n}\n"));
+      }
+    }
+
+    if (Option.isNone(edit)) {
+      return Option.None;
+    }
+
+    let (start, end, replacement) = Option.unwrap(move edit);
+    let mut edits: Vec<TextEdit> = Vec.new();
+
+    Vec.push(mut edits, TextEdit {
+      range: code.source.range(Span { start: u32.fromLossy(start); end: u32.fromLossy(end) });
+      replacement: replacement;
+    });
+
+    return Option.Some(Repair {
+      label: "add a stub for `{expected.name}`";
+      certainty: RepairCertainty.Proven;
+      edits: edits;
+    });
+  }
+}

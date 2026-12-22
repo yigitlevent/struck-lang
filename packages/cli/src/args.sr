@@ -24,7 +24,42 @@ impl Args = {
       }
     }
 
-    return Args { flags: flags; positional: positional };
+    return Args { flags: flags; positional: positional; values: Vec.new() };
+  }
+
+  let parseWith(words, specs) {
+    let mut scan = ArgsScan {
+      words: words.clone();
+      at: 1;
+      args: Args { flags: Vec.new(); positional: Vec.new(); values: Vec.new() };
+      failure: Option.None;
+    };
+
+    let mut options = true;
+
+    while (scan.at < Vec.len(scan.words) && Option.isNone(scan.failure)) {
+      let word = scan.words[scan.at].clone();
+      scan.at = scan.at + 1;
+
+      if (!options || word == "-" || !word.startsWith("-")) {
+        Vec.push(mut scan.args.positional, move word);
+      }
+      else if (word == "--") {
+        options = false;
+      }
+      else if (word.startsWith("--")) {
+        scanLong(mut scan, specs, word);
+      }
+      else {
+        scanShort(mut scan, specs, word);
+      }
+    }
+
+    if (scan.failure is .Some(message)) {
+      return Result.Err { error: message.clone() };
+    }
+
+    return Result.Ok { value: scan.args };
   }
 
   let has(this, flag) {
@@ -37,6 +72,234 @@ impl Args = {
     }
 
     return false;
+  }
+
+  let value(this, name) {
+    let wanted = String.from(name);
+    let mut found: Option<String> = Option.None;
+
+    for (let entry in this.values) {
+      if (entry is (given, text) && given == wanted) {
+        found = Option.Some { value: text.clone() };
+      }
+    }
+
+    return found;
+  }
+
+  let valuesOf(this, name) {
+    let wanted = String.from(name);
+    let mut found: Vec<String> = Vec.new();
+
+    for (let entry in this.values) {
+      if (entry is (given, text) && given == wanted) {
+        Vec.push(mut found, text.clone());
+      }
+    }
+
+    return found;
+  }
+}
+
+impl ArgSpec = {
+  let flag(name, short) {
+    return ArgSpec { name: String.from(name); short: String.from(short); kind: ArgKind.Switch };
+  }
+
+  let value(name, short) {
+    return ArgSpec { name: String.from(name); short: String.from(short); kind: ArgKind.Value };
+  }
+
+  let hyphenValue(name) {
+    return ArgSpec { name: String.from(name); short: String.new(); kind: ArgKind.HyphenValue };
+  }
+
+  let optionalValue(name, missing) {
+    return ArgSpec {
+      name: String.from(name);
+      short: String.new();
+      kind: ArgKind.OptionalValue { missing: String.from(missing) };
+    };
+  }
+}
+
+// The words after the first of a `--name=value` word, or none.
+let afterEquals(word: str): Option<String> {
+  let .Some(at) = word.find("=") else { return Option.None; };
+  let .Some(rest) = word.slice(at + 1, String.len(word)) else { return Option.None; };
+  return Option.Some { value: String.from(rest) };
+}
+
+// The text of `word` before its first `=`.
+let beforeEquals(word: str): String {
+  let .Some(at) = word.find("=") else { return String.from(word); };
+  let .Some(head) = word.slice(0, at) else { return String.from(word); };
+  return String.from(head);
+}
+
+// `name` in capitals, as `clap` shows a value: `--root` takes `<ROOT>`.
+let valueName(name: str): String {
+  let mut bytes: Vec<u8> = Vec.new();
+
+  for (let byte in String.bytes(name)) {
+    if (byte >= 97 && byte <= 122) {
+      Vec.push(mut bytes, byte - 32);
+    }
+    else if (byte != 45) {
+      Vec.push(mut bytes, byte);
+    }
+  }
+
+  return String.fromUtf8Lossy(bytes);
+}
+
+let unexpected(mut scan: ArgsScan, word: str): unit {
+  scan.failure = Option.Some { value: "unexpected argument '{word}' found" };
+}
+
+// The index of the option `name` in `specs`.
+let findLong(specs: Vec<ArgSpec>, name: str): Option<usize> {
+  let wanted = String.from(name);
+
+  for (let index in 0..Vec.len(specs)) {
+    if (specs[index].name == wanted) {
+      return Option.Some { value: index };
+    }
+  }
+
+  return Option.None;
+}
+
+// The index of the option whose short name is `name`, with its dash.
+let findShort(specs: Vec<ArgSpec>, name: str): Option<usize> {
+  let wanted = String.from(name);
+
+  for (let index in 0..Vec.len(specs)) {
+    if (specs[index].short == wanted && String.len(name) > 0) {
+      return Option.Some { value: index };
+    }
+  }
+
+  return Option.None;
+}
+
+// Reads `--name` or `--name=value`.
+let scanLong(mut scan: ArgsScan, specs: Vec<ArgSpec>, word: String): unit {
+  let name = beforeEquals(word);
+  let attached = afterEquals(word);
+
+  if (findLong(specs, name) is .Some(index)) {
+    scanOption(mut scan, specs, index, attached);
+  }
+  else {
+    unexpected(mut scan, word);
+  }
+}
+
+// Reads `-x`, `-xvalue`, `-x=value` or `-xyz`, a cluster of short options.
+let scanShort(mut scan: ArgsScan, specs: Vec<ArgSpec>, word: String): unit {
+  let mut position: usize = 1;
+  let mut more = true;
+
+  while (more && position < String.len(word)) {
+    let part = Option.unwrapOr(word.slice(position, position + 1), "");
+    let letter = String.withText(String.from("-"), part);
+    position = position + 1;
+
+    if (findShort(specs, letter) is .Some(index)) {
+      let attached = shortValue(specs, index, word, position);
+      more = Option.isNone(attached) && !takesValue(specs, index);
+      scanOption(mut scan, specs, index, attached);
+
+      if (!more) {
+        position = String.len(word);
+      }
+    }
+    else {
+      more = false;
+      unexpected(mut scan, letter);
+    }
+  }
+}
+
+let isHyphenValue(specs: Vec<ArgSpec>, index: usize): bool {
+  let kind: View<ArgKind> = specs[index].kind;
+  return kind is .HyphenValue;
+}
+
+// The value of the option at `index` when it has none, if that is optional.
+let optionalMissing(specs: Vec<ArgSpec>, index: usize): Option<String> {
+  let kind: View<ArgKind> = specs[index].kind;
+
+  if (kind is .OptionalValue { missing }) {
+    return Option.Some { value: missing.clone() };
+  }
+
+  return Option.None;
+}
+
+let takesValue(specs: Vec<ArgSpec>, index: usize): bool {
+  let kind: View<ArgKind> = specs[index].kind;
+  return !(kind is .Switch);
+}
+
+// What follows the short option at `index` in `word`, read from `position`,
+// is its value, after an optional `=`.
+let shortValue(specs: Vec<ArgSpec>, index: usize, word: str, position: usize): Option<String> {
+  if (!takesValue(specs, index) || position >= String.len(word)) {
+    return Option.None;
+  }
+
+  let rest = Option.unwrapOr(word.slice(position, String.len(word)), "");
+  let mut value = String.from(rest);
+
+  if (rest.startsWith("=")) {
+    value = String.from(Option.unwrapOr(rest.slice(1, String.len(rest)), ""));
+  }
+
+  return Option.Some { value: value };
+}
+
+// Applies the option at `index` of `specs`, which `attached` gives a value.
+let scanOption(mut scan: ArgsScan, specs: Vec<ArgSpec>, index: usize, attached: Option<String>): unit {
+  let name = specs[index].name.clone();
+
+  let nextIsValue =
+    scan.at < Vec.len(scan.words)
+    && (!scan.words[scan.at].startsWith("-") || scan.words[scan.at] == "-");
+
+  if (!takesValue(specs, index)) {
+    if (attached is .Some(value)) {
+      scan.failure = Option.Some {
+        value: "unexpected value '{value}' for '{name}' found; no more were expected";
+      };
+    }
+    else {
+      Vec.push(mut scan.args.flags, move name);
+    }
+  }
+  else if (attached is .Some(value)) {
+    Vec.push(mut scan.args.values, (name, value.clone()));
+  }
+  else if (optionalMissing(specs, index) is .Some(missing)) {
+    if (nextIsValue) {
+      Vec.push(mut scan.args.values, (name, scan.words[scan.at].clone()));
+      scan.at = scan.at + 1;
+    }
+    else {
+      Vec.push(mut scan.args.values, (name, missing.clone()));
+    }
+  }
+  else if (nextIsValue || (isHyphenValue(specs, index) && scan.at < Vec.len(scan.words))) {
+    Vec.push(mut scan.args.values, (name, scan.words[scan.at].clone()));
+    scan.at = scan.at + 1;
+  }
+  else {
+    let shown = valueName(name);
+
+    scan.failure = Option.Some {
+      value: "a value is required for '{name} <{shown}>' but none was supplied";
+    };
   }
 }
 

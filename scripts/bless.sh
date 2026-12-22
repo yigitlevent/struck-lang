@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Re-pins goldens after an intended change and lists the files that changed.
-# A bless writes what the compiler prints, and the conformance test checks
-# every fixture twice while blessing, so the pins it writes are its output;
-# `--verify` runs the tests of the changed goldens again without bless.
+# A bless writes what the compiler prints; `--verify` runs the tests of the
+# changed goldens again without bless.
 #
 #   scripts/bless.sh               # the lowering goldens (tests/fixtures/ir/source/*.ir)
 #   scripts/bless.sh conformance   # the conformance pins (diagnostics, facts, effects, runs)
@@ -10,11 +9,20 @@
 #   scripts/bless.sh all --verify  # and run the changed goldens' tests again
 #
 # Review every file it lists: a bless accepts whatever the compiler prints.
+# The interpreter tests' run pins (compiler/tests/interp/runs.txt) bless
+# apart: delete the changed program's line, then run its test file with
+# STRUCK_BLESS=1. The compiler is $STRUCK, else target/fixed/stage2, else
+# `struck` on PATH.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # Takes the machine-wide heavy-run lock (scripts/heavy.sh) for the whole run.
 [[ -n ${STRUCK_HEAVY_LOCKED:-} ]] || exec scripts/heavy.sh "$0" "$@"
+
+struck=${STRUCK:-}
+if [[ -z $struck ]]; then
+  if [[ -x target/fixed/stage2 ]]; then struck=$PWD/target/fixed/stage2; else struck=struck; fi
+fi
 
 what=${1:-ir}
 verify=
@@ -28,8 +36,9 @@ case "$what" in
     ;;
 esac
 
-ir_test=accepts_source_programs_that_lower_to_their_ir_goldens
-run_test=accepts_conformance_fixtures_that_pin_a_run
+ir_tests=tests/lower_sweeps.sweep.tests.sr
+conformance_tests=tests/conformance.sweep.tests.sr
+run_tests=tests/interp/conformance_runs.sweep.tests.sr
 
 dirs=()
 [[ $what != conformance ]] && dirs+=(tests/fixtures/ir/source)
@@ -42,57 +51,29 @@ sums() {
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-# Runs the lib tests named by $lib (none when empty) and, when $conformance
-# is set, the conformance binary, both at once, each into its own log; the
-# caller sets STRUCK_BLESS. On a failure, prints why (each panic and the
-# lines after it, cut to 400 characters) and the failing tests, then stops.
-run_tests() {
-  local lib=("$@") pids=() logs=()
-  if ((${#lib[@]})); then
-    cargo test --quiet --lib -- "${lib[@]}" >"$work/lib.log" 2>&1 &
-    pids+=($!) logs+=("$work/lib.log")
-  fi
-  if [[ -n $conformance ]]; then
-    cargo test --quiet --test all conformance:: >"$work/conformance.log" 2>&1 &
-    pids+=($!) logs+=("$work/conformance.log")
-  fi
-  local failed=0 n
-  for n in "${!pids[@]}"; do
-    if ! wait "${pids[$n]}"; then
-      failed=1
-      echo "failed:" >&2
-      grep -E -A6 "panicked at" "${logs[$n]}" | grep -v RUST_BACKTRACE | cut -c1-400 >&2 || true
-      grep -E "^test .* FAILED$" "${logs[$n]}" | sort -u >&2 || true
-      grep -E "^error(\[|:)" "${logs[$n]}" | head -5 >&2 || true
+# Runs the test files given, one after another: the conformance pins and the
+# run pins each rewrite manifest.json from the text they read, so the run
+# pins bless after the others, from the manifest they wrote. On a failure,
+# prints why and stops.
+run() {
+  local file
+  for file in "$@"; do
+    if ! "$struck" test --native --root compiler "$file" >"$work/log" 2>&1; then
+      echo "failed: $file" >&2
+      grep -A4 '^FAIL' "$work/log" | cut -c1-400 >&2 || true
+      grep -E 'error\[' "$work/log" | head -5 >&2 || true
+      exit 1
     fi
   done
-  ((failed == 0)) || exit 1
 }
 
-# One build first, so the two runs don't wait on each other's build.
-cargo test --quiet --no-run --lib --test all >"$work/build.log" 2>&1 || {
-  grep -E "^error" -A8 "$work/build.log" | head -40 >&2
-  exit 1
-}
-
-conformance=
-[[ $what != ir ]] && conformance=1
+files=()
+[[ $what != conformance ]] && files+=("$ir_tests")
+[[ $what != ir ]] && files+=("$conformance_tests" "$run_tests")
 
 sums >"$work/before"
 echo "blessing ($what)..."
-# The conformance test and the run pins each rewrite manifest.json from the
-# text they read, so blessed at once, the last to write drops the other's
-# pins. The IR goldens bless beside the conformance pins; the run pins
-# after them, from the manifest they wrote.
-first=()
-[[ $what != conformance ]] && first+=("$ir_test")
-STRUCK_BLESS=1 run_tests "${first[@]}"
-if [[ $what != ir ]]; then
-  saved=$conformance
-  conformance=
-  STRUCK_BLESS=1 run_tests "$run_test"
-  conformance=$saved
-fi
+STRUCK_BLESS=1 run "${files[@]}"
 sums >"$work/after"
 
 changed=$(diff "$work/before" "$work/after" | awk '/^[<>]/ { print $3 }' | sort -u || true)
@@ -105,13 +86,9 @@ echo "$changed" | sed 's/^/  /'
 [[ -n $verify ]] || exit 0
 
 # Checks again only what the changed files pin.
-lib=()
-conformance=
-grep -q "^tests/fixtures/ir/source/" <<<"$changed" && lib+=("$ir_test")
-if grep -q "^tests/fixtures/conformance/" <<<"$changed"; then
-  lib+=("$run_test")
-  conformance=1
-fi
+again=()
+grep -q "^tests/fixtures/ir/source/" <<<"$changed" && again+=("$ir_tests")
+grep -q "^tests/fixtures/conformance/" <<<"$changed" && again+=("$conformance_tests" "$run_tests")
 echo "checking without bless..."
-run_tests "${lib[@]}"
+run "${again[@]}"
 echo "ok"

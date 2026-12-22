@@ -9,6 +9,9 @@ type SaiCallError =
   | InvalidParams { message: String }
   | Operation { error: SaiError }
   | Internal { message: String }
+  // The check the call needed was stopped, for newer text (05 §14.01.06
+  // "Stopping a check"); only the language server stops one.
+  | Cancelled;
 
 type ResultMeta = {
   pub truncated: bool;
@@ -215,16 +218,47 @@ type SymbolInspectResult = {
   pub parallelLoops: Vec<ParallelLoopInfo>;
   // With `examples`.
   pub usage: Option<UsageInfo>;
+  // An immutable global whose value isn't a constant: whether compiling it
+  // computed its value (1.54.0, 01 §04.01 "Globals").
+  pub global: Option<GlobalInfo>;
+  // A record or union's descriptor, and a function's field loops with the
+  // fields each instantiation unrolls (1.55.0, 01 §05.09 and §05.10).
+  pub descriptor: Option<DescriptorInfo>;
+  pub fieldLoops: Vec<FieldLoopInfo>;
   pub meta: ResultMeta;
+}
+
+// What compiling a global found (1.54.0, 01 §04.01 "Globals").
+type GlobalInfo = {
+  // `computed` or `on_first_use`.
+  pub status: String;
+  // Computed: its value as a run's result is shown, cut short past 200
+  // characters; its bytes with those of the blocks it points into; the
+  // steps computing it took.
+  pub value: Option<String>;
+  pub size: Option<u64>;
+  pub steps: Option<u64>;
+  // On first use: why, and the call that brought it when one did.
+  pub reason: Option<String>;
+  pub range: Option<SourceRange>;
+}
+
+impl GlobalInfo = {
+  // The info of `outcome`.
+  let of(outcome: GlobalOutcome): GlobalInfo;
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<GlobalInfo, String>;
 }
 
 type TypeInspectResult = {
   pub typeRef: TypeRef;
   // The type's parameters in order; empty when it has none.
   pub typeParameters: Vec<String>;
+  // Those that are constant parameters (1.53.0, 01 §05.06.06).
+  pub constantParameters: Vec<String>;
   pub kind: TypeDefinitionKind;
-  pub fields: Vec<FieldInfo>;
-  pub variants: Vec<VariantInfo>;
+  pub fields: Vec<SemanticFieldInfo>;
+  pub variants: Vec<SemanticVariantInfo>;
   // A trait's associated types; empty when there are none.
   pub associatedTypes: Vec<String>;
   // The traits a type implements; empty when there are none.
@@ -272,6 +306,18 @@ type LayoutFieldInfo = {
   pub typeField: LayoutFieldType;
 }
 
+// A package the check read: its name, its folder as an absolute path, and
+// whether a `path` requirement or a git repository gave it.
+type CheckedPackage = {
+  pub name: String;
+  pub folder: String;
+  pub fromPath: bool;
+  // From 1.51.0, the system libraries and C files its manifest links (05
+  // §14.01.08 "Linking C code"); `None` before.
+  pub links: Option<Vec<String>>;
+  pub cSources: Option<Vec<String>>;
+}
+
 type CodeCheckResult = {
   pub diagnostics: Vec<Diagnostic>;
   // Compiler-established ownership, borrow, lifetime, and destruction facts
@@ -281,6 +327,8 @@ type CodeCheckResult = {
   // when the project declares no `extern` items.
   pub externItems: Vec<ExternItemInfo>;
   pub checkedFiles: Vec<String>;
+  // Each package of the check's graph (1.49.0+).
+  pub packages: Option<Vec<CheckedPackage>>;
   // The pure tests the check left to `struck test`, past its limits
   // (05 §13.08).
   pub testsLeft: usize;
@@ -366,6 +414,7 @@ type SaiRequest =
   | PerformanceInspect { params: PerformanceInspectParams }
   | ChangeAnalyze { params: ChangeAnalyzeParams }
   | TestRun { params: TestRunParams }
+  | RunWatch { params: RunWatchParams }
   | TestList { params: TestListParams }
   | ProjectDescribe { params: ProjectDescribeParams }
   | ContextRender { params: ContextRenderParams }
@@ -406,27 +455,31 @@ type SaiResponse =
   | PerformanceInspect { result: PerformanceInspectResult }
   | ChangeAnalyze { result: ChangeAnalyzeResult }
   | TestRun { result: TestRunResult }
+  | RunWatch { result: RunWatchResult }
   | TestList { result: TestListResult }
   | ProjectDescribe { result: ProjectDescribeResult }
   | ContextRender { result: ContextRenderResult }
   | SignatureChange { result: SignatureChangeResult }
 
 type ContinuationState = {
-  method: String;
-  fingerprint: String;
-  offsets: OrderedMap<String, usize>;
+  pub method: String;
+  pub fingerprint: String;
+  pub offsets: OrderedMap<String, usize>;
   // The snapshot the paged result was computed from (1.5.0).
-  snapshot: Option<String>;
+  pub snapshot: Option<String>;
 }
 
 // The SAI server state: the root of the project every request works on.
 // It is set when the server starts and may be replaced by `sai.initialize`.
+// Rust's sessions borrow the cache, the history and the pages; here each is
+// shared through an `Arc`, which a `SaiSession` holds a clone of.
 type Sai = {
-  projectRoot: RwLock<String>;
+  pub projectRoot: RwLock<String>;
   // The schema version `sai.initialize` negotiated; the newest before it.
-  schemaVersion: RwLock<String>;
-  cache: CheckCache;
-  history: History;
+  pub schemaVersion: RwLock<String>;
+  pub cache: Arc<CheckCache>;
+  pub history: Arc<History>;
+  pub pages: Arc<SaiPages>;
 }
 
 // The diagnostics of the last few snapshots the server saw, newest last,
@@ -434,10 +487,183 @@ type Sai = {
 // `Vec`.
 type History = Mutex<Vec<(String, Vec<Diagnostic>)>>;
 
-// What one request works with: the session's root and version. Rust also
-// borrows the server's cache and history; here the methods take them from
-// `sai: Sai`.
+// The last `code.check` result as JSON, keyed by its snapshot and its
+// request without the paging options, so the pages of one result encode it
+// once.
+type SaiPages = Mutex<Option<(String, Arc<Json>)>>;
+
+// What one request works with: the session's root and version, and the
+// server's cache, history and pages.
 type SaiSession = {
-  root: String;
+  pub root: String;
   pub version: String;
+  pub cache: Arc<CheckCache>;
+  pub history: Arc<History>;
+  pub pages: Arc<SaiPages>;
+}
+
+impl SaiError = {
+  let new(code: str, details: Json): SaiError;
+  // An error whose details are one field, `key`, holding `value`.
+  let notFound(code: str, key: str, value: Json): SaiError;
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<SaiError, String>;
+}
+
+impl ResultMeta = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<ResultMeta, String>;
+}
+
+impl OutputBudget = {
+  // `OutputBudget::DEFAULT` and `OutputBudget::MAXIMUM`.
+  let defaultBudget(): OutputBudget;
+  let maximumBudget(): OutputBudget;
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<OutputBudget, String>;
+}
+
+impl OutputBudgetRequest = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<OutputBudgetRequest, String>;
+}
+
+impl InitializeParams = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<InitializeParams, String>;
+}
+
+impl ClientInfo = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<ClientInfo, String>;
+}
+
+impl SymbolResolveParams = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<SymbolResolveParams, String>;
+}
+
+impl SymbolInspectParams = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<SymbolInspectParams, String>;
+}
+
+impl TypeInspectParams = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<TypeInspectParams, String>;
+}
+
+impl LayoutInspectParams = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<LayoutInspectParams, String>;
+}
+
+impl CodeCheckParams = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<CodeCheckParams, String>;
+}
+
+impl CodeFixParams = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<CodeFixParams, String>;
+}
+
+impl CodeFormatParams = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<CodeFormatParams, String>;
+}
+
+impl RenameParams = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<RenameParams, String>;
+}
+
+impl SourceOverlay = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<SourceOverlay, String>;
+}
+
+impl ExplainParams = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<ExplainParams, String>;
+}
+
+impl ExplainContext = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<ExplainContext, String>;
+}
+
+impl InitializeLimits = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<InitializeLimits, String>;
+}
+
+impl InitializeResult = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<InitializeResult, String>;
+}
+
+impl SymbolResolveResult = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<SymbolResolveResult, String>;
+}
+
+impl SymbolInspectResult = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<SymbolInspectResult, String>;
+}
+
+impl TypeInspectResult = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<TypeInspectResult, String>;
+}
+
+impl LayoutInspectResult = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<LayoutInspectResult, String>;
+}
+
+impl LayoutFieldInfo = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<LayoutFieldInfo, String>;
+}
+
+impl CheckedPackage = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<CheckedPackage, String>;
+}
+
+impl CodeCheckResult = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<CodeCheckResult, String>;
+}
+
+impl CodeFixResult = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<CodeFixResult, String>;
+}
+
+impl CodeFormatResult = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<CodeFormatResult, String>;
+}
+
+impl FormatSkipped = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<FormatSkipped, String>;
+}
+
+impl RenameResult = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<RenameResult, String>;
+}
+
+impl CodeExplainResult = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<CodeExplainResult, String>;
+}
+
+impl ContinuationState = {
+  let toJson(this): Json;
+  let fromJson(value: Json): Result<ContinuationState, String>;
 }

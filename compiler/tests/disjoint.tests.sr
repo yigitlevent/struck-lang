@@ -1,0 +1,331 @@
+import disjoint(indexDisjointness);
+import driver(checkProject);
+import driver:test_helpers(codes, mainRoot);
+import project:scan(loadProject);
+
+
+// `use2` keeps both borrows live to the end, so the checker reports their
+// conflict.
+let keepBoth(): str { return "let use2<A, B>(move a: A, move b: B): unit \{ }"; }
+
+// The facts for the conflicts in `main.sr`, and its diagnostic codes.
+let factsWith(types: str, source: str): (Vec<DisjointnessFact>, String) {
+  let root = mainRoot(types, "{keepBoth()}{source}");
+  let checked = checkProject(Result.expect(loadProject(root), "the project loads"));
+  let whole = SourceRange { path: String.from("src/main.sr"); startByte: 0; endByte: 4294967295 };
+  return (indexDisjointness(checked, whole), codes(checked.analysis.diagnostics));
+}
+
+// A proven pair is accepted (07 §16.03).
+let assertProven(source: str, pattern: IndexesPattern): unit {
+  let (facts, found) = factsWith("", source);
+  assert(Vec.len(facts) == 1);
+  assert(facts[0].proof == Proof.Proven);
+  assert(facts[0].pattern == Option.Some { value: pattern });
+  assert(found == "");
+}
+
+// An unknown pair is O0004. Gives its evidence.
+let unknownEvidence(source: str): String {
+  let (facts, found) = factsWith("", source);
+  assert(Vec.len(facts) == 1);
+  assert(facts[0].proof == Proof.Unknown);
+  assert(Option.isNone(facts[0].pattern));
+  assert(String.len(found) > 0);
+
+  for (let code in found.split(",")) {
+    assert(code == "O0004");
+  }
+
+  return facts[0].evidence.clone();
+}
+
+// Each listed pattern proves its pair, and the pair is accepted.
+test "acceptsAProofForEachListedPattern" {
+  assertProven("let f(mut v: Vec<i32>) \{ let a: ViewMut<i32> = v[0]; let b: View<i32> = v[2]; use2(a, b); }", IndexesPattern.DistinctConstants);
+  assertProven("let f(mut v: Vec<i32>, i: usize) \{ let a: ViewMut<i32> = v[i]; let b: View<i32> = v[i + 1]; use2(a, b); }", IndexesPattern.ConstantOffset);
+  assertProven("let f(mut v: Vec<i32>, i: usize) \{ let a: ViewMut<i32> = v[i + 2]; let b: View<i32> = v[i - 1]; use2(a, b); }", IndexesPattern.ConstantOffset);
+  assertProven("let f(mut v: Vec<i32>, k: usize, n: usize) \{ let a: SliceMut<i32> = v[0..k]; let b: Slice<i32> = v[k..n]; use2(a, b); }", IndexesPattern.SplitRanges);
+  assertProven("let f(mut v: Vec<i32>, i: usize, n: usize) \{ let a: ViewMut<i32> = v[i]; let b: Slice<i32> = v[i + 1..n]; use2(a, b); }", IndexesPattern.SplitRanges);
+  assertProven("let f(mut v: Array<i32, 8>, i: usize, j: usize) \{ if (i != j) \{ let a: ViewMut<i32> = v[i]; let b: View<i32> = v[j]; use2(a, b); } }", IndexesPattern.GuardedInequality);
+  assertProven("let f(mut v: Vec<i32>, i: usize, j: usize, go: bool) \{ if (go && j != i) \{ let a: ViewMut<i32> = v[i]; let b: View<i32> = v[j]; use2(a, b); } }", IndexesPattern.GuardedInequality);
+  assertProven("let f(mut v: Vec<i32>, i: usize, j: usize) \{ if (i == j) \{ } else \{ let a: ViewMut<i32> = v[i]; let b: View<i32> = v[j]; use2(a, b); } }", IndexesPattern.GuardedInequality);
+  // A nested index: the inner level proves it.
+  assertProven("let f(mut v: Vec<Vec<i32>>, k: usize, i: usize) \{ let a: ViewMut<i32> = v[k][i]; let b: View<i32> = v[k][i + 1]; use2(a, b); }", IndexesPattern.ConstantOffset);
+}
+
+// A loop index is steady inside one iteration: both borrows end before
+// the back edge, where the index changes (07 §16.03 "Steady variables").
+test "acceptsALoopIndexAndAnOffset" {
+  assertProven("let f(mut v: Vec<i32>, n: usize) \{ let mut i: usize = 0; while (i + 1 < n) \{ let a: ViewMut<i32> = v[i]; let b: View<i32> = v[i + 1]; use2(a, b); i = i + 1; } }", IndexesPattern.ConstantOffset);
+  assertProven("let f(mut v: Vec<i32>, n: usize) \{ for (let mut i = 0; i < n; i += 1) \{ let a: ViewMut<i32> = v[i]; let b: View<i32> = v[i + 1]; use2(a, b); } }", IndexesPattern.ConstantOffset);
+  assertProven("let f(mut v: Vec<i32>, n: usize) \{ for (let i in 0..n) \{ let a: ViewMut<i32> = v[i + 1]; let b: View<i32> = v[i]; use2(a, b); } }", IndexesPattern.ConstantOffset);
+  // A guard inside the loop, re-tested each iteration.
+  assertProven("let f(mut v: Vec<i32>, n: usize, j: usize) \{ for (let i in 0..n) \{ if (i != j) \{ let a: ViewMut<i32> = v[i]; let b: View<i32> = v[j]; use2(a, b); } } }", IndexesPattern.GuardedInequality);
+}
+
+// Adversarial: a loop index that changes between the borrows, or a view
+// that outlives its iteration, is unknown.
+test "rejectsALoopIndexThatMayChangeBetweenTheBorrows" {
+  // The view of `v[i + 1]` is read on the next iteration, where `v[i]` is
+  // that element.
+  assert(unknownEvidence("let f(mut v: Vec<i32>, n: usize): i32 \{ let mut keep: View<i32> = v[0]; let mut total: i32 = 0; for (let mut i = 0; i < n; i += 1) \{ total = total + keep; keep = v[i + 1]; let a: ViewMut<i32> = v[i]; use2(a, 0); } return total; }").contains("next iteration"));
+  // `i` changes between the two borrows.
+  assert(unknownEvidence("let f(mut v: Vec<i32>, n: usize) \{ let mut i: usize = 0; while (i + 1 < n) \{ let a: ViewMut<i32> = v[i + 1]; i = i + 1; let b: View<i32> = v[i]; use2(a, b); } }").contains("`i`"));
+  // A guard whose variable changes inside the guarded block.
+  let _ = unknownEvidence("let f(mut v: Vec<i32>, n: usize, j: usize) \{ let mut i: usize = 0; if (i != j) \{ while (i < n) \{ let a: ViewMut<i32> = v[i]; let b: View<i32> = v[j]; use2(a, b); i = i + 1; } } }");
+  // Lent `mut` between the borrows, or changed by a lambda.
+  let _ = unknownEvidence("let bump(mut k: usize) \{ k = k + 1; } let f(mut v: Vec<i32>, n: usize) \{ let mut i: usize = 0; let a: ViewMut<i32> = v[i + 1]; bump(mut i); let b: View<i32> = v[i]; use2(a, b); }");
+}
+
+// Adversarial: every pair that may overlap, or that the listed patterns
+// don't cover, is unknown.
+test "rejectsPairsNoListedPatternProves" {
+  // The same index, and unrelated indexes.
+  let _ = unknownEvidence("let f(mut v: Vec<i32>, i: usize) \{ let a: ViewMut<i32> = v[i]; let b: View<i32> = v[i]; use2(a, b); }");
+  let _ = unknownEvidence("let f(mut v: Vec<i32>, i: usize, j: usize) \{ let a: ViewMut<i32> = v[i]; let b: View<i32> = v[j]; use2(a, b); }");
+  let _ = unknownEvidence("let f(mut v: Vec<i32>, i: usize, j: usize) \{ let a: ViewMut<i32> = v[i]; let b: View<i32> = v[j + 1]; use2(a, b); }");
+  // Overlapping ranges, and an element inside a range.
+  let _ = unknownEvidence("let f(mut v: Vec<i32>, k: usize) \{ let a: SliceMut<i32> = v[0..k + 1]; let b: Slice<i32> = v[k..k + 2]; use2(a, b); }");
+  let _ = unknownEvidence("let f(mut v: Vec<i32>, i: usize, n: usize) \{ let a: ViewMut<i32> = v[i]; let b: Slice<i32> = v[i..n]; use2(a, b); }");
+  // A variable that may change between the two borrows: `k + 1` then `k`
+  // after `k += 1` is the same element.
+  assert(unknownEvidence("let f(mut v: Vec<i32>, i: usize) \{ let mut k = i; let a: ViewMut<i32> = v[k + 1]; k += 1; let b: View<i32> = v[k]; use2(a, b); }").contains("`k`"));
+  // A guard that doesn't hold where the borrows are, or doesn't say they
+  // differ.
+  let _ = unknownEvidence("let f(mut v: Vec<i32>, i: usize, j: usize) \{ if (i != j) \{ } else \{ let a: ViewMut<i32> = v[i]; let b: View<i32> = v[j]; use2(a, b); } }");
+  let _ = unknownEvidence("let f(mut v: Vec<i32>, i: usize, j: usize, go: bool) \{ if (go || i != j) \{ let a: ViewMut<i32> = v[i]; let b: View<i32> = v[j]; use2(a, b); } }");
+  let _ = unknownEvidence("let f(mut v: Vec<i32>, i: usize, j: usize) \{ let a: ViewMut<i32> = v[i]; if (i != j) \{ let b: View<i32> = v[j]; use2(a, b); } }");
+  let _ = unknownEvidence("let f(mut v: Vec<i32>, i: usize, j: usize) \{ if (i != j + 1) \{ let a: ViewMut<i32> = v[i]; let b: View<i32> = v[j]; use2(a, b); } }");
+}
+
+// A user type's `Index` impl may give the same element for two indexes, so
+// only `Vec`, `Array` and `Slice` (a table column too) have proofs.
+test "rejectsProofsThroughAUserIndexImpl" {
+  let (facts, _) = factsWith("type Grid = \{ a: i32; }impl Grid = \{ when Index<usize> \{ type Output = i32; let index(this, at: usize): View<i32>; } }impl Grid = \{ when IndexMut<usize> \{ type Output = i32; let indexMut(mut this, at: usize): ViewMut<i32>; } }", "impl Grid = \{ when Index<usize> \{ let index(this, at) \{ return this.a; } } }impl Grid = \{ when IndexMut<usize> \{ let indexMut(this, at) \{ return this.a; } } }let f(mut g: Grid) \{ let a: ViewMut<i32> = g[0]; let b: View<i32> = g[1]; use2(a, b); }");
+  assert(Vec.len(facts) > 0);
+
+  for (let fact in facts) {
+    assert(fact.proof == Proof.Unknown);
+  }
+}
+
+// A term of the property test is `(variable, offset)`: 0 is `i`, 1 is `j`
+// and 2 is no variable, a constant. An index is `(is a range, low, high)`,
+// an element when it is no range.
+
+// The next number below `bound` of a linear congruential generator.
+let draw(mut seed: u64, bound: u64): u64 {
+  seed = seed.wrappingMul(6364136223846793005).wrappingAdd(1442695040888963407);
+  return (seed >> 33) % bound;
+}
+
+let drawTerm(mut seed: u64): (u64, i64) {
+  if (draw(mut seed, 3) == 0) {
+    return (2, i64.fromLossy(draw(mut seed, 4)));
+  }
+
+  let variable = draw(mut seed, 2);
+  return (variable, i64.fromLossy(draw(mut seed, 5)) - 2);
+}
+
+let drawIndex(mut seed: u64): (bool, (u64, i64), (u64, i64)) {
+  let range = draw(mut seed, 3) == 0;
+  let low = drawTerm(mut seed);
+
+  if (range) {
+    return (true, low, drawTerm(mut seed));
+  }
+
+  return (false, low, low);
+}
+
+let termText(term: (u64, i64)): String {
+  let (variable, offset) = term;
+
+  if (variable == 2) {
+    return "{offset}";
+  }
+
+  let name = if (variable == 0) {
+    "i"
+  }
+  else {
+    "j"
+  };
+
+  if (offset == 0) {
+    return String.from(name);
+  }
+
+  return if (offset > 0) {
+    "{name} + {offset}"
+  }
+  else {
+    "{name} - {0 - offset}"
+  };
+}
+
+let indexText(index: (bool, (u64, i64), (u64, i64))): String {
+  let (range, low, high) = index;
+
+  return if (range) {
+    "{termText(low)}..{termText(high)}"
+  }
+  else {
+    termText(low)
+  };
+}
+
+// The value, or `None` when computing it aborts (below zero).
+let termValue(term: (u64, i64), i: i64, j: i64): Option<i64> {
+  let (variable, offset) = term;
+
+  let base: i64 = if (variable == 0) {
+    i
+  }
+  else if (variable == 1) {
+    j
+  }
+  else {
+    0
+  };
+
+  return if (base + offset >= 0) {
+    Option.Some { value: base + offset }
+  }
+  else {
+    Option.None
+  };
+}
+
+// The elements `[low, high)`, or `None` when the index aborts.
+let indexSpan(index: (bool, (u64, i64), (u64, i64)), i: i64, j: i64): Option<(i64, i64)> {
+  let (range, low, high) = index;
+  let start = termValue(low, i, j) |> try;
+
+  if (!range) {
+    return Option.Some { value: (start, start + 1) };
+  }
+
+  let end = termValue(high, i, j) |> try;
+
+  return if (start <= end) {
+    Option.Some { value: (start, end) }
+  }
+  else {
+    Option.None
+  };
+}
+
+// Whether the two indexes share an element for these values.
+let overlaps(first: (bool, (u64, i64), (u64, i64)), second: (bool, (u64, i64), (u64, i64)), i: i64, j: i64): bool {
+  if (indexSpan(first, i, j) is .Some((firstLow, firstHigh)) && indexSpan(second, i, j) is .Some((secondLow, secondHigh))) {
+    return
+      firstLow < firstHigh
+      && secondLow < secondHigh
+      && firstLow < secondHigh
+      && secondLow < firstHigh;
+  }
+
+  return false;
+}
+
+// The function of one case: in a loop, `i` is the loop index, one value per
+// iteration.
+let caseText(number: usize, first: (bool, (u64, i64), (u64, i64)), second: (bool, (u64, i64), (u64, i64)), guarded: bool, looped: bool): String {
+  let (firstRange, _, _) = first;
+  let (secondRange, _, _) = second;
+
+  let writable = if (firstRange) {
+    "SliceMut<i32>"
+  }
+  else {
+    "ViewMut<i32>"
+  };
+
+  let readable = if (secondRange) {
+    "Slice<i32>"
+  }
+  else {
+    "View<i32>"
+  };
+
+  let uses = "let a: {writable} = v[{indexText(first)}]; let b: {readable} = v[{indexText(second)}]; use2(a, b);";
+
+  let body = if (guarded) {
+    "if (i != j) \{ {uses} }"
+  }
+  else {
+    uses
+  };
+
+  if (looped) {
+    return "let f{number}(mut v: Vec<i32>, j: usize) \{ for (let mut i: usize = 0; i < 6; i += 1) \{ {body} } }";
+  }
+
+  return "let f{number}(mut v: Vec<i32>, i: usize, j: usize) \{ {body} }";
+}
+
+// The number of the case whose function holds the byte `at` of `file`.
+let caseAt(file: str, at: u32): usize {
+  let before = Option.unwrap(file.slice(0, usize.fromLossy(at)));
+  let mut functions: usize = 0;
+
+  for (let piece in before.split("let f")) {
+    functions =
+      functions
+      + if (String.len(String.from(piece)) > 0) {
+        1usize
+      }
+      else {
+        0usize
+      };
+  }
+
+  return functions - 2;
+}
+
+// Soundness, property-based: for random pairs of indexes, with and without
+// an `i != j` guard, in straight code and with `i` a loop index, a pair
+// the prover calls disjoint never shares an element for any values of `i`
+// and `j` the guard lets through (in one iteration, for a loop).
+test "acceptsOnlySoundProofsForRandomIndexPairs" {
+  let mut seed: u64 = 24301;
+  let mut cases: Vec<((bool, (u64, i64), (u64, i64)), (bool, (u64, i64), (u64, i64)), bool, bool)> = Vec.new();
+  let mut source = String.new();
+
+  for (let number in 0..48usize) {
+    let first = drawIndex(mut seed);
+    let second = drawIndex(mut seed);
+    let guarded = draw(mut seed, 2) == 0;
+    let looped = draw(mut seed, 2) == 0;
+    String.push(mut source, caseText(number, first, second, guarded, looped));
+    Vec.push(mut cases, (first, second, guarded, looped));
+  }
+
+  let (facts, _) = factsWith("", source);
+  let file = "{keepBoth()}{source}";
+  let mut proofs: usize = 0;
+  let mut loopedProofs: usize = 0;
+
+  for (let fact in facts) {
+    if (fact.proof == Proof.Proven) {
+      let (first, second, guarded, looped) = cases[caseAt(file, fact.range.startByte)];
+      proofs = proofs + 1;
+
+      if (looped) {
+        loopedProofs = loopedProofs + 1;
+      }
+
+      for (let pair in 0..36usize) {
+        let i = i64.fromLossy(pair / 6);
+        let j = i64.fromLossy(pair % 6);
+        assert((guarded && i == j) || !overlaps(first, second, i, j));
+      }
+    }
+  }
+
+  assert(loopedProofs >= 2);
+  assert(proofs >= 5);
+}

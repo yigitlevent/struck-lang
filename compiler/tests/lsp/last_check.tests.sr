@@ -1,0 +1,406 @@
+import lsp(finishRun, keepSavedFiles, quickDiagnostics, refreshRequests, savedFileOf);
+import lsp:cache(decodeCache, encodeCache);
+import lsp:position(positionOf);
+import lsp:test_helpers(ask, changeText, documentJson, documentParams, itemsOf, lspProject, mainUri, notify, openText, positionParams, resultOf, succeeded);
+import sai:handlers(checkWithOverlays);
+import sai:test_helpers(at as jsonField, jsonAt, parsed, textAt);
+
+
+// With a worker, a request answers from the last finished check and the
+// open text, and never waits for a check (05 §14.01.06 "Answers from the
+// last check"). Each test marks a check of the project running that never
+// ends: a request that waited for it would never answer.
+
+let helperSource(): str {
+  return "let helper(n: i32): i32 \{ return n * 2; }\n\nlet main(): i32 \{\n  let total = helper(1);\n  return total;\n}\n";
+}
+
+// A server with a worker whose last check read `source` as the open text of
+// `src/main.sr`, and a newer check of the project running.
+let checkedServer(label: str, types: str, source: str): (Server, String) {
+  let root = lspProject(label, types, source);
+  let mut server = Server.new(Encoding.Utf16);
+  server.attach(Arc.new(Mutex.new(())));
+  openText(mut server, mainUri(root), source);
+  let session = server.sessionOf(root);
+  let shared = Option.unwrap(server.shared.clone());
+
+  let .Ok(found) = checkWithOverlays(session, Vec.new()) else { panic("the project checks"); };
+
+  let (checked, snapshot) = found;
+
+  let last = LastCheck {
+    checked: checked;
+    snapshot: snapshot;
+    texts: server.openIn(root).texts.clone();
+    folders: Vec.new();
+  };
+
+  finishRun(shared, root, session.cache.progress.clone(), Option.Some((OrderedSet.new(), last)), false);
+  let mut held = shared.state.lock();
+  OrderedSet.insert(mut held.running, root.clone());
+  return (server, root);
+}
+
+// The position of the `skip`th `needle` in `text`, `into` bytes into it.
+let at(text: str, needle: str, into: usize): LspPosition {
+  let offset = Option.unwrap(text.find(needle)) + into;
+  return positionOf(text, offset, Encoding.Utf16);
+}
+
+// Hover and go to definition answer from the last check after the edit, as
+// before it, with ranges in the open text.
+test "acceptsHoverAndDefinitionAfterAnEditAbove" {
+  let (server, root) = checkedServer("lsp-last-hover", "", helperSource());
+  let mut client = server;
+  let uri = mainUri(root);
+  let edited = "// a line typed since the check\n{helperSource()}";
+  changeText(mut client, uri, 2, edited);
+
+  let hover = ask(mut client, 1, "textDocument/hover", positionParams(uri, at(edited, "return total", 8)));
+  assert(succeeded(hover));
+  assert(textAt(resultOf(hover), "contents.value").contains("total"));
+  // `return total;` is on line 5 of the open text.
+  assert(jsonAt(resultOf(hover), "range.start.line") == "5");
+
+  let definition = ask(mut client, 2, "textDocument/definition", positionParams(uri, at(edited, "helper(1)", 1)));
+  assert(succeeded(definition));
+  // `helper` is declared on line 1 of the open text.
+  assert(jsonAt(resultOf(definition), "0.range.start.line") == "1");
+}
+
+// A word the edit changed has no answer, at once.
+test "acceptsNoHoverInsideTheEdit" {
+  let (server, root) = checkedServer("lsp-last-hover-edit", "", helperSource());
+  let mut client = server;
+  let uri = mainUri(root);
+  let edited = "let helper(n: i32): i32 \{ return n * 2; }\n\nlet main(): i32 \{\n  let tot = helper(1);\n  return total;\n}\n";
+  changeText(mut client, uri, 2, edited);
+
+  let hover = ask(mut client, 1, "textDocument/hover", positionParams(uri, at(edited, "tot =", 1)));
+  assert(succeeded(hover));
+  assert(resultOf(hover) is .Null);
+}
+
+// A server with a worker, `source` open, a check of the project running and
+// none finished.
+let uncheckedServer(label: str, source: str): (Server, String) {
+  let root = lspProject(label, "", source);
+  let mut server = Server.new(Encoding.Utf16);
+  server.attach(Arc.new(Mutex.new(())));
+  openText(mut server, mainUri(root), source);
+  let shared = Option.unwrap(server.shared.clone());
+  let mut held = shared.state.lock();
+  OrderedSet.insert(mut held.running, root.clone());
+  return (server, root);
+}
+
+// With no check to answer from, completion answers at once with keywords
+// alone, marked incomplete so the client asks again as the word grows.
+test "acceptsCompletionWithOnlyKeywordsBeforeTheFirstCheck" {
+  let (server, root) = uncheckedServer("lsp-last-completion", helperSource());
+  let mut client = server;
+  let uri = mainUri(root);
+  let response = ask(mut client, 1, "textDocument/completion", positionParams(uri, at(helperSource(), "total;", 3)));
+  assert(succeeded(response));
+  assert(jsonAt(resultOf(response), "isIncomplete") == "true");
+  let items = itemsOf(jsonField(resultOf(response), "items"));
+  assert(Vec.len(items) > 0);
+
+  for (let item in items) {
+    assert(jsonAt(item, "kind") == "14");
+  }
+}
+
+// A call typed since the last check names its callee's parameters, from the
+// check (05 §14.01.06 "Answers from the last check").
+test "acceptsSignatureHelpForACallTypedSinceTheCheck" {
+  let (server, root) = checkedServer("lsp-last-signature", "", "let pair(a: i32, b: i32): i32 \{ return a + b; }\n\nlet main(): i32 \{\n  return 0;\n}\n");
+  let mut client = server;
+  let uri = mainUri(root);
+  let edited = "let pair(a: i32, b: i32): i32 \{ return a + b; }\n\nlet main(): i32 \{\n  let x = pair(1, \n  return 0;\n}\n";
+  changeText(mut client, uri, 2, edited);
+
+  let response = ask(mut client, 1, "textDocument/signatureHelp", positionParams(uri, at(edited, "pair(1, ", 8)));
+  assert(succeeded(response));
+  assert(textAt(resultOf(response), "signatures.0.label").contains("pair(a: i32, b: i32)"));
+  assert(jsonAt(resultOf(response), "activeParameter") == "1");
+}
+
+// The outline is a parse of the open text alone: a declaration typed since
+// the last check is in it.
+test "acceptsTheOutlineOfTheOpenText" {
+  let (server, root) = checkedServer("lsp-last-outline", "", helperSource());
+  let mut client = server;
+  let uri = mainUri(root);
+  let edited = "{helperSource()}\nlet added(): i32 \{ return 3; }\n";
+  changeText(mut client, uri, 2, edited);
+
+  let response = ask(mut client, 1, "textDocument/documentSymbol", documentParams(uri));
+  assert(succeeded(response));
+  let symbols = itemsOf(resultOf(response));
+  assert(Vec.len(symbols) == 3);
+  assert(textAt(symbols[2], "name") == "added");
+}
+
+// The data of the semantic tokens of `uri`.
+let tokensOf(mut server: Server, uri: str, id: i32): Vec<Json> {
+  let response = ask(mut server, id, "textDocument/semanticTokens/full", documentParams(uri));
+  assert(succeeded(response));
+  let mut data: Vec<Json> = Vec.new();
+
+  if (resultOf(response) is .Object { fields }) {
+    for (let field in fields) {
+      if (field.key == "data") {
+        data = itemsOf(field.value);
+      }
+    }
+  }
+
+  return data;
+}
+
+// The tokens of the last check, carried down a line typed above them: the
+// first token's line moves by one, the rest are relative and stay.
+test "acceptsTheLastChecksTokensAfterAnEditAbove" {
+  let (server, root) = checkedServer("lsp-last-tokens", "", helperSource());
+  let mut client = server;
+  let uri = mainUri(root);
+  let before = tokensOf(mut client, uri, 1);
+  assert(Vec.len(before) > 5);
+
+  changeText(mut client, uri, 2, "// a line typed since the check\n{helperSource()}");
+  let after = tokensOf(mut client, uri, 2);
+  assert(Vec.len(after) == Vec.len(before));
+  assert(written(after[0]) == "{Result.unwrap(i64.parse(written(before[0]))) + 1}");
+
+  for (let index in 1..Vec.len(before)) {
+    assert(written(after[index]) == written(before[index]));
+  }
+}
+
+// A client that can be asked to fetch tokens and hints again is, after
+// each check.
+test "acceptsRefreshesAfterACheckWhenTheClientSupportsThem" {
+  let mut server = Server.new(Encoding.Utf16);
+  server.refreshTokens = true;
+  server.refreshHints = true;
+  server.attach(Arc.new(Mutex.new(())));
+  let shared = Option.unwrap(server.shared.clone());
+  let requests = refreshRequests(shared);
+  assert(Vec.len(requests) == 2);
+  assert(requests[0].method == "workspace/semanticTokens/refresh");
+  assert(requests[1].method == "workspace/inlayHint/refresh");
+
+  let mut plain = Server.new(Encoding.Utf16);
+  plain.attach(Arc.new(Mutex.new(())));
+  assert(Vec.len(refreshRequests(Option.unwrap(plain.shared.clone()))) == 0);
+}
+
+let written(value: Json): String { return Result.expect(value.write(), "the value writes"); }
+
+// The type hints of the last check, carried down a line typed above them.
+test "acceptsTheLastChecksHintsAfterAnEditAbove" {
+  let source = "let main(): i64 \{\n  let total = 1 + 2;\n  let other = total;\n  return other;\n}\n";
+  let (server, root) = checkedServer("lsp-last-hints", "", source);
+  let mut client = server;
+  let uri = mainUri(root);
+  changeText(mut client, uri, 2, "// a line typed since the check\nlet main(): i64 \{\n  let total = 1 + 2;\n  let other = total;\n  return other;\n}\n");
+
+  let mut fields: Vec<JsonField> = Vec.new();
+  Vec.push(mut fields, JsonField { key: String.from("textDocument"); value: documentJson(uri) });
+
+  Vec.push(mut fields, JsonField {
+    key: String.from("range");
+    value: parsed("\{\"start\": \{\"line\": 0, \"character\": 0}, \"end\": \{\"line\": 9, \"character\": 0}}");
+  });
+
+  let response = ask(mut client, 1, "textDocument/inlayHint", Json.Object { fields: fields });
+  assert(succeeded(response));
+  let hints = itemsOf(resultOf(response));
+  assert(Vec.len(hints) == 2);
+  assert(jsonAt(hints[0], "position.line") == "2");
+  assert(jsonAt(hints[1], "position.line") == "3");
+  assert(textAt(hints[0], "label") == ": i64");
+}
+
+// After an edit, the edited file's parse errors are published at once, with
+// the last check's other diagnostics of the file carried to the open text
+// (05 §14.01.06 "Diagnostics").
+test "acceptsParseErrorsAtOnceWithTheLastChecksOthersCarried" {
+  let source = "let main(): i32 \{\n  let x: i32 = true;\n  return x;\n}\n";
+  let (server, root) = checkedServer("lsp-last-diagnostics", "", source);
+  let mut client = server;
+  let uri = mainUri(root);
+  changeText(mut client, uri, 2, "let broken(: i32 \{ }\n{source}");
+
+  let shared = Option.unwrap(client.shared.clone());
+  let sent = quickDiagnostics(shared, root, client.openIn(root), Encoding.Utf16);
+  assert(Vec.len(sent) == 1);
+  assert(sent[0].method == "textDocument/publishDiagnostics");
+  let items = itemsOf(jsonField(sent[0].params, "diagnostics"));
+  let mut parse = false;
+  let mut typed = false;
+
+  for (let item in items) {
+    let code = textAt(item, "code");
+
+    if (code.startsWith("P") && jsonAt(item, "range.start.line") == "0") {
+      parse = true;
+    }
+
+    // The type error was on line 1; it is on line 2 now.
+    if (code.startsWith("T") && jsonAt(item, "range.start.line") == "2") {
+      typed = true;
+    }
+  }
+
+  assert(parse);
+  assert(typed);
+
+  // The text the last check read publishes nothing.
+  changeText(mut client, uri, 3, source);
+  assert(Vec.len(quickDiagnostics(shared, root, client.openIn(root), Encoding.Utf16)) == 0);
+}
+
+// Ends the check of `root` marked running, as having read the open text.
+let finishCheck(mut server: Server, root: str): unit {
+  let session = server.sessionOf(root);
+  let shared = Option.unwrap(server.shared.clone());
+  let .Ok(found) = checkWithOverlays(session, Vec.new()) else { panic("the project checks"); };
+
+  let (checked, snapshot) = found;
+
+  let last = LastCheck {
+    checked: checked;
+    snapshot: snapshot;
+    texts: server.openIn(root).texts.clone();
+    folders: Vec.new();
+  };
+
+  finishRun(shared, root, session.cache.progress.clone(), Option.Some((OrderedSet.new(), last)), false);
+}
+
+// `textDocument/references` with id `id` at `total` in `main(): i32`.
+let referencesRequest(root: str, id: i32): LspRequest {
+  let position = at(helperSource(), "return total", 8);
+  let params = parsed("\{\"textDocument\": \{\"uri\": \"{mainUri(root)}\"}, \"position\": \{\"line\": {position.line}, \"character\": {position.character}}, \"context\": \{\"includeDeclaration\": true}}");
+
+  return LspRequest.new(LspRequestId.Number {
+    value: id;
+  }, String.from("textDocument/references"), move params);
+}
+
+// References need the project checked as the editor has it: while a check
+// runs the request is parked, and answered when it ends.
+test "acceptsReferencesParkedUntilTheCheckEnds" {
+  let (server, root) = checkedServer("lsp-last-parked", "", helperSource());
+  let mut client = server;
+  assert(Option.isNone(client.take(referencesRequest(root, 1))));
+  assert(Vec.len(client.answerParked()) == 0);
+
+  finishCheck(mut client, root);
+  let answers = client.answerParked();
+  assert(Vec.len(answers) == 1);
+  assert(succeeded(answers[0]));
+  assert(Vec.len(itemsOf(resultOf(answers[0]))) == 2);
+  assert(Vec.len(client.parked) == 0);
+}
+
+// A parked request the client cancels is answered `RequestCancelled`.
+test "acceptsCancellingAParkedRequest" {
+  let (server, root) = checkedServer("lsp-last-parked-cancel", "", helperSource());
+  let mut client = server;
+  assert(Option.isNone(client.take(referencesRequest(root, 4))));
+  notify(mut client, "$/cancelRequest", parsed("\{\"id\": 4}"));
+
+  let answers = client.answerParked();
+  assert(Vec.len(answers) == 1);
+  assert(answers[0].outcome is .Err(error) && error.code == -32800);
+  assert(Vec.len(client.parked) == 0);
+}
+
+// Before the first check, completion offers the keywords that fit, from a
+// parse of the file alone (05 §14.01.06 "Completion").
+test "acceptsKeywordsBeforeTheFirstCheck" {
+  let source = "let main(): i32 \{\n  mat\n  return 1;\n}\n";
+  let (server, root) = uncheckedServer("lsp-last-keywords", source);
+  let mut client = server;
+  let response = ask(mut client, 1, "textDocument/completion", positionParams(mainUri(root), at(source, "mat", 3)));
+  assert(succeeded(response));
+  let items = itemsOf(jsonField(resultOf(response), "items"));
+  let mut found = false;
+
+  for (let item in items) {
+    if (textAt(item, "label") == "match") {
+      found = jsonAt(item, "kind") == "14";
+    }
+  }
+
+  assert(found);
+}
+
+// After a restart, before the first check ends, the saved check's tokens and
+// names answer, carried across an edit made since it was saved (05
+// §14.01.06 "Saved check").
+test "acceptsSavedTokensAndNamesBeforeTheFirstCheck" {
+  let (server, root) = uncheckedServer("lsp-last-saved", helperSource());
+  let mut client = server;
+  let uri = mainUri(root);
+  let session = client.sessionOf(root);
+  let shared = Option.unwrap(client.shared.clone());
+  let .Ok(found) = checkWithOverlays(session, Vec.new()) else { panic("the project checks"); };
+
+  let (checked, snapshot) = found;
+  let texts = client.openIn(root).texts.clone();
+
+  let last = LastCheck {
+    checked: checked;
+    snapshot: snapshot.clone();
+    texts: texts.clone();
+    folders: Vec.new();
+  };
+
+  let file = Option.unwrap(savedFileOf(shared, root, last, "src/main.sr"));
+  assert(Vec.len(file.tokens) > 0);
+  let mut saved: OrderedMap<String, SavedFile> = OrderedMap.new();
+  OrderedMap.insert(mut saved, String.from("src/main.sr"), move file);
+
+  let cache = LspCache {
+    snapshot: snapshot.clone();
+    texts: texts.clone();
+    files: Vec.new();
+    diagnostics: Vec.new();
+    answers: OrderedMap.new();
+    complete: OrderedSet.new();
+    saved: saved;
+  };
+
+  let encoded = Result.expect(encodeCache(cache).write(), "the cache writes");
+  let back = Option.unwrap(decodeCache(encoded, snapshot, texts));
+  assert(OrderedMap.len(back.saved) == 1);
+  let before = tokensOf(mut client, uri, 1);
+  assert(Vec.len(before) == 0);
+  keepSavedFiles(shared, root, back.saved.clone());
+  let restored = tokensOf(mut client, uri, 2);
+  assert(Vec.len(restored) > 5);
+
+  let edited = "// a line typed since the save\n{helperSource()}";
+  changeText(mut client, uri, 2, edited);
+  let after = tokensOf(mut client, uri, 3);
+  assert(Vec.len(after) == Vec.len(restored));
+  assert(written(after[0]) == "{Result.unwrap(i64.parse(written(restored[0]))) + 1}");
+
+  let response = ask(mut client, 4, "textDocument/completion", positionParams(uri, at(edited, "return total", 0)));
+  let items = itemsOf(jsonField(resultOf(response), "items"));
+  let mut helper = false;
+  let mut keyword = false;
+
+  for (let item in items) {
+    helper = helper || textAt(item, "label") == "helper";
+    keyword = keyword || textAt(item, "label") == "match";
+  }
+
+  assert(helper);
+  assert(keyword);
+}

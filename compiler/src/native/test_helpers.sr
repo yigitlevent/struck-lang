@@ -1,0 +1,1255 @@
+import driver(checkProject, onLargeStack);
+import driver:test_helpers(mainRoot);
+import interp(runWithInputs);
+import interp:test_helpers(guardSchema, guardSource, outcomeText);
+import layout(typeTable);
+import layout:layouter(typeLayout);
+import lower(lower);
+import lower:crosscheck(dropDisagreements);
+import native(build, buildAndRunGiven, buildAndRunLinked, clangAvailable, foreign, programIr, runGiven);
+import native:timing(Benchmark);
+import project:scan(loadProject);
+import target(target as targetNamed);
+import verify:globals(checkProgram);
+
+
+// The comparison harness (04 §11.02): each program runs in the reference
+// interpreter and natively, at `-O0` and `-O2`, and must return the same
+// value or abort with the same report. Without `clang` a comparison gives
+// `Option.None` and says so on standard error. A project is the path of its
+// root folder, made with `driver:test_helpers` (`freshRoot`, `mainRoot`,
+// `writeFile`).
+//
+// Types (`types/native/test_helpers.srd`):
+//   Did = Returned { value: String } | Aborted { report: String } | Exited { code: i32 }
+//   Did.ofRun(run: Run): Did
+//   Did.ofNative(native: NativeRun): Option<Did>
+//   Ran = (Did, Vec<String>)                                  // what it did, what its destructors saw
+//   Seen = { did: Did; printed: Vec<String>; destroyed: Vec<String> }
+//
+// Comparisons (each panics, naming the level, when the two sides differ):
+//   compare(source: str): Option<Ran>                         // `main` of `src/main.sr` alone
+//   compareProject(root: str): Option<Ran>
+//   compareWithin(root: str, budget: Option<usize>): Option<Ran>
+//   comparePrinting(root: str, budget: Option<usize>): Option<(Did, Vec<String>, Vec<String>)>
+//                                                             // (did, destroyed, printed)
+//   compareGiven(root: str, budget: Option<usize>, inputs: RunInputs): Option<(Did, Vec<String>, Vec<String>)>
+//   compareChecked(checked: CheckedProject, budget: Option<usize>, inputs: RunInputs): Option<(Did, Vec<String>, Vec<String>)>
+//   compareCheckedOn(checked: CheckedProject, budget: Option<usize>, inputs: RunInputs, target: Option<TargetEntry>): Option<(Did, Vec<String>, Vec<String>)>
+//   comparedChecked(checked, budget, inputs, target): Result<(Did, Vec<String>, Vec<String>), String>
+//                                                             // `compareCheckedOn` that gives the failure
+//   compareConcern(concern: str, atLeast: usize): unit
+//   comparePinnedRuns(concern: Option<String>, target: Option<TargetEntry>, atLeast: usize): unit
+//   arm64Linux(): Option<TargetEntry>                        // ARM64 Linux, when this machine can build for it
+//   eachPassAlone(root: str, budget: Option<usize>): unit
+//   eachPassAloneGiven(root: str, budget: Option<usize>, inputs: RunInputs): unit
+//   eachPassAloneChecked(checked, budget, inputs): Result<unit, String>
+//   sameWithinMemory(expected: Seen, got: Seen, short: Option<(usize, usize)>): Result<unit, String>
+//
+// Run inputs for the native side:
+//   processesText(inputs: RunInputs): String
+//   processInputs(inputs: RunInputs): ProcessInputs
+//
+// Checks of what `main` does (each compares the two sides first):
+//   returns(source: str, value: str): unit
+//   returnsProject(typesText: str, source: str, value: str): unit
+//   returnsFixture(fixture: str, value: str): unit            // `maps/valid/<name>` of the conformance fixtures
+//   aborts(source: str, report: str): unit
+//   prints(source: str, lines: Vec<String>): unit
+//   printsProject(typesText: str, source: str, lines: Vec<String>): unit
+//   drops(typesText: str, source: str): Option<Ran>              // with `Guard` declared
+//   logs(typesText: str, source: str, value: str, log: Vec<String>): unit
+//
+// Linking C (04 §12.05):
+//   linked(root: str, link: Link): Option<Result<Vec<String>, NativeError>>
+//   linkedWith<F>(root: str, move makeLink: F): Option<Result<Vec<String>, NativeError>>
+//                                                             // F: Fn(CheckedProject) -> Link, run on the large stack
+//   recordFacts(checked: CheckedProject, name: str): LayoutFacts
+//   toolAvailable(tool: str): bool
+//
+// Small helpers:
+//   listOf(joined: str): Vec<String>                          // the parts of `joined` split on ` | `; empty text is no part
+//   joinedLog(items: Vec<String>): String                     // the inverse
+//   joinedBy(items: Vec<String>, separator: str): String
+//   quoted(items: Vec<String>): String                        // `["a", "b"]`, as a failure shows a list
+//   didText(did: Did): String
+//   fixtureSource(fixture: str): String                       // the `src/main.sr` of a conformance fixture
+//   fixtureRunInputs(fixture: str): RunInputs
+//   returnsWithin(budget: usize, source: str, value: str): unit
+//   abortsWithin(budget: usize, source: str, report: str): unit
+//   checkedProject(root: str): Result<CheckedProject, String>
+
+impl Did = {
+  let ofRun(run: Run): Did {
+    let outcome: View<InterpOutcome> = run.outcome;
+
+    if (outcome is .Returned(value)) {
+      return Did.Returned { value: value.clone() };
+    }
+
+    if (outcome is .Aborted { abort: _ }) {
+      let report: View<Option<String>> = run.report;
+
+      if (report is .Some(text)) {
+        return Did.Aborted { report: text.clone() };
+      }
+    }
+
+    if (outcome is .Exited { code }) {
+      return Did.Exited { code: code };
+    }
+
+    panic("the interpreter must run the program: {outcomeText(run)}");
+  }
+
+  let ofNative(native: NativeRun): Option<Did> {
+    let returned = native.returned();
+
+    if (returned is .Some(value)) {
+      return Option.Some { value: Did.Returned { value: value.clone() } };
+    }
+
+    let report = native.report();
+
+    if (report is .Some(text)) {
+      return Option.Some { value: Did.Aborted { report: text.clone() } };
+    }
+
+    let exited = native.exited();
+
+    if (exited is .Some(code)) {
+      return Option.Some { value: Did.Exited { code: code } };
+    }
+
+    return Option.None;
+  }
+}
+
+// What `did` is, as a failure shows it.
+export let didText(did: Did): String {
+  return match (did) {
+    | Returned { value } => { "Returned({value})" }
+    | Aborted { report } => { "Aborted({report})" }
+    | Exited { code }    => { "Exited({code})" }
+  };
+}
+
+// `items` as a failure shows a list: `["a", "b"]`.
+export let quoted(items: Vec<String>): String {
+  let mut text = String.from("[");
+
+  for (let item in items) {
+    if (String.len(text) > 1) {
+      String.push(mut text, ", ");
+    }
+
+    String.push(mut text, "\"");
+    String.push(mut text, item);
+    String.push(mut text, "\"");
+  }
+
+  String.push(mut text, "]");
+  return text;
+}
+
+// The parts of `joined` split on ` | `; the empty text has no part.
+export let listOf(joined: str): Vec<String> {
+  let mut parts: Vec<String> = Vec.new();
+
+  if (String.len(joined) == 0) {
+    return parts;
+  }
+
+  for (let part in String.split(joined, " | ")) {
+    Vec.push(mut parts, String.from(part));
+  }
+
+  return parts;
+}
+
+// `items` joined with ` | `.
+export let joinedLog(items: Vec<String>): String { return joinedBy(items, " | "); }
+
+// `items` with `separator` between each two.
+export let joinedBy(items: Vec<String>, separator: str): String {
+  let mut text = String.new();
+  let mut first = true;
+
+  for (let item in items) {
+    if (!first) {
+      String.push(mut text, separator);
+    }
+
+    first = false;
+    String.push(mut text, item);
+  }
+
+  return text;
+}
+
+// The first `count` of `items`.
+let firstOf(items: Vec<String>, count: usize): Vec<String> {
+  let mut found: Vec<String> = Vec.new();
+  let mut at: usize = 0;
+
+  while (at < count && at < Vec.len(items)) {
+    Vec.push(mut found, items[at].clone());
+    at = at + 1;
+  }
+
+  return found;
+}
+
+// Whether `whole` starts with `prefix`.
+let startsWith(whole: Vec<String>, prefix: Vec<String>): bool {
+  if (Vec.len(prefix) > Vec.len(whole)) {
+    return false;
+  }
+
+  let mut at: usize = 0;
+
+  while (at < Vec.len(prefix)) {
+    if (whole[at] != prefix[at]) {
+      return false;
+    }
+
+    at = at + 1;
+  }
+
+  return true;
+}
+
+// Whether two files hold the same path and text.
+let samePair(left: (String, String), right: (String, String)): bool {
+  if (left is (leftPath, leftText)) {
+    if (right is (rightPath, rightText)) {
+      return leftPath == rightPath && leftText == rightText;
+    }
+  }
+
+  return false;
+}
+
+// Whether two lists of files hold the same paths and texts in order.
+let samePairs(left: Vec<(String, String)>, right: Vec<(String, String)>): bool {
+  if (Vec.len(left) != Vec.len(right)) {
+    return false;
+  }
+
+  let mut at: usize = 0;
+
+  while (at < Vec.len(left)) {
+    if (!samePair(left[at], right[at])) {
+      return false;
+    }
+
+    at = at + 1;
+  }
+
+  return true;
+}
+
+// Whether `got` is what a build may do for a run that did `expected`
+// (02 §06.03). Exactly the same, unless `short` is how much `expected` had
+// printed and destroyed when an allocation first found the budget full,
+// and the build ran allocation elimination: then the build may go another
+// way from there (a `try` form may succeed, an abort may come later or not
+// at all), having printed and destroyed the same until then.
+export let sameWithinMemory(expected: Seen, got: Seen, short: Option<(usize, usize)>): Result<unit, String> {
+  if (short is .Some(counts)) {
+    if (counts is (printed, destroyed)) {
+      let printedBefore = firstOf(expected.printed, printed);
+      let destroyedBefore = firstOf(expected.destroyed, destroyed);
+
+      if (!startsWith(got.printed, printedBefore)) {
+        return Result.Err {
+          error: "printed {quoted(got.printed)}, not after {quoted(printedBefore)}";
+        };
+      }
+
+      if (!startsWith(got.destroyed, destroyedBefore)) {
+        return Result.Err {
+          error: "destroyed {quoted(got.destroyed)}, not after {quoted(destroyedBefore)}";
+        };
+      }
+    }
+
+    return Result.Ok { value: () };
+  }
+
+  if (got.did != expected.did) {
+    return Result.Err { error: "did {didText(got.did)}, not {didText(expected.did)}" };
+  }
+
+  if (got.printed != expected.printed) {
+    return Result.Err { error: "printed {quoted(got.printed)}, not {quoted(expected.printed)}" };
+  }
+
+  if (got.destroyed != expected.destroyed) {
+    return Result.Err {
+      error: "destroyed {quoted(got.destroyed)}, not {quoted(expected.destroyed)}";
+    };
+  }
+
+  return Result.Ok { value: () };
+}
+
+// ----- Run inputs ----------------------------------------------
+
+// `text`'s bytes as hexadecimal text.
+let hexOf(text: str): String {
+  let digits = "0123456789abcdef";
+  let mut out = String.new();
+  let mut at: usize = 0;
+
+  while (at < String.len(text)) {
+    let byte = usize.from(String.byteAt(text, at));
+    String.push(mut out, Option.unwrap(digits.slice(byte / 16, byte / 16 + 1)));
+    String.push(mut out, Option.unwrap(digits.slice(byte % 16, byte % 16 + 1)));
+    at = at + 1;
+  }
+
+  return out;
+}
+
+// The text of `STRUCK_PROCESSES`: a line an entry, with the program, the
+// arguments (each `x` and its bytes), the output and the error as
+// hexadecimal text, then `e` and the exit code or `s` and the signal.
+export let processesText(inputs: RunInputs): String {
+  let mut lines: Vec<String> = Vec.new();
+
+  for (let entry in inputs.processes) {
+    let mut arguments = String.new();
+
+    for (let argument in entry.arguments) {
+      String.push(mut arguments, "x");
+      String.push(mut arguments, hexOf(argument));
+    }
+
+    let signal: Option<i32> = entry.signal;
+    let mut ending = String.from("e{entry.exit}");
+
+    if (signal is .Some(number)) {
+      ending = String.from("s{number}");
+    }
+
+    Vec.push(mut lines, "{hexOf(entry.program)} {arguments} {hexOf(entry.stdout)} {hexOf(entry.stderr)} {ending}");
+  }
+
+  return joinedBy(lines, "\n");
+}
+
+// What a native run is given for the interpreter's `inputs`: the lines on
+// standard input, the files in its folder, the arguments and the
+// variables, the clock and the entropy seed as `STRUCK_CLOCK`
+// (`start,step`) and `STRUCK_ENTROPY`, and the hosts as `STRUCK_HOSTS` (a
+// line a host: its name, then its addresses) and the scripted programs as
+// `STRUCK_PROCESSES`, which only a harness build reads (04 §11.01.06 "Run
+// inputs").
+export let processInputs(inputs: RunInputs): ProcessInputs {
+  let mut environment: Vec<(String, String)> = Vec.new();
+
+  for (let entry in OrderedMap.entries(inputs.environment)) {
+    Vec.push(mut environment, (entry.key.clone(), entry.value.clone()));
+  }
+
+  let clock = "{inputs.clock.start},{inputs.clock.step}";
+  Vec.push(mut environment, (String.from("STRUCK_CLOCK"), String.from(clock)));
+  let entropy = "{inputs.entropy}";
+  Vec.push(mut environment, (String.from("STRUCK_ENTROPY"), String.from(entropy)));
+  let mut hosts: Vec<String> = Vec.new();
+
+  for (let entry in OrderedMap.entries(inputs.hosts)) {
+    let mut line = entry.key.clone();
+
+    for (let address in entry.value) {
+      String.push(mut line, " ");
+      String.push(mut line, address);
+    }
+
+    Vec.push(mut hosts, move line);
+  }
+
+  Vec.push(mut environment, (String.from("STRUCK_HOSTS"), joinedBy(hosts, "\n")));
+  Vec.push(mut environment, (String.from("STRUCK_PROCESSES"), processesText(inputs)));
+  let mut stdin = String.new();
+
+  for (let line in inputs.lines) {
+    String.push(mut stdin, line);
+    String.push(mut stdin, "\n");
+  }
+
+  let mut files: Vec<(String, String)> = Vec.new();
+
+  for (let entry in OrderedMap.entries(inputs.files)) {
+    Vec.push(mut files, (entry.key.clone(), entry.value.clone()));
+  }
+
+  return ProcessInputs {
+    stdin: stdin;
+    files: files;
+    arguments: inputs.arguments.clone();
+    environment: environment;
+    program: Option.None;
+    target: Option.None;
+  };
+}
+
+// ----- Comparing a run ----------------------------------------
+
+// What the errors of `checked` say, or `None` when it has none.
+let errorsOf(checked: CheckedProject): Option<String> {
+  let mut found: Vec<String> = Vec.new();
+
+  for (let diagnostic in checked.analysis.diagnostics) {
+    if (diagnostic.severity is .Error) {
+      Vec.push(mut found, "{diagnostic.code} {diagnostic.message}");
+    }
+  }
+
+  if (Vec.len(found) == 0) {
+    return Option.None;
+  }
+
+  return Option.Some { value: quoted(found) };
+}
+
+// The project at `root`, loaded and checked; it must check without errors.
+let checkedAt(root: str): Result<CheckedProject, String> {
+  let loaded = loadProject(root);
+
+  if (loaded is .Err(error)) {
+    return Result.Err { error: "the project loads: {error.message()}" };
+  }
+
+  let checked = checkProgram(Result.unwrap(move loaded));
+  let errors = errorsOf(checked);
+
+  if (errors is .Some(text)) {
+    return Result.Err { error: "the program must check: {text}" };
+  }
+
+  return Result.Ok { value: checked };
+}
+
+// What the interpreter does with `main` of `checked` within `budget`.
+let interpreted(checked: CheckedProject, budget: Option<usize>, inputs: RunInputs): Run {
+  let mut limits = Limits.none();
+  limits.budget = budget;
+  return runWithInputs(checked, "main", limits, inputs);
+}
+
+// What a native run is given for `inputs`, built for `target`.
+let givenFor(checked: CheckedProject, inputs: RunInputs, target: Option<TargetEntry>): ProcessInputs {
+  let mut given = processInputs(inputs);
+  given.program = Option.Some { value: checked.programName() };
+  given.target = target.clone();
+  return given;
+}
+
+// `compareCheckedOn`, giving the failure instead of a panic.
+export let comparedChecked(checked: CheckedProject, budget: Option<usize>, inputs: RunInputs, target: Option<TargetEntry>): Result<(Did, Vec<String>, Vec<String>), String> {
+  let errors = errorsOf(checked);
+
+  if (errors is .Some(text)) {
+    return Result.Err { error: "the program must check: {text}" };
+  }
+
+  // The two move analyses agree on every local both drop.
+  let lowered = lower(checked, "main");
+
+  if (lowered is .Ok(program)) {
+    let differences = dropDisagreements(checked, program);
+
+    if (Vec.len(differences) > 0) {
+      let mut names: Vec<String> = Vec.new();
+
+      for (let difference in differences) {
+        Vec.push(mut names, "{difference.name} in {difference.function}");
+      }
+
+      return Result.Err {
+        error: "the ownership pass and drop elaboration disagree: {quoted(names)}";
+      };
+    }
+  }
+
+  let run = interpreted(checked, budget, inputs);
+  let expected = Did.ofRun(run);
+  let given = givenFor(checked, inputs, target);
+  let levels: Array<str, 2> = ["-O0", "-O2"];
+
+  for (let level in levels) {
+    let built = buildAndRunGiven(checked, "main", level, budget, given);
+
+    if (built is .Err(error)) {
+      return Result.Err { error: "{level}: {error.text()}" };
+    }
+
+    let native = Result.unwrap(move built);
+    let found = Did.ofNative(native);
+
+    if (found is .None) {
+      return Result.Err {
+        error: "{level}: the program neither returned, aborted nor exited: {native.stdout}{native.stderr}";
+      };
+    }
+
+    let got = Option.unwrap(move found);
+    let mut short: Option<(usize, usize)> = Option.None;
+
+    if (Passes.forLevel(level).elide) {
+      short = run.shortOfMemory.clone();
+    }
+
+    let compared = sameWithinMemory(Seen {
+      did: expected.clone();
+      printed: run.printed.clone();
+      destroyed: run.destroyed.clone();
+    }, Seen { did: got; printed: native.printed(); destroyed: native.destroyed() }, short);
+
+    if (compared is .Err(why)) {
+      return Result.Err {
+        error: "{level}: native and interpreted runs differ: {why}; {native.stdout}{native.stderr}";
+      };
+    }
+
+    if (native.output() != run.output) {
+      return Result.Err { error: "{level}: standard output: {native.output()}, not {run.output}" };
+    }
+
+    if (native.errors() != run.errors) {
+      return Result.Err {
+        error: "{level}: standard error: {quoted(native.errors())}, not {quoted(run.errors)}";
+      };
+    }
+
+    if (!samePairs(native.changedFiles, run.changedFiles)) {
+      return Result.Err { error: "{level}: the files the run made or changed differ" };
+    }
+  }
+
+  return Result.Ok { value: (expected, run.destroyed.clone(), run.printed.clone()) };
+}
+
+// The project at `root` checked and compared, on a large stack.
+let comparedAt(root: String, budget: Option<usize>, inputs: RunInputs, target: Option<TargetEntry>): Result<(Did, Vec<String>, Vec<String>), String> {
+  let checked = checkedAt(root) |> try;
+  return comparedChecked(checked, budget, inputs, target);
+}
+
+// What a comparison that failed says.
+let failed(error: str): unit {
+  panic("{error}");
+}
+
+// Runs `main` of the project at `root` in the interpreter and natively at
+// each level, built for `target` (this machine's when `None`), and returns
+// the interpreter's result, destruction log and printed lines, after
+// checking that every native run did the same. `None` when `clang` is
+// missing.
+let compareOn(root: str, budget: Option<usize>, inputs: RunInputs, target: Option<TargetEntry>): Option<(Did, Vec<String>, Vec<String>)> {
+  if (!clangAvailable()) {
+    Console.error("skipping native runs: clang is not on PATH");
+    return Option.None;
+  }
+
+  let path = String.from(root);
+  let given = inputs.clone();
+  let aimed = target.clone();
+  let result = onLargeStack(move () => comparedAt(path.clone(), budget, given.clone(), aimed.clone()));
+
+  if (result is .Err(error)) {
+    failed(error);
+  }
+
+  return Option.Some { value: Result.unwrap(move result) };
+}
+
+// `compareGiven` for a project checked already, on a large stack.
+export let compareChecked(checked: CheckedProject, budget: Option<usize>, inputs: RunInputs): Option<(Did, Vec<String>, Vec<String>)> {
+  return compareCheckedOn(checked, budget, inputs, Option.None);
+}
+
+// `compareChecked` built for `target`, under its emulator when it isn't
+// this machine's; this machine's when `None`.
+export let compareCheckedOn(checked: CheckedProject, budget: Option<usize>, inputs: RunInputs, target: Option<TargetEntry>): Option<(Did, Vec<String>, Vec<String>)> {
+  let result = comparedChecked(checked, budget, inputs, target);
+
+  if (result is .Err(error)) {
+    failed(error);
+  }
+
+  return Option.Some { value: Result.unwrap(move result) };
+}
+
+// `comparePrinting`, both runs given `inputs`.
+export let compareGiven(root: str, budget: Option<usize>, inputs: RunInputs): Option<(Did, Vec<String>, Vec<String>)> {
+  return compareOn(root, budget, inputs, Option.None);
+}
+
+// `compareWithin` that also gives the lines the interpreter printed.
+export let comparePrinting(root: str, budget: Option<usize>): Option<(Did, Vec<String>, Vec<String>)> {
+  return compareGiven(root, budget, RunInputs.empty());
+}
+
+// `compareProject` with at most `budget` allocations live at once on both
+// sides.
+export let compareWithin(root: str, budget: Option<usize>): Option<Ran> {
+  let printing = comparePrinting(root, budget);
+
+  if (printing is .Some { value: _ }) {
+    let found = Option.unwrap(move printing);
+    let (did, destroyed, _) = found;
+    return Option.Some { value: (did, destroyed) };
+  }
+
+  return Option.None;
+}
+
+// Runs `main` of the project at `root` in the interpreter and natively at
+// each level and returns the interpreter's result and destruction log,
+// after checking that every native run did the same. `None` when `clang`
+// is missing.
+export let compareProject(root: str): Option<Ran> { return compareWithin(root, Option.None); }
+
+// The project of `src/main.sr` alone, compared.
+export let compare(source: str): Option<Ran> {
+  let root = mainRoot("", source);
+  let ran = compareProject(root);
+  let _ = Directory.remove(root);
+  return ran;
+}
+
+// Checks that `did` returned `value`.
+let assertReturned(did: Did, value: str): unit {
+  let wantedDid = Did.Returned { value: String.from(value) };
+
+  if (did != wantedDid) {
+    panic("did {didText(did)}, not {didText(wantedDid)}");
+  }
+}
+
+// Runs the conformance fixture at `fixture` (`maps/valid/<name>`) both
+// ways and checks what `main` returns.
+export let returnsFixture(fixture: str, value: str): unit {
+  let root = "../tests/fixtures/conformance/{fixture}";
+  let types = Result.unwrapOr(File.readText("{root}/types/main.srd"), String.new());
+  let source = Result.expect(File.readText("{root}/src/main.sr"), "the fixture has a source");
+  let project = mainRoot(types, source);
+  let ran = compareProject(project);
+  let _ = Directory.remove(project);
+
+  if (ran is .Some(found)) {
+    if (found is (did, _)) {
+      assertReturned(did, value);
+    }
+  }
+}
+
+// Compares `source` and checks that `main` returns `value`.
+export let returns(source: str, value: str): unit {
+  let ran = compare(source);
+
+  if (ran is .Some(found)) {
+    if (found is (did, _)) {
+      assertReturned(did, value);
+    }
+  }
+}
+
+// `returns` for a project with a `types/main.srd`.
+export let returnsProject(typesText: str, source: str, value: str): unit {
+  let root = mainRoot(typesText, source);
+  let ran = compareProject(root);
+  let _ = Directory.remove(root);
+
+  if (ran is .Some(found)) {
+    if (found is (did, _)) {
+      assertReturned(did, value);
+    }
+  }
+}
+
+// Runs `main` with the given schema and checks the lines it prints, the
+// same natively and interpreted.
+export let printsProject(typesText: str, source: str, lines: Vec<String>): unit {
+  let root = mainRoot(typesText, source);
+  let ran = comparePrinting(root, Option.None);
+  let _ = Directory.remove(root);
+
+  if (ran is .Some(found)) {
+    if (found is (_, _, printed)) {
+      if (printed != lines) {
+        panic("printed {quoted(printed)}, not {quoted(lines)}");
+      }
+    }
+  }
+}
+
+export let prints(source: str, lines: Vec<String>): unit {
+  printsProject("", source, lines);
+}
+
+// Compares `source` and checks that `main` aborts with `report`.
+export let aborts(source: str, report: str): unit {
+  let ran = compare(source);
+
+  if (ran is .Some(found)) {
+    if (found is (did, _)) {
+      let wantedDid = Did.Aborted { report: String.from(report) };
+
+      if (did != wantedDid) {
+        panic("did {didText(did)}, not {didText(wantedDid)}");
+      }
+    }
+  }
+}
+
+// Runs `main` with `Guard` and the given schema, natively and
+// interpreted, and gives what it did and the destruction log.
+export let drops(typesText: str, source: str): Option<Ran> {
+  let root = mainRoot("{guardSchema()}{typesText}", "{guardSource()}{source}");
+  let ran = compareProject(root);
+  let _ = Directory.remove(root);
+  return ran;
+}
+
+// `drops`, checking the result and the log.
+export let logs(typesText: str, source: str, value: str, log: Vec<String>): unit {
+  let ran = drops(typesText, source);
+
+  if (ran is .Some(found)) {
+    if (found is (did, destroyed)) {
+      assertReturned(did, value);
+
+      if (destroyed != log) {
+        panic("destroyed {quoted(destroyed)}, not {quoted(log)}");
+      }
+    }
+  }
+}
+
+// ----- The conformance fixtures -------------------------------
+
+// The text of `key` of the JSON object `json`.
+let fieldText(json: Json, key: str): Option<String> {
+  let found = json.get(key);
+
+  if (found is .Some(value)) {
+    let text = value.asText();
+
+    if (text is .Some(shown)) {
+      return Option.Some { value: String.from(shown) };
+    }
+  }
+
+  return Option.None;
+}
+
+// The budget a pinned run gives, if it does.
+let pinnedBudget(pinned: Json): Option<usize> {
+  let given = pinned.get("budget");
+
+  if (given is .Some(number)) {
+    let size = number.asU64();
+
+    if (size is .Some(count)) {
+      return Option.Some { value: usize.fromLossy(count) };
+    }
+  }
+
+  return Option.None;
+}
+
+// The fixture of a manifest entry that pins a run of `concern` (or of any
+// concern when `None`).
+let pinnedRunOf(item: Json, concern: Option<String>): Option<PinnedRun> {
+  let run = item.get("run");
+
+  if (!Option.isSome(run)) {
+    return Option.None;
+  }
+
+  let pinned = Option.unwrap(run);
+  let mine = fieldText(item, "concern");
+
+  if (concern is .Some(only)) {
+    if (!(mine is .Some(name) && name == only)) {
+      return Option.None;
+    }
+  }
+
+  let id = Option.unwrapOr(fieldText(item, "id"), String.from("?"));
+  let source = Option.unwrapOr(fieldText(item, "source"), String.new());
+  let folder = source.replace("tests/fixtures/conformance/", "").replace("/src/main.sr", "");
+  return Option.Some { value: (id, folder, pinnedBudget(pinned), fieldText(pinned, "returns")) };
+}
+
+// Each fixture of the manifest that pins a run, of `concern` or of every
+// concern.
+let pinnedRuns(manifest: Json, concern: Option<String>): Vec<PinnedRun> {
+  let mut found: Vec<PinnedRun> = Vec.new();
+  let projects = manifest.get("projects");
+
+  if (projects is .Some(list)) {
+    if (list is .Array { items }) {
+      for (let item in items) {
+        let one = pinnedRunOf(item, concern.clone());
+
+        if (Option.isSome(one)) {
+          Vec.push(mut found, Option.unwrap(move one));
+        }
+      }
+    }
+  }
+
+  return found;
+}
+
+// The inputs of the fixture at `dir`: its `inputs.json`, or the defaults.
+let fixtureInputs(dir: str): RunInputs {
+  let path = "{dir}/inputs.json";
+
+  if (!File.exists(path)) {
+    return RunInputs.empty();
+  }
+
+  let text = Result.expect(File.readText(path), "inputs.json reads");
+  let json = Result.expect(Json.parse(text), "inputs.json is JSON");
+  return Result.expect(RunInputs.fromJson(json), "inputs.json holds run inputs");
+}
+
+// Runs each conformance fixture of `concern` that pins a run, at least
+// `atLeast` of them, natively and in the interpreter with its run inputs
+// (04 §11.01.06), and checks both against the pinned result.
+export let compareConcern(concern: str, atLeast: usize): unit {
+  comparePinnedRuns(Option.Some { value: String.from(concern) }, Option.None, atLeast);
+}
+
+// What is wrong with the run of fixture `id`, if anything: it failed, or it
+// returned other than `pinned`.
+let pinnedFailure(id: String, pinned: Option<String>, result: Result<(Did, Vec<String>, Vec<String>), String>): Option<String> {
+  if (result is .Err(why)) {
+    return Option.Some { value: "{id}: {why}" };
+  }
+
+  if (result is .Ok(ran)) {
+    if (ran is (did, destroyed, printed)) {
+      return pinnedMismatch(id, pinned, did);
+    }
+  }
+
+  return Option.None;
+}
+
+// Why `did` isn't the value `pinned`, if it isn't.
+let pinnedMismatch(id: String, pinned: Option<String>, did: Did): Option<String> {
+  if (pinned is .Some(value)) {
+    if (did != Did.Returned { value: value.clone() }) {
+      return Option.Some { value: "{id}: returned {didText(did)}, not {value}" };
+    }
+  }
+
+  return Option.None;
+}
+
+// Runs each conformance fixture that pins a run, of `concern` or of every
+// concern, at least `atLeast` of them, built for `target` (this machine's
+// when `None`) and in the interpreter with its run inputs (04 §11.01.06):
+// the two must agree, and a pinned value is what both return. Every fixture
+// runs; the failures are reported together.
+export let comparePinnedRuns(concern: Option<String>, target: Option<TargetEntry>, atLeast: usize): unit {
+  if (!clangAvailable()) {
+    Console.error("skipping native runs: clang is not on PATH");
+    return;
+  }
+
+  let root = "../tests/fixtures/conformance";
+  let text = Result.expect(File.readText("{root}/manifest.json"), "the manifest reads");
+  let manifest = Result.expect(Json.parse(text), "the manifest is JSON");
+  let fixtures = pinnedRuns(manifest, concern.clone());
+
+  if (Vec.len(fixtures) < atLeast) {
+    let wanted = Option.unwrapOr(concern.clone(), String.from("every concern"));
+    panic("the {wanted} fixtures: {Vec.len(fixtures)}");
+  }
+
+  let mut failures: Vec<String> = Vec.new();
+
+  for (let fixture in fixtures) {
+    if (fixture is (id, folder, budget, pinned)) {
+      let dir = "{root}/{folder}";
+      let inputs = fixtureInputs(dir);
+      let path = String.from(dir);
+      let aimed = target.clone();
+      let result = onLargeStack(move () => comparedAt(path.clone(), budget, inputs.clone(), aimed.clone()));
+      let failure = pinnedFailure(id, pinned, result);
+
+      if (Option.isSome(failure)) {
+        Vec.push(mut failures, Option.unwrap(move failure));
+      }
+    }
+  }
+
+  if (Vec.len(failures) > 0) {
+    let report = joinedBy(failures, "\n");
+    panic("{report}");
+  }
+}
+
+// ----- Each pass alone ----------------------------------------
+
+// Each IR pass alone.
+let alonePasses(): Vec<Passes> {
+  let mut all: Vec<Passes> = Vec.new();
+  let mut fold = Passes.none();
+  fold.fold = true;
+  Vec.push(mut all, fold);
+  let mut deadCode = Passes.none();
+  deadCode.deadCode = true;
+  Vec.push(mut all, deadCode);
+  let mut inline = Passes.none();
+  inline.inline = true;
+  Vec.push(mut all, inline);
+  let mut elide = Passes.none();
+  elide.elide = true;
+  Vec.push(mut all, elide);
+  let mut ranges = Passes.none();
+  ranges.ranges = true;
+  Vec.push(mut all, ranges);
+  let mut loops = Passes.none();
+  loops.loops = true;
+  Vec.push(mut all, loops);
+  return all;
+}
+
+// The name of the pass `passes` runs.
+let passText(passes: Passes): String {
+  if (passes.fold) {
+    return String.from("fold");
+  }
+
+  if (passes.deadCode) {
+    return String.from("dead code");
+  }
+
+  if (passes.inline) {
+    return String.from("inline");
+  }
+
+  if (passes.elide) {
+    return String.from("elide");
+  }
+
+  if (passes.ranges) {
+    return String.from("ranges");
+  }
+
+  return String.from("loops");
+}
+
+// Whether `kept` is the unoptimized program's text `text`.
+let sameIr(kept: Option<String>, text: str): bool {
+  if (kept is .Some(known)) {
+    return known == text;
+  }
+
+  return false;
+}
+
+// Each IR pass alone, at `-O0`, does what the interpreter does.
+export let eachPassAlone(root: str, budget: Option<usize>): unit {
+  eachPassAloneGiven(root, budget, RunInputs.empty());
+}
+
+// `eachPassAlone`, both runs given `inputs`.
+export let eachPassAloneGiven(root: str, budget: Option<usize>, inputs: RunInputs): unit {
+  if (!clangAvailable()) {
+    return;
+  }
+
+  let path = String.from(root);
+  let given = inputs.clone();
+  let result = onLargeStack(move () => eachPassAloneAt(path.clone(), budget, given.clone()));
+
+  if (result is .Err(error)) {
+    failed(error);
+  }
+}
+
+let eachPassAloneAt(root: String, budget: Option<usize>, inputs: RunInputs): Result<unit, String> {
+  let checked = checkedAt(root) |> try;
+  return eachPassAloneChecked(checked, budget, inputs);
+}
+
+// `eachPassAloneGiven` for a project checked already, on a large stack.
+export let eachPassAloneChecked(checked: CheckedProject, budget: Option<usize>, inputs: RunInputs): Result<unit, String> {
+  let reference = interpreted(checked, budget, inputs);
+  let expected = Did.ofRun(reference);
+  let given = givenFor(checked, inputs, Option.None);
+  // A pass that leaves the IR as it was builds the program the unoptimized
+  // comparison ran already.
+  let plain = programIr(checked, "main", Passes.none());
+  let mut unoptimized: Option<String> = Option.None;
+
+  if (plain is .Ok(ir)) {
+    unoptimized = Option.Some { value: ir.text.clone() };
+  }
+
+  let alone = alonePasses();
+
+  for (let passes in alone) {
+    let ir = programIr(checked, "main", passes);
+    let mut changed = true;
+
+    if (ir is .Ok(found)) {
+      changed = !sameIr(unoptimized.clone(), found.text);
+    }
+
+    if (changed) {
+      let name = passText(passes);
+      let folder = Scratch.create();
+
+      if (folder is .Err(error)) {
+        return Result.Err { error: "{name}: {error.text()}" };
+      }
+
+      let dir = Result.unwrap(move folder);
+      let exe = dir.join("program");
+      let built = build(checked, "main", "-O0", passes, Link.empty(), exe);
+
+      if (built is .Err(error)) {
+        dir.remove();
+        return Result.Err { error: "{name}: {error.text()}" };
+      }
+
+      let ran = runGiven(exe, budget, Option.None, given);
+      dir.remove();
+
+      if (ran is .Err(error)) {
+        return Result.Err { error: "{name}: {error.text()}" };
+      }
+
+      let native = Result.unwrap(move ran);
+      let found = Did.ofNative(native);
+
+      if (found is .None) {
+        return Result.Err {
+          error: "{name}: the program neither returned, aborted nor exited: {native.stdout}{native.stderr}";
+        };
+      }
+
+      let got = Option.unwrap(move found);
+      let mut short: Option<(usize, usize)> = Option.None;
+
+      if (passes.elide) {
+        short = reference.shortOfMemory.clone();
+      }
+
+      let compared = sameWithinMemory(Seen {
+        did: expected.clone();
+        printed: reference.printed.clone();
+        destroyed: reference.destroyed.clone();
+      }, Seen { did: got; printed: native.printed(); destroyed: native.destroyed() }, short);
+
+      if (compared is .Err(why)) {
+        return Result.Err { error: "{name}: {why}; {native.stdout}{native.stderr}" };
+      }
+    }
+  }
+
+  return Result.Ok { value: () };
+}
+
+// ----- C linking ----------------------------------------------
+
+// The value `main` returns when built at `level` with `link`.
+let linkedValue(checked: CheckedProject, level: str, link: Link): Result<String, NativeError> {
+  let native = buildAndRunLinked(checked, "main", level, Option.None, link) |> try;
+  let returned = native.returned();
+
+  if (returned is .Some(value)) {
+    return Result.Ok { value: value.clone() };
+  }
+
+  panic("{level}: the program must return: {native.stdout}{native.stderr}");
+}
+
+// `main` of `checked` built at each level with `link`: each level's value,
+// or the first error.
+let linkedAll(checked: CheckedProject, link: Link): Result<Vec<String>, NativeError> {
+  let first = linkedValue(checked, "-O0", link) |> try;
+  let second = linkedValue(checked, "-O2", link) |> try;
+  return Result.Ok { value: Vec.from([first, second]) };
+}
+
+let linkedAt<F: Send + Fn(CheckedProject) -> Link @effects(alloc, io, panic, block)>(root: String, makeLink: F): Result<Result<Vec<String>, NativeError>, String> {
+  let checked = checkedAt(root) |> try;
+  let link = makeLink(checked);
+  return Result.Ok { value: linkedAll(checked, link) };
+}
+
+// Builds `main` at each level with the link `makeLink` gives (its C files
+// written into the project first); each level's value, or the first error.
+// `None` when `clang` is missing. `makeLink` reads the checked project, to
+// write the C source from its layout facts.
+export let linkedWith<F: Send + Fn(CheckedProject) -> Link @effects(alloc, io, panic, block)>(root: str, move makeLink: F): Option<Result<Vec<String>, NativeError>> {
+  if (!clangAvailable()) {
+    Console.error("skipping native runs: clang is not on PATH");
+    return Option.None;
+  }
+
+  let path = String.from(root);
+  let result = onLargeStack(move () => linkedAt(path.clone(), makeLink));
+
+  if (result is .Err(error)) {
+    failed(error);
+  }
+
+  return Option.Some { value: Result.unwrap(move result) };
+}
+
+// `linkedWith` for a link that is known before the project is checked.
+export let linked(root: str, link: Link): Option<Result<Vec<String>, NativeError>> {
+  return linkedWith(root, (checked: CheckedProject) => { return link.clone(); });
+}
+
+// The layout facts of the record `name` of module `main`.
+export let recordFacts(checked: CheckedProject, name: str): LayoutFacts {
+  let types = typeTable(checked.resolved, checked.analysis.types);
+
+  let key = SymbolKey {
+    module: Vec.from([String.from("main")]);
+    name: String.from(name);
+    kind: SymbolKind.Type;
+  };
+
+  let named = Type.Named { key: key; arguments: Vec.new() };
+  return Result.expect(typeLayout(named, types), "the record has a layout");
+}
+
+// Whether `tool` runs (`tool --version`).
+export let toolAvailable(tool: str): bool {
+  return match (Command.new(tool).arg("--version").output()) {
+    | Ok { value }     => { value.status.success() }
+    | Err { error: _ } => { false }
+  };
+}
+
+// The source of the conformance fixture at `fixture` (`maps/valid/<name>`).
+export let fixtureSource(fixture: str): String {
+  return Result.expect(File.readText("../tests/fixtures/conformance/{fixture}/src/main.sr"), "the fixture has a source");
+}
+
+// `compareWithin` at `budget`, checking that `main` returns `value`.
+export let returnsWithin(budget: usize, source: str, value: str): unit {
+  let root = mainRoot("", source);
+  let ran = compareWithin(root, Option.Some { value: budget });
+  let _ = Directory.remove(root);
+
+  if (ran is .Some(found)) {
+    if (found is (did, _)) {
+      assertReturned(did, value);
+    }
+  }
+}
+
+// `compareWithin` at `budget`, checking that `main` aborts with `report`.
+export let abortsWithin(budget: usize, source: str, report: str): unit {
+  let root = mainRoot("", source);
+  let ran = compareWithin(root, Option.Some { value: budget });
+  let _ = Directory.remove(root);
+
+  if (ran is .Some(found)) {
+    if (found is (did, _)) {
+      let wantedDid = Did.Aborted { report: String.from(report) };
+
+      if (did != wantedDid) {
+        panic("did {didText(did)}, not {didText(wantedDid)}");
+      }
+    }
+  }
+}
+
+// The run inputs of the conformance fixture at `fixture` (`console/valid/<name>`):
+// its `inputs.json`, or the defaults.
+export let fixtureRunInputs(fixture: str): RunInputs {
+  return fixtureInputs("../tests/fixtures/conformance/{fixture}");
+}
+
+// The project at `root`, loaded and checked; it must check without errors.
+export let checkedProject(root: str): Result<CheckedProject, String> { return checkedAt(root); }
+
+// ARM64 Linux, when this machine can build for it and run it (04 §12.01).
+export let arm64Linux(): Option<TargetEntry> {
+  let found = Option.expect(targetNamed("aarch64-unknown-linux-gnu"), "in the table");
+
+  if (!clangAvailable()) {
+    return Option.None;
+  }
+
+  return match (foreign(found)) {
+    | Ok { value: _ }  => { Option.Some { value: found } }
+    | Err { error: _ } => { Option.None }
+  };
+}
+
+// A benchmark and the sizes of its timed runs.
+export let benchmark(name: str, sizes: Vec<(String, usize)>): Benchmark {
+  return Benchmark { name: String.from(name); sizes: sizes.clone() };
+}
+
+export let oneSize(name: str, size: usize): Benchmark {
+  let mut sizes: Vec<(String, usize)> = Vec.new();
+  Vec.push(mut sizes, (String.from("size"), size));
+  return benchmark(name, sizes);
+}
+
+export let twoSizes(name: str, size: usize, steps: usize): Benchmark {
+  let mut sizes: Vec<(String, usize)> = Vec.new();
+  Vec.push(mut sizes, (String.from("size"), size));
+  Vec.push(mut sizes, (String.from("steps"), steps));
+  return benchmark(name, sizes);
+}
+
+// Every benchmark with a Rust twin, and the sizes its timed runs use
+// (07 §16.01). Each Rust twin takes its sizes the same way, so both sides
+// fold the same constants.
+export let benchmarks(): Vec<Benchmark> {
+  let mut all: Vec<Benchmark> = Vec.new();
+  Vec.push(mut all, twoSizes("numeric-kernels", 2000000, 40));
+  Vec.push(mut all, twoSizes("table-iteration", 500000, 400));
+  Vec.push(mut all, oneSize("pipelines-and-allocation", 16000000));
+  Vec.push(mut all, oneSize("dispatch", 20000000));
+  Vec.push(mut all, twoSizes("layout-and-memory", 2000000, 40));
+  Vec.push(mut all, twoSizes("simd-vectorization", 1000000, 200));
+  Vec.push(mut all, oneSize("ffi-overhead", 100000000));
+  Vec.push(mut all, twoSizes("mixed-shapes", 3000000, 40));
+  Vec.push(mut all, twoSizes("grouped-shapes", 3000000, 40));
+  Vec.push(mut all, twoSizes("table-shapes", 3000000, 40));
+  Vec.push(mut all, twoSizes("sorted-lookup", 1000000, 4000000));
+  Vec.push(mut all, twoSizes("maps", 1000000, 2000000));
+  Vec.push(mut all, oneSize("tasks", 100000));
+  return all;
+}
+
+export let toolRuns(tool: str): bool {
+  return match (Command.new(tool).arg("--version").output()) {
+    | Ok { value }     => { value.status.success() }
+    | Err { error: _ } => { false }
+  };
+}
+
+export let rustcAvailable(): bool { return toolRuns("rustc"); }
+
+// Whether `items` holds `text`.
+export let listHas(items: Vec<String>, text: str): bool {
+  for (let item in items) {
+    if (item == text) {
+      return true;
+    }
+  }
+
+  return false;
+}

@@ -1,0 +1,394 @@
+import command_line:test_helpers(below, buildJson, buildable, cliProject, ensureRun, exitedWith, occurrences, runWithInput, struckBinary, struckIn, struckWatching, struckWatchingWith, struckWith, struckWithVariable, toolRuns);
+import driver:test_helpers(writeFile);
+import sai:test_helpers(textAt);
+
+
+// `struck run` (05 §14.01.05).
+
+// A project whose manifest has the scripts `fail`, `args` and `where`.
+// A project with three scripts. `where` prints the folder it runs in; on
+// Windows `sh` is MSYS's, whose `pwd -W` gives the folder as Windows names it.
+let scripted(label: str): String {
+  let root = cliProject(label, "", "let main() \{ }");
+  writeFile(root, "struck.json", "\{\n  \"name\": \"demo\",\n  \"version\": \"0.1.0\",\n  \"scripts\": \{\n    \"fail\": \"exit 7\",\n    \"args\": \"printf '%s|'\",\n    \"where\": \"pwd -W 2>/dev/null || pwd\"\n  }\n}");
+  return root;
+}
+
+test "acceptsAScriptExitCodePassedThrough" {
+  let root = scripted("run-exit");
+  let run = struckIn(root, "run fail");
+  ensureRun(exitedWith(run, 7), "the script's code", run);
+  let _ = Directory.remove(root);
+}
+
+test "acceptsArgumentsWithSpacesIntact" {
+  let root = scripted("run-args");
+  let mut arguments: Vec<String> = Vec.new();
+
+  let given: Array<str, 6> = ["run", "args", "a b", "--flag", "", "c"];
+
+  for (let argument in given) {
+    Vec.push(mut arguments, String.from(argument));
+  }
+
+  let run = struckWith(root, arguments);
+  ensureRun(exitedWith(run, 0), "the script runs", run);
+  ensureRun(run.stdout == "a b|--flag||c|", "each argument intact", run);
+  let _ = Directory.remove(root);
+}
+
+test "acceptsTheNearestManifestAboveTheWorkingDirectory" {
+  let root = scripted("run-upward");
+  let run = struckIn(below(root, "src"), "run where");
+  ensureRun(exitedWith(run, 0), "the script runs", run);
+  let shown = Result.expect(Path.of(run.stdout.trim()).canonical(), "a directory");
+  let expected = Result.expect(Path.of(root).canonical(), "the root");
+  ensureRun(shown.text == expected.text, "the script runs at the project root", run);
+  let _ = Directory.remove(root);
+}
+
+test "rejectsAnUnknownScriptWithExit1" {
+  let root = scripted("run-unknown");
+  let run = struckIn(root, "run deploy");
+  ensureRun(exitedWith(run, 1), "an unknown script", run);
+
+  ensureRun(run.stderr.contains("no script `deploy`")
+    && run.stderr.contains("args, fail, where"), "it names the scripts there are", run);
+
+  let _ = Directory.remove(root);
+}
+
+test "rejectsRunWithoutAManifestWithExit1" {
+  let root = cliProject("run-none", "", "let main() \{ }");
+  let run = struckIn(root, "run fail");
+  ensureRun(exitedWith(run, 1), "no manifest", run);
+  ensureRun(run.stderr.contains("no `struck.json`"), "a clear message", run);
+  let _ = Directory.remove(root);
+}
+
+test "rejectsRunWithAnInvalidManifestWithExit1" {
+  let root = cliProject("run-invalid", "", "let main() \{ }");
+  writeFile(root, "struck.json", "\{ \"name\": \"demo\" }");
+  let run = struckIn(root, "run fail");
+  ensureRun(exitedWith(run, 1), "an invalid manifest", run);
+  ensureRun(run.stderr.contains("struck.json:1:1: error[M0003]"), "the manifest's diagnostics", run);
+  let _ = Directory.remove(root);
+}
+
+// `struck run --interpreted` (05 §14.01.04): the interpreter on the host
+// gives a native build's output and status.
+
+// The project `label` built natively and run in a folder of its own, and
+// run with `--interpreted` in another; each folder starts with `seed.txt`,
+// and both runs get `input` and `arguments`. `None` without `clang`.
+let bothWays(label: str, source: str, input: str, arguments: Vec<String>): Option<(CliRun, CliRun)> {
+  if (!toolRuns("clang")) {
+    return Option.None;
+  }
+
+  let root = buildable(label, "binary", source);
+  let (code, result) = buildJson(root, "");
+  assert(code == Option.Some { value: 0 });
+  let program = textAt(result, "artifact");
+  writeFile(root, "native/seed.txt", "seed\n");
+  writeFile(root, "interpreted/seed.txt", "seed\n");
+  let native = runWithInput(program, below(root, "native"), arguments.clone(), input);
+
+  let mut words: Vec<String> = Vec.from([
+    String.from("run"),
+    String.from("--interpreted"),
+    String.from("--root"),
+    root.clone(),
+    String.from("--"),
+  ]);
+
+  for (let argument in arguments) {
+    Vec.push(mut words, argument.clone());
+  }
+
+  let interpreted = runWithInput(struckBinary(), below(root, "interpreted"), words, input);
+  let _ = Directory.remove(root);
+  return Option.Some { value: (native, interpreted) };
+}
+
+// Both runs printed and ended alike.
+let alike(label: str, source: str, input: str, arguments: Vec<String>): unit {
+  if (bothWays(label, source, input, arguments) is .Some((native, interpreted))) {
+    ensureRun(interpreted.code == native.code, "the native status", interpreted);
+    ensureRun(interpreted.stdout == native.stdout, "the output `{native.stdout}`", interpreted);
+    ensureRun(interpreted.stderr == native.stderr, "the errors `{native.stderr}`", interpreted);
+  }
+}
+
+let noArguments(): Vec<String> { return Vec.new(); }
+
+test "acceptsAnInterpretedRunOfTheConsole" {
+  let source = "let main(): i32 \{\n  print(\"first\");\n  let mut out = Console.output();\n  let raw: Vec<u8> = Sequence.collect(String.bytes(\"raw\\n\"));\n  let _ = out.write(raw);\n  if (Console.readLine() is .Ok(line)) \{ print(\"line \{line}\"); }\n  if (Console.readLine() is .Ok(line)) \{ print(\"line \{line}\"); }\n  if (Console.readLine() is .Err(error)) \{ print(\"ended\"); }\n  Console.error(\"warned\");\n  return 3;\n}\n";
+  alike("run-interpreted-console", source, "one\ntwo\n", noArguments());
+}
+
+test "acceptsAnInterpretedRunOfArgumentsAndVariables" {
+  let source = "let main() \{\n  let args = Process.args();\n  print(\"count \{Vec.len(args)}\");\n  for (let i in 1..Vec.len(args)) \{ print(args[i]); }\n  let path = Option.isSome(Env.get(\"PATH\"));\n  print(\"path \{path}\");\n  let none = Option.isNone(Env.get(\"STRUCK_NO_SUCH_VARIABLE\"));\n  print(\"none \{none}\");\n}\n";
+
+  alike("run-interpreted-arguments", source, "", Vec.from([
+    String.from("a b"),
+    String.from(""),
+    String.from("--flag"),
+  ]));
+}
+
+test "acceptsAnInterpretedRunOfFilesAndFolders" {
+  let source = "let main() \{\n  if (File.readText(\"seed.txt\") is .Ok(text)) \{ print(\"seed \{text.trim()}\"); }\n  let _ = File.writeText(\"a.txt\", \"hello\");\n  let _ = File.append(\"a.txt\", Sequence.collect(String.bytes(\" world\")));\n  if (File.size(\"a.txt\") is .Ok(size)) \{ print(\"size \{size}\"); }\n  let reading = File.open(\"a.txt\", FileMode.Read);\n  if (Result.isOk(reading)) \{\n    let mut opened = Result.unwrap(move reading);\n    let _ = opened.seek(6);\n    let mut bytes: Vec<u8> = Vec.new();\n    let _ = opened.readAll(mut bytes);\n    print(\"tail \{String.fromUtf8Lossy(bytes)}\");\n  }\n  let _ = File.rename(\"a.txt\", \"b.txt\");\n  let before = File.exists(\"a.txt\");\n  let after = File.exists(\"b.txt\");\n  print(\"moved \{before} \{after}\");\n  let _ = Directory.create(\"d/e\");\n  let _ = File.writeText(\"d/e/f.txt\", \"x\");\n  if (Directory.list(\"d\") is .Ok(entries)) \{ for (let entry in entries) \{ print(\"entry \{entry.name}\"); } }\n  let modified = File.modified(\"b.txt\") is .Ok(_);\n  print(\"modified \{modified}\");\n  let refused = File.remove(\"d\") is .Err(_);\n  print(\"remove folder \{refused}\");\n  let _ = Directory.remove(\"d\");\n  let _ = File.remove(\"b.txt\");\n  let folder = Directory.exists(\"d\");\n  let file = File.exists(\"b.txt\");\n  print(\"gone \{folder} \{file}\");\n  let missing = File.readText(\"nothing.txt\") is .Err(IoError.NotFound);\n  print(\"missing \{missing}\");\n}\n";
+  alike("run-interpreted-files", source, "", noArguments());
+}
+
+test "acceptsAnInterpretedRunOfTheClockAndEntropy" {
+  let source = "let main() \{\n  let start = Instant.now();\n  Thread.sleep(Duration.fromMillis(5));\n  print(\"slept \{start.elapsed().asMillis() >= 5}\");\n  print(\"year \{DateTime.now().year() >= 2026}\");\n  let mut random = Random.fromEntropy();\n  let a = random.next();\n  let mut other = Random.fromEntropy();\n  print(\"differ \{a != other.next()}\");\n}\n";
+  alike("run-interpreted-clock", source, "", noArguments());
+}
+
+test "acceptsAnInterpretedRunOfProcesses" {
+  let source = "let main() \{\n  let shell = if (Env.os() == \"windows\") \{ Command.new(\"cmd\").arg(\"/c\").arg(\"echo hi& exit 3\") } else \{ Command.new(\"sh\").arg(\"-c\").arg(\"echo hi; exit 3\") };\n  if (shell.output() is .Ok(output)) \{\n    print(\"said \{String.fromUtf8Lossy(output.stdout).trim()}\");\n    let three = output.status == ExitStatus.Exited \{ code: 3 };\n    print(\"ended \{three}\");\n  }\n  let missing = Command.new(\"struck-no-such-program\").output() is .Err(_);\n  print(\"missing \{missing}\");\n}\n";
+  alike("run-interpreted-processes", source, "", noArguments());
+}
+
+test "acceptsAnInterpretedRunOfTheResolver" {
+  let source = "let main() \{\n  if (Net.lookup(\"127.0.0.1\", 80) is .Ok(found)) \{ for (let address in found) \{ print(\"\{address}\"); } }\n}\n";
+  alike("run-interpreted-resolver", source, "", noArguments());
+}
+
+test "acceptsAnInterpretedRunThatExitsOrAborts" {
+  alike("run-interpreted-exit", "let main() \{\n  print(\"out\");\n  Process.exit(4);\n}\n", "", noArguments());
+  alike("run-interpreted-abort", "let main() \{\n  print(\"out\");\n  let v: Vec<i32> = Vec.new();\n  print(\"\{v[2]}\");\n}\n", "", noArguments());
+}
+
+// A C function ends an interpreted run with an error naming the call.
+// 04 §12.05 "C calls from the interpreter": a C function no C code
+// defines leaves the helper unbuilt, and the call says so.
+test "rejectsAnInterpretedRunThatCallsCNoCodeDefines" {
+  if (!toolRuns("clang")) {
+    return;
+  }
+
+  let root = buildable("run-interpreted-c", "binary", "extern \"C\" \{ @effects() import let cRoot(x: f64): i32; }\n@effects(unsafe) let main(): i32 \{ unsafe \{ return cRoot(49.0); } }\n");
+  let run = struckIn(root, "run --interpreted");
+  ensureRun(exitedWith(run, 1), "the run fails", run);
+
+  ensureRun(run.stderr.contains("the C function `cRoot`")
+    && run.stderr.contains("cRoot")
+    && run.stderr.contains("helper"), "it names the call and the failed build", run);
+
+  let _ = Directory.remove(root);
+}
+
+// Without `clang` no helper is built, and a C call ends the run saying
+// `clang` is needed.
+test "rejectsAnInterpretedCCallWithoutClang" {
+  let root = cShapeProject("run-c-no-clang", "int add(int a, int b) \{ return a + b; }\n", "", "extern \"C\" \{ @effects() import let add(a: i32, b: i32): i32; }\n@effects(unsafe) let main(): i32 \{ unsafe \{ return add(2, 3); } }\n");
+  let empty = below(root, "no-tools");
+  let _ = Directory.create(empty);
+  let run = struckWithVariable(root, "run --interpreted", "PATH", empty);
+  ensureRun(exitedWith(run, 1), "the run fails", run);
+
+  ensureRun(run.stderr.contains("the C function `add`")
+    && run.stderr.contains("clang"), "it names the call and `clang`", run);
+
+  let _ = Directory.remove(root);
+}
+
+// A project whose manifest links `c/shapes.c`, of `c`, with `types` (none
+// when empty) and `source`.
+let cShapeProject(label: str, c: str, types: str, source: str): String {
+  let root = cliProject(label, types, source);
+  writeFile(root, "c/shapes.c", c);
+  writeFile(root, "struck.json", "\{\n  \"name\": \"demo\",\n  \"version\": \"0.1.0\",\n  \"kind\": \"binary\",\n  \"c_sources\": [\"c/shapes.c\"]\n}\n");
+  return root;
+}
+
+// The project of `cShapeProject` built and run natively and interpreted:
+// the same output, errors and status (04 §12.05 "C calls from the
+// interpreter"). Nothing without `clang`.
+let sameThroughC(label: str, c: str, types: str, source: str): unit {
+  if (!toolRuns("clang")) {
+    return;
+  }
+
+  let root = cShapeProject(label, c, types, source);
+  let (code, result) = buildJson(root, "");
+  assert(code == Option.Some { value: 0 });
+  let native = runWithInput(textAt(result, "artifact"), root, noArguments(), "");
+  let interpreted = struckIn(root, "run --interpreted");
+
+  ensureRun(interpreted.code
+    == native.code, "the native status {native.code}", interpreted.clone());
+
+  ensureRun(interpreted.stdout
+    == native.stdout, "the output `{native.stdout}`", interpreted.clone());
+
+  ensureRun(interpreted.stderr == native.stderr, "the errors `{native.stderr}`", interpreted);
+  let _ = Directory.remove(root);
+}
+
+test "acceptsInterpretedCCallsOfScalars" {
+  let c = "#include <stdint.h>\nint32_t add(int32_t a, int32_t b) \{ return a + b; }\nint64_t widen(int8_t a, uint16_t b) \{ return (int64_t)a * 1000 + b; }\ndouble scale(double v, float f) \{ return v * f; }\n_Bool odd(uint64_t v) \{ return v & 1; }\n";
+  let source = "extern \"C\" \{\n  @effects() import let add(a: i32, b: i32): i32;\n  @effects() import let widen(a: i8, b: u16): i64;\n  @effects() import let scale(v: f64, f: f32): f64;\n  @effects() import let odd(v: u64): bool;\n}\n\n@effects(io, unsafe)\nlet main(): i32 \{\n  unsafe \{\n    print(\"\{add(2, -9)} \{widen(-3, 65535)} \{scale(1.5, 2.0)} \{odd(7)}\");\n    return add(40, 2);\n  }\n}\n";
+  sameThroughC("run-c-scalars", c, "", source);
+}
+
+test "acceptsInterpretedCCallsOfRecordsAndText" {
+  let c = "#include <stdint.h>\n#include <stddef.h>\ntypedef struct \{ int32_t x; int32_t y; } Point;\nint32_t norm(const Point *p) \{ return p->x * p->x + p->y * p->y; }\nvoid fill(Point *p) \{ p->x = 7; p->y = 9; }\nint64_t total(const uint8_t *p, size_t n) \{ int64_t s = 0; for (size_t i = 0; i < n; i++) s += p[i]; return s; }\n";
+  let types = "@repr(C)\ntype Point = \{ x: i32; y: i32; }\n";
+  let source = "extern \"C\" \{\n  @effects() import let norm(p: Point): i32;\n  @effects() import let fill(mut p: Point): unit;\n  @effects() import let total(t: str): i64;\n}\n\n@effects(io, unsafe)\nlet main(): i32 \{\n  unsafe \{\n    let mut p = Point \{ x: 3; y: 4 };\n    let before = norm(p);\n    fill(mut p);\n    let text = \"abc\";\n    print(\"\{before} \{p.x} \{p.y} \{total(text)}\");\n  }\n  return 0;\n}\n";
+  sameThroughC("run-c-records", c, types, source);
+}
+
+test "acceptsInterpretedCCallsThroughAPointerCKeeps" {
+  let c = "#include <stdint.h>\nstatic uint8_t *kept;\nvoid keep(uint8_t *b) \{ kept = b; }\nvoid poke(uint8_t v) \{ kept[1] = v; }\nuint8_t peek(void) \{ return kept[0]; }\n";
+  let source = "extern \"C\" \{\n  @effects() import let keep(b: PointerMut<u8>): unit;\n  @effects() import let poke(v: u8): unit;\n  @effects() import let peek(): u8;\n}\n\n@effects(io, unsafe)\nlet main(): i32 \{\n  unsafe \{\n    let mut buffer: Array<u8, 4> = [5, 0, 0, 0];\n    keep(PointerMut.of(mut buffer[0]));\n    poke(42);\n    buffer[0] = 6;\n    print(\"\{buffer[1]} \{peek()}\");\n  }\n  return 0;\n}\n";
+  sameThroughC("run-c-kept", c, "", source);
+}
+
+test "acceptsInterpretedCCallsThatCallStruckBack" {
+  let c = "#include <stdint.h>\n#include <stdio.h>\nint32_t twice(int32_t v);\nint32_t viaStruck(int32_t v) \{ printf(\"in C\\n\"); fflush(stdout); return twice(v) + 1; }\n";
+  let source = "extern \"C\" \{\n  @effects() import let viaStruck(v: i32): i32;\n  export let twice(v: i32): i32;\n}\n\nlet twice(v: i32): i32 \{ return v * 2; }\n\n@effects(io, unsafe)\nlet main(): i32 \{\n  print(\"before\");\n  unsafe \{\n    print(\"via \{viaStruck(20)}\");\n  }\n  return 0;\n}\n";
+  sameThroughC("run-c-callback", c, "", source);
+}
+
+test "rejectsAnInterpretedRunOfAProjectWithErrorsOrALibrary" {
+  let broken = buildable("run-interpreted-broken", "binary", "let main() \{ let x: i32 = true; }\n");
+  let run = struckIn(broken, "run --interpreted");
+
+  ensureRun(exitedWith(run, 1)
+    && run.stderr.contains("error[T0002]")
+    && run.stdout == "", "it prints the errors and runs nothing", run);
+
+  let library = buildable("run-interpreted-library", "library", "export let one(): i32 \{ return 1; }\n");
+  let again = struckIn(library, "run --interpreted");
+
+  ensureRun(exitedWith(again, 1)
+    && again.stderr.contains("a library has no `main`"), "a library", again);
+
+  let script = struckIn(library, "run --interpreted start");
+
+  ensureRun(exitedWith(script, 2)
+    && script.stderr.contains("not the script `start`"), "a script name", script);
+
+  let _ = Directory.remove(broken);
+  let _ = Directory.remove(library);
+}
+
+// 05 §14.01.04 "Watching": a save during a run stops it and starts over;
+// a save with errors prints them and runs nothing; a fixed save runs
+// `main`, then the tests that reach the change.
+test "acceptsAWatchedRunThatRestartsOnEachSave" {
+  let looping = "export let value(): i32 \{ return 1; }\n\nlet main(): i32 \{\n  print(\"first \{value()}\");\n  while (true) \{ Thread.sleep(Duration.fromMillis(20)); }\n  return 0;\n}\n";
+  let root = buildable("run-watch", "binary", looping);
+  writeFile(root, "tests/main.tests.sr", "import main(value);\n\ntest \"valueIsOne\" \{ assert(value() == 1); }\n");
+  let again = String.from(looping.replace("first", "again"));
+  let broken = "export let value(): i32 \{ return 1 +; }\n\nlet main(): i32 \{ return 0; }\n";
+  let fixed = "export let value(): i32 \{ return 2; }\n\nlet main(): i32 \{\n  print(\"second \{value()}\");\n  return 3;\n}\n";
+
+  let saves: Vec<(String, String, String)> = Vec.from([
+    (String.from("first 1"), String.from("src/main.sr"), again),
+    (String.from("again 1"), String.from("src/main.sr"), String.from(broken)),
+    (String.from("has errors"), String.from("src/main.sr"), String.from(fixed)),
+  ]);
+
+  let run = struckWatching(root, saves, "tests: ran");
+  let output = run.stdout.clone();
+
+  ensureRun(output.contains("first 1\n── restarted: `src/main.sr` changed ──\nagain 1"), "a save stops the run and starts over", run.clone());
+
+  ensureRun(output.contains("── not run: the project has errors ──")
+    && run.stderr.contains("error[P0001]"), "an error runs nothing", run.clone());
+
+  ensureRun(output.contains("second 2\n── exited with 3 ──\ntests: ran 1 · failed 1"), "a fixed save runs `main` and the test that reaches `value`", run.clone());
+  ensureRun(run.stderr.contains("FAIL valueIsOne"), "the failed test is named", run);
+  let _ = Directory.remove(root);
+}
+
+// Memory C allocated goes back to C as it came, and reading it from the
+// interpreter ends the run saying so (04 §12.05 "C calls from the
+// interpreter").
+test "acceptsCMemoryPassedBackButRejectsReadingIt" {
+  if (!toolRuns("clang")) {
+    return;
+  }
+
+  let c = "#include <stdint.h>\n#include <stdlib.h>\nuint8_t *made(void) \{ uint8_t *p = malloc(4); p[0] = 9; return p; }\nuint8_t first(uint8_t *p) \{ return p[0]; }\n";
+  let source = "extern \"C\" \{\n  @effects() import let made(): PointerMut<u8>;\n  @effects() import let first(p: PointerMut<u8>): u8;\n}\n\n@effects(io, unsafe)\nlet main(): i32 \{\n  unsafe \{\n    let p = made();\n    print(\"first \{first(p)}\");\n    print(\"read \{PointerMut.read(p)}\");\n  }\n  return 0;\n}\n";
+  let root = cShapeProject("run-c-memory", c, "", source);
+  let run = struckIn(root, "run --interpreted");
+  ensureRun(run.stdout == "first 9\n", "C reads its own memory", run.clone());
+
+  ensureRun(exitedWith(run, 1)
+    && run.stderr.contains("memory C allocated"), "reading it stops the run", run);
+
+  let _ = Directory.remove(root);
+}
+
+// `--keep-state` (05 §14.01.04 "Keeping state"): a save that changes a
+// body swaps it into the running program. The counter goes on, and the
+// function value `count` got before the save calls the new body.
+test "acceptsAKeptStateSwapThatKeepsTheCounter" {
+  let root = cliProject("run-keep-swap", "", "let line(n: i32): i32 \{\n  return n;\n}\n\n@effects(io, block)\nlet count(f: dyn Fn(i32) -> i32): unit \{\n  let mut n = 0;\n\n  while (n < 600) \{\n    n = n + 1;\n    print(\"\{n} \{f(n)}\");\n    Thread.sleep(Duration.fromMillis(100));\n  }\n}\n\n@effects(io, block)\nlet main(): i32 \{\n  count(line);\n  return 0;\n}\n");
+
+  let saves = Vec.from([
+    (String.from("3 3\n"), String.from("src/main.sr"), String.from("let line(n: i32): i32 \{\n  return -n;\n}\n\n@effects(io, block)\nlet count(f: dyn Fn(i32) -> i32): unit \{\n  let mut n = 0;\n\n  while (n < 600) \{\n    n = n + 1;\n    print(\"\{n} \{f(n)}\");\n    Thread.sleep(Duration.fromMillis(100));\n  }\n}\n\n@effects(io, block)\nlet main(): i32 \{\n  count(line);\n  return 0;\n}\n")),
+    (String.from("── swapped"), String.from("src/main.sr"), String.from("let line(n: i32): i32 \{\n  return n * 3;\n}\n\n@effects(io, block)\nlet count(f: dyn Fn(i32) -> i32): unit \{\n  let mut n = 0;\n\n  while (n < 600) \{\n    n = n + 1;\n    print(\"\{n} \{f(n)}\");\n    Thread.sleep(Duration.fromMillis(100));\n  }\n}\n\n@effects(io, block)\nlet main(): i32 \{\n  count(line);\n  return 0;\n}\n")),
+  ]);
+
+  let run = struckWatchingWith(root, Vec.from([String.from("--keep-state")]), saves, "── swapped");
+  let output = run.stdout.clone();
+
+  ensureRun(output.contains("── swapped: main.line ──"), "the loop names the swapped function", run.clone());
+
+  ensureRun(occurrences(output, "1 1\n") == 1
+    && !output.contains("1 -1\n")
+    && !output.contains("restarted"), "the run goes on", run.clone());
+
+  ensureRun(output.contains(" -"), "the function value calls the new body", run);
+  let _ = Directory.remove(root);
+}
+
+// A save that changes a type with live values starts over and says why;
+// one with errors leaves the run going.
+test "acceptsAKeptStateRestartWhenATypeChanges" {
+  let root = cliProject("run-keep-type", "type Crate = \{ a: i32; }\n", "let show(c: Crate): String \{\n  return \"crate \{c.a}\";\n}\n\n@effects(io, block)\nlet main(): i32 \{\n  let mut n = 0;\n\n  while (n < 600) \{\n    n = n + 1;\n    print(show(Crate \{ a: n }));\n    Thread.sleep(Duration.fromMillis(100));\n  }\n\n  return 0;\n}\n");
+
+  // The source first, which doesn't check until the type changes too.
+  let saves = Vec.from([
+    (String.from("crate 3\n"), String.from("src/main.sr"), String.from("let show(c: Crate): String \{\n  return \"crate \{c.a}\";\n}\n\n@effects(io, block)\nlet main(): i32 \{\n  let mut n = 0;\n\n  while (n < 600) \{\n    n = n + 1;\n    print(show(Crate \{ a: n; b: 0 }));\n    Thread.sleep(Duration.fromMillis(100));\n  }\n\n  return 0;\n}\n")),
+    (String.from("── not swapped"), String.from("types/main.srd"), String.from("type Crate = \{ a: i32; b: i32; }\n")),
+  ]);
+
+  let run = struckWatchingWith(root, Vec.from([String.from("--keep-state")]), saves, "crate 2\n");
+  ensureRun(run.stdout.contains("── not swapped: the project has errors ──"), "an error leaves the run going", run.clone());
+  ensureRun(run.stdout.contains("── restarted: the type `main.Crate` changed ──\ncrate 1\n"), "the run starts over and names the type", run);
+  let _ = Directory.remove(root);
+}
+
+// A save that changes the locals of a function a frame is running in
+// stops the run and starts it over (05 §14.01.04 "Keeping state").
+test "acceptsAKeptStateRestartWhenARunningFrameChanges" {
+  let root = cliProject("run-keep-frame", "", "@effects(io, block)\nlet spin(): unit \{\n  let mut n = 0;\n\n  while (n < 600) \{\n    n = n + 1;\n    print(\"spin \{n}\");\n    Thread.sleep(Duration.fromMillis(100));\n  }\n}\n\n@effects(io, block)\nlet main(): i32 \{\n  spin();\n  return 0;\n}\n");
+
+  let saves = Vec.from([
+    (String.from("spin 3\n"), String.from("src/main.sr"), String.from("@effects(io, block)\nlet spin(): unit \{\n  let mut n = 0;\n  let extra: i64 = 1;\n\n  while (n < 600) \{\n    n = n + 1;\n    print(\"spin \{n} \{extra}\");\n    Thread.sleep(Duration.fromMillis(100));\n  }\n}\n\n@effects(io, block)\nlet main(): i32 \{\n  spin();\n  return 0;\n}\n")),
+  ]);
+
+  let run = struckWatchingWith(root, Vec.from([String.from("--keep-state")]), saves, "spin 2 1\n");
+  ensureRun(run.stdout.contains("── restarted: `main.spin` is running, and its locals changed ──\nspin 1 1\n"), "the run starts over and names the function", run);
+  let _ = Directory.remove(root);
+}
+
+// `--keep-state` needs `--watch`.
+test "rejectsKeepStateWithoutWatch" {
+  let root = cliProject("run-keep-alone", "", "let main(): i32 \{ return 0; }\n");
+  let run = struckIn(root, "run --interpreted --keep-state");
+
+  ensureRun(exitedWith(run, 2)
+    && run.stderr.contains("needs `--watch`"), "it asks for `--watch`", run);
+
+  let _ = Directory.remove(root);
+}

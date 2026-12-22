@@ -1,0 +1,997 @@
+import ir:layout(irLayout);
+import ir:print(typeText);
+import opt(bareLocal, falses, functionOperands, makeRemark, operandPlaces, readPlace, rvalueOperands, statementPlaces, successors, terminatorOperands, terminatorPlaces, withStatementPlaces, withTerminatorPlaces);
+
+
+// `elide`: allocation elimination (02 §06.03). A box in `Global` that never
+// leaves the function that made it becomes a local of its value's type.
+//
+// A box's web is the box locals linked by moves (`_2 = move _1`). The box
+// stays in the function when every local of its web is assigned only by its
+// one `box(v)` statement or by a move from the web, and is used only through
+// `.*` (read, written or borrowed), moved within the web, dropped or freed.
+// A borrow of the value is allowed: the checker ends every borrow before
+// the box is dropped. Anything else leaves: returned, passed to a call, put
+// into another value, made a `dyn` value, stored elsewhere, or a parameter.
+//
+// A box that stays is still kept when it is made in a loop, its value is
+// unsized, the function's replaced values would pass `frameLimit` bytes, or
+// the function may call itself (through direct calls, an indirect or `dyn`
+// call to a function whose address is taken, or a `drop` that runs a
+// destructor): so the frame stays bounded and running out of memory never
+// becomes a stack overflow.
+
+// The most bytes of boxed values one function's frame takes in.
+export let frameLimit(): u64 { return 4096u64; }
+
+// Adds the symbols of `more` to `list`.
+let pushSymbols(mut list: Vec<String>, more: Vec<String>): unit {
+  for (let symbol in more) {
+    Vec.push(mut list, symbol.clone());
+  }
+}
+
+// The symbols of the functions a function value in a global's initial
+// value, a vtable or an operand names: those whose address is taken.
+let addressTakenSymbols(module: IrModule): Vec<String> {
+  let mut found: Vec<String> = Vec.new();
+
+  for (let vtable in module.vtables) {
+    pushSymbols(mut found, vtable.methods);
+  }
+
+  for (let global in module.globals) {
+    let init: View<Option<Constant>> = global.init;
+
+    if (init is .Some(constant)) {
+      if (constant is .Function { symbol }) {
+        Vec.push(mut found, symbol.clone());
+      }
+    }
+  }
+
+  for (let function in module.functions) {
+    let operands = functionOperands(function);
+
+    for (let operand in operands) {
+      if (operand is .Const { value }) {
+        if (value is .Function { symbol }) {
+          Vec.push(mut found, symbol.clone());
+        }
+      }
+    }
+  }
+
+  return found;
+}
+
+// The destructors of the module: those of its types and of its vtables.
+let destructorSymbols(module: IrModule): Vec<String> {
+  let mut found: Vec<String> = Vec.new();
+
+  for (let definition in module.types) {
+    let drop: View<Option<String>> = definition.drop;
+
+    if (drop is .Some(symbol)) {
+      Vec.push(mut found, symbol.clone());
+    }
+  }
+
+  for (let vtable in module.vtables) {
+    let drop: View<Option<String>> = vtable.drop;
+
+    if (drop is .Some(symbol)) {
+      Vec.push(mut found, symbol.clone());
+    }
+  }
+
+  return found;
+}
+
+// Whether the function has a `drop` statement.
+let hasDrop(function: IrFunction): bool {
+  for (let block in function.blocks) {
+    for (let statement in block.statements) {
+      let kind: View<StatementKind> = statement.kind;
+
+      if (kind is .Drop { place: _ }) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+// Whether the function has an indirect or `dyn` call.
+let hasIndirectCall(function: IrFunction): bool {
+  for (let block in function.blocks) {
+    let kind: View<TerminatorKind> = block.terminator.kind;
+
+    if (kind is .Call { callee, args: _, destination: _, next: _ }) {
+      if (!(callee is .Direct { symbol: _ })) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+// The symbols of the direct calls of the function.
+let directCalls(function: IrFunction): Vec<String> {
+  let mut found: Vec<String> = Vec.new();
+
+  for (let block in function.blocks) {
+    let kind: View<TerminatorKind> = block.terminator.kind;
+
+    if (kind is .Call { callee, args: _, destination: _, next: _ }) {
+      if (callee is .Direct { symbol }) {
+        Vec.push(mut found, symbol.clone());
+      }
+    }
+  }
+
+  return found;
+}
+
+// Adds to `callees` the numbers of the functions `symbols` names. An extern
+// has none: it calls nothing back.
+let pushNumbers(mut callees: Vec<usize>, numbers: UnorderedMap<String, usize>, symbols: Vec<String>): unit {
+  for (let symbol in symbols) {
+    if (UnorderedMap.get(numbers, symbol.clone()) is .Some(number)) {
+      Vec.push(mut callees, number);
+    }
+  }
+}
+
+// The functions that may call themselves, directly or through others. An
+// indirect or `dyn` call may reach any function whose address is taken (a
+// function value or a vtable slot), and a `drop` any destructor.
+//
+// The call graph has a node for each function, then one that calls every
+// function whose address is taken and one that calls every destructor. A
+// function calls itself when it is on a cycle: in a group of nodes that all
+// reach each other, or a callee of its own.
+export let mayRecurse(module: IrModule): UnorderedSet<String> {
+  let mut numbers: UnorderedMap<String, usize> = UnorderedMap.new();
+
+  for (let function in module.functions) {
+    if (!UnorderedMap.contains(numbers, function.symbol.clone())) {
+      let number = UnorderedMap.len(numbers);
+      let _ = UnorderedMap.insert(mut numbers, function.symbol.clone(), number);
+    }
+  }
+
+  let taken = UnorderedMap.len(numbers);
+  let destructors = taken + 1;
+  let mut calls = emptyLists(taken + 2);
+  pushNumbers(mut calls[taken], numbers, addressTakenSymbols(module));
+  pushNumbers(mut calls[destructors], numbers, destructorSymbols(module));
+
+  for (let function in module.functions) {
+    let number = numberOf(numbers, function.symbol);
+    pushNumbers(mut calls[number], numbers, directCalls(function));
+
+    if (hasIndirectCall(function)) {
+      Vec.push(mut calls[number], taken);
+    }
+
+    if (hasDrop(function)) {
+      Vec.push(mut calls[number], destructors);
+    }
+  }
+
+  let cyclic = onCycles(calls);
+  let mut recursive: UnorderedSet<String> = UnorderedSet.new();
+
+  for (let function in module.functions) {
+    if (cyclic[numberOf(numbers, function.symbol)]) {
+      let _ = UnorderedSet.insert(mut recursive, function.symbol.clone());
+    }
+  }
+
+  return recursive;
+}
+
+// The number of the function `symbol`.
+let numberOf(numbers: UnorderedMap<String, usize>, symbol: String): usize {
+  if (UnorderedMap.get(numbers, symbol.clone()) is .Some(number)) {
+    return number;
+  }
+
+  panic("every function has a number");
+}
+
+// `count` empty lists.
+let emptyLists(count: usize): Vec<Vec<usize>> {
+  let mut lists: Vec<Vec<usize>> = Vec.new();
+
+  for (let index in 0..count) {
+    Vec.push(mut lists, Vec.new());
+  }
+
+  return lists;
+}
+
+// `count` times `false`.
+let falseList(count: usize): Vec<bool> {
+  let mut list: Vec<bool> = Vec.new();
+
+  for (let index in 0..count) {
+    Vec.push(mut list, false);
+  }
+
+  return list;
+}
+
+// Which nodes of the graph are on a cycle, in time that grows with its
+// edges (Kosaraju): the nodes in the order their walk ends, then, from the
+// last one, what each reaches along the edges turned around.
+let onCycles(edges: Vec<Vec<usize>>): Vec<bool> {
+  let count = Vec.len(edges);
+  let mut ended: Vec<usize> = Vec.new();
+  let mut seen = falseList(count);
+
+  for (let start in 0..count) {
+    walkFrom(edges, start, mut seen, mut ended);
+  }
+
+  let mut back = emptyLists(count);
+  let mut cyclic = falseList(count);
+
+  for (let node in 0..count) {
+    for (let next in edges[node]) {
+      Vec.push(mut back[next], node);
+
+      if (next == node) {
+        cyclic[node] = true;
+      }
+    }
+  }
+
+  let mut grouped = falseList(count);
+
+  for (let index in 0..count) {
+    let mut group: Vec<usize> = Vec.new();
+    walkFrom(back, ended[count - 1 - index], mut grouped, mut group);
+
+    if (Vec.len(group) > 1) {
+      for (let member in group) {
+        cyclic[member] = true;
+      }
+    }
+  }
+
+  return cyclic;
+}
+
+// Adds to `ended` the nodes reached from `start` and not `seen`, each after
+// the nodes its walk reached.
+let walkFrom(edges: Vec<Vec<usize>>, start: usize, mut seen: Vec<bool>, mut ended: Vec<usize>): unit {
+  if (seen[start]) {
+    return;
+  }
+
+  // The path to the node being walked, and the next edge of each.
+  let mut path: Vec<usize> = Vec.new();
+  let mut nextEdge: Vec<usize> = Vec.new();
+  Vec.push(mut path, start);
+  Vec.push(mut nextEdge, 0);
+  seen[start] = true;
+
+  while (Vec.len(path) > 0) {
+    let last = Vec.len(path) - 1;
+    let node = path[last];
+    let edge = nextEdge[last];
+
+    if (edge < Vec.len(edges[node])) {
+      let next = edges[node][edge];
+      nextEdge[last] = edge + 1;
+
+      if (!seen[next]) {
+        seen[next] = true;
+        Vec.push(mut path, next);
+        Vec.push(mut nextEdge, 0);
+      }
+    }
+    else {
+      let _ = Vec.remove(mut path, last);
+      let _ = Vec.remove(mut nextEdge, last);
+      Vec.push(mut ended, node);
+    }
+  }
+}
+
+// The box locals of a function, with the type each holds.
+let boxLocals(function: IrFunction): UnorderedMap<u32, IrType> {
+  let mut boxes: UnorderedMap<u32, IrType> = UnorderedMap.new();
+
+  for (let index in 0..Vec.len(function.locals)) {
+    let ty: View<IrType> = function.locals[index].ty;
+
+    if (ty is .Box { value }) {
+      let _ = UnorderedMap.insert(mut boxes, u32.fromLossy(index), value.clone());
+    }
+  }
+
+  return boxes;
+}
+
+// The type held by the box local `local`.
+let boxValue(boxes: UnorderedMap<u32, IrType>, local: u32): IrType {
+  if (UnorderedMap.get(boxes, local) is .Some(found)) {
+    return found.clone();
+  }
+
+  panic("a box local has no type");
+}
+
+// The members of `web`, one that holds a box of another type than `value`.
+let anyDiffers(boxes: UnorderedMap<u32, IrType>, web: Vec<u32>, value: IrType): bool {
+  for (let member in web) {
+    if (boxValue(boxes, member) != value) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The first reason a local of `web` leaves the function.
+let webLeaves(uses: ElideUses, web: Vec<u32>): Option<String> {
+  for (let member in web) {
+    if (UnorderedMap.get(uses.leaves, member) is .Some(why)) {
+      return Option.Some { value: why.clone() };
+    }
+  }
+
+  return Option.None;
+}
+
+// The fate of each `box` statement of `function`, in block order.
+export let boxFates(module: IrModule, function: IrFunction, recursive: bool): Vec<BoxFate> {
+  let boxes = boxLocals(function);
+
+  if (UnorderedMap.len(boxes) == 0) {
+    return Vec.new();
+  }
+
+  let mut uses = ElideUses {
+    parent: UnorderedMap.new();
+    leaves: UnorderedMap.new();
+    made: Vec.new();
+  };
+
+  let mut locals: Vec<u32> = Vec.new();
+
+  for (let index in 0..Vec.len(function.locals)) {
+    let local = u32.fromLossy(index);
+
+    if (UnorderedMap.contains(boxes, local)) {
+      Vec.push(mut locals, local);
+
+      if (local < function.params) {
+        uses.leave(local, "it comes from a parameter");
+      }
+    }
+  }
+
+  for (let blockIndex in 0..Vec.len(function.blocks)) {
+    let count = Vec.len(function.blocks[blockIndex].statements);
+
+    for (let statementIndex in 0..count) {
+      uses.statement(boxes, function.blocks[blockIndex].statements[statementIndex].kind, blockIndex, statementIndex);
+    }
+
+    uses.terminator(boxes, function.blocks[blockIndex].terminator.kind);
+  }
+
+  let cyclic = blocksOnCycles(function);
+  let mut madePerWeb: UnorderedMap<u32, usize> = UnorderedMap.new();
+
+  for (let index in 0..Vec.len(uses.made)) {
+    let (block, statement, local) = uses.made[index];
+    let root = uses.find(local);
+
+    if (UnorderedMap.get(madePerWeb, root) is .Some(count)) {
+      let _ = UnorderedMap.insert(mut madePerWeb, root, count + 1);
+    }
+    else {
+      let _ = UnorderedMap.insert(mut madePerWeb, root, 1usize);
+    }
+  }
+
+  let mut webs: UnorderedMap<u32, Vec<u32>> = UnorderedMap.new();
+
+  for (let local in locals) {
+    let root = uses.find(local);
+
+    if (UnorderedMap.getMut(mut webs, root) is .Some(members)) {
+      Vec.push(mut members, local);
+    }
+    else {
+      let mut members: Vec<u32> = Vec.new();
+      Vec.push(mut members, local);
+      let _ = UnorderedMap.insert(mut webs, root, move members);
+    }
+  }
+
+  let mut frame = 0u64;
+  let mut fates: Vec<BoxFate> = Vec.new();
+
+  for (let index in 0..Vec.len(uses.made)) {
+    let (block, statement, local) = uses.made[index];
+    let root = uses.find(local);
+    let web = webOf(webs, root);
+    let value = boxValue(boxes, local);
+    let leaves = webLeaves(uses, web);
+    let held = madeCount(madePerWeb, root);
+    let differs = anyDiffers(boxes, web, value);
+    let kept = keptReason(module, leaves, held, differs, cyclic[block], value, recursive, mut frame);
+
+    Vec.push(mut fates, BoxFate {
+      block: block;
+      statement: statement;
+      web: web;
+      value: value;
+      kept: kept;
+    });
+  }
+
+  return fates;
+}
+
+// The box locals of the web with root `root`.
+let webOf(webs: UnorderedMap<u32, Vec<u32>>, root: u32): Vec<u32> {
+  if (UnorderedMap.get(webs, root) is .Some(members)) {
+    return members.clone();
+  }
+
+  panic("a web has no members");
+}
+
+// How many `box` statements make the web with root `root`.
+let madeCount(madePerWeb: UnorderedMap<u32, usize>, root: u32): usize {
+  if (UnorderedMap.get(madePerWeb, root) is .Some(count)) {
+    return count;
+  }
+
+  panic("a web has no box");
+}
+
+// Why a box stays an allocation, in the order the reasons are tried; `None`
+// when it becomes a local, whose bytes `frame` then counts.
+let keptReason(module: IrModule, leaves: Option<String>, made: usize, differs: bool, inLoop: bool, value: IrType, recursive: bool, mut frame: u64): Option<String> {
+  if (leaves is .Some(why)) {
+    return Option.Some { value: why.clone() };
+  }
+
+  if (made > 1) {
+    return Option.Some { value: String.from("its locals hold more than one box") };
+  }
+
+  if (differs) {
+    return Option.Some { value: String.from("its locals hold boxes of different types") };
+  }
+
+  if (inLoop) {
+    return Option.Some { value: String.from("it is made in a loop") };
+  }
+
+  if (isUnsized(value)) {
+    return Option.Some { value: String.from("its value is unsized") };
+  }
+
+  if (recursive) {
+    return Option.Some { value: String.from("the function may call itself") };
+  }
+
+  return layoutReason(module, value, mut frame);
+}
+
+// Whether the type is `dyn`, `str` or a slice.
+let isUnsized(value: IrType): bool {
+  return value is .Dyn { index: _ } || value is .Str || value is .Slice { element: _ };
+}
+
+// Why a value of the type can't join the frame, or `None` and the frame
+// takes its bytes.
+let layoutReason(module: IrModule, value: IrType, mut frame: u64): Option<String> {
+  match (irLayout(module, value)) {
+    | Err { error } => {
+        return Option.Some { value: "its value has no layout: {error}" };
+      }
+    | Ok { value: found } => {
+        let limit = frameLimit();
+
+        if (frame + found.size > limit) {
+          return Option.Some {
+            value: "the frame would take in more than {limit} bytes of boxed values";
+          };
+        }
+
+        frame = frame + found.size;
+      }
+  };
+
+  return Option.None;
+}
+
+// The remarks of `fates` in `function`.
+let fateRemarks(module: IrModule, function: IrFunction, fates: Vec<BoxFate>, mut found: Vec<Remark>): unit {
+  for (let fate in fates) {
+    let loc = function.blocks[fate.block].statements[fate.statement].loc;
+    let value = typeText(module, fate.value);
+    let kept: View<Option<String>> = fate.kept;
+
+    if (kept is .Some(why)) {
+      Vec.push(mut found, makeRemark("elide", false, function.symbol, "a box of `{value}` stays an allocation: {why}", loc));
+    }
+    else {
+      Vec.push(mut found, makeRemark("elide", true, function.symbol, "a box of `{value}` became a local: it never leaves the function", loc));
+    }
+  }
+}
+
+// Which blocks are on a cycle of the control-flow graph.
+let blocksOnCycles(function: IrFunction): Vec<bool> {
+  let count = Vec.len(function.blocks);
+  let mut found: Vec<bool> = Vec.new();
+
+  for (let start in 0..count) {
+    Vec.push(mut found, onCycle(function, start));
+  }
+
+  return found;
+}
+
+// Whether a path of blocks leads from `start` back to it.
+let onCycle(function: IrFunction, start: usize): bool {
+  let mut seen = falses(Vec.len(function.blocks));
+  let mut stack = successors(function.blocks[start].terminator.kind);
+
+  while (Vec.len(stack) > 0) {
+    let next = usize.fromLossy(Vec.remove(mut stack, Vec.len(stack) - 1));
+
+    if (next == start) {
+      return true;
+    }
+
+    if (!seen[next]) {
+      seen[next] = true;
+      let more = successors(function.blocks[next].terminator.kind);
+
+      for (let target in more) {
+        Vec.push(mut stack, target);
+      }
+    }
+  }
+
+  return false;
+}
+
+// What `why` a place is used for: a box may appear only under `.*`.
+impl ElideUses = {
+  let find(mut this, local: u32): u32 {
+    let mut parent = local;
+
+    if (UnorderedMap.get(this.parent, local) is .Some(found)) {
+      parent = found;
+    }
+
+    if (parent == local) {
+      return local;
+    }
+
+    let root = this.find(parent);
+    let _ = UnorderedMap.insert(mut this.parent, local, root);
+    return root;
+  }
+
+  let link(mut this, a: u32, b: u32): unit {
+    let rootA = this.find(a);
+    let rootB = this.find(b);
+
+    if (rootA != rootB) {
+      let _ = UnorderedMap.insert(mut this.parent, rootA, rootB);
+    }
+  }
+
+  let leave(mut this, local: u32, why: str): unit {
+    if (!UnorderedMap.contains(this.leaves, local)) {
+      let _ = UnorderedMap.insert(mut this.leaves, local, String.from(why));
+    }
+  }
+
+  // The box local a place is, whole: `_1`, not `_1.*`.
+  let whole(this, boxes: UnorderedMap<u32, IrType>, place: IrPlace): Option<u32> {
+    if (bareLocal(place) is .Some(local)) {
+      if (UnorderedMap.contains(boxes, local)) {
+        return Option.Some { value: local };
+      }
+    }
+
+    return Option.None;
+  }
+
+  // A place used for its value or address: a box may appear only under
+  // `.*`.
+  let place(mut this, boxes: UnorderedMap<u32, IrType>, place: IrPlace, why: str): unit {
+    let root: View<Root> = place.root;
+
+    if (root is .Local { index }) {
+      if (UnorderedMap.contains(boxes, index)) {
+        let under = Vec.len(place.projections) > 0 && place.projections[0] == IrProjection.Deref;
+
+        if (!under) {
+          this.leave(index, why);
+        }
+      }
+    }
+  }
+
+  let operand(mut this, boxes: UnorderedMap<u32, IrType>, operand: Operand, why: str): unit {
+    if (readPlace(operand) is .Some(place)) {
+      this.place(boxes, place, why);
+    }
+  }
+
+  let statement(mut this, boxes: UnorderedMap<u32, IrType>, kind: StatementKind, block: usize, statement: usize): unit {
+    match (kind) {
+      | Assign { place: destination, value } => {
+          this.assign(boxes, destination, value, block, statement);
+        }
+      | Drop { place } => {
+          if (Option.isNone(this.whole(boxes, place))) {
+            this.place(boxes, place, "it is stored elsewhere");
+          }
+        }
+      | Free { place } => {
+          if (Option.isNone(this.whole(boxes, place))) {
+            this.place(boxes, place, "it is stored elsewhere");
+          }
+        }
+      | Resize { buffer, old, new: resized, ok } => {
+          this.place(boxes, buffer, "it is stored elsewhere");
+          this.operand(boxes, old, "it is stored elsewhere");
+          this.operand(boxes, resized, "it is stored elsewhere");
+          this.okPlace(boxes, ok);
+        }
+      | AtomicStore { place, value } => {
+          this.place(boxes, place, "it is stored elsewhere");
+          this.operand(boxes, value, "it is stored elsewhere");
+        }
+      | MoveSlots { source, target, count } => {
+          this.place(boxes, source, "it is stored elsewhere");
+          this.place(boxes, target, "it is stored elsewhere");
+          this.operand(boxes, count, "it is stored elsewhere");
+        }
+      | TableResize { row: _, columns, count, old, new: resized, ok } => {
+          this.place(boxes, columns, "it is stored elsewhere");
+          this.operand(boxes, count, "it is stored elsewhere");
+          this.operand(boxes, old, "it is stored elsewhere");
+          this.operand(boxes, resized, "it is stored elsewhere");
+          this.okPlace(boxes, ok);
+        }
+    };
+  }
+
+  // The `ok` place of a resize.
+  let okPlace(mut this, boxes: UnorderedMap<u32, IrType>, ok: Option<IrPlace>): unit {
+    if (ok is .Some(place)) {
+      this.place(boxes, place, "it is stored elsewhere");
+    }
+  }
+
+  // An assignment: it makes a box local, or stores into some place.
+  let assign(mut this, boxes: UnorderedMap<u32, IrType>, destination: IrPlace, value: Rvalue, block: usize, statement: usize): unit {
+    if (this.whole(boxes, destination) is .Some(local)) {
+      if (this.assignsBox(boxes, local, value, block, statement)) {
+        return;
+      }
+
+      this.leave(local, "it is made elsewhere");
+    }
+    else {
+      this.place(boxes, destination, "it is stored elsewhere");
+    }
+
+    this.rvalue(boxes, value);
+  }
+
+  // Whether the assignment to the box local `local` is the web's one `box`
+  // statement or a move within the web, which the statement's other uses
+  // then leave out.
+  let assignsBox(mut this, boxes: UnorderedMap<u32, IrType>, local: u32, value: Rvalue, block: usize, statement: usize): bool {
+    if (value is .Aggregate { kind, operands }) {
+      if (kind is .Box && Vec.len(operands) == 1) {
+        Vec.push(mut this.made, (block, statement, local));
+        this.operand(boxes, operands[0], "it is put into another value");
+        return true;
+      }
+    }
+
+    if (value is .Use { operand }) {
+      if (readPlace(operand) is .Some(source)) {
+        if (this.whole(boxes, source) is .Some(member)) {
+          this.link(local, member);
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  let rvalue(mut this, boxes: UnorderedMap<u32, IrType>, value: Rvalue): unit {
+    if (directPlace(value) is .Some(place)) {
+      this.place(boxes, place, whyRvalue(value));
+    }
+
+    let operands = rvalueOperands(value);
+
+    for (let operand in operands) {
+      this.operand(boxes, operand, whyRvalue(value));
+    }
+  }
+
+  let terminator(mut this, boxes: UnorderedMap<u32, IrType>, kind: TerminatorKind): unit {
+    if (kind is .Call { callee, args, destination, next: _ }) {
+      if (callee is .Indirect { pointer }) {
+        this.operand(boxes, pointer, "it is passed to a call");
+      }
+
+      for (let arg in args) {
+        this.operand(boxes, arg, "it is passed to a call");
+      }
+
+      if (destination is .Some(place)) {
+        if (this.whole(boxes, place) is .Some(local)) {
+          this.leave(local, "it is made elsewhere");
+        }
+        else {
+          this.place(boxes, place, "it is stored elsewhere");
+        }
+      }
+    }
+    else if (kind is .Return { value }) {
+      this.operand(boxes, value, "it is returned");
+    }
+    else {
+      let operands = terminatorOperands(kind);
+
+      for (let operand in operands) {
+        this.operand(boxes, operand, "it is stored elsewhere");
+      }
+    }
+  }
+}
+
+// Why using the places and operands of an rvalue lets a box leave.
+let whyRvalue(value: Rvalue): str {
+  if (value is .Aggregate { kind: _, operands: _ }) {
+    return "it is put into another value";
+  }
+
+  if (value is .MakeDyn { pointer: _, vtable: _ }) {
+    return "it is made a `dyn` value";
+  }
+
+  if (value is .Ref { mutable: _, place: _ }) {
+    return "the box itself is borrowed";
+  }
+
+  return "it is stored elsewhere";
+}
+
+// The place an rvalue reads or borrows besides its operands.
+let directPlace(value: Rvalue): Option<IrPlace> {
+  if (value is .Ref { mutable: _, place }) {
+    return Option.Some { value: place.clone() };
+  }
+
+  if (value is .Discriminant { place }) {
+    return Option.Some { value: place.clone() };
+  }
+
+  if (value is .AtomicLoad { place }) {
+    return Option.Some { value: place.clone() };
+  }
+
+  if (value is .AtomicRmw { op: _, place, operand: _ }) {
+    return Option.Some { value: place.clone() };
+  }
+
+  if (value is .CompareExchange { place, expected: _, new: _ }) {
+    return Option.Some { value: place.clone() };
+  }
+
+  if (value is .MakeSlice { kind: _, start, length: _ }) {
+    return Option.Some { value: start.clone() };
+  }
+
+  return Option.None;
+}
+
+// Runs `elide` over the module: each box that stays becomes a local.
+export let elide(mut module: IrModule, mut found: Vec<Remark>): unit {
+  let recursive = mayRecurse(module);
+
+  for (let index in 0..Vec.len(module.functions)) {
+    let fates = boxFates(module, module.functions[index], UnorderedSet.contains(recursive, module.functions[index].symbol.clone()));
+    fateRemarks(module, module.functions[index], fates, mut found);
+    let mut gone: UnorderedSet<(usize, usize)> = UnorderedSet.new();
+
+    for (let fate in fates) {
+      let kept: View<Option<String>> = fate.kept;
+
+      if (Option.isNone(kept)) {
+        toLocal(mut module.functions[index], fate, mut gone);
+      }
+    }
+
+    for (let blockIndex in 0..Vec.len(module.functions[index].blocks)) {
+      removeGone(mut module.functions[index].blocks[blockIndex], blockIndex, gone);
+    }
+  }
+}
+
+// Removes the statements of the block that `gone` names.
+let removeGone(mut block: IrBlock, blockIndex: usize, gone: UnorderedSet<(usize, usize)>): unit {
+  let mut statements = Mem.replace(mut block.statements, Vec.new());
+  let mut kept: Vec<IrStatement> = Vec.new();
+  let mut statementIndex = 0usize;
+
+  for (let statement in Vec.drain(mut statements)) {
+    if (!UnorderedSet.contains(gone, (blockIndex, statementIndex))) {
+      Vec.push(mut kept, move statement);
+    }
+
+    statementIndex += 1;
+  }
+
+  block.statements = kept;
+}
+
+// Whether the place is a whole local of `web`.
+let inWeb(place: IrPlace, web: UnorderedSet<u32>): bool {
+  if (bareLocal(place) is .Some(member)) {
+    return UnorderedSet.contains(web, member);
+  }
+
+  return false;
+}
+
+// Replaces the web of `fate` by one new local of the value's type: `box(v)`
+// becomes `v`, `.*` the local, `drop` drops it; moves within the web and
+// `free` go (their places are added to `gone`).
+let toLocal(mut function: IrFunction, fate: BoxFate, mut gone: UnorderedSet<(usize, usize)>): unit {
+  let mut web: UnorderedSet<u32> = UnorderedSet.new();
+
+  for (let member in fate.web) {
+    let _ = UnorderedSet.insert(mut web, member);
+  }
+
+  let local = u32.fromLossy(Vec.len(function.locals));
+  let mut name: Option<String> = Option.None;
+
+  for (let member in fate.web) {
+    if (Option.isNone(name)) {
+      let named: View<Option<String>> = function.locals[usize.fromLossy(member)].name;
+
+      if (named is .Some(found)) {
+        name = Option.Some { value: found.clone() };
+      }
+    }
+  }
+
+  Vec.push(mut function.locals, Local { ty: fate.value.clone(); name: name });
+
+  for (let blockIndex in 0..Vec.len(function.blocks)) {
+    let count = Vec.len(function.blocks[blockIndex].statements);
+
+    for (let statementIndex in 0..count) {
+      let rewritten = rewriteStatement(function.blocks[blockIndex].statements[statementIndex].kind, (blockIndex, statementIndex), fate, web, local, mut gone);
+
+      if (rewritten is .Some(kind)) {
+        function.blocks[blockIndex].statements[statementIndex].kind = kind.clone();
+      }
+    }
+  }
+
+  redirectDerefs(mut function, web, local);
+}
+
+// What a statement becomes when it belongs to the web of `fate`, or `None`
+// when it stays as it is.
+let rewriteStatement(kind: StatementKind, here: (usize, usize), fate: BoxFate, web: UnorderedSet<u32>, local: u32, mut gone: UnorderedSet<(usize, usize)>): Option<StatementKind> {
+  if (kind is .Assign { place: destination, value }) {
+    if (inWeb(destination, web)) {
+      if (here == (fate.block, fate.statement)) {
+        return boxToValue(value, local);
+      }
+
+      let _ = UnorderedSet.insert(mut gone, here);
+    }
+
+    return Option.None;
+  }
+
+  if (kind is .Free { place }) {
+    if (inWeb(place, web)) {
+      let _ = UnorderedSet.insert(mut gone, here);
+    }
+
+    return Option.None;
+  }
+
+  if (kind is .Drop { place }) {
+    if (inWeb(place, web)) {
+      return Option.Some { value: StatementKind.Drop { place: IrPlace.ofLocal(local) } };
+    }
+  }
+
+  return Option.None;
+}
+
+// `local = v` for the `box(v)` an assignment makes.
+let boxToValue(value: Rvalue, local: u32): Option<StatementKind> {
+  if (value is .Aggregate { kind: _, operands }) {
+    return Option.Some {
+      value: StatementKind.Assign {
+        place: IrPlace.ofLocal(local);
+        value: Rvalue.Use { operand: operands[0].clone() };
+      };
+    };
+  }
+
+  return Option.None;
+}
+
+// Makes each place `.*` of a local of `web` the new local itself.
+let redirectDerefs(mut function: IrFunction, web: UnorderedSet<u32>, local: u32): unit {
+  for (let blockIndex in 0..Vec.len(function.blocks)) {
+    let count = Vec.len(function.blocks[blockIndex].statements);
+
+    for (let statementIndex in 0..count) {
+      let places = redirectPlaces(statementPlaces(function.blocks[blockIndex].statements[statementIndex].kind), web, local);
+      function.blocks[blockIndex].statements[statementIndex].kind = withStatementPlaces(function.blocks[blockIndex].statements[statementIndex].kind, places);
+    }
+
+    let places = redirectPlaces(terminatorPlaces(function.blocks[blockIndex].terminator.kind), web, local);
+    function.blocks[blockIndex].terminator.kind = withTerminatorPlaces(function.blocks[blockIndex].terminator.kind, places);
+  }
+}
+
+let redirectPlaces(places: Vec<IrPlace>, web: UnorderedSet<u32>, local: u32): Vec<IrPlace> {
+  let mut found: Vec<IrPlace> = Vec.new();
+
+  for (let place in places) {
+    Vec.push(mut found, redirectPlace(place, web, local));
+  }
+
+  return found;
+}
+
+// `place` with the `.*` of a web local's box dropped, and the new local its
+// root.
+let redirectPlace(place: IrPlace, web: UnorderedSet<u32>, local: u32): IrPlace {
+  let root: View<Root> = place.root;
+
+  if (root is .Local { index }) {
+    if (UnorderedSet.contains(web, index)) {
+      if (Vec.len(place.projections) > 0 && place.projections[0] == IrProjection.Deref) {
+        let mut projections: Vec<IrProjection> = Vec.new();
+
+        for (let at in 1..Vec.len(place.projections)) {
+          Vec.push(mut projections, place.projections[at].clone());
+        }
+
+        return IrPlace { root: Root.Local { index: local }; projections: projections };
+      }
+    }
+  }
+
+  return place.clone();
+}

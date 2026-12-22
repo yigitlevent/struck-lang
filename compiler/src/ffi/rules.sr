@@ -1,0 +1,275 @@
+// What may cross the C ABI as data, and how an `export` item matches its
+// Struck declaration (04 §12.05).
+
+import ffi:bodies(pushAbi, pushRecord);
+import layout:c_columns(isMarkedC);
+import typecheck(layoutTypeName, primitiveType);
+import typecheck:nominals(crossingBase);
+
+
+export let isScalar(ty: Type): bool {
+  return
+    ty is .Bool
+    || ty is .Char
+    || ty is .Integer { signed: _, bits: _ }
+    || ty is .Isize
+    || ty is .Usize
+    || ty is .Float { bits: _ };
+}
+
+// Whether type checking already diagnosed `ty`.
+export let isUnknown(ty: Type): bool {
+  return
+    ty is .Error
+    || ty is .Variable { id: _ }
+    || ty is .Parameter { node: _, name: _, bounds: _ }
+    || ty is .Projection { base: _, traitKey: _, arguments: _, associated: _ };
+}
+
+export let isCallable(ty: Type): bool {
+  return
+    ty is .Function { parameters: _, result: _ }
+    || ty is .Closure { lambda: _, parameters: _, result: _, generics: _ }
+    || ty is .DynamicFunction { parameters: _, result: _, effects: _, capabilities: _ };
+}
+
+export let checkDataType(module: ResolvedModule, name: str, span: Span, ty: Type, records: OrderedMap<SymbolKey, RecordEntry>, mut diagnostics: Vec<Diagnostic>): unit {
+  if (isUnknown(ty) || isScalar(ty) || ty is .Length { value: _ }) {
+    return;
+  }
+
+  if (ty is .Unit) {
+    pushAbi(module, span, String.from("foreign data cannot be `()`"), mut diagnostics);
+  }
+  else if (ty is .Never) {
+    pushAbi(module, span, String.from("foreign data cannot be `never`"), mut diagnostics);
+  }
+  else if (ty is .Str) {
+    pushAbi(module, span, "foreign data `{name}` cannot be `str`", mut diagnostics);
+  }
+  else if (ty is .Reference { mutable: _, target: _ }) {
+    pushAbi(module, span, "foreign data `{name}` cannot be a reference", mut diagnostics);
+  }
+  else if (ty is .Named { key, arguments }) {
+    if (Vec.len(arguments) == 0) {
+      if (OrderedMap.get(records, key.clone()) is .Some(entry)) {
+        if (recordCrossingCode(entry, records) is .Some(code)) {
+          pushRecord(module, span, code, "foreign data record `{name}` cannot cross the C ABI", mut diagnostics);
+        }
+
+        return;
+      }
+    }
+
+    pushAbi(module, span, "foreign data `{name}` must be a plain record, not `{layoutTypeName(ty)}`", mut diagnostics);
+  }
+  else if (ty is .DynamicTrait { traitKey: _, arguments: _, associated: _, effects: _, capabilities: _ }) {
+    pushAbi(module, span, "foreign data `{name}` cannot be a `dyn` trait type", mut diagnostics);
+  }
+  else if (ty is .Tuple { elements: _ }) {
+    pushAbi(module, span, "foreign data `{name}` cannot be a tuple", mut diagnostics);
+  }
+  else {
+    pushAbi(module, span, "foreign data `{name}` cannot be a function type", mut diagnostics);
+  }
+}
+
+// The diagnostic code for a record that cannot cross the C ABI: `B0001` when
+// the `@repr(C)` guarantee is missing, `A0001` for field types with no C
+// mapping. Recurses through nested records; a record that holds itself has
+// no size, so no layout: `B0001`.
+export let recordCrossingCode(entry: RecordEntry, records: OrderedMap<SymbolKey, RecordEntry>): Option<String> {
+  let mut visiting: Vec<SymbolKey> = Vec.new();
+
+  return crossingCode(entry, records, mut visiting);
+}
+
+let someCode(code: str): Option<String> { return Option.Some { value: String.from(code) }; }
+
+let crossingCode(entry: RecordEntry, records: OrderedMap<SymbolKey, RecordEntry>, mut visiting: Vec<SymbolKey>): Option<String> {
+  if (!isMarkedC(entry.attributes)) {
+    return someCode("B0001");
+  }
+
+  for (let field in entry.fields) {
+    if (field is (_, ty)) {
+      if (!isScalar(ty)) {
+        let code = nestedCrossingCode(ty, records, mut visiting);
+
+        if (Option.isSome(code)) {
+          return code;
+        }
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+let nestedCrossingCode(ty: Type, records: OrderedMap<SymbolKey, RecordEntry>, mut visiting: Vec<SymbolKey>): Option<String> {
+  if (ty is .Named { key, arguments }) {
+    if (Vec.len(arguments) == 0) {
+      if (OrderedMap.get(records, key.clone()) is .Some(nested)) {
+        for (let visited in visiting) {
+          if (visited == key.clone()) {
+            return someCode("B0001");
+          }
+        }
+
+        Vec.push(mut visiting, key.clone());
+        let code = crossingCode(nested, records, mut visiting);
+        let last = Vec.len(visiting) - 1;
+        Vec.remove(mut visiting, last);
+
+        return code;
+      }
+    }
+  }
+
+  return someCode("A0001");
+}
+
+// The type of `key` as it crosses, when the checker gave it one.
+let crossedSymbol(key: SymbolKey, types: TypeCheckOutput): Option<Type> {
+  if (OrderedMap.get(types.symbolTypes, key.clone()) is .Some(ty)) {
+    return Option.Some { value: crossingBase(ty, types.copyTypes) };
+  }
+
+  return Option.None;
+}
+
+export let checkExportFunction(module: ResolvedModule, function: ExternFunction, declared: Type, types: TypeCheckOutput, mut diagnostics: Vec<Diagnostic>): unit {
+  for (let declaration in module.ast.declarations) {
+    let kind: View<DeclarationKind> = declaration.kind;
+
+    if (kind is .Function { function: source }) {
+      if (source.name == function.name) {
+        let key = SymbolKey {
+          module: module.modulePath.clone();
+          name: source.name.clone();
+          kind: SymbolKind.Function;
+        };
+
+        if (crossedSymbol(key, types) is .Some(crossed)) {
+          if (crossed != declared) {
+            pushRecord(module, function.span, "T0002", "`export` item `{function.name}` does not match the Struck signature of `{source.name}`", mut diagnostics);
+          }
+        }
+
+        return;
+      }
+    }
+  }
+
+  pushRecord(module, function.span, "R0005", "`export` item `{function.name}` requires a function of the same name in this module", mut diagnostics);
+}
+
+export let checkExportData(module: ResolvedModule, data: ExternData, declared: Type, types: TypeCheckOutput, mut diagnostics: Vec<Diagnostic>): unit {
+  for (let declaration in module.ast.declarations) {
+    let kind: View<DeclarationKind> = declaration.kind;
+
+    if (kind is .Binding { binding }) {
+      if (binding.name == data.name) {
+        checkExportBinding(module, data, declared, binding, types, mut diagnostics);
+
+        return;
+      }
+    }
+  }
+
+  pushRecord(module, data.span, "R0005", "`export` item `{data.name}` requires a module value of the same name", mut diagnostics);
+}
+
+let checkExportBinding(module: ResolvedModule, data: ExternData, declared: Type, binding: Binding, types: TypeCheckOutput, mut diagnostics: Vec<Diagnostic>): unit {
+  let key = SymbolKey {
+    module: module.modulePath.clone();
+    name: binding.name.clone();
+    kind: SymbolKind.Value;
+  };
+
+  let .Some(crossed) = crossedSymbol(key, types) else { return; };
+
+  if (crossed != declared) {
+    pushRecord(module, data.span, "T0002", "`export` item `{data.name}` does not match the Struck type of `{binding.name}`", mut diagnostics);
+  }
+
+  if (data.mutable && !binding.mutable) {
+    pushRecord(module, data.span, "T0013", "`export mut` item `{data.name}` requires a `mut` module value, and `{binding.name}` is immutable", mut diagnostics);
+  }
+}
+
+let resolveAll(module: ResolvedModule, references: NodeMap<ReferenceTarget>, aliases: NodeMap<Type>, written: Vec<TypeExpression>): Vec<Type> {
+  let mut resolved: Vec<Type> = Vec.new();
+
+  for (let expression in written) {
+    Vec.push(mut resolved, resolveTypeExpression(module, references, aliases, expression));
+  }
+
+  return resolved;
+}
+
+// Resolves a type expression the way the type checker does: the path
+// reference gives the base symbol, each reference marker wraps it.
+export let resolveTypeExpression(module: ResolvedModule, references: NodeMap<ReferenceTarget>, aliases: NodeMap<Type>, expression: TypeExpression): Type {
+  // `(A, B)` names no symbol: its elements are its arguments.
+  if (expression.tuple) {
+    return withReferences(Type.Tuple {
+      elements: resolveAll(module, references, aliases, expression.arguments);
+    }, expression);
+  }
+
+  // `dyn Fn(A) -> R` names no symbol either.
+  let written: View<Option<Box<CallableType>>> = expression.callable;
+
+  if (written is .Some(callable)) {
+    return withReferences(Type.DynamicFunction {
+      parameters: resolveAll(module, references, aliases, callable.parameters);
+      result: Box.new(resolveTypeExpression(module, references, aliases, callable.result));
+      effects: callable.effects;
+      capabilities: expression.capabilities;
+    }, expression);
+  }
+
+  let node = module.key(expression.id);
+
+  if (NodeMap.get(references, node) is .Some(reference)) {
+    if (reference is .Global { key }) {
+      // An alias is the type it names (01 §05.08).
+      if (NodeMap.get(aliases, node) is .Some(named)) {
+        return withReferences(named, expression);
+      }
+
+      if (Vec.len(key.module) == 1 && key.module[0] == "builtin") {
+        if (primitiveType(key.name) is .Some(primitive)) {
+          return withReferences(primitive, expression);
+        }
+
+        return withReferences(Type.Error, expression);
+      }
+
+      return withReferences(Type.Named {
+        key: key.clone();
+        arguments: resolveAll(module, references, aliases, expression.arguments);
+      }, expression);
+    }
+  }
+
+  return Type.Error;
+}
+
+// `ty` behind each reference marker `expression` writes.
+let withReferences(ty: Type, expression: TypeExpression): Type {
+  let mut wrapped = ty.clone();
+  let mut left = Vec.len(expression.references);
+
+  while (left > 0) {
+    left = left - 1;
+
+    wrapped = Type.Reference {
+      mutable: expression.references[left] == ReferenceKind.Mutable;
+      target: Box.new(move wrapped);
+    };
+  }
+
+  return wrapped;
+}

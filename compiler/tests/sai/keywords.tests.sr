@@ -1,0 +1,95 @@
+import sai:scope(keywordNamesAt);
+
+
+// The keywords a cursor completes, by where it is, from a parse of the file
+// alone (04 §11.03.11).
+
+// The keywords at the `^` of `marked`, which marks the cursor and is
+// left out of the text.
+let keywordsAt(marked: str): Vec<String> {
+  let cursor = Option.unwrap(marked.find("^"));
+  let mut text = String.from(marked.slice(0, cursor) |> Option.unwrapOr(""));
+  String.push(mut text, marked.slice(cursor + 1, String.len(marked)) |> Option.unwrapOr(""));
+  let mut words: Vec<String> = Vec.new();
+
+  let names = keywordNamesAt("src/main.sr", text, cursor);
+
+  for (let name in names) {
+    assert(name.kind == SymbolAtKind.Keyword);
+    Vec.push(mut words, name.name.clone());
+  }
+
+  return words;
+}
+
+let has(words: Vec<String>, word: str): bool {
+  let mut found = false;
+
+  for (let each in words) {
+    found = found || each == word;
+  }
+
+  return found;
+}
+
+test "acceptsStatementKeywordsAtAStatement" {
+  let words = keywordsAt("let main(): i32 \{\n  let x = 1;\n  mat^\n  return x;\n}\n");
+  assert(has(words, "match"));
+  assert(has(words, "let"));
+  assert(has(words, "return"));
+  assert(has(words, "while"));
+  assert(has(words, "true"));
+  assert(!has(words, "impl"));
+}
+
+test "acceptsStatementKeywordsInANestedBlock" {
+  let words = keywordsAt("let main(): i32 \{\n  if (true) \{\n    re^\n  }\n  return 1;\n}\n");
+  assert(has(words, "return"));
+  assert(has(words, "for"));
+}
+
+test "acceptsExpressionKeywordsInAnExpression" {
+  let words = keywordsAt("let main(): i32 \{\n  let x = ^;\n  return x;\n}\n");
+  assert(has(words, "match"));
+  assert(has(words, "move"));
+  assert(has(words, "false"));
+  assert(!has(words, "let"));
+  assert(!has(words, "return"));
+}
+
+test "acceptsDeclarationKeywordsAtTheTopLevel" {
+  let words = keywordsAt("let main(): i32 \{ return 1; }\n\nim^\n");
+  assert(has(words, "impl"));
+  assert(has(words, "type"));
+  assert(has(words, "test"));
+  assert(!has(words, "return"));
+  assert(!has(words, "true"));
+}
+
+test "acceptsMemberKeywordsInAnImplBlock" {
+  let words = keywordsAt("impl Point = \{\n  wh^\n}\n");
+  assert(has(words, "when"));
+  assert(has(words, "let"));
+  assert(!has(words, "return"));
+}
+
+test "acceptsOnlyTypeKeywordsInATypeAnnotation" {
+  let words = keywordsAt("let main(): i32 \{\n  let x: ^\n  return 1;\n}\n");
+  assert(has(words, "dyn"));
+  assert(!has(words, "match"));
+  assert(!has(words, "true"));
+}
+
+// A record literal's `name: value` takes an expression.
+test "acceptsExpressionKeywordsForARecordField" {
+  let words = keywordsAt("let main(): Point \{\n  return Point \{ x: ^; y: 2 };\n}\n");
+  assert(has(words, "match"));
+  assert(!has(words, "dyn"));
+}
+
+test "rejectsKeywordsAfterADotOrAnArmBar" {
+  assert(Vec.len(keywordsAt("let main(): i32 \{\n  let n = p.^;\n  return n;\n}\n")) == 0);
+
+  assert(Vec.len(keywordsAt("let main(s: Shape): i32 \{\n  return match (s) \{\n    | ^\n  };\n}\n"))
+    == 0);
+}

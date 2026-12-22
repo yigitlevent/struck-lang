@@ -92,7 +92,7 @@ Every term of the book in one sentence, in alphabetical order, with the chapter 
 
 ## N
 
-- **Nesting**: blocks inside blocks; past 3 levels the compiler warns. [Chapter 2](02-values-and-bindings.md).
+- **Nesting**: blocks inside blocks; past 5 levels the compiler warns. [Chapter 2](02-values-and-bindings.md).
 
 ## O
 

@@ -1,0 +1,393 @@
+import driver:test_helpers(freshRoot);
+import sai:json(copyJson);
+import sai:test_helpers(assertAbout, at, atSource, atTypes, brokenStatement, call, callError, callErrorText, defaultSource, defaultTypes, hasField, inheritedSource, inheritedTypes, initializeAt, jsonText, lenAt, offsetOf, rangeText, readAt, saiAt, saiProject, sameJson, textAt);
+
+
+// The details of a failed operation; `null` for another error.
+let operationDetails(error: SaiCallError): Json {
+  if (error is .Operation { error: failed }) {
+    return copyJson(failed.details);
+  }
+
+  return Json.Null;
+}
+
+// The value written canonically, to compare two results.
+let canonical(value: Json): String {
+  return Result.expect(value.writeCanonical(), "the value writes");
+}
+
+test "acceptsResolvingAndInspectsSymbolsAndTypesFromTheSharedModel" {
+  let sai = saiAt(saiProject(defaultTypes(), defaultSource()));
+  let resolved = call(sai, "symbol.resolve", "\{\"module\": \"main\", \"name\": \"add\"}");
+  assertAbout(textAt(resolved, "symbol.kind") == "function", resolved);
+  assertAbout(textAt(resolved, "symbol.module") == "main", resolved);
+  assertAbout(textAt(resolved, "declaration.path") == "src/main.sr", resolved);
+  assertAbout(sameJson(resolved, "meta.truncated", "false"), resolved);
+  let inspected = call(sai, "symbol.inspect", "\{\"symbol\": \{\"module\": \"main\", \"name\": \"add\", \"kind\": \"function\"}}");
+  assertAbout(textAt(inspected, "type.kind") == "function", inspected);
+  assertAbout(lenAt(inspected, "signature.parameters") == 2, inspected);
+  assertAbout(textAt(inspected, "signature.result.name") == "i32", inspected);
+  assertAbout(textAt(inspected, "effects.status") == "known", inspected);
+  assertAbout(sameJson(inspected, "effects.names", "[]"), inspected);
+  let point = call(sai, "type.inspect", "\{\"type\": \{\"module\": \"main\", \"name\": \"Point\"}}");
+  assertAbout(textAt(point, "kind") == "record", point);
+  assertAbout(textAt(point, "fields.0.name") == "x", point);
+  assertAbout(textAt(point, "fields.1.name") == "y", point);
+  let shape = call(sai, "type.inspect", "\{\"type\": \{\"module\": \"main\", \"name\": \"Shape\"}}");
+  assertAbout(textAt(shape, "kind") == "union", shape);
+  assertAbout(textAt(shape, "variants.0.name") == "Circle", shape);
+  assertAbout(textAt(shape, "variants.0.payload_kind") == "struct", shape);
+  let primitive = call(sai, "type.inspect", "\{\"type\": \{\"module\": \"builtin\", \"name\": \"i32\"}}");
+  assertAbout(textAt(primitive, "kind") == "primitive", primitive);
+}
+
+test "acceptsReportingStableErrorsForMissingSymbolsTypesAndDiagnostics" {
+  let sai = saiAt(saiProject(defaultTypes(), defaultSource()));
+
+  let cases: Array<(str, str, str), 5> = [
+    ("symbol.resolve", "\{\"module\": \"main\", \"name\": \"absent\"}", "symbol.not_found"),
+    ("symbol.resolve", "\{\"module\": \"absent\", \"name\": \"value\"}", "module.not_found"),
+    ("symbol.inspect", "\{\"symbol\": \{\"module\": \"main\", \"name\": \"absent\", \"kind\": \"value\"}}", "symbol.not_found"),
+    ("type.inspect", "\{\"type\": \{\"module\": \"main\", \"name\": \"Absent\"}}", "type.not_found"),
+    ("code.explain", "\{\"diagnostic_code\": \"unknown.code\"}", "diagnostic.not_found"),
+  ];
+
+  for (let entry in cases) {
+    let (method, params, expected) = entry;
+    let error = callError(sai, method, params);
+    assert(callErrorText(error) == expected);
+  }
+
+  let error = callError(sai, "symbol.resolve", "\{\"module\": \"absent\", \"name\": \"value\"}");
+  assert(callErrorText(error) == "module.not_found");
+  let details = operationDetails(error);
+  assertAbout(sameJson(details, "", "\{ \"module\": \"absent\" }"), details);
+}
+
+test "acceptsProjectsWithReadOnlyOverlaysAndStrictPaths" {
+  let root = saiProject(defaultTypes(), defaultSource());
+  let sai = saiAt(root);
+  let original = readAt(root, "src/main.sr");
+  let diskParams = "\{\"project_root\": {jsonText(root)}}";
+  let first = call(sai, "code.check", diskParams);
+  let second = call(sai, "code.check", diskParams);
+  assert(canonical(first) == canonical(second));
+  let result = call(sai, "code.check", "\{\"project_root\": {jsonText(root)}, \"sources\": [\{\"path\": \"src/main.sr\", \"source\": \"let broken() \{ return missing; }\"}]}");
+  assertAbout(sameJson(result, "checked_files", "[\"src/main.sr\", \"types/main.srd\"]"), result);
+  let mut found = false;
+  let mut index: usize = 0;
+
+  while (index < lenAt(result, "diagnostics")) {
+    found = found || textAt(result, "diagnostics.{index}.code") == "R0005";
+    index = index + 1;
+  }
+
+  assertAbout(found, result);
+  assert(readAt(root, "src/main.sr") == original);
+  let repeated = callError(sai, "code.check", "\{\"project_root\": {jsonText(root)}, \"sources\": [\{ \"path\": \"src/main.sr\", \"source\": \"\" }, \{ \"path\": \"src/main.sr\", \"source\": \"\" }]}");
+  assert(str.startsWith(callErrorText(repeated), "invalid params"));
+  let escape = callError(sai, "code.check", "\{\"project_root\": {jsonText(root)}, \"sources\": [\{ \"path\": \"../escape.sr\", \"source\": \"\" }]}");
+  assert(callErrorText(escape) == "project.invalid_source_path");
+}
+
+// acceptsPreludeSymbolsResolveToTheVirtualPath: not ported, the Struck project loader has no per-root test prelude (Rust's `set_test_prelude`); `<core>/prelude.srd` paths are covered by the project tests.
+
+test "acceptsAnEmptyProjectChecksCleanlyWithThePrelude" {
+  let root = freshRoot("an empty SAI project");
+  let sai = saiAt(root);
+  let checked = call(sai, "code.check", "\{\"project_root\": {jsonText(root)}}");
+
+  assertAbout(lenAt(checked, "diagnostics") == 0
+    && sameJson(checked, "diagnostics", "[]"), checked);
+
+  assertAbout(sameJson(checked, "checked_files", "[]"), checked);
+}
+
+// `symbol.at` on `src/main.sr` at the start of the `nth` (from 0) occurrence
+// of `needle`, plus `skip` bytes: its target.
+let cursorTarget(sai: Sai, source: str, needle: str, nth: usize, skip: usize): Json {
+  let offset = offsetOf(source, needle, nth) + skip;
+  let result = call(sai, "symbol.at", "\{\"path\": \"src/main.sr\", \"offset\": {offset}}");
+  return at(result, "target");
+}
+
+test "acceptsSymbolAtALocalAFieldAndAMethodCall" {
+  let sai = saiAt(saiProject(atTypes(), atSource()));
+  let local = cursorTarget(sai, atSource(), "p.sum", 0, 0);
+  // the local `p`
+  assertAbout(textAt(local, "kind") == "local" && textAt(local, "name") == "p", local);
+  // `p` is a Point
+  assertAbout(textAt(local, "type.name") == "Point", local);
+  let localDeclared = rangeText(atTypes(), atSource(), at(local, "declarations.0"));
+  // declared by its `let`
+  assertAbout(str.startsWith(localDeclared, "let p"), local);
+  let field = cursorTarget(sai, atSource(), "p.x", 0, 2);
+  // the field `x`
+  assertAbout(textAt(field, "kind") == "field" && textAt(field, "name") == "x", field);
+  // `x` is an i32
+  assertAbout(textAt(field, "type.name") == "i32", field);
+  // declared in the schema
+  assertAbout(rangeText(atTypes(), atSource(), at(field, "declarations.0")) == "x: i32", field);
+  let method = cursorTarget(sai, atSource(), "p.sum", 0, 3);
+
+  // the method `Point.sum`
+  assertAbout(textAt(method, "kind") == "method"
+    && sameJson(method, "symbol", "\{ \"module\": \"main\", \"name\": \"Point.sum\", \"kind\": \"method\" }"), method);
+
+  // the range is the name
+  assertAbout(rangeText(atTypes(), atSource(), at(method, "range")) == "sum", method);
+
+  // the schema signature, then the body
+  assertAbout(lenAt(method, "declarations") == 2
+    && textAt(method, "declarations.0.path") == "types/main.srd"
+    && textAt(method, "declarations.1.path") == "src/main.sr", method);
+
+  let called = cursorTarget(sai, atSource(), "helper(s", 0, 1);
+
+  // the function `helper`
+  assertAbout(textAt(called, "kind") == "function"
+    && textAt(called, "symbol.name") == "helper", called);
+
+  let named = cursorTarget(sai, atSource(), "Point \{", 0, 0);
+  // the type `Point`
+  assertAbout(textAt(named, "kind") == "type" && textAt(named, "symbol.name") == "Point", named);
+  let typeDeclared = rangeText(atTypes(), atSource(), at(named, "declarations.0"));
+  // declared in the schema
+  assertAbout(str.startsWith(typeDeclared, "type Point"), named);
+}
+
+test "acceptsSymbolAtADeclarationName" {
+  let sai = saiAt(saiProject(atTypes(), atSource()));
+  let helper = cursorTarget(sai, atSource(), "helper", 0, 2);
+
+  // the declared function
+  assertAbout(textAt(helper, "kind") == "function"
+    && textAt(helper, "symbol.name") == "helper", helper);
+
+  let parameter = cursorTarget(sai, atSource(), "n: i32", 0, 0);
+
+  // the declared parameter
+  assertAbout(textAt(parameter, "kind") == "local"
+    && textAt(parameter, "type.name") == "i32", parameter);
+}
+
+test "acceptsSymbolAtInUnsavedSource" {
+  let sai = saiAt(saiProject(atTypes(), atSource()));
+  let edited = atSource().replace("let s = p.sum();", "let total = p.sum();").replace("helper(s + p.x)", "helper(total + p.x)");
+  let offset = Option.unwrap(str.find(edited, "total + "));
+  let result = call(sai, "symbol.at", "\{\"path\": \"src/main.sr\", \"offset\": {offset}, \"sources\": [\{ \"path\": \"src/main.sr\", \"source\": {jsonText(edited)} }]}");
+  let target = at(result, "target");
+  // the overlay's text, not the file's
+  assertAbout(textAt(target, "kind") == "local" && textAt(target, "name") == "total", target);
+}
+
+test "rejectsSymbolAtWhitespaceWithNull" {
+  let sai = saiAt(saiProject(atTypes(), atSource()));
+
+  let mut offset: usize = match (str.find(atSource(), "  ")) {
+    | Some(found) => { found + 1 }
+    | None        => { 0 }
+  };
+
+  if (offset == 0) {
+    offset = Option.unwrap(str.find(atSource(), "\{ return n")) + 1;
+  }
+
+  let result = call(sai, "symbol.at", "\{\"path\": \"src/main.sr\", \"offset\": {offset}}");
+  // nothing at a space
+  assertAbout(at(result, "target").isNull(), result);
+  let past = call(sai, "symbol.at", "\{\"path\": \"src/main.sr\", \"offset\": 100000}");
+  // nothing past the end
+  assertAbout(at(past, "target").isNull(), past);
+  let error = callError(sai, "symbol.at", "\{\"path\": \"src/missing.sr\", \"offset\": 0}");
+  // an unknown file
+  assert(str.contains(callErrorText(error), "file.not_found"));
+}
+
+test "acceptsSymbolAtGivesAFunctionsEffects" {
+  let source = "let greet(): unit \{ print(\"hi\"); }\nlet main(): i32 \{ greet(); return 0; }";
+  let sai = saiAt(saiProject(atTypes(), source));
+  let greet = cursorTarget(sai, source, "greet();", 0, 0);
+  // the function's effects
+  assertAbout(sameJson(greet, "effects", "[\"io\"]"), greet);
+  let pure = cursorTarget(saiAt(saiProject(atTypes(), atSource())), atSource(), "helper(s", 0, 0);
+  // none for a pure function
+  assertAbout(!hasField(pure, "", "effects"), pure);
+}
+
+test "acceptsSymbolAtABuiltinConversion" {
+  let source = "let main(): i32 \{ let n: usize = 3; let w = i64.fromLossy(n); return 0; }";
+  let sai = saiAt(saiProject(atTypes(), source));
+  let target = cursorTarget(sai, source, "fromLossy", 0, 0);
+
+  // the compiler-known conversion and its type
+  assertAbout(textAt(target, "kind") == "function"
+    && sameJson(target, "symbol", "\{ \"module\": \"builtin\", \"name\": \"i64.fromLossy\", \"kind\": \"function\" }")
+    && textAt(target, "type.kind") == "function"
+    && textAt(target, "type.result.name") == "i64", target);
+}
+
+// 06 §15.09 "Float to integer": a rounding is a function of the integer
+// type, from the float to the `Option` of its `try` form.
+test "acceptsSymbolAtABuiltinRounding" {
+  let source = "let main(): i32 \{ let x: f64 = 2.5; let w = u8.tryRound(x); return i32.floor(x); }";
+  let sai = saiAt(saiProject(atTypes(), source));
+  let target = cursorTarget(sai, source, "tryRound", 0, 0);
+
+  // the rounding and its type
+  assertAbout(sameJson(target, "symbol", "\{ \"module\": \"builtin\", \"name\": \"u8.tryRound\", \"kind\": \"function\" }")
+    && textAt(target, "type.parameters.0.name") == "f64"
+    && textAt(target, "type.result.name") == "Option", target);
+}
+
+test "acceptsSymbolAtInAFileWithAParseError" {
+  let sai = saiAt(saiProject("type Point = \{ x: i32; y: i32; }", brokenStatement()));
+  let local = cursorTarget(sai, brokenStatement(), "p.x", 0, 0);
+  // `p` is a Point despite the broken statement above
+  assertAbout(textAt(local, "kind") == "local" && textAt(local, "type.name") == "Point", local);
+}
+
+test "acceptsSymbolAtAndReferencesOfAnInheritedMethod" {
+  let sai = saiAt(saiProject(inheritedTypes(), inheritedSource()));
+  let method = cursorTarget(sai, inheritedSource(), "s.doubled", 0, 2);
+
+  // the inherited method
+  assertAbout(textAt(method, "kind") == "method"
+    && textAt(method, "symbol.name") == "Square.doubled", method);
+
+  let declared = rangeText(inheritedTypes(), inheritedSource(), at(method, "declarations.0"));
+  // declared by the trait's default
+  assertAbout(str.startsWith(declared, "let doubled"), method);
+  let offset = offsetOf(inheritedSource(), "s.doubled", 0) + 2;
+  let result = call(sai, "symbol.references", "\{\"path\": \"src/main.sr\", \"offset\": {offset}}");
+  let mut inSource = false;
+  let mut inSchema = false;
+  let mut index: usize = 0;
+
+  while (index < lenAt(result, "references")) {
+    let path = textAt(result, "references.{index}.range.path");
+    inSource = inSource || path == "src/main.sr";
+    inSchema = inSchema || path == "types/main.srd";
+    index = index + 1;
+  }
+
+  // the call and the trait's method
+  assertAbout(inSource && inSchema, result);
+}
+
+let valueTypes(): str {
+  return "type Square = \{ side: i32; } impl Square = \{ let area(this): i32; }";
+}
+
+let valueSource(): str {
+  return "impl Square = \{ let area(this) \{ return this.side * this.side; } }let apply<F: Fn(Square) -> i32>(move f: F, s: Square): i32 \{ return f(s); }let main(): i32 \{ let s = Square \{ side: 2; }; let f = Square.area; return f(s) + apply(Square.area, s); }";
+}
+
+// A method named as a value (03 §09.01) is found and referenced as in a call.
+test "acceptsSymbolAtAndReferencesOfAMethodValue" {
+  let sai = saiAt(saiProject(valueTypes(), valueSource()));
+  let method = cursorTarget(sai, valueSource(), "Square.area;", 0, 7);
+
+  // the method `Square.area`
+  assertAbout(textAt(method, "kind") == "method"
+    && textAt(method, "symbol.name") == "Square.area", method);
+
+  // the range is the name
+  assertAbout(rangeText(valueTypes(), valueSource(), at(method, "range")) == "area", method);
+  let offset = offsetOf(valueSource(), "Square.area;", 0) + 7;
+  let result = call(sai, "symbol.references", "\{\"path\": \"src/main.sr\", \"offset\": {offset}}");
+  let mut uses: usize = 0;
+  let mut index: usize = 0;
+
+  while (index < lenAt(result, "references")) {
+    if (textAt(result, "references.{index}.range.path") == "src/main.sr" && rangeText(valueTypes(), valueSource(), at(result, "references.{index}.range")) == "area") {
+      uses = uses + 1;
+    }
+
+    index = index + 1;
+  }
+
+  // both values name it
+  assertAbout(uses >= 2, result);
+}
+
+let staticCallSource(): str {
+  return "impl Square = \{ let area(this) \{ return this.side * this.side; } }let main(): i32 \{ let s = Square \{ side: 2; }; return Square.area(s); }";
+}
+
+// A method called through its type (06 §15.06) is found as in `s.area()`.
+test "acceptsSymbolAtAStaticCallOfAMethod" {
+  let sai = saiAt(saiProject(valueTypes(), staticCallSource()));
+  let method = cursorTarget(sai, staticCallSource(), "Square.area(", 0, 7);
+
+  // the method `Square.area`
+  assertAbout(textAt(method, "kind") == "method"
+    && textAt(method, "symbol.name") == "Square.area", method);
+}
+
+let unionTableTypes(): str { return "table Shape | Circle \{ radius: i32; } | Dot;"; }
+
+let unionTableSource(): str {
+  return "let main(): i32 \{let mut shapes: Table<Shape> = Table.new();Table.push(mut shapes, Shape.Circle \{ radius: 3; });return i32.fromLossy(Table.len(shapes.Circle));}";
+}
+
+// A sub-table `shapes.Circle` names its variant (02 §07.02).
+test "acceptsSymbolAtAndReferencesOfASubTable" {
+  let sai = saiAt(saiProject(unionTableTypes(), unionTableSource()));
+  let variant = cursorTarget(sai, unionTableSource(), "shapes.Circle", 0, 8);
+
+  // the variant
+  assertAbout(textAt(variant, "kind") == "variant"
+    && textAt(variant, "symbol.name") == "Shape.Circle", variant);
+
+  let offset = offsetOf(unionTableSource(), "shapes.Circle", 0) + 8;
+  let result = call(sai, "symbol.references", "\{\"path\": \"src/main.sr\", \"offset\": {offset}}");
+  let mut circles: usize = 0;
+  let mut index: usize = 0;
+
+  while (index < lenAt(result, "references")) {
+    if (rangeText(unionTableTypes(), unionTableSource(), at(result, "references.{index}.range")) == "Circle") {
+      circles = circles + 1;
+    }
+
+    index = index + 1;
+  }
+
+  // the declaration, the push and the sub-table
+  assertAbout(circles >= 3, result);
+}
+
+let declaredSource(): str {
+  return "let report(): unit \{ print(\"x\"); }\n\nextern \"C\" \{\n    @effects(io)\n    import let emit(x: i32): i32;\n}\n";
+}
+
+let inspectEffects(sai: Sai, name: str, kind: str): Json {
+  return call(sai, "symbol.inspect", "\{\"symbol\": \{\"module\": \"main\", \"name\": \"{name}\", \"kind\": \"{kind}\"}}");
+}
+
+test "acceptsInspectingAComputedFunctionAsNotDeclared" {
+  // 03 §09.03.01: a body's effects are computed.
+  let sai = saiAt(saiProject("", declaredSource()));
+  let _ = initializeAt(sai, "1.21.0");
+  let result = inspectEffects(sai, "report", "function");
+  assertAbout(sameJson(result, "effects.names", "[\"io\"]"), result);
+  // computed
+  assertAbout(sameJson(result, "effects_declared", "false"), result);
+}
+
+test "acceptsInspectingAnExternAsDeclared" {
+  let sai = saiAt(saiProject("", declaredSource()));
+  let _ = initializeAt(sai, "1.21.0");
+  let foreign = inspectEffects(sai, "emit", "function");
+  assertAbout(sameJson(foreign, "effects.names", "[\"io\", \"unsafe\"]"), foreign);
+  // stated
+  assertAbout(sameJson(foreign, "effects_declared", "true"), foreign);
+}
+
+test "acceptsInspectingEffectsWithoutTheDeclaredFlagBeforeItsVersion" {
+  let sai = saiAt(saiProject("", declaredSource()));
+  let _ = initializeAt(sai, "1.20.0");
+  let result = inspectEffects(sai, "report", "function");
+  assertAbout(!hasField(result, "", "effects_declared"), result);
+}

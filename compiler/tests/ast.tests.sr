@@ -1,3 +1,6 @@
+import ast(slotOf);
+
+
 let at(start: u32, end: u32): Span { return Span { start: start; end: end }; }
 
 let name(id: u32, text: str, span: Span): Expression {
@@ -61,7 +64,76 @@ test "a module counts its nodes" {
     span: at(0, 13);
   };
 
-  let mut module = Module { declarations: Vec.new(); nodeCount: 2 };
+  let mut module = Module { declarations: Vec.new(); numbers: NodeNumbers.new() };
   Vec.push(mut module.declarations, move declaration);
-  assert(Vec.len(module.declarations) == 1 && module.nodeCount == 2);
+  assert(Vec.len(module.declarations) == 1);
+}
+
+test "binary operators bind from the pipeline up to the products" {
+  assert(BinaryOperator.Pipeline.precedence() == 0);
+  assert(BinaryOperator.Equal.precedence() == BinaryOperator.NotEqual.precedence());
+  assert(BinaryOperator.Add.precedence() < BinaryOperator.Multiply.precedence());
+  assert(BinaryOperator.BitOr.precedence() < BinaryOperator.BitXor.precedence());
+  assert(BinaryOperator.ShiftLeft.precedence() == 8);
+}
+
+test "arithmetic operators name their trait methods and the compound forms" {
+  assert(BinaryOperator.Add.traitMethod(false) == Option.Some { value: "add" });
+  assert(BinaryOperator.BitXor.traitMethod(true) == Option.Some { value: "bitXorAssign" });
+  assert(BinaryOperator.ShiftRight.traitMethod(true) == Option.Some { value: "shrAssign" });
+  assert(BinaryOperator.Less.traitMethod(false) == Option.None);
+}
+
+test "capabilities write and cover each other" {
+  let both = Capabilities { send: true; sync: true };
+  let send = Capabilities { send: true; sync: false };
+  assert(both.written() == " + Send + Sync");
+  assert(send.written() == " + Send");
+  assert(Vec.len(both.names()) == 2);
+  assert(both.covers(send));
+  assert(!send.covers(both));
+}
+
+test "a literal writes itself as source" {
+  let text = Literal.String { text: String.from("a\"b\n") };
+  assert(text.sourceText() == "\"a\\\"b\\n\"");
+  assert(Literal.Character { text: String.from("x") } .sourceText() == "'x'");
+  assert(Literal.Unit.sourceText() == "()");
+}
+
+// 04 §11.01.01 "Query-based architecture" rule 1.
+test "acceptsNodeNumbersCountingEachSlotOnItsOwn" {
+  let mut numbers = NodeNumbers.new();
+  let first = numbers.take(0);
+  let body = numbers.openSlot();
+  let inBody = numbers.take(body);
+  let second = numbers.take(0);
+  assert(u32.from(first) == 0 && u32.from(second) == 1);
+  assert(body == 1 && u32.from(inBody) == 2097152);
+  assert(slotOf(inBody) == 1 && slotOf(second) == 0);
+  assert(u32.from(numbers.takeNear(inBody)) == 2097153);
+  assert(numbers.gave(inBody) && !numbers.gave(NodeId.from(2097154)));
+}
+
+test "acceptsNodeNumbersPastTheLastSlotFromTheSharedRange" {
+  let mut numbers = NodeNumbers.new();
+  let mut last: u32 = 0;
+
+  for (let index in 0..1100) {
+    last = numbers.openSlot();
+  }
+
+  assert(last == 1024);
+  let spilled = numbers.take(last);
+  let after = numbers.take(last);
+  assert(u32.from(spilled) == 2147483648 && u32.from(after) == 2147483649);
+  assert(slotOf(spilled) == 1024);
+}
+
+test "acceptsNodeNumbersObservingIdsTakenElsewhere" {
+  let mut numbers = NodeNumbers.new();
+  numbers.observe(NodeId.from(4194309));
+  numbers.observe(NodeId.from(2147483650));
+  assert(u32.from(numbers.take(2)) == 4194310);
+  assert(u32.from(numbers.take(1024)) == 2147483651);
 }

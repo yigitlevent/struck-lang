@@ -1,0 +1,261 @@
+import driver:test_helpers(freshRoot, writeFile);
+import sai:test_helpers(assertAbout, at, call, callError, callErrorText, jsonAt, jsonText, lenAt, saiAt, sameJson, textAt);
+
+
+// `symbol.graph` (05 §13.04 "Symbol graph").
+
+let graphTypes(): str {
+  return "trait Shape = \{\nlet area(this): f64;\n}\ntype Circle = \{ pub r: f64; }\nimpl Circle = \{ when Shape; }\ntype Square = \{ pub side: f64; }\nimpl Square = \{ when Shape; }\ntype Pair<T> = \{ pub a: T; pub b: T; }\ntype Kind = | Small | Big \{ size: i32 }\n";
+}
+
+let graphCode(): str {
+  return "import util(helper);\nimpl Circle = \{\nwhen Shape \{\nlet area(this) \{ return this.r * this.r; }\n}\n}\nimpl Square = \{\nwhen Shape \{\nlet area(this) \{ return this.side; }\n}\n}\nlet first<T: Copy>(p: Pair<T>): T \{ return p.a; }\nlet LIMIT: i32 = 3;\nlet main(): i32 \{\nlet c = Circle \{ r: 1.0 };\nlet _ = c.area();\nlet x = first(Pair \{ a: 1; b: 2 });\nlet _ = first(Pair \{ a: true; b: false });\nlet k: Kind = Kind.Small;\nreturn x + helper() + LIMIT;\n}\n";
+}
+
+let utilCode(): str { return "export let helper(): i32 \{ return 2; }\n"; }
+
+let graphProject(): String {
+  let root = freshRoot("sai-graph");
+  writeFile(root, "types/main.srd", graphTypes());
+  writeFile(root, "src/main.sr", graphCode());
+  writeFile(root, "src/util.sr", utilCode());
+  return root;
+}
+
+let graphOf(sai: Sai, params: str): Json { return call(sai, "symbol.graph", params); }
+
+// A node as a short string: `main:first`, `module util`, `main:first<i32>`.
+let node(value: Json): String {
+  let kind = textAt(value, "node");
+
+  if (kind == "symbol") {
+    let owner = textAt(value, "symbol.module");
+    let name = textAt(value, "symbol.name");
+    return "{owner}:{name}";
+  }
+
+  if (kind == "module") {
+    let owner = textAt(value, "module");
+    return "module {owner}";
+  }
+
+  if (kind == "instantiation") {
+    let owner = textAt(value, "generic.module");
+    let written = textAt(value, "written");
+    return "{owner}:{written}";
+  }
+
+  if (kind == "test") {
+    let name = textAt(value, "name");
+    return "test {name}";
+  }
+
+  panic("a node kind {kind}");
+}
+
+let nodeAt(value: Json, path: str): String {
+  let found = at(value, path);
+  return node(found);
+}
+
+// Each edge as `from|kind|to`.
+let edges(result: Json): Vec<String> {
+  let mut found: Vec<String> = Vec.new();
+  let count = lenAt(result, "edges");
+  let mut index: usize = 0;
+
+  while (index < count) {
+    let source = nodeAt(result, "edges.{index}.from");
+    let kind = textAt(result, "edges.{index}.kind");
+    let to = nodeAt(result, "edges.{index}.to");
+    Vec.push(mut found, "{source}|{kind}|{to}");
+    index = index + 1;
+  }
+
+  return found;
+}
+
+let edgeText(result: Json): String {
+  let listed = edges(result);
+  let mut text = String.new();
+
+  for (let edge in listed) {
+    String.push(mut text, edge);
+    String.push(mut text, "\n");
+  }
+
+  return text;
+}
+
+let has(result: Json, source: str, kind: str, to: str): bool {
+  let wanted = "{source}|{kind}|{to}";
+  let listed = edges(result);
+
+  for (let edge in listed) {
+    if (edge == wanted) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+let symbolParam(name: str, kind: str): String {
+  return "\{\"module\": \"main\", \"name\": \"{name}\", \"kind\": \"{kind}\"}";
+}
+
+let symbolQuery(name: str, kind: str): String {
+  let symbol = symbolParam(name, kind);
+  return "\{\"symbol\": {symbol}}";
+}
+
+test "acceptsAProjectThatChecks" {
+  let root = graphProject();
+  let result = call(saiAt(root), "code.check", "\{}");
+  assertAbout(sameJson(result, "diagnostics", "[]"), result);
+}
+
+test "acceptsCallEdges" {
+  let root = graphProject();
+  let result = graphOf(saiAt(root), symbolQuery("main", "function"));
+  assertAbout(has(result, "main:main", "call", "main:first"), result);
+  assertAbout(has(result, "main:main", "call", "util:helper"), result);
+  assertAbout(has(result, "main:main", "call", "main:Circle.area"), result);
+}
+
+test "acceptsValueEdges" {
+  let root = graphProject();
+  let result = graphOf(saiAt(root), symbolQuery("main", "function"));
+  assertAbout(has(result, "main:main", "value", "main:LIMIT"), result);
+}
+
+test "acceptsTypeUseEdges" {
+  let root = graphProject();
+  let sai = saiAt(root);
+  let main = graphOf(sai, symbolQuery("main", "function"));
+  assertAbout(has(main, "main:main", "type_use", "main:Circle"), main);
+  let first = graphOf(sai, symbolQuery("first", "function"));
+  assertAbout(has(first, "main:first", "type_use", "main:Pair"), first);
+}
+
+test "acceptsFieldEdgesWithTheFieldNamed" {
+  let root = graphProject();
+  let result = graphOf(saiAt(root), symbolQuery("first", "function"));
+  let count = lenAt(result, "edges");
+  let mut index: usize = 0;
+
+  while (index < count && textAt(result, "edges.{index}.kind") != "field") {
+    index = index + 1;
+  }
+
+  assertAbout(index < count, result);
+  assertAbout(nodeAt(result, "edges.{index}.to") == "main:Pair", result);
+  assertAbout(textAt(result, "edges.{index}.label") == "a", result);
+}
+
+test "acceptsVariantEdges" {
+  let root = graphProject();
+  let sai = saiAt(root);
+  let kind = graphOf(sai, symbolQuery("Kind", "type"));
+  assertAbout(has(kind, "main:Kind", "variant", "main:Kind.Small"), kind);
+  assertAbout(has(kind, "main:Kind", "variant", "main:Kind.Big"), kind);
+  let main = graphOf(sai, symbolQuery("main", "function"));
+  assertAbout(has(main, "main:main", "variant", "main:Kind.Small"), main);
+}
+
+test "acceptsTheImplementorsOfATrait" {
+  let root = graphProject();
+  let symbol = symbolParam("Shape", "trait");
+  let result = graphOf(saiAt(root), "\{\"symbol\": {symbol}, \"edges\": [\"implements\"], \"direction\": \"in\"}");
+
+  assertAbout(edgeText(result)
+    == "main:Circle|implements|main:Shape\nmain:Square|implements|main:Shape\n", result);
+}
+
+test "acceptsTheInstantiationsOfAGeneric" {
+  let root = graphProject();
+  let symbol = symbolParam("first", "function");
+  let result = graphOf(saiAt(root), "\{\"symbol\": {symbol}, \"edges\": [\"instantiation\"]}");
+
+  assertAbout(edgeText(result)
+    == "main:first|instantiation|main:first<bool>\nmain:first|instantiation|main:first<i32>\n", result);
+}
+
+test "acceptsImportEdges" {
+  let root = graphProject();
+  let result = graphOf(saiAt(root), "\{\"module\": \"main\", \"edges\": [\"import\"]}");
+  assertAbout(edgeText(result) == "module main|import|module util\n", result);
+}
+
+test "acceptsADepthThatFollowsEdgesFurther" {
+  let root = graphProject();
+  let sai = saiAt(root);
+  let symbol = symbolParam("main", "function");
+  let one = graphOf(sai, "\{\"symbol\": {symbol}, \"direction\": \"out\", \"edges\": [\"call\", \"field\"]}");
+  assertAbout(!has(one, "main:first", "field", "main:Pair"), one);
+  let two = graphOf(sai, "\{\"symbol\": {symbol}, \"direction\": \"out\", \"depth\": 2, \"edges\": [\"call\", \"field\"]}");
+  assertAbout(has(two, "main:first", "field", "main:Pair"), two);
+}
+
+test "acceptsAFilterOnEdgeKinds" {
+  let root = graphProject();
+  let symbol = symbolParam("main", "function");
+  let result = graphOf(saiAt(root), "\{\"symbol\": {symbol}, \"edges\": [\"value\"]}");
+  let count = lenAt(result, "edges");
+  let mut index: usize = 0;
+
+  while (index < count) {
+    assertAbout(textAt(result, "edges.{index}.kind") == "value", result);
+    index = index + 1;
+  }
+
+  assertAbout(count > 0, result);
+}
+
+test "acceptsAWholeProjectQueryAsASummaryWithAContinuation" {
+  let root = graphProject();
+  let sai = saiAt(root);
+  let whole = graphOf(sai, "\{}");
+  let total = Option.unwrap(at(whole, "summary.edges").asU64());
+  assertAbout(usize.fromLossy(total) == lenAt(whole, "edges"), whole);
+  let first = graphOf(sai, "\{\"output_budget\": \{\"max_items\": 3}}");
+  assertAbout(sameJson(first, "meta.truncated", "true"), first);
+  let summary = jsonAt(whole, "summary");
+  assertAbout(sameJson(first, "summary", summary), first);
+  let mut seen = lenAt(first, "edges");
+  let mut token = textAt(first, "meta.continuation");
+
+  while (String.len(token) > 0) {
+    let next = jsonText(token);
+    let page = graphOf(sai, "\{\"output_budget\": \{\"max_items\": 3}, \"continuation\": {next}}");
+    seen = seen + lenAt(page, "edges");
+    token = textAt(page, "meta.continuation");
+  }
+
+  assert(seen == usize.fromLossy(total));
+}
+
+test "acceptsTheSameBytesFromTwoRuns" {
+  let root = graphProject();
+  let first = graphOf(saiAt(root), "\{}");
+  let second = graphOf(saiAt(root), "\{}");
+  assert(Result.expect(first.write(), "writes") == Result.expect(second.write(), "writes"));
+}
+
+test "rejectsASymbolAndAModuleTogether" {
+  let root = graphProject();
+  let symbol = symbolParam("main", "function");
+  let error = callError(saiAt(root), "symbol.graph", "\{\"symbol\": {symbol}, \"module\": \"main\"}");
+  let text = callErrorText(error);
+  assert(text.startsWith("invalid params"));
+}
+
+test "rejectsAnUnknownSymbol" {
+  let root = graphProject();
+  let error = callError(saiAt(root), "symbol.graph", symbolQuery("nothing", "function"));
+  let text = callErrorText(error);
+  assert(text == "symbol.not_found");
+}
+
+// printsGraphTimeAgainstCheckTime: not ported, an ignored timing over the
+// sized check-time project, not a check.

@@ -1,0 +1,402 @@
+import format(format);
+import lexer(lex);
+
+
+let formatted(path: str, text: str): Result<String, FormatError> {
+  let source = Result.unwrap(SourceFile.new(String.from(path), String.from(text)));
+  return format(source);
+}
+
+// The formatted text, or `None` for a file that does not format.
+let formattedText(path: str, text: str): Option<String> {
+  return match (formatted(path, text)) {
+    | Ok { value }     => { Option.Some { value: value } }
+    | Err { error: _ } => { Option.None }
+  };
+}
+
+let isSyntax(path: str, text: str): bool {
+  return match (formatted(path, text)) {
+    | Ok { value: _ } => {
+        false
+      }
+    | Err { error } => {
+        match (error) {
+          | Syntax { diagnostics: _ } => { true }
+          | Mismatch { message: _ }   => { false }
+        }
+      }
+  };
+}
+
+// Whether `text` formats to exactly `want`.
+let formatsTo(path: str, text: str, want: str): bool {
+  let got = formattedText(path, text);
+
+  if (got is .Some { value }) {
+    return value == want;
+  }
+
+  return false;
+}
+
+// Whether `want` formats to itself.
+let isStable(path: str, want: str): bool { return formatsTo(path, want, want); }
+
+let expectFormatted(input: str, want: str): bool {
+  return formatsTo("src/main.sr", input, want) && isStable("src/main.sr", want);
+}
+
+// The `.sr` and `.srd` files below `root`, in name order.
+let sources(root: str, mut out: Vec<String>): unit {
+  let .Ok { value: entries } = Directory.list(root) else { return; };
+
+  for (let entry in entries) {
+    if (entry.kind is .Folder) {
+      sources(entry.path.text, mut out);
+    }
+    else if (entry.name.endsWith(".sr") || entry.name.endsWith(".srd")) {
+      Vec.push(mut out, entry.path.text.clone());
+    }
+  }
+}
+
+let corpus(): Vec<String> {
+  let mut out: Vec<String> = Vec.new();
+  let folders: Array<str, 2> = ["../tests/fixtures", "../examples"];
+
+  for (let folder in folders) {
+    sources(folder, mut out);
+  }
+
+  return out;
+}
+
+// A deterministic generator: the next value below `limit`.
+let below(mut state: u64, limit: u64): u64 {
+  state = (state * 1103515245 + 12345) % 2147483648;
+  return (state / 65536) % limit;
+}
+
+// The file's tokens joined by `gap`; comments are dropped. `mode` 0 is a
+// space, a line break or more white space; `mode` 1 adds comments.
+let respaced(text: str, mut state: u64, mode: u32): String {
+  let source = Result.unwrap(SourceFile.new(String.from("respace.sr"), String.from(text)));
+  let lexed = lex(source);
+  let mut out = String.new();
+  let mut previousAngle = false;
+  let mut previousEnd: u32 = 0;
+  let mut first = true;
+
+  for (let token in lexed.tokens) {
+    if (token.span.end != token.span.start) {
+      let piece = Option.unwrap(text.slice(usize.fromLossy(token.span.start), usize.fromLossy(token.span.end)));
+      let isAngle = piece == "<" || piece == ">";
+
+      // A shift is two touching `<` or `>` (06 §15.11): a gap would make it
+      // two comparisons.
+      let touching =
+        !first
+        && previousEnd == token.span.start
+        && previousAngle
+        && (isAngle || piece == "<=" || piece == ">=");
+
+      if (!first && !touching) {
+        String.push(mut out, gap(mut state, mode));
+      }
+
+      previousAngle = isAngle;
+      previousEnd = token.span.end;
+      first = false;
+      String.push(mut out, piece);
+    }
+  }
+
+  String.push(mut out, "\n");
+  return out;
+}
+
+let gap(mut state: u64, mode: u32): str {
+  if (mode == 0) {
+    let choice = below(mut state, 4);
+
+    if (choice == 0) {
+      return " ";
+    }
+
+    if (choice == 1) {
+      return "\n";
+    }
+
+    if (choice == 2) {
+      return "   ";
+    }
+
+    return "\n        ";
+  }
+
+  let choice = below(mut state, 12);
+
+  if (choice == 0) {
+    return " // note\n";
+  }
+
+  if (choice == 1) {
+    return " /* note */ ";
+  }
+
+  if (choice == 2) {
+    return "\n// note\n";
+  }
+
+  if (choice == 3) {
+    return "\n\n";
+  }
+
+  return " ";
+}
+
+// The corpus files that format, with their text.
+let parsingCorpus(mut texts: Vec<String>): Vec<String> {
+  let mut out: Vec<String> = Vec.new();
+  let names = corpus();
+
+  for (let name in names) {
+    if (File.readText(name) is .Ok { value: text }) {
+      if (Option.isSome(formattedText(name, text))) {
+        Vec.push(mut out, name.clone());
+        Vec.push(mut texts, text.clone());
+      }
+    }
+  }
+
+  return out;
+}
+
+// 06 §15.15: the output parses to the same tree, keeps every
+// comment, and formatting it again changes nothing.
+test "acceptsEveryFileThatParsesWithTheThreeGuarantees" {
+  let mut failures: Vec<String> = Vec.new();
+  let mut formattedFiles: usize = 0;
+  let names = corpus();
+
+  for (let name in names) {
+    let text = Result.unwrap(File.readText(name));
+
+    match (formatted(name, text)) {
+      | Ok { value: first } => {
+          formattedFiles = formattedFiles + 1;
+
+          match (formatted(name, first)) {
+            | Ok { value: second } => {
+                if (second != first) {
+                  Vec.push(mut failures, "{name}: not idempotent\n--- first\n{first}\n--- second\n{second}");
+                }
+              }
+            | Err { error: _ } => {
+                Vec.push(mut failures, "{name}: second pass fails");
+              }
+          };
+        }
+      | Err { error } => {
+          match (error) {
+            | Syntax { diagnostics: _ } => {}
+            | Mismatch { message }      => { Vec.push(mut failures, "{name}: {message}"); }
+          };
+        }
+    };
+  }
+
+  for (let failure in failures) {
+    print(failure);
+  }
+
+  assert(formattedFiles > 100);
+  assert(Vec.len(failures) == 0);
+}
+
+test "acceptsACommentAfterCodeOnItsLine" {
+  assert(expectFormatted("let main(): i32 \{\n    let a = 1;   // one\n    return a; // two\n}\n", "let main(): i32 \{\n  let a = 1; // one\n  return a; // two\n}\n"));
+}
+
+test "acceptsACommentAtTheEndOfABlock" {
+  assert(expectFormatted("let main(): i32 \{\n    return 0;\n    // done\n}\n", "let main(): i32 \{\n  return 0;\n  // done\n}\n"));
+}
+
+test "acceptsACommentBetweenTwoArguments" {
+  let input = "let f(a: i32, b: i32): i32 \{ return a; }\n\nlet main(): i32 \{\n    return f(1, // first\n        2);\n}\n";
+  let got = Option.unwrap(formattedText("src/main.sr", input));
+  assert(got.contains("// first\n"));
+  assert(isStable("src/main.sr", got));
+}
+
+test "acceptsCommentsInAMatchAndARecord" {
+  let input = "let main(): i32 \{\n    let p = P \{ x: 1; // x\n        y: 2 };\n    return match (p.x == 1) \{\n        // yes\n        true => \{ 0 } // zero\n        false => \{ 1 }\n    };\n}\n";
+  let got = Option.unwrap(formattedText("src/main.sr", input));
+  assert(isStable("src/main.sr", got));
+}
+
+test "acceptsWrittenParenthesesKept" {
+  assert(expectFormatted("let main(): bool \{\n    return (true || false) && (true);\n}\n", "let main(): bool \{ return (true || false) && (true); }\n"));
+}
+
+test "acceptsAUnionWithOneVariantPerLine" {
+  assert(formatsTo("types/main.srd", "type E = | A \{ x: i32; y: i32; } | B;\ntype R = \{ a: i32; }\n", "type E =\n  | A \{ x: i32; y: i32 }\n  | B;\n\ntype R = \{\n  a: i32;\n}\n"));
+}
+
+// 06 §15.15.03: a method named `from` keeps its `(` tight, as any
+// other name does, though `from` is a keyword.
+test "acceptsAMethodNamedFromWithATightParen" {
+  assert(formatsTo("types/main.srd", "trait Make<T> = \{\n  let from (value: T): Self;\n}\n", "trait Make<T> = \{\n  let from(value: T): Self;\n}\n"));
+  assert(expectFormatted("let make(): i32 \{ return i32.from (1u8); }\n", "let make(): i32 \{ return i32.from(1u8); }\n"));
+}
+
+test "acceptsElseOnItsOwnLine" {
+  assert(expectFormatted("let main(): i32 \{\n    if (true) \{ return 1; } else \{ return 2; }\n}\n", "let main(): i32 \{\n  if (true) \{\n    return 1;\n  }\n  else \{\n    return 2;\n  }\n}\n"));
+}
+
+test "rejectsAFileWithAParseError" {
+  assert(isSyntax("src/main.sr", "let main(): i32 \{ return 0 }\n"));
+}
+
+// 06 §15.15: the layout depends on the tokens alone, not on how the
+// author spaced them.
+test "acceptsAnySpacingOfAFileWithOneLayout" {
+  let mut state: u64 = 12345;
+  let mut failures: Vec<String> = Vec.new();
+  let mut texts: Vec<String> = Vec.new();
+  let files = parsingCorpus(mut texts);
+
+  for (let index in 0..Vec.len(files)) {
+    let name = files[index].clone();
+    let body = texts[index].clone();
+    let first = respaced(body, mut state, 0);
+    let second = respaced(body, mut state, 0);
+    let a = formattedText(name, first);
+    let b = formattedText(name, second);
+
+    if (a is .Some { value: left }) {
+      if (b is .Some { value: right }) {
+        if (left != right) {
+          Vec.push(mut failures, "{name}: layouts differ");
+        }
+      }
+      else {
+        Vec.push(mut failures, "{name}: second spacing fails");
+      }
+    }
+    else {
+      Vec.push(mut failures, "{name}: first spacing fails");
+    }
+  }
+
+  for (let failure in failures) {
+    print(failure);
+  }
+
+  assert(Vec.len(failures) == 0);
+}
+
+// 06 §15.15 "Comments": a comment anywhere between two tokens is kept, and the
+// result formats to itself.
+test "acceptsCommentsBetweenAnyTwoTokens" {
+  let mut state: u64 = 987654321;
+  let mut failures: Vec<String> = Vec.new();
+  let mut texts: Vec<String> = Vec.new();
+  let files = parsingCorpus(mut texts);
+
+  for (let index in 0..Vec.len(files)) {
+    let name = files[index].clone();
+    let body = texts[index].clone();
+    let input = respaced(body, mut state, 1);
+
+    match (formatted(name, input)) {
+      | Ok { value: first } => {
+          if (!isStable(name, first)) {
+            Vec.push(mut failures, "{name}: not idempotent\n{first}");
+          }
+        }
+      | Err { error } => {
+          match (error) {
+            | Syntax { diagnostics: _ } => {}
+            | Mismatch { message }      => { Vec.push(mut failures, "{name}: {message}\n{input}"); }
+          };
+        }
+    };
+  }
+
+  for (let failure in failures) {
+    print(failure);
+  }
+
+  assert(Vec.len(failures) == 0);
+}
+
+// Each folder under `tests/fixtures/format` holds an `input` and the
+// `expected` text the formatter makes of it, for `.sr` and `.srd`.
+test "acceptsTheFormatGoldens" {
+  let root = "../tests/fixtures/format";
+  let mut checked: usize = 0;
+  let folders = Result.unwrap(Directory.list(root));
+  let extensions: Array<str, 2> = ["sr", "srd"];
+
+  for (let folder in folders) {
+    for (let extension in extensions) {
+      let input = "{folder.path.text}/input.{extension}";
+
+      if (File.readText(input) is .Ok { value: text }) {
+        let want = Result.unwrap(File.readText("{folder.path.text}/expected.{extension}"));
+        let name = "main.{extension}";
+        let ok = formatsTo(name, text, want) && isStable(name, want);
+
+        if (!ok) {
+          print("golden fails: {input}");
+        }
+
+        assert(ok);
+        checked = checked + 1;
+      }
+    }
+  }
+
+  assert(checked >= 2);
+}
+
+// 06 §15.15 "Width": two spaces of indent.
+test "acceptsTwoSpacesOfIndent" {
+  assert(expectFormatted("let f(): i32 \{ let a = 1; if (a == 1) \{ return a; } return 0; }\n", "let f(): i32 \{\n  let a = 1;\n\n  if (a == 1) \{\n    return a;\n  }\n\n  return 0;\n}\n"));
+}
+
+// 06 §15.15 "Pipelines": a broken pipeline after `=` or `return`
+// starts on its own line, its head level with each `|>`.
+test "acceptsABrokenPipelineWithItsHeadLevelWithThePipes" {
+  assert(expectFormatted("let f(history: Vec<i32>): usize \{ let agreeing = Vec.iter(history) |> Sequence.filter((r: i32) => \{ return r > 1000000; }) |> Sequence.count(); return agreeing; }\n", "let f(history: Vec<i32>): usize \{\n  let agreeing =\n    Vec.iter(history)\n    |> Sequence.filter((r: i32) => \{ return r > 1000000; })\n    |> Sequence.count();\n\n  return agreeing;\n}\n"));
+  assert(expectFormatted("let g(values: Vec<i32>): i32 \{ return values |> Vec.filter($, (v: i32) => \{ return v > 0; }) |> Vec.map($, (v: i32) => \{ return v * 2; }) |> Vec.sum; }\n", "let g(values: Vec<i32>): i32 \{\n  return\n    values\n    |> Vec.filter($, (v: i32) => \{ return v > 0; })\n    |> Vec.map($, (v: i32) => \{ return v * 2; })\n    |> Vec.sum;\n}\n"));
+}
+
+test "acceptsAPipelineThatFitsOnOneLine" {
+  assert(expectFormatted("let g(values: Vec<i32>): i32 \{ return values |> Vec.sum; }\n", "let g(values: Vec<i32>): i32 \{ return values |> Vec.sum; }\n"));
+}
+
+// 06 §15.15 rule 3: a body's effects are computed (03 §09.03.01).
+test "acceptsRemovingEffectsFromAFunctionWithABody" {
+  assert(expectFormatted("@effects(io)\nlet main(): unit \{ print(\"x\"); }\n", "let main(): unit \{\n  print(\"x\");\n}\n"));
+}
+
+test "acceptsRemovingEffectsAndKeepingTheCommentBesideIt" {
+  assert(expectFormatted("@effects(io) // says hello\nexport let main(): unit \{ print(\"x\"); }\n", "// says hello\nexport let main(): unit \{\n  print(\"x\");\n}\n"));
+}
+
+// A trait's method, an `extern` item, and any `.srd` signature.
+test "acceptsKeepingEffectsWhereThereIsNoBody" {
+  assert(isStable("src/main.sr", "extern \"C\" \{\n  @effects(io)\n  import let emit(x: i32): i32;\n}\n"));
+  assert(isStable("types/main.srd", "trait Sink = \{\n  @effects(io)\n  let write(this, text: str): unit;\n}\n"));
+  assert(isStable("types/main.srd", "impl Counter = \{\n  @effects(io)\n  let report(this): i32;\n}\n"));
+}
+
+test "acceptsKeepingEffectsOnATraitDefault" {
+  assert(isStable("types/main.srd", "trait Sink = \{\n  @effects(io)\n  let write(this): unit \{\n    print(\"x\");\n  }\n}\n"));
+}
+
+// acceptsTheStruckFormatterEqualToThisOne: not ported, it compares the Rust
+// formatter with the Struck one and lives only in Rust.

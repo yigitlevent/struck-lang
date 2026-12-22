@@ -58,8 +58,8 @@ type Type =
   // binds; the checker replaces it then, so the stages after it never see
   // one with a known base.
   | Projection { base: Box<Type>; traitKey: SymbolKey; arguments: Vec<Type>; associated: String }
-  // The constant length of `Array<T, N>` (02 §07.03), its only use: a
-  // constant argument stands nowhere else.
+  // A constant argument (01 §05.06.06): the `4` of `Array<f32, 4>` or
+  // `Matrix<f32, 4, 4>`. Two are the same type when their values are.
   | Length { value: u64 }
   | Variable { id: u32 }
   | Error;
@@ -233,59 +233,59 @@ type LetChoice = {
 }
 
 type FunctionEntry = {
-  moduleIndex: usize;
-  function: Function;
-  key: SymbolKey;
-  receiver: Option<Type>;
+  pub moduleIndex: usize;
+  pub function: Function;
+  pub key: SymbolKey;
+  pub receiver: Option<Type>;
   // Whether the `this` receiver local is mutable (`&mut Self` and `Self`
   // receivers allow field assignment; omitted and `&Self` receivers
   // don't).
-  receiverMutable: bool;
-  exported: bool;
+  pub receiverMutable: bool;
+  pub exported: bool;
   // The type parameters of the impl a method is declared in.
-  implParameters: Vec<TypeParameter>;
+  pub implParameters: Vec<TypeParameter>;
 }
 
 type ReturnState = {
-  ty: Type;
-  valueCount: usize;
+  pub ty: Type;
+  pub valueCount: usize;
 }
 
 type InferenceSite = {
-  ty: Type;
-  range: SourceRange;
-  name: String;
+  pub ty: Type;
+  pub range: SourceRange;
+  pub name: String;
 }
 
 type NumericConstraint = {
-  ty: Type;
-  range: SourceRange;
-  context: String;
+  pub ty: Type;
+  pub range: SourceRange;
+  pub context: String;
   // The operator needs an integer: a bit operator (01 §05.04.08).
-  integer: bool;
+  pub integer: bool;
 }
 
 type FieldConstraint = {
-  moduleIndex: usize;
-  receiver: Type;
-  result: Type;
-  name: String;
-  span: Span;
-  typeQualifier: bool;
+  pub moduleIndex: usize;
+  pub receiver: Type;
+  pub result: Type;
+  pub name: String;
+  pub span: Span;
+  pub typeQualifier: bool;
   // Set when the access is a method call's callee: what a bound's method
   // needs once the receiver turns out to be a type parameter.
-  call: Option<DeferredCall>;
+  pub call: Option<DeferredCall>;
   // Set for a short pipeline stage whose piped value's type was still
   // unknown: the stage, checked once the type is known (06 §15.08
   // "Pipeline-directed names").
-  stage: Option<Box<DeferredStage>>;
+  pub stage: Option<Box<DeferredStage>>;
 }
 
 // A method call on a receiver whose type was still unknown: the callee's
 // key and what `ReceiverFacts` says about the receiver.
 type DeferredCall = {
-  site: NodeKey;
-  receiver: ReceiverFacts;
+  pub site: NodeKey;
+  pub receiver: ReceiverFacts;
 }
 
 // How a table-shaped value crosses to C (04 §12.06).
@@ -298,66 +298,88 @@ impl TableCrossing = {
   when Copy;
 }
 
+// A field loop as the checker saw it (01 §05.10): the record type it walks,
+// the loop, and the generic around it with its type parameters, for the
+// fields each instantiation unrolls.
+type FieldLoopFact = {
+  pub owner: Type;
+  pub range: SourceRange;
+  pub generic: Option<Generic>;
+  pub parameters: Vec<NodeKey>;
+}
+
 type TypeCheckOutput = {
+  // Each body's run, kept for the next check after a body edit (04
+  // §11.01.03 "Incremental checking"); `None` when not kept.
+  pub runs: Option<Arc<BodyRuns>>;
   // The code the later passes skip (04 §11.01 "What an error switches
   // off").
   pub broken: Broken;
   // The type each written alias names, keyed by its type expression,
   // without the references the use writes (01 §05.08): a pass that reads
   // a written type reads an alias's here.
-  pub aliasExpansions: OrderedMap<NodeKey, Type>;
+  pub aliasExpansions: NodeMap<Type>;
   pub symbolTypes: OrderedMap<SymbolKey, Type>;
   // The type of each local, keyed by the node that declares it.
-  pub localTypes: OrderedMap<NodeKey, Type>;
+  pub localTypes: NodeMap<Type>;
   // Each method body's signature, keyed by its function node: its
   // parameters after a declared receiver, whose type is in `localTypes`,
   // and its result (for lowering).
-  pub methodTypes: OrderedMap<NodeKey, Type>;
-  pub expressions: Vec<TypedExpression>;
+  pub methodTypes: NodeMap<Type>;
+  pub expressions: FileVec<TypedExpression>;
   // Each node's first record in `expressions`, by position, built on first
   // use (a once cell in Rust): the semantic model finds a closure's lambda
   // by it (04 §11.01.03 "What the numbers say").
-  pub expressionPositions: UnorderedMap<NodeKey, usize>;
+  pub expressionPositions: NodeMap<usize>;
   // Each lambda's captures, with kinds from the captured types and uses.
-  pub captures: OrderedMap<NodeKey, Vec<Capture>>;
+  pub captures: NodeMap<Vec<Capture>>;
+  // Each lambda whose body writes one of its captures: a `move` capture
+  // is then written through its environment (03 §09.02).
+  pub writingLambdas: NodeSet;
   // Each generic declaration's uses with their type arguments.
   pub instantiations: OrderedSet<GenericsInstantiation>;
   // The type arguments of each use of a generic function, keyed by the
   // name expression, each paired with its type parameter's node.
-  pub typeArguments: OrderedMap<NodeKey, Vec<(NodeKey, Type)>>;
+  pub typeArguments: NodeMap<Vec<(NodeKey, Type)>>;
   // Each `impl Trait for Type` that names a trait, sorted.
   pub implementations: OrderedSet<Implementation>;
   // How each method called through a trait bound takes `this`, keyed by
   // the receiver expression (`s` in `s.next()`).
-  pub boundReceivers: OrderedMap<NodeKey, ReceiverMode>;
+  pub boundReceivers: NodeMap<ReceiverMode>;
   // Each method call, keyed by its callee expression.
-  pub methodCalls: OrderedMap<NodeKey, MethodCall>;
+  pub methodCalls: NodeMap<MethodCall>;
   // Each method call on a `String` receiver that runs a `this` method of
   // `str`, the `String` read as its text, keyed by the receiver expression
   // (02 §07.06.15).
-  pub textReceivers: OrderedSet<NodeKey>;
+  pub textReceivers: NodeSet;
   // Each operator on a type that takes operator traits (01 §05.04.02), by
   // the operator's node (a compound assignment's by its target): the trait
   // arguments of the impl or bound it calls, in the caller's type
   // parameters.
-  pub operatorImpls: OrderedMap<NodeKey, Vec<Type>>;
+  pub operatorImpls: NodeMap<Vec<Type>>;
   // Each short pipeline stage, keyed by its name expression (06 §15.08
   // "Pipeline-directed names").
-  pub pipelineNames: OrderedMap<NodeKey, PipelineName>;
+  pub pipelineNames: NodeMap<PipelineName>;
   // Each generic impl's target as a pattern over its type parameters
   // (`Tagged<T, i32>`, `T` for a blanket impl), keyed by the target's type
   // expression, with the parameters in order: a receiver's type binds
   // them.
-  pub implPatterns: OrderedMap<NodeKey, (Type, Vec<NodeKey>)>;
+  pub implPatterns: NodeMap<(Type, Vec<NodeKey>)>;
   // The arguments each impl of a generic trait gives the trait, keyed by
   // the impl's target expression, in the impl's own parameters: a call's
   // trait arguments pick between a type's impls.
-  pub implTraitArguments: OrderedMap<NodeKey, Vec<Type>>;
+  pub implTraitArguments: NodeMap<Vec<Type>>;
   // Each allocation site, keyed by its callee expression.
-  pub allocations: OrderedMap<NodeKey, Allocation>;
+  pub allocations: NodeMap<Allocation>;
   // Each call that reads an asset the manifest lists, keyed by the call:
   // the asset's name and the call's range (02 §08.02.03).
-  pub assetReads: OrderedMap<NodeKey, (String, SourceRange)>;
+  pub assetReads: NodeMap<(String, SourceRange)>;
+  // Each field loop's record type, keyed by its name's declaration; each
+  // `x.name` of a loop's field and each `name.text`, keyed by the
+  // expression, with the loop (01 §05.10).
+  pub fieldLoops: NodeMap<FieldLoopFact>;
+  pub fieldLoopAccesses: NodeMap<NodeKey>;
+  pub fieldNames: NodeMap<NodeKey>;
   // The user types with a valid `impl Copy`, and their variants: their
   // values are copied instead of moved.
   pub copyTypes: CopyTypes;
@@ -367,66 +389,66 @@ type TypeCheckOutput = {
   pub declaredShapes: OrderedMap<SymbolKey, DeclaredShape>;
   // The call arguments passed for an `Fn`-bounded type parameter: a
   // generic body may call them more than once.
-  pub fnBoundArguments: OrderedSet<NodeKey>;
+  pub fnBoundArguments: NodeSet;
   // The call arguments given to a parameter that runs on another thread
   // (03 §09.02 "Closures that leave their scope").
-  pub threadArguments: OrderedSet<NodeKey>;
+  pub threadArguments: NodeSet;
   // The `move` parameters that run on another thread: each function's key
   // and the parameter's name.
   pub threadParameters: OrderedSet<(SymbolKey, String)>;
   // Each `Union.toText(value)` call, by its call expression: its `str` is
   // static text, borrowing nothing (06 §15.05.01 "Text").
-  pub textCalls: OrderedSet<NodeKey>;
+  pub textCalls: NodeSet;
   // Each place a closure or function value becomes a `dyn Fn`: the range
   // checked, the coerced type and the `dyn Fn`'s effects (the effects
   // stage checks them).
   pub dynamicCoercions: Vec<DynamicCoercion>;
   // Each place a borrowed `Vec` or `Array` passes as a `&Slice<T>`, or a
   // `&String` as a `&str` (02 §07.03): native code converts it there.
-  pub viewCoercions: OrderedSet<NodeKey>;
+  pub viewCoercions: NodeSet;
   // The type of a borrow the checker adds where it also coerces the value
   // to a view, as a `&Slice<T>` or a `&str` (02 §07.03), by the borrowed
   // node: the type the added `&` node has.
-  pub lentTypes: OrderedMap<NodeKey, Type>;
+  pub lentTypes: NodeMap<Type>;
   // Each named place given with no mark to a by-value parameter of a type
   // that isn't `Copy`: the argument a `move` mark states (02 §06.01.06
   // "Marks at a call").
-  pub movedPlaces: OrderedSet<NodeKey>;
+  pub movedPlaces: NodeSet;
   // Each parameter written by value with no mode, of a type that isn't
   // `Copy`: the parameter a `move` mode states (02 §06.01.06 "Modes").
-  pub movedParameters: OrderedSet<NodeKey>;
+  pub movedParameters: NodeSet;
   // Each parameter's mode as written, functions' and lambdas', by its node
   // (02 §06.01.06 "Modes"), for the semantic model.
-  pub parameterModes: OrderedMap<NodeKey, ParameterMode>;
+  pub parameterModes: NodeMap<ParameterMode>;
   // The nodes `elaborate` added: a borrow or a read the source doesn't
   // write (02 §06.01.06).
-  pub elaborated: OrderedSet<NodeKey>;
+  pub elaborated: NodeSet;
   // The borrows, reads and marks the checker decided, by node: what
   // `elaborate` changes in the tree (02 §06.01.06).
-  pub elaborations: OrderedMap<NodeKey, Elaboration>;
+  pub elaborations: NodeMap<Elaboration>;
   // Each variant written without its union, `.Some(n)`, or by position,
   // `Option.Some(n)`, keyed by its expression: the variant, and the field a
   // position names (01 §05.03 "Cheap variants").
-  pub writtenVariants: OrderedMap<NodeKey, WrittenVariant>;
+  pub writtenVariants: NodeMap<WrittenVariant>;
   // The field each positional pattern payload, `Some(n)`, names, keyed by
   // its pattern.
-  pub positionalPatterns: OrderedMap<NodeKey, String>;
+  pub positionalPatterns: NodeMap<String>;
   // The variant each pattern named without its union, `.Some(n)` or
   // `Some(n)`, names, at the name's text: the resolver can't resolve it,
   // since the union is the matched value's type (01 §05.03 "Cheap
   // variants").
-  pub patternReferences: OrderedMap<NodeKey, ResolvedReference>;
+  pub patternReferences: NodeMap<ResolvedReference>;
   // Each `let` from a place its function owns, with the local the place is
   // rooted at (02 §06.01.04 "A `let` from a place").
-  pub ownedLets: OrderedMap<NodeKey, NodeKey>;
+  pub ownedLets: NodeMap<NodeKey>;
   // What each `let` from a place chose, view or move, so an error that
   // follows from the choice names it (02 §06.01.04 "A `let` from a place"
   // rule 6).
-  pub letChoices: OrderedMap<NodeKey, LetChoice>;
+  pub letChoices: NodeMap<LetChoice>;
   // Each `let name = move place;` whose place, without `move`, could be
   // viewed, with its root and the W0004 it gets when no use needs the
   // `move` (02 §06.01.04 "A `let` from a place", rule 5).
-  pub statedMoves: OrderedMap<NodeKey, (NodeKey, Diagnostic)>;
+  pub statedMoves: NodeMap<(NodeKey, Diagnostic)>;
   // The methods of each `@dyn` trait a value is coerced to.
   pub dynamicTraits: OrderedMap<SymbolKey, DynamicTraitMethods>;
   // Each declared type's `Send` and `Sync` (03 §10.01), its type
@@ -438,7 +460,7 @@ type TypeCheckOutput = {
   // Each `@sorted` table row type's key columns, in order (02 §07.02.06).
   pub sortKeys: OrderedMap<SymbolKey, Vec<String>>;
   // Each lambda's `Send` and `Sync`, from its final captures.
-  pub closureThreadSafety: OrderedMap<NodeKey, ThreadSafety>;
+  pub closureThreadSafety: NodeMap<ThreadSafety>;
   // Each method an impl inherits from its trait's default, keyed by the
   // impl's target type expression and the method's name: the impl's type
   // for each parameter of the default body (`Self`, the trait's own, its
@@ -446,16 +468,16 @@ type TypeCheckOutput = {
   pub inherited: OrderedMap<(NodeKey, String), Vec<(NodeKey, Type)>>;
   // Each call a nominal type answers (01 §05.07), keyed by the call:
   // `elaborate` turns it into a record form.
-  pub nominalCalls: OrderedMap<NodeKey, NominalCall>;
+  pub nominalCalls: NodeMap<NominalCall>;
   pub diagnostics: Vec<Diagnostic>;
 }
 
 // The resolver's references, and the type each short pipeline stage was
 // found in (06 §15.08 "Pipeline-directed names"). Rust borrows the
 // resolver's written references; here `get` takes them as a parameter
-// (`written: OrderedMap<NodeKey, ReferenceTarget>`).
+// (`written: NodeMap<ReferenceTarget>`).
 type References = {
-  qualifiers: OrderedMap<NodeKey, ReferenceTarget>;
+  pub qualifiers: NodeMap<ReferenceTarget>;
 }
 
 // The checker of a project. Rust borrows the resolved project; here the
@@ -464,20 +486,46 @@ type References = {
 // its `RefCell` memos are plain fields: the methods that fill them take
 // `mut this`.
 type TypeChecker = {
-  references: References;
-  declarations: Declarations;
-  state: InferenceState;
-  deferred: Deferred;
-  output: StateOutput;
+  pub references: References;
+  // Shared with the workers that check bodies, which only read them (04
+  // §11.01.03 "Parallel checking"); a write goes through `declared`.
+  pub declarations: Arc<Declarations>;
+  // The generic functions recorded since the declarations were last
+  // shared, read before theirs: a worker records those of the body it checks
+  // here (`registerGenericFunction`).
+  pub addedGenerics: OrderedMap<Generic, (usize, Vec<TypeParameter>)>;
+  pub addedGenericNodes: OrderedMap<Generic, NodeKey>;
+  // The types `traitMethodType` and `declaredType` worked out since the
+  // declarations were last shared, read after theirs.
+  pub addedTraitMethodTypes: UnorderedMap<NodeKey, Type>;
+  pub addedDeclaredTypes: UnorderedMap<NodeKey, Type>;
+  pub state: InferenceState;
+  pub deferred: Deferred;
+  pub output: StateOutput;
   // The trait defaults each schema impl inherits, keyed by the impl's
   // declaration node (Rust keys by the impl's address in the tree and
   // borrows the functions; here they are owned copies), computed once per
   // check (01 §05.04).
-  inheritedDefaults: Option<UnorderedMap<NodeKey, Vec<Function>>>;
+  pub inheritedDefaults: Option<UnorderedMap<NodeKey, Vec<Function>>>;
   // Each named type's thread capabilities, once decided (03 §10.01).
-  capabilityMemo: CapabilityMemo;
+  pub capabilityMemo: RefCell<CapabilityMemo>;
   // Each type's derived traits, once decided (01 §05.04.07).
-  derivedMemo: DerivedMemo;
+  pub derivedMemo: RefCell<DerivedMemo>;
+  // The types and traits being answered, each assumed to hold while its
+  // parts are checked, so a recursive type qualifies. A cell in Rust.
+  pub derivedAssumed: RefCell<Vec<(Type, String)>>;
+  // The threads the function bodies are checked on (04 §11.01.03 "Parallel
+  // checking"): `checkThreads()`, or one in a worker.
+  pub threads: usize;
+  // Where the check has come, advanced a body at a time.
+  pub progress: Arc<CheckProgress>;
+  // The runs a check after a body edit starts from, whether to keep this
+  // check's, and what it kept (04 §11.01.03 "Incremental checking").
+  pub reuse: Option<BodyReuse>;
+  pub keepRuns: bool;
+  pub keptRuns: Option<Arc<BodyRuns>>;
+  // Whether the bodies' check took the kept runs of `reuse`.
+  pub reused: bool;
 }
 
 // How a type is written as text. The one place a type becomes text; a new
@@ -487,10 +535,51 @@ type TypeChecker = {
 // (`closureAt: fn(NodeKey): Option<String>`).
 type TypeText = {
   // Write a named type with its module path (`geometry:Point`).
-  modules: bool;
+  pub modules: bool;
   // Write functions, closures, `dyn` types and unknowns out. Without it
   // each is `?`: layout has no name for them.
-  callables: bool;
+  pub callables: bool;
   // Write a reference as a view type (`View<T>`, `ViewMut<T>`, `str`).
-  views: bool;
+  pub views: bool;
+}
+
+impl Type = {
+  // A `dyn Trait`'s arguments, then its associated types; empty for every
+  // other type.
+  let dynamicTraitTypes(this): Vec<Type>;
+  // `this` with `f` applied to a `dyn Trait`'s arguments and associated
+  // types.
+  let mapDynamicTrait(this, f: dyn Fn(Type) -> Type @effects(alloc)): Type;
+}
+
+impl LetChoice = {
+  // The related location an error that follows from the choice adds.
+  let note(this): RelatedLocation;
+}
+
+impl References = {
+  // The target of `key`: the resolver's written reference (`written`), else
+  // the type a short pipeline stage was found in.
+  let get(this, written: NodeMap<ReferenceTarget>, key: NodeKey): Option<ReferenceTarget>;
+}
+
+impl TypeCheckOutput = {
+  // The first record of `node` in `expressions`.
+  let expressionOf(this, node: NodeKey): Option<TypedExpression>;
+  // The expressions as the source writes them: those `elaborate` did not
+  // add, once for each node.
+  let writtenExpressions(this): Vec<TypedExpression>;
+}
+
+impl TypeChecker = {
+  // The checker of `project`, with nothing declared.
+  let new(project: ResolvedProject): TypeChecker;
+  // Reports the error `code` at `range`.
+  let error(mut this, code: str, move message: String, move range: SourceRange): unit;
+  // The nodes whose type, once resolved, is a value that isn't `Copy`:
+  // giving one moves it (02 §06.01.06 "Modes").
+  let takingOwnership(mut this, project: ResolvedProject, nodes: Vec<(NodeKey, Type)>): OrderedSet<NodeKey>;
+  // Runs every phase in order (04 §11.01 "Type checker phases").
+  let check(move this, project: ResolvedProject): TypeCheckOutput;
+  let declaredTypeFacts(this, project: ResolvedProject): (OrderedMap<SymbolKey, ThreadSafety>, OrderedMap<SymbolKey, Vec<DerivedTrait>>);
 }

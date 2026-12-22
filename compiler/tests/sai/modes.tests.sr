@@ -1,0 +1,118 @@
+import driver:test_helpers(mainRoot);
+import sai:test_helpers(assertAbout, at, call, hasField, initializeAt, lenAt, readAt, runMain, saiAt, saiProject, sameJson, textAt);
+
+
+// Parameter modes and `let` bindings in the semantic model (04 §11.03.05).
+
+let modesTypes(): str { return "type P = \{ x: i32; y: i32; } type E = \{ name: String; }"; }
+
+let modesSource(): str {
+  return "let read(n: i32, p: P): i32 \{ return n + p.x; }\nlet bump(mut p: P) \{ p.x = p.x + 1; }\nlet take(move p: P): i32 \{ return p.y; }\nlet pick(a: P, b: P): View<i32> \{ return a.y; }\nlet lengths(move e: E): usize \{\n    let name = e.name;\n    let size = String.len(name);\n    return size + String.len(e.name);\n}\n\nlet main(): i32 \{\n    let mut p = P \{ x: 1; y: 2; };\n    bump(mut p);\n    let k = p.x;\n    return read(k, p) + pick(p, p) + take(move p);\n}\n";
+}
+
+let modesSai(root: str): Sai {
+  let sai = saiAt(root);
+  let _ = initializeAt(sai, "1.20.0");
+  return sai;
+}
+
+let inspect(sai: Sai, name: str): Json {
+  return call(sai, "symbol.inspect", "\{\"symbol\": \{\"module\": \"main\", \"name\": \"{name}\", \"kind\": \"function\"}}");
+}
+
+let cursorTarget(sai: Sai, needle: str): Json {
+  let offset = Option.unwrap(modesSource().find(needle));
+  let found = call(sai, "symbol.at", "\{\"path\": \"src/main.sr\", \"offset\": {offset}}");
+  return at(found, "target");
+}
+
+// Each parameter as `name|mode|passing`, one per line.
+let parameters(inspected: Json): String {
+  let mut text = String.new();
+  let count = lenAt(inspected, "signature.parameters");
+  let mut index: usize = 0;
+
+  while (index < count) {
+    let name = textAt(inspected, "signature.parameters.{index}.name");
+    let mode = textAt(inspected, "signature.parameters.{index}.mode");
+    let passing = textAt(inspected, "signature.parameters.{index}.passing");
+    String.push(mut text, "{name}|{mode}|{passing}\n");
+    index = index + 1;
+  }
+
+  return text;
+}
+
+let modeOf(sai: Sai, name: str): String {
+  let inspected = inspect(sai, name);
+  return parameters(inspected);
+}
+
+// 04 §11.03.05 "Signature and OwnershipInfo": each parameter's mode and how
+// it is passed.
+test "acceptsInspectingEachParameterMode" {
+  let root = saiProject(modesTypes(), modesSource());
+  let sai = modesSai(root);
+  assert(modeOf(sai, "read") == "n|read|shared_borrow\np|read|shared_borrow\n");
+  assert(modeOf(sai, "bump") == "p|mut|mutable_borrow\n");
+  assert(modeOf(sai, "take") == "p|move|value\n");
+  let bump = inspect(sai, "bump");
+  assertAbout(textAt(bump, "ownership.parameters.0.mode") == "mutable_borrow", bump);
+}
+
+// The parameters a returned view views, as ownership inferred them
+// (02 §06.01.01 rule 1).
+test "acceptsInspectingTheParametersAResultViews" {
+  let root = saiProject(modesTypes(), modesSource());
+  let sai = modesSai(root);
+  let pick = inspect(sai, "pick");
+  assertAbout(sameJson(pick, "signature.views", "[\"a\"]"), pick);
+  assertAbout(textAt(pick, "ownership.result_mode") == "borrowed", pick);
+  let read = inspect(sai, "read");
+  assertAbout(!hasField(read, "signature", "views"), read);
+  assertAbout(textAt(read, "ownership.result_mode") == "owned", read);
+}
+
+// 02 §06.01.04 "A `let` from a place": whether a `let` views its place or
+// holds its own value, and a parameter's mode at its uses.
+test "acceptsReportingWhetherALetIsAView" {
+  let root = saiProject(modesTypes(), modesSource());
+  let sai = modesSai(root);
+  let name = cursorTarget(sai, "name);");
+  // `name` views `e.name`.
+  assertAbout(textAt(name, "name") == "name" && textAt(name, "binding") == "view", name);
+  let size = cursorTarget(sai, "size +");
+  assertAbout(textAt(size, "binding") == "value", size);
+  let parameter = cursorTarget(sai, "p.x = ");
+
+  // `p` is a `mut` parameter.
+  assertAbout(textAt(parameter, "binding") == "parameter"
+    && textAt(parameter, "mode") == "mut", parameter);
+}
+
+test "rejectsReportingModesToAClientBefore1200" {
+  let root = saiProject(modesTypes(), modesSource());
+  let sai = saiAt(root);
+  let _ = initializeAt(sai, "1.19.0");
+  let pick = inspect(sai, "pick");
+  assertAbout(!hasField(pick, "signature", "views"), pick);
+  assertAbout(!hasField(pick, "signature.parameters.0", "mode"), pick);
+  let name = cursorTarget(sai, "name);");
+  assertAbout(!hasField(name, "", "binding"), name);
+}
+
+// 02 §06.01.04 "A `let` from a place", rule 5: `struck fix` removes a `move`
+// the `let` doesn't need, and the program runs as before.
+test "acceptsFixingARedundantMoveOnALet" {
+  let root = mainRoot("type Entry = \{ name: String; size: usize; }", "let nameOf(move entry: Entry): String \{\n  let name = move entry.name;\n  return name;\n}\n\nlet main(): usize \{\n  let entry = Entry \{ name: String.from(\"star\"); size: 4 };\n  let name = nameOf(move entry);\n  return String.len(name);\n}\n");
+  let before = runMain(root);
+  // The run before the fix.
+  assert(before.contains("4"));
+  let sai = saiAt(root);
+  let fixed = call(sai, "code.fix", "\{}");
+  let text = readAt(root, "src/main.sr");
+  assertAbout(text.contains("  let name = entry.name;\n"), fixed);
+  let again = call(sai, "code.fix", "\{}");
+  assertAbout(sameJson(again, "diagnostics", "[]"), again);
+  assert(runMain(root) == before);
+}

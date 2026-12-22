@@ -30,7 +30,7 @@ echo
 echo "installed the Struck extension from $ext/struck.vsix"
 echo "reload open VS Code windows (Developer: Reload Window) to use it"
 
-if ! command -v struck >/dev/null 2>&1 && [ ! -x "${CARGO_HOME:-$HOME/.cargo}/bin/struck" ]; then
+if ! command -v struck >/dev/null 2>&1 && [ ! -x "$HOME/.local/bin/struck" ]; then
   echo
   echo "note: diagnostics need the \`struck\` binary; install it with scripts/install.sh"
 fi

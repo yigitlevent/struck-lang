@@ -1,0 +1,168 @@
+// `struck fmt`: SAI `code.format` on the project or on the files named.
+
+import command_line(projectRoot, usageError, writeLine);
+import sai(jsonFlag, jsonObject, jsonPut, jsonText, saiError);
+
+
+export let runFmt(root: Option<String>, paths: Vec<String>, check: bool): i32 {
+  let found = match (projectRoot(root, "fmt")) {
+    | Ok { value }  => { value }
+    | Err { error } => { return error; }
+  };
+
+  let place = match (absolute(found, "fmt")) {
+    | Ok { value }  => { value }
+    | Err { error } => { return error; }
+  };
+
+  let sai = Sai.new(place);
+  let mut requests: Vec<Json> = Vec.new();
+
+  if (Vec.len(paths) == 0) {
+    Vec.push(mut requests, request(Option.None, check));
+  }
+
+  for (let path in paths) {
+    Vec.push(mut requests, request(Option.Some { value: path.clone() }, check));
+  }
+
+  let mut failed = false;
+  let mut halted: Option<i32> = Option.None;
+
+  for (let params in Vec.drain(mut requests)) {
+    if (Option.isNone(halted)) {
+      match (format(sai, move params)) {
+        | Ok { value } => {
+            if (reportEdits(value, check)) {
+              failed = true;
+            }
+          }
+        | Err { error } => {
+            if (unavailable(error)) {
+              failed = true;
+            }
+            else {
+              Console.error("struck fmt: {saiError(error)}");
+              halted = Option.Some { value: usageError() };
+            }
+          }
+      };
+    }
+  }
+
+  if (halted is .Some(code)) {
+    return code;
+  }
+
+  return if (failed) {
+    1
+  }
+  else {
+    0
+  };
+}
+
+// The `code.format` parameters for `path`, or the whole project.
+let request(path: Option<String>, check: bool): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+
+  if (path is .Some(file)) {
+    jsonPut(mut fields, "path", jsonText(file));
+  }
+
+  jsonPut(mut fields, "dry_run", jsonFlag(check));
+  return jsonObject(move fields);
+}
+
+// Prints what `result` did, and whether anything is not formatted.
+let reportEdits(result: CodeFormatResult, check: bool): bool {
+  let mut failed = false;
+
+  for (let edit in result.edits) {
+    if (check) {
+      writeLine("{edit.range.path}: not formatted");
+      failed = true;
+    }
+    else {
+      writeLine(edit.range.path);
+    }
+  }
+
+  for (let skipped in result.skipped) {
+    Console.error("{skipped.path}: not formatted ({reason(skipped.reason)})");
+    failed = true;
+  }
+
+  return failed;
+}
+
+// Prints a file `code.format` refused to format; whether `error` was that.
+let unavailable(error: SaiCallError): bool {
+  if (error is .Operation { error: failure } && failure.saiCode == "format.unavailable") {
+    let path = detail(failure.details, "path");
+    let why = detail(failure.details, "reason");
+    Console.error("{path}: not formatted ({reason(why)})");
+    return true;
+  }
+
+  return false;
+}
+
+// The text field `key` of `details`, or the empty text.
+let detail(details: Json, key: str): String {
+  if (details.get(key) is .Some(value)) {
+    if (value.asText() is .Some(text)) {
+      return String.from(text);
+    }
+  }
+
+  return String.new();
+}
+
+// SAI `code.format` with `params`.
+export let format(sai: Sai, move params: Json): Result<CodeFormatResult, SaiCallError> {
+  let value = sai.dispatch("code.format", move params) |> try;
+
+  return match (CodeFormatResult.fromJson(value)) {
+    | Ok { value: result } => { Result.Ok { value: result } }
+    | Err { error }        => { Result.Err { error: SaiCallError.Internal { message: error } } }
+  };
+}
+
+// The files of the project at `sai`'s root that are not formatted; a file
+// that doesn't parse is not among them, as its diagnostics say why.
+export let unformatted(sai: Sai): Result<Vec<String>, SaiCallError> {
+  let result = format(sai, request(Option.None, true)) |> try;
+  let mut paths: Vec<String> = Vec.new();
+
+  for (let edit in result.edits) {
+    Vec.push(mut paths, edit.range.path.clone());
+  }
+
+  return Result.Ok { value: paths };
+}
+
+let reason(code: str): str {
+  if (code == "syntax_error") {
+    return "it has a syntax error";
+  }
+
+  return "its layout would change the program; please report it";
+}
+
+// `root` made absolute, as SAI takes it.
+export let absolute(root: String, command: str): Result<String, i32> {
+  if (Path.of(root).isAbsolute()) {
+    return Result.Ok { value: root.clone() };
+  }
+
+  return match (Directory.current()) {
+    | Ok { value } => {
+        Result.Ok { value: value.join(root).text.clone() }
+      }
+    | Err { error } => {
+        Console.error("struck {command}: can't resolve `{root}`: {error}");
+        Result.Err { error: usageError() }
+      }
+  };
+}

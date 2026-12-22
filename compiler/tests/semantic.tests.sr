@@ -1,0 +1,309 @@
+import ast(joinTexts);
+import driver(analyze);
+import driver:test_helpers(codes, freshRoot, mainRoot, resolveRoot, writeFile);
+import semantic(buildSemanticModel, typeExprText);
+import semantic:json(symbolInfoJson, typeInfoJson);
+import typecheck(displayType);
+
+
+// The semantic model of a schema module and a code module.
+let checkedModel(types: str, source: str): SemanticModel {
+  let mut resolved = resolveRoot(mainRoot(types, source));
+  let analysis = analyze(mut resolved);
+  return buildSemanticModel(resolved, analysis);
+}
+
+// The position of the symbol `name` in the model.
+let symbolAt(model: SemanticModel, name: str): usize {
+  let mut index: usize = 0;
+
+  while (index < Vec.len(model.symbols) && model.symbols[index].symbol.name != name) {
+    index = index + 1;
+  }
+
+  assert(index < Vec.len(model.symbols));
+  return index;
+}
+
+// The position of the type `name` of the project in the model.
+let typeAt(model: SemanticModel, name: str): usize {
+  let mut index: usize = 0;
+
+  while (index < Vec.len(model.types) && (model.types[index].typeName.name != name || model.types[index].typeName.module != "main")) {
+    index = index + 1;
+  }
+
+  assert(index < Vec.len(model.types));
+  return index;
+}
+
+// The effects `symbol.inspect` gives for `name`: `known: alloc,io`, or
+// `unknown: `.
+let effectsText(model: SemanticModel, name: str): String {
+  let info: View<SymbolInfo> = model.symbols[symbolAt(model, name)];
+
+  let status = if (info.effects.status == EffectStatus.Known) {
+    "known"
+  }
+  else {
+    "unknown"
+  };
+
+  let names = joinTexts(info.effects.names, ",");
+  return "{status}: {names}";
+}
+
+// The position of the first safety fact of `operation`.
+let factAt(model: SemanticModel, operation: SafetyOperation): usize {
+  let mut index: usize = 0;
+
+  while (index < Vec.len(model.safetyFacts) && model.safetyFacts[index].operation != operation) {
+    index = index + 1;
+  }
+
+  assert(index < Vec.len(model.safetyFacts));
+  return index;
+}
+
+// The model's symbols and types as the SAI writes them.
+let writtenModel(model: SemanticModel): String {
+  let mut lines: Vec<String> = Vec.new();
+
+  for (let info in model.symbols) {
+    Vec.push(mut lines, Result.unwrap(symbolInfoJson(info).write()));
+  }
+
+  for (let info in model.types) {
+    Vec.push(mut lines, Result.unwrap(typeInfoJson(info).write()));
+  }
+
+  return joinTexts(lines, "\n");
+}
+
+test "acceptsExternItemMetadataInTheSemanticModel" {
+  let model = checkedModel("", "let double: f32 = 2.0;extern \"C\" \{import let add(x: i32): i32;@link_name(\"counter\") import let mut count: i32;export let double: f32;}");
+  assert(model.schemaVersion == "1.11.0");
+  assert(Vec.len(model.externItems) == 3);
+  let add: View<ExternItemInfo> = model.externItems[0];
+  assert(add.name == "add" && add.module == "main" && add.abi == "C" && add.symbol == "add");
+  assert(add.kind == SemanticSymbolKind.Function && add.direction == ExternDirectionKind.Import);
+  assert(!add.mutable && Option.isSome(add.declaration));
+  let count: View<ExternItemInfo> = model.externItems[1];
+  assert(count.name == "count" && count.symbol == "counter" && count.mutable);
+  assert(count.kind == SemanticSymbolKind.Value && count.direction == ExternDirectionKind.Import);
+  let double: View<ExternItemInfo> = model.externItems[2];
+  assert(double.name == "double" && double.symbol == "double" && !double.mutable);
+  assert(double.kind == SemanticSymbolKind.Value && double.direction == ExternDirectionKind.Export);
+}
+
+test "acceptsAVersionedDeterministicModelFromSharedFacts" {
+  let model = checkedModel("type Point = \{ y: bool; x: i32; }type Shape = | Empty | Circle \{ radius: f32 }type Status = | Code = 66u8;", "export let read(move point: Point): i32 \{ return point.x; }");
+  assert(codes(model.diagnostics) == "");
+  assert(model.schemaVersion == "1.11.0");
+  // The prelude's schema and code, then types/main.srd and src/main.sr.
+  let mut modules: Vec<String> = Vec.new();
+
+  for (let info in model.modules) {
+    Vec.push(mut modules, info.module.clone());
+  }
+
+  assert(joinTexts(modules, ",") == "core,core,main,main");
+  let mut names: Vec<String> = Vec.new();
+  let mut primitive = false;
+
+  for (let info in model.types) {
+    if (info.typeName.module == "main") {
+      Vec.push(mut names, info.typeName.name.clone());
+    }
+
+    primitive =
+      primitive
+      || (info.typeName.module == "builtin"
+        && info.typeName.name == "i32"
+        && info.kind == TypeDefinitionKind.Primitive);
+  }
+
+  assert(joinTexts(names, ",") == "Point,Shape,Status");
+  assert(primitive);
+  let point: View<SemanticTypeInfo> = model.types[typeAt(model, "Point")];
+  assert(Vec.len(point.fields) == 2 && point.fields[0].name == "x" && point.fields[1].name == "y");
+  let shape: View<SemanticTypeInfo> = model.types[typeAt(model, "Shape")];
+
+  assert(Vec.len(shape.variants) == 2
+    && shape.variants[0].name == "Circle"
+    && shape.variants[1].name == "Empty");
+
+  assert(shape.variants[0].payloadKind == PayloadKind.Struct
+    && shape.variants[1].payloadKind == PayloadKind.Unit);
+
+  // A numeric code needs a union whose variants carry no data, so the code
+  // variant is in its own union.
+  let status: View<SemanticTypeInfo> = model.types[typeAt(model, "Status")];
+  assert(status.variants[0].payloadKind == PayloadKind.Literal);
+  assert(Result.unwrap(typeInfoJson(status).write()).contains("\"66\""));
+  assert(Result.unwrap(typeInfoJson(status).write()).contains("\"u8\""));
+  let read: View<SymbolInfo> = model.symbols[symbolAt(model, "read")];
+  let signature: View<Option<SemanticSignature>> = read.signature;
+
+  assert(signature is .Some(found)
+    && found.parameters[0].name == "point"
+    && found.parameters[0].passing == PassingMode.Value);
+
+  assert(read.ownership.resultMode == ResultMode.Owned);
+  assert(effectsText(model, "read") == "known: ");
+
+  assert(writtenModel(model)
+    == writtenModel(checkedModel("type Point = \{ y: bool; x: i32; }type Shape = | Empty | Circle \{ radius: f32 }type Status = | Code = 66u8;", "export let read(move point: Point): i32 \{ return point.x; }")));
+}
+
+test "acceptsDeterministicSafetyFactsWithRelatedRanges" {
+  let model = checkedModel("type Bin = \{ value: i32; }", "let consume(move value: Bin) \{ }let main(move value: Bin) \{consume(move value);consume(move value);}");
+  let place: View<Option<SafetyPlaceInfo>> = model.safetyFacts[factAt(model, SafetyOperation.Move)].place;
+  assert(place is .Some(found) && found.root is .Local { name: _, declaration: _ });
+
+  assert(writtenModel(model)
+    == writtenModel(checkedModel("type Bin = \{ value: i32; }", "let consume(move value: Bin) \{ }let main(move value: Bin) \{consume(move value);consume(move value);}")));
+}
+
+test "acceptsValidReferenceReturnsWithParameterLifetimes" {
+  let model = checkedModel("", "let first(value: i32): View<i32> \{ return value; }");
+  assert(codes(model.diagnostics) == "");
+  let fact: View<SafetyFact> = model.safetyFacts[factAt(model, SafetyOperation.ReturnBorrow)];
+  assert(fact.state == OwnershipState.BorrowedShared);
+  assert(fact.lifetime == Option.Some { value: LifetimeRegion.Parameter { index: 0 } });
+  assert(Vec.len(fact.related) > 0);
+}
+
+test "acceptsUnresolvedExpressionTypesWithoutGuessing" {
+  let model = checkedModel("", "let main() \{ true + 1; }");
+  assert(Vec.len(model.diagnostics) > 0);
+  let mut untyped = false;
+
+  for (let expression in FileVec.items(model.expressions)) {
+    untyped = untyped || Option.isNone(expression.typeName);
+  }
+
+  assert(untyped);
+}
+
+// rejectsUnknownFieldsInASemanticModel: not ported, `compiler/` writes a
+// model and never reads one.
+
+test "acceptsMethodSignaturesFromImportedTypeImpls" {
+  let root = freshRoot("imported type impls");
+  writeFile(root, "src/main.sr", "import geometry(Point);let read(move point: Point): i32 \{ return point.width(); }");
+  writeFile(root, "src/geometry.sr", "impl Point = \{ let width(this) \{ return this.value; } }");
+  writeFile(root, "types/geometry.srd", "type Point = \{ value: i32; }impl Point = \{ let width(this): i32; }");
+  let mut resolved = resolveRoot(root);
+  assert(codes(resolved.diagnostics) == "");
+  let analysis = analyze(mut resolved);
+  assert(codes(analysis.diagnostics) == "");
+  let model = buildSemanticModel(resolved, analysis);
+  let signature: View<Option<SemanticSignature>> = model.symbols[symbolAt(model, "Point.width")].signature;
+  assert(signature is .Some(found) && typeExprText(found.result) == "i32");
+}
+
+// The first type the model gives at `range` that reads `text`, or the first
+// one there.
+let typeAtRange(model: SemanticModel, range: SourceRange, text: str): Option<TypeExpr> {
+  let mut first: Option<usize> = Option.None;
+  let mut index: usize = 0;
+
+  while (index < FileVec.len(model.expressions)) {
+    let info: View<ExpressionInfo> = Option.unwrap(FileVec.get(model.expressions, index));
+
+    if (info.range.startByte == range.startByte && info.range == range && Option.isSome(info.typeName)) {
+      if (info.typeName is .Some(ty) && typeExprText(ty) == text) {
+        return Option.Some { value: ty.clone() };
+      }
+
+      first = Option.Some { value: Option.unwrapOr(first, index) };
+    }
+
+    index = index + 1;
+  }
+
+  if (first is .Some(found) && FileVec.get(model.expressions, found) is .Some(info) && info.typeName is .Some(ty)) {
+    return Option.Some { value: ty.clone() };
+  }
+
+  return Option.None;
+}
+
+// Where the lambda of a closure type is.
+let closureRange(ty: Option<TypeExpr>): Option<SourceRange> {
+  if (ty is .Some(found) && found is .Closure { lambda: lambda, parameters: _, result: _ }) {
+    return Option.Some { value: lambda.clone() };
+  }
+
+  return Option.None;
+}
+
+// Diagnostics, the semantic model and SAI
+// (which serves the model) echo the same canonical types.
+test "acceptsTheSameCanonicalTypesInDiagnosticsAndTheSemanticModel" {
+  let source = "impl i32 = \{ when Echo \{ let echo(this) \{ return \"n\"; } } }let id<T>(move x: T): T \{ return x; }let apply(f: dyn Fn(i32) -> i32, x: i32): i32 \{ return f(x); }let count(n: usize): bool \{ let i = 0; return i < n; }let main(): i32 \{let p = Pair \{ left: 'a'; right: 'b'; };let m = Maybe.Some \{ value: 1u8 };let b = Box.new(() => \{ return 1; });let three = 3;let s: View<dyn Echo> = three;let mut four = 4;let r: ViewMut<i32> = four;let q = id(2.5);let f = (y: i32) => \{ return y; };let t = \"x\";return apply(f, 1);}";
+  let mut resolved = resolveRoot(mainRoot("type Pair<T> = \{ left: T; right: T; }type Maybe<T> = | Some \{ value: T } | None;@dyn trait Echo = \{ let echo(this): str; }impl i32 = \{ when Echo; }", source));
+  let analysis = analyze(mut resolved);
+  let model = buildSemanticModel(resolved, analysis);
+  assert(codes(model.diagnostics) == "");
+  let mut lambdas: Vec<String> = Vec.new();
+  let written = analysis.types.writtenExpressions();
+
+  for (let expression in written) {
+    // A range inside an index has no type of its own (02 §07.03.02), and the
+    // model gives an untyped expression none. The prelude's expressions are
+    // the same in every project: the ones of `source` are enough here.
+    if (expression.range.path == "src/main.sr" && expression.ty != Type.Error) {
+      let text = displayType(expression.ty);
+      // A text piece of a literal with parts has the literal's range, as the
+      // `String` it builds does (06 §15.09), so the model holds both at one
+      // range.
+      let found = typeAtRange(model, expression.range, text);
+      assert(found is .Some(ty) && typeExprText(ty) == text);
+
+      if (closureRange(found) is .Some(lambda)) {
+        Vec.push(mut lambdas, String.from(Option.unwrap(source.slice(usize.fromLossy(lambda.startByte), usize.fromLossy(lambda.endByte)))));
+      }
+    }
+  }
+
+  // Each closure names its own lambda: the boxed one, then `f`'s, which the
+  // later use of `f` names too.
+  assert(joinTexts(lambdas, "; ")
+    == "() => \{ return 1; }; (y: i32) => \{ return y; }; (y: i32) => \{ return y; }");
+}
+
+test "acceptsKnownEffectsInSymbolInspectAndNeverAFalsePure" {
+  let model = checkedModel("type Journal = \{ fd: i32; } impl Journal = \{ let drop(mut this): unit; }", "let log(n: i32): i32 \{ print(\"log\"); return n; }impl Journal = \{ let drop(mut this) \{ let n = log(this.fd); } }let pure(n: i32): i32 \{ return n; }let twice<T>(n: i32): i32 \{ return log(n); }let consume<T>(move x: T): unit \{ }");
+  assert(effectsText(model, "log") == "known: io");
+  assert(effectsText(model, "pure") == "known: ");
+  assert(effectsText(model, "Journal.drop") == "known: io");
+  // A generic's set is computed from its body.
+  assert(effectsText(model, "twice") == "known: io");
+  // Dropping a `T` depends on the type passed for it: not "pure".
+  assert(effectsText(model, "consume") == "unknown: ");
+}
+
+// `unwrap` reports the `panic` effect.
+test "acceptsThePanicEffectOfUnwrapInSymbolInspect" {
+  let model = checkedModel("", "let get(o: Option<i32>): i32 \{ return Option.unwrap(o); }let stop(): i32 \{ return panic(\"stop\"); }let pure(n: i32): i32 \{ return n; }");
+  // Computed even when not declared (03 §09.03).
+  assert(effectsText(model, "get") == "known: panic");
+  assert(effectsText(model, "stop") == "known: panic");
+  assert(effectsText(model, "pure") == "known: ");
+}
+
+// Dropping a `dyn` has the effects it states, so a function dropping one
+// is never reported pure.
+test "acceptsTheDropEffectsOfADynInSymbolInspect" {
+  assert(effectsText(checkedModel("@dyn trait Echo = \{ let echo(this): i32; }", "let take(move s: Box<dyn Echo @effects(io)>): unit \{ }"), "take")
+    == "known: io");
+}
+
+// A caller dropping a `dyn` a generic made has
+// the `dyn`'s stated drop effects, never a false "pure".
+test "acceptsTheDropEffectsOfADynAGenericMadeInSymbolInspect" {
+  assert(effectsText(checkedModel("@dyn trait Echo = \{ let echo(this): i32; }type Plain = \{ n: i32; } impl Plain = \{ when Echo; }", "impl Plain = \{ when Echo \{ let echo(this) \{ return this.n; } } }let loud<T: Echo>(move x: T): Box<dyn Echo @effects(io)> \{ return Box.new(move x); }let main(): unit \{ let s = loud(Plain \{ n: 1; }); }"), "main")
+    == "known: alloc,io");
+}

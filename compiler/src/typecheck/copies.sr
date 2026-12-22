@@ -1,0 +1,368 @@
+// `impl Copy for T` (01 §05.04): accepted only when every field of `T` is
+// `Copy` and `T` has no `drop`. Values of an accepted type, and of its
+// variants, are copied instead of moved.
+
+import typecheck(displayType, nominalField);
+import typecheck:closures(isCopyType);
+import typecheck:generics(substitute);
+import typecheck:operators(preludeTrait);
+
+
+// Whether `bound` is a plain `Copy`: no path beyond it, no arguments.
+let namesCopyBound(bound: TypeExpression): bool {
+  return Vec.len(bound.path) == 1 && bound.path[0] == "Copy" && Vec.len(bound.arguments) == 0;
+}
+
+impl TypeChecker = {
+  // Fills `copyTypes` from the `impl Copy` blocks, T0052 for each that is
+  // not valid. A type whose field is another `impl Copy` type is checked
+  // with that type assumed `Copy`; dropping a type that fails drops the
+  // types that rely on it, until none changes.
+  let checkCopyImpls(mut this, project: ResolvedProject): unit {
+    let mut impls: Vec<(Type, Vec<NodeKey>, SourceRange)> = Vec.new();
+
+    for (let found in Vec.drain(mut this.deferred.copyImpls)) {
+      Vec.push(mut impls, move found);
+    }
+
+    // Each impl's type, target arguments, parameters and range.
+    let mut pending: Vec<(SymbolKey, Vec<Type>, Vec<NodeKey>, SourceRange)> = Vec.new();
+
+    for (let found in Vec.drain(mut impls)) {
+      let (ty, parameters, range) = found;
+
+      if (ty is .Named { key: key, arguments: arguments }) {
+        Vec.push(mut pending, (key.clone(), arguments.clone(), parameters, range));
+      }
+    }
+
+    let mut more = true;
+
+    while (more) {
+      let declared = this.declared();
+
+      declared.copyTypes = CopyTypes {
+        keys: OrderedSet.new();
+        generic: OrderedMap.new();
+        predicates: Vec.new();
+        associated: OrderedSet.new();
+        nominalBases: this.declarations.nominalBases.clone();
+      };
+
+      for (let entry in pending) {
+        let (key, arguments, parameters, _) = entry.clone();
+        this.declareCopyImpl(project, key, arguments, parameters);
+      }
+
+      let mut problems: Vec<Option<String>> = Vec.new();
+      let mut anyProblem = false;
+
+      for (let entry in pending) {
+        let (key, arguments, _, _) = entry.clone();
+        let problem = this.copyProblem(project, key, arguments);
+        anyProblem = anyProblem || Option.isSome(problem);
+        Vec.push(mut problems, move problem);
+      }
+
+      if (!anyProblem) {
+        more = false;
+      }
+      else {
+        let mut kept: Vec<(SymbolKey, Vec<Type>, Vec<NodeKey>, SourceRange)> = Vec.new();
+        let mut at: usize = 0;
+
+        for (let entry in Vec.drain(mut pending)) {
+          if (problems[at] is .Some { value: problem }) {
+            let (key, _, _, range) = entry;
+            let name = key.name.clone();
+            this.error("T0052", "`{name}` can't be `Copy`: {problem}", move range);
+          }
+          else {
+            Vec.push(mut kept, move entry);
+          }
+
+          at = at + 1;
+        }
+
+        pending = kept;
+      }
+    }
+
+    // `where Pair<T>: Copy`.
+    let mut predicates: Vec<Type> = Vec.new();
+
+    for (let bounds in UnorderedMap.values(this.declarations.whereBounds)) {
+      for (let bound in bounds) {
+        let (ty, predicate) = bound.clone();
+
+        if (predicate is .Builtin { name: name }) {
+          if (name == "Copy") {
+            Vec.push(mut predicates, ty.clone());
+          }
+        }
+      }
+    }
+
+    let declared = this.declared();
+    declared.copyTypes.predicates = predicates;
+    this.declareCopyAssociatedTypes();
+  }
+
+  // The `Copy` facts as written, before `checkCopyImpls` checks them, so
+  // that a parameter's mode is decided where its type is written (02
+  // §06.01.06 "Modes"). The later passes report what is wrong in them.
+  let declareCopyFacts(mut this, project: ResolvedProject): unit {
+    let reported = Vec.len(this.output.diagnostics);
+    let declared = this.declared();
+    declared.copyTypes.nominalBases = declared.nominalBases.clone();
+
+    for (let module in project.modules) {
+      for (let declaration in module.ast.declarations) {
+        let kind: View<DeclarationKind> = declaration.kind;
+
+        if (kind is .Impl { declaration: implementation }) {
+          this.declareWrittenCopyImpl(project, module, implementation);
+        }
+      }
+    }
+
+    for (let entry in NodeMap.entries(project.wherePredicates)) {
+      for (let module in project.modules) {
+        if (module.id == entry.key.module) {
+          this.declareCopyPredicates(project, module, entry.value);
+        }
+      }
+    }
+
+    this.declareCopyAssociatedTypes();
+
+    // The diagnostics these conversions reported are the later passes' to
+    // report.
+    while (Vec.len(this.output.diagnostics) > reported) {
+      Vec.remove(mut this.output.diagnostics, Vec.len(this.output.diagnostics) - 1);
+    }
+  }
+
+  // The `where` predicates of one declaration that name `Copy`.
+  let declareCopyPredicates(mut this, project: ResolvedProject, module: ResolvedModule, predicates: Vec<WherePredicate>): unit {
+    for (let predicate in predicates) {
+      let mut namesCopy = false;
+
+      for (let bound in predicate.bounds) {
+        if (namesCopyBound(bound)) {
+          namesCopy = true;
+        }
+      }
+
+      if (namesCopy) {
+        let ty = this.typeFromExpression(project, module, predicate.ty);
+        let declared = this.declared();
+        Vec.push(mut declared.copyTypes.predicates, move ty);
+      }
+    }
+  }
+
+  // Records the `impl Copy for T` that `implementation` is, if it is one.
+  let declareWrittenCopyImpl(mut this, project: ResolvedProject, module: ResolvedModule, implementation: ImplDeclaration): unit {
+    let written: View<Option<TypeExpression>> = implementation.traitRef;
+    let .Some { value: traitRef } = written else { return; };
+    let copyTrait = preludeTrait("Copy");
+    let mut namesCopy = false;
+
+    if (NodeMap.get(project.referenceIndex, module.key(traitRef.id)) is .Some { value: target }) {
+      if (target is .Global { key: key }) {
+        namesCopy = key == copyTrait;
+      }
+    }
+
+    if (!namesCopy) {
+      return;
+    }
+
+    let .Named { key: key, arguments: arguments } = this.implTargetType(project, module, implementation.target) else {
+      return;
+    };
+
+    let mut parameters: Vec<NodeKey> = Vec.new();
+
+    for (let parameter in implementation.typeParameters) {
+      Vec.push(mut parameters, module.key(parameter.id));
+    }
+
+    this.declareCopyImpl(project, key, arguments, parameters);
+  }
+
+  // Records one `impl Copy` for `key` and its variants.
+  let declareCopyImpl(mut this, project: ResolvedProject, key: SymbolKey, arguments: Vec<Type>, parameters: Vec<NodeKey>): unit {
+    let mut rule: Option<CopyRule> = Option.None;
+
+    if (Vec.len(parameters) > 0) {
+      let mut copied: Vec<NodeKey> = Vec.new();
+
+      for (let parameter in parameters) {
+        if (NodeMap.get(project.typeParameters, parameter) is .Some { value: info }) {
+          let mut bounded = false;
+
+          for (let bound in info.bounds) {
+            if (bound == "Copy") {
+              bounded = true;
+            }
+          }
+
+          if (bounded) {
+            Vec.push(mut copied, parameter);
+          }
+        }
+      }
+
+      rule = Option.Some {
+        value: CopyRule {
+          arguments: arguments.clone();
+          parameters: parameters.clone();
+          copied: copied;
+        };
+      };
+    }
+
+    let memberItems = this.withVariants(key);
+
+    for (let member in memberItems) {
+      if (rule is .Some { value: held }) {
+        let declared = this.declared();
+        OrderedMap.insert(mut declared.copyTypes.generic, member.clone(), held.clone());
+      }
+      else {
+        let declared = this.declared();
+        OrderedSet.insert(mut declared.copyTypes.keys, member.clone());
+      }
+    }
+  }
+
+  // `type Item: Copy;`.
+  let declareCopyAssociatedTypes(mut this): unit {
+    let mut associated: OrderedSet<(SymbolKey, String)> = OrderedSet.new();
+
+    for (let entry in OrderedMap.entries(this.declarations.traitDefinitions)) {
+      let (_, traitDeclaration) = entry.value.clone();
+
+      for (let declared in traitDeclaration.associatedTypes) {
+        let mut namesCopy = false;
+
+        for (let bound in declared.bounds) {
+          if (namesCopyBound(bound)) {
+            namesCopy = true;
+          }
+        }
+
+        if (namesCopy) {
+          OrderedSet.insert(mut associated, (entry.key.clone(), declared.name.clone()));
+        }
+      }
+    }
+
+    let declared = this.declared();
+    declared.copyTypes.associated = associated;
+  }
+
+  // `key`, and the keys of its variants when it is a union.
+  let withVariants(this, key: SymbolKey): Vec<SymbolKey> {
+    let mut keys: Vec<SymbolKey> = Vec.new();
+    Vec.push(mut keys, key.clone());
+
+    if (OrderedMap.get(this.declarations.typeDefinitions, key.clone()) is .Some { value: entry }) {
+      let (_, declaration) = entry.clone();
+      let definition: View<TypeDefinition> = declaration.definition;
+
+      if (definition is .Union { variants: variants }) {
+        for (let variant in variants) {
+          Vec.push(mut keys, key.member(variant.name, SymbolKind.Variant));
+        }
+      }
+    }
+
+    return keys;
+  }
+
+  // Why the type `key` can't be `Copy`: a `drop`, or the first field that
+  // is not `Copy`. A generic impl's target arguments stand for the type's
+  // parameters (`T` in `impl<T: Copy> Copy for Wrap<T>`), so a field of type
+  // `T` is `Copy` exactly when the impl bounds `T` by it.
+  let copyProblem(mut this, project: ResolvedProject, key: SymbolKey, arguments: Vec<Type>): Option<String> {
+    let dropKey = key.member("drop", SymbolKind.Method);
+
+    if (OrderedMap.contains(this.declarations.methodReceivers, dropKey)) {
+      return Option.Some {
+        value: String.from("it has a `drop`, and a copied value would be dropped twice");
+      };
+    }
+
+    let .Some { value: entry } = OrderedMap.get(this.declarations.typeDefinitions, key.clone()) else {
+      return Option.None;
+    };
+
+    let (moduleIndex, declaration) = entry.clone();
+    let definition: View<TypeDefinition> = declaration.definition;
+
+    if (definition is .Record { fields: fields }) {
+      return this.firstFieldProblem(project, key, arguments, Option.None, moduleIndex, fields);
+    }
+
+    if (definition is .Schema { fields: fields }) {
+      return this.firstFieldProblem(project, key, arguments, Option.None, moduleIndex, fields);
+    }
+
+    // Not a type definition: the checker keeps aliases apart.
+    if (definition is .Nominal { ty: base }) {
+      return this.copyFieldProblem(project, key, arguments, Option.None, moduleIndex, String.from(nominalField()), base);
+    }
+
+    if (definition is .Union { variants: variants }) {
+      for (let variant in variants) {
+        if (this.variantFields(variant) is .Some { value: found }) {
+          let (declaredIn, fields) = found.clone();
+          let named = Option.Some { value: variant.name.clone() };
+          let problem = this.firstFieldProblem(project, key, arguments, named, declaredIn, fields);
+
+          if (Option.isSome(problem)) {
+            return problem;
+          }
+        }
+      }
+    }
+
+    return Option.None;
+  }
+
+  // The first of `fields` that is not `Copy`, as a message.
+  let firstFieldProblem(mut this, project: ResolvedProject, key: SymbolKey, arguments: Vec<Type>, variant: Option<String>, declaredIn: usize, fields: Vec<FieldDeclaration>): Option<String> {
+    for (let field in fields) {
+      let problem = this.copyFieldProblem(project, key, arguments, variant.clone(), declaredIn, field.name.clone(), field.ty);
+
+      if (Option.isSome(problem)) {
+        return problem;
+      }
+    }
+
+    return Option.None;
+  }
+
+  // Why the field `name`, written `written` in module `declaredIn`, is not
+  // `Copy`, if it is not.
+  let copyFieldProblem(mut this, project: ResolvedProject, key: SymbolKey, arguments: Vec<Type>, variant: Option<String>, declaredIn: usize, name: String, written: TypeExpression): Option<String> {
+    let declared = this.declaredType(project, declaredIn, written);
+    let ty = substitute(declared, this.typeSubstitution(project, key, arguments));
+
+    if (isCopyType(ty, this.declarations.copyTypes)) {
+      return Option.None;
+    }
+
+    let mut place = "field `{name}`";
+
+    if (variant is .Some { value: variantName }) {
+      place = "variant `{variantName}`'s field `{name}`";
+    }
+
+    let shown = displayType(ty);
+    return Option.Some { value: "its {place} is `{shown}`, which is not `Copy`" };
+  }
+}

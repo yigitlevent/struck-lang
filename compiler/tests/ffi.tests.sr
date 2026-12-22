@@ -1,0 +1,245 @@
+import driver:test_helpers(analyzeResolved, codes, hasCode, mainRoot, resolveRoot);
+import ffi(validateFfiFor);
+import ownership:test_helpers(countCode);
+import target(defaultTarget);
+import typecheck(checkTypes);
+
+
+// Every diagnostic of a schema module and a code module, the resolver's
+// included.
+let diagnostics(types: str, source: str): Vec<Diagnostic> {
+  return analyzeResolved(resolveRoot(mainRoot(types, source))).diagnostics;
+}
+
+// The FFI diagnostics of a code module checked for `entry`.
+let diagnosticsFor(source: str, entry: TargetEntry): Vec<Diagnostic> {
+  let resolved = resolveRoot(mainRoot("", source));
+  let types = checkTypes(resolved);
+  return validateFfiFor(resolved, types, entry);
+}
+
+// The messages of the diagnostics with `code`, in order.
+let messagesOf(all: Vec<Diagnostic>, code: str): Vec<String> {
+  let mut messages: Vec<String> = Vec.new();
+
+  for (let diagnostic in all) {
+    if (diagnostic.code == code) {
+      Vec.push(mut messages, diagnostic.message.clone());
+    }
+  }
+
+  return messages;
+}
+
+test "acceptsAFullValidModule" {
+  assert(codes(diagnostics("@repr(C)\ntype Point = \{ x: i32; y: i32; }", "extern \"C\" \{\nimport let make(x: i32): i32;\nexport let double(n: i32): i32;\n}\nlet double(n: i32): i32 \{\nreturn n + n;\n}"))
+    == "");
+}
+
+test "rejectsAnUnsupportedAbiAndSkipsItsItems" {
+  let all = diagnostics("", "extern \"notc\" \{\n    import let f(a: i32): i32;\n    }");
+  assert(countCode(all, "A0002") == 1);
+  assert(countCode(all, "A0001") == 0);
+}
+
+test "rejectsALinkNameThatIsNotACIdentifier" {
+  let all = diagnostics("", "extern \"C\" \{\n    @link_name(\"9bad\") import let f(a: i32): i32;\n    }");
+  assert(countCode(all, "A0001") == 1);
+  assert(countCode(all, "A0002") == 0);
+}
+
+test "rejectsAForeignFunctionReturningStr" {
+  let all = diagnostics("", "extern \"C\" \{\n    import let s(): View<str>;\n    }");
+  assert(countCode(all, "A0001") == 1);
+  assert(countCode(all, "T0001") == 0);
+}
+
+test "rejectsAByValueRecordParameter" {
+  let all = diagnostics("type Vec2 = \{ x: i32; y: i32; }", "extern \"C\" \{\n    import let bad(move v: Vec2): i32;\n    }");
+  assert(countCode(all, "A0001") == 1);
+}
+
+test "rejectsARecordReferenceWithoutReprC" {
+  let all = diagnostics("type Vec2 = \{ x: i32; y: i32; }", "extern \"C\" \{\n    import let bad(v: Vec2): i32;\n    }");
+  assert(countCode(all, "B0001") == 1);
+  assert(countCode(all, "A0001") == 0);
+}
+
+test "acceptsAReferenceToAReprCRecord" {
+  let all = diagnostics("@repr(C)\ntype Point = \{ x: i32; y: i32; }", "extern \"C\" \{\n    import let good(p: Point): i32;\n    }");
+  assert(countCode(all, "A0001") == 0);
+  assert(countCode(all, "B0001") == 0);
+  assert(countCode(all, "A0002") == 0);
+}
+
+test "rejectsAForeignParameterWithoutAType" {
+  let all = diagnostics("", "extern \"C\" \{\n    import let f(a): i32;\n    }");
+  assert(countCode(all, "T0001") == 1);
+}
+
+test "rejectsExportItemsWithoutASourceDeclaration" {
+  let all = diagnostics("", "extern \"C\" \{\n    export let missing(a: i32): i32;\n    }\nextern \"C\" \{\n    export let ghost: i32;\n    }");
+  assert(countCode(all, "R0005") == 2);
+}
+
+test "rejectsAnExportThatMismatchesTheSourceSignature" {
+  let all = diagnostics("", "let f(a: i32): i32 \{ return a; }\nextern \"C\" \{\n    export let f(a: i32): f32;\n    }");
+  assert(countCode(all, "T0002") == 1);
+  assert(countCode(all, "R0005") == 0);
+}
+
+test "rejectsExportingAnImmutableBindingAsMut" {
+  let all = diagnostics("", "let g: i32 = 4;\nextern \"C\" \{\n    export let mut g: i32;\n    }");
+  assert(countCode(all, "T0013") == 1);
+  assert(countCode(all, "T0002") == 0);
+}
+
+test "rejectsAForeignCallOutsideUnsafe" {
+  let all = diagnostics("", "extern \"C\" \{\n    import let add(a: i32, b: i32): i32;\n    }\nlet caller(): i32 \{\n    return add(1, 2);\n    }");
+  assert(countCode(all, "U0001") == 1);
+}
+
+test "acceptsAForeignCallInsideUnsafe" {
+  let all = diagnostics("", "extern \"C\" \{\n    import let add(a: i32, b: i32): i32;\n    }\nlet caller(): i32 \{\n    unsafe \{\n        return add(1, 2);\n    }\n    }");
+  assert(countCode(all, "U0001") == 0);
+}
+
+test "rejectsAForeignDataReadOutsideUnsafe" {
+  let all = diagnostics("", "extern \"C\" \{\n    import let counter: i32;\n    }\nlet readCounter(): i32 \{\n    return counter;\n    }");
+  assert(countCode(all, "U0001") == 1);
+}
+
+test "acceptsUnsafeInsideADestructor" {
+  let all = diagnostics("type Box2 = \{ value: i32; }", "impl Box2 = \{\n    let drop(mut this): unit \{\n        unsafe \{\n        }\n    }\n    }");
+  assert(countCode(all, "O0008") == 0);
+}
+
+test "rejectsForeignDataAccessOutsideUnsafeInDestructor" {
+  let messages = messagesOf(diagnostics("type Box3 = \{ value: i32; }impl Box3 = \{ let drop(mut this): unit; }", "extern \"C\" \{\n    import let leaked_data: i32;\n    }\nimpl Box3 = \{\n    let drop(mut this): unit \{\n        let val = leaked_data;\n    }\n    }"), "O0008");
+  let mut found = false;
+
+  for (let message in messages) {
+    found = found || message.contains("foreign data access");
+  }
+
+  assert(found);
+}
+
+test "acceptsForeignDataAccessInsideUnsafeInADestructor" {
+  let all = diagnostics("type Box4 = \{ value: i32; }", "extern \"C\" \{\n    import let leaked_data: i32;\n    }\nimpl Box4 = \{\n    let drop(mut this): unit \{\n        unsafe \{\n            let _ = leaked_data;\n        }\n    }\n    }");
+  assert(countCode(all, "O0008") == 0);
+}
+
+test "rejectsEachErrorOnceAcrossMultipleExternBlocks" {
+  let all = diagnostics("", "extern \"C\" \{\n    import let add(a: i32, b: i32): i32;\n    }\nextern \"C\" \{\n    import let counter: i32;\n    }\nlet caller(): i32 \{\n    return add(1, 2);\n    }");
+  assert(countCode(all, "U0001") == 1);
+}
+
+// A generic record has no C layout yet,
+// so it can't cross the boundary, even behind a reference.
+test "rejectsAGenericRecordCrossingTheBoundary" {
+  let messages = messagesOf(diagnostics("@repr(C)\ntype Holder<T> = \{ item: T; }", "extern \"C\" \{\n    import let bad(h: Holder<i32>): i32;\n    }"), "A0001");
+  assert(Vec.len(messages) == 1);
+  assert(messages[0].contains("Holder<i32>"));
+}
+
+// A table or a row view crosses only as a read parameter, never
+// as a result, and a handle crosses both ways (04 §12.06).
+test "rejectsTablesAndRowViewsAsForeignResults" {
+  let results: Array<str, 3> = ["Table<P>", "Row<P>", "RowMut<P>"];
+
+  for (let ty in results) {
+    let all = diagnostics("table P \{ x: i32; }", "extern \"C\" \{\n    import let f(): {ty};\n    }");
+    assert(countCode(all, "A0001") == 1);
+  }
+
+  let parameters: Array<str, 4> = ["Table<P>", "Row<P>", "RowMut<P>", "Handle<P>"];
+
+  for (let ty in parameters) {
+    let all = diagnostics("@handles table P \{ x: i32; }", "extern \"C\" \{\n    import let f(p: {ty}): i32;\n    }");
+    assert(!hasCode(all, "A0001"));
+  }
+}
+
+test "acceptsTheAbisOfTheTargetInTheTable" {
+  let source = "extern \"system\" \{\n    import let f(a: i32): i32;\n    }";
+  let host = diagnosticsFor(source, defaultTarget());
+  assert(countCode(host, "A0002") == 1);
+  assert(host[0].message.contains("\"C\""));
+
+  // A target with a second C ABI: the check reads the target's entry, not a
+  // constant.
+  let twoAbis = TargetEntry {
+    triple: String.from("test-two-abis");
+    pointerSize: 8;
+    maxAlignment: 16;
+    int128Alignment: 16;
+    cAbis: Vec.from([String.from("C"), String.from("system")]);
+    cExtendsNarrow: true;
+  };
+
+  assert(!hasCode(diagnosticsFor(source, twoAbis), "A0002"));
+}
+
+// `unit` and `never` are primitives to FFI as they are to the type checker:
+// the one `primitive_type` table names them.
+test "rejectsAUnitParameterOfAForeignFunction" {
+  let all = diagnostics("", "extern \"C\" \{\n    import let bad(v: unit): i32;\n    }");
+  assert(countCode(all, "A0001") == 1);
+}
+
+test "acceptsAForeignFunctionThatReturnsUnitOrNever" {
+  let all = diagnostics("", "extern \"C\" \{\n    import let done(): unit;\n    import let abort(): never;\n    }");
+  assert(countCode(all, "A0001") == 0);
+}
+
+test "acceptsATableWithANoteForEachColumnLeftOut" {
+  let all = diagnostics("type Vec2 = \{ x: f64; y: f64; }\ntable Body \{ name: String; @flatten position: Vec2; tags: Vec<u8>; mass: f64; }", "extern \"C\" \{\n@effects()\nimport let weigh(bodies: Table<Body>): f64;\n}");
+  assert(codes(all) == "A0003,A0003");
+  assert(all[0].severity == Severity.Note && all[1].severity == Severity.Note);
+  assert(all[0].message.contains("`name`") && all[0].message.contains("BodyColumns"));
+}
+
+// 02 §06.04.03: what an `AtomicPtr` gives is a raw pointer, read only
+// inside `unsafe` (02 §06.06).
+test "rejectsReadingThroughAnAtomicPointerOutsideUnsafe" {
+  let all = diagnostics("", "let main(): i32 \{\n    let mut x = 1;\n    let shared = AtomicPtr.new(PointerMut.of(mut x));\n    return PointerMut.read(shared.load());\n    }");
+  assert(countCode(all, "U0001") == 1);
+  assert(countCode(all, "R0005") == 0);
+}
+
+// A raw pointer's `read` named as a value outside `unsafe` could be called
+// anywhere, so naming it is U0001 too, once (02 §06.06, 03 §09.01).
+test "rejectsAPointerReadNamedAsAValueOutsideUnsafe" {
+  assert(countCode(diagnostics("", "let get<F: Fn(Pointer<i32>) -> i32>(move f: F, p: Pointer<i32>): i32 \{ return f(p); }\nlet to<F: Fn(Pointer<i32>) -> Pointer<u32>>(move f: F, p: Pointer<i32>): i32 \{ return 0; }\nlet main(): i32 \{ let x: i32 = 5; let p = Pointer.of(x); return get(Pointer.read, p) + to(Pointer.cast::<u32>, p); }"), "U0001")
+    == 2);
+
+  assert(countCode(diagnostics("", "let get<F: Fn(Pointer<i32>) -> i32>(move f: F, p: Pointer<i32>): i32 \{ return f(p); }\nlet main(): i32 \{ let x: i32 = 5; let p = Pointer.of(x); unsafe \{ return get(Pointer.read, p); } }"), "U0001")
+    == 0);
+}
+
+// A message names a parameter as the declaration writes it, never with a
+// `&` no program can write (02 §06.01.06).
+test "rejectsAByValueRecordParameterNamingItAsWritten" {
+  let messages = messagesOf(diagnostics("type Vec2 = \{ x: i32; y: i32; }", "extern \"C\" \{\n    import let bad(v: Vec2): i32;\n    import let worse(mut w: Vec2): i32;\n}"), "B0001");
+  assert(Vec.len(messages) == 2);
+  assert(messages[0] == "parameter `v: Vec2` requires a deterministic C layout");
+  assert(messages[1] == "parameter `mut w: Vec2` requires a deterministic C layout");
+}
+
+test "rejectsParametersWithNoCMappingNamingThemAsWritten" {
+  let messages = messagesOf(diagnostics("type U = | A | B;", "extern \"C\" \{\n    import let pick(u: U): i32;\n    import let pair(mut t: (i32, i32)): i32;\n    import let half(h: f16): i32;\n}"), "A0001");
+  assert(Vec.len(messages) == 3);
+  assert(messages[0] == "parameter `u: U` must be a `@repr(C)` record");
+  assert(messages[1] == "parameter `mut t: (i32, i32)` cannot cross the C ABI");
+
+  assert(messages[2]
+    == "parameter `h: f16` crosses the C ABI only as a field of a `@repr(C)` record");
+}
+
+// A `@repr(C)` record that holds itself has no size, so it has no C
+// layout (04 §12.05): the check ends instead of following it forever.
+test "rejectsARecordThatHoldsItselfAtTheCBoundary" {
+  assert(Vec.len(diagnostics("@repr(C)\ntype Point = \{ x: Point; y: i32; }", "extern \"C\" \{\nimport let length(p: Point): i32;\n}"))
+    > 0);
+}

@@ -25,9 +25,10 @@ let main(): i32 {
 1. [`Send` and `Sync`](./10.01.01-send-and-sync.md): the two capabilities, and which types have them.
 2. [Capabilities of `dyn` types](./10.01.02-capabilities-of-dyn-types.md): `dyn Trait + Send + Sync`.
 3. [Manual capabilities](./10.01.03-manual-capabilities.md): `unsafe when Send` and `unsafe when Sync`.
-4. [Threads](./10.01.04-threads.md): `Thread.spawn`, `JoinHandle.join`, message passing.
+4. [Threads](./10.01.04-threads.md): `Thread.spawn`, `JoinHandle.join`.
 5. [`parallel for` shares its body](./10.01.05-parallel-for-shares-its-body.md): what a parallel loop's body must be `Sync` and `Send` for.
 6. [Scoped threads](./10.01.06-scoped-threads.md): `Thread.scope`, threads that borrow from the stack.
+7. [Channels](./10.01.07-channels.md): `Channel.bounded`, `Sender` and `Receiver`, values moved between threads.
 
 ## The types
 
@@ -38,6 +39,8 @@ let main(): i32 {
 | `Thread.scope`'s `s` | Starts threads that borrow from the frame | [Scoped threads](./10.01.06-scoped-threads.md) |
 | `Mutex<T>`, `MutexGuard<T>` | A lock and the guard `lock` gives | [`Send` and `Sync`](./10.01.01-send-and-sync.md) |
 | `RwLock<T>`, `ReadGuard<T>`, `WriteGuard<T>` | A readers-writer lock and its guards | [`Send` and `Sync`](./10.01.01-send-and-sync.md) |
+| `Sender<T>`, `Receiver<T>` | The two ends of a channel | [Channels](./10.01.07-channels.md) |
+| `Condvar` | A thread waits with a mutex's guard until another notifies | [02 §06.04.03 "Condition variables"](../../02-memory/06.04-shared-ownership/06.04.03-atomics-and-locks.md#condition-variables) |
 | `AtomicBool`, `AtomicI32` and the other atomics | Values changed by one atomic instruction | [`Send` and `Sync`](./10.01.01-send-and-sync.md) |
 | `Arc<T>`, `WeakArc<T>` | Shared ownership with atomic counts | [`Send` and `Sync`](./10.01.01-send-and-sync.md) |
 

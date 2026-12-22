@@ -1,0 +1,135 @@
+import sai:test_helpers(assertAbout, at, call, hasField, jsonAt, jsonText, lenAt, saiAt, saiProject, sameJson, textAt);
+
+
+// `Send` and `Sync` in the semantic model (03 §10.01, schema 1.12.0).
+
+let inspectType(sai: Sai, name: str): Json {
+  return call(sai, "type.inspect", "\{\"type\": \{\"module\": \"main\", \"name\": \"{name}\"}}");
+}
+
+let inspectFunction(sai: Sai, name: str): Json {
+  return call(sai, "symbol.inspect", "\{\"symbol\": \{\"module\": \"main\", \"name\": \"{name}\", \"kind\": \"function\"}}");
+}
+
+test "acceptsInspectingTheThreadSafetyOfAType" {
+  let root = saiProject("type Point = \{ x: f32; }type Game = \{ cache: Box<i32, Arena>; }type Pool = \{ arena: Arena; }type Wrap<T: Send> = \{ value: T; }", "let x: i32 = 0;");
+  let sai = saiAt(root);
+  let point = inspectType(sai, "Point");
+  assertAbout(sameJson(point, "thread_safety", "\{\"send\": true, \"sync\": true}"), point);
+  let game = inspectType(sai, "Game");
+  assertAbout(sameJson(game, "thread_safety.send", "false"), game);
+  assertAbout(sameJson(game, "thread_safety.sync", "false"), game);
+
+  assertAbout(lenAt(game, "thread_safety.reasons") == 2
+    && textAt(game, "thread_safety.reasons.0").contains("its field `cache`"), game);
+
+  let pool = inspectType(sai, "Pool");
+  assertAbout(sameJson(pool, "thread_safety.send", "true"), pool);
+  assertAbout(sameJson(pool, "thread_safety.sync", "false"), pool);
+  // A parameter has only the bounds it declares.
+  let wrap = inspectType(sai, "Wrap");
+  assertAbout(sameJson(wrap, "thread_safety.send", "true"), wrap);
+  assertAbout(sameJson(wrap, "thread_safety.sync", "false"), wrap);
+}
+
+test "acceptsInspectingTheThreadSafetyOfAClosure" {
+  let root = saiProject("type Pool = \{ arena: Arena; count: i32; }impl Pool = \{ let size(this): i32; }", "impl Pool = \{ let size(this): i32 \{ return this.count; } }let main(move pool: Pool): i32 \{let n = 1;let copies = () => \{ return n; };let borrows = () => \{ return pool.size(); };return copies() + borrows();}");
+  let sai = saiAt(root);
+  let inspected = inspectFunction(sai, "main");
+  assertAbout(lenAt(inspected, "closures") == 2, inspected);
+  assertAbout(sameJson(inspected, "closures.0.thread_safety", "\{\"send\": true, \"sync\": true}"), inspected);
+  assertAbout(sameJson(inspected, "closures.1.thread_safety.send", "false"), inspected);
+  // The reason names the capture.
+  assertAbout(textAt(inspected, "closures.1.thread_safety.reasons.0").contains("it captures `pool`"), inspected);
+}
+
+// Each site's `operation` in the array at `field`, joined by `,`.
+let operations(inspected: Json, field: str): String {
+  assertAbout(hasField(inspected, "", field), inspected);
+  let mut text = String.new();
+  let count = lenAt(inspected, field);
+  let mut index: usize = 0;
+
+  while (index < count) {
+    if (index > 0) {
+      String.push(mut text, ",");
+    }
+
+    String.push(mut text, textAt(inspected, "{field}.{index}.operation"));
+    index = index + 1;
+  }
+
+  return text;
+}
+
+// A function's thread starts and lock acquisitions (1.13.0, 03 §10.01).
+test "acceptsInspectingTheSpawnAndLockSitesOfAFunction" {
+  let root = saiProject("", "let main(): i64 \{let zero: i64 = 0;let m = Mutex.new(zero);let h = Thread.spawn(move () => \{ let n: i64 = 1; return n; });Thread.scope((s) => \{s.spawn(() => \{ let mut g = m.lock(); *g = *g + 1; });});let t = m.tryLock();return JoinHandle.join(move h);}let quiet(): i32 \{ return 1; }");
+  let sai = saiAt(root);
+  let main = inspectFunction(sai, "main");
+  assertAbout(operations(main, "spawns") == "Thread.spawn,Scope.spawn", main);
+  assertAbout(operations(main, "locks") == "Mutex.lock,Mutex.tryLock", main);
+  assertAbout(Option.isSome(at(main, "spawns.0.range.start_byte").asF64()), main);
+  let quiet = inspectFunction(sai, "quiet");
+  // Absent when there are none.
+  assertAbout(!hasField(quiet, "", "spawns") && !hasField(quiet, "", "locks"), quiet);
+}
+
+// Each accepted `parallel for` and the rule each place met (1.14.0,
+// 03 §10.02).
+test "acceptsInspectingTheParallelLoopsOfAFunction" {
+  let root = saiProject("", "let scale(mut out: Vec<i64>, src: Vec<i64>, n: usize, k: i64) \{parallel for (let i in 0..n) \{ out[i] = src[i] * k; }parallel for (let x in Slice.sequenceMut(out)) \{ x = x + 1; }}let quiet(): i32 \{ return 1; }");
+  let sai = saiAt(root);
+  let scale = inspectFunction(sai, "scale");
+  assertAbout(hasField(scale, "", "parallel_loops"), scale);
+  assertAbout(lenAt(scale, "parallel_loops") == 2, scale);
+  assertAbout(sameJson(scale, "parallel_loops.0.places", "[\{\"place\": \"out\", \"rule\": \"written_at_index\"}, \{\"place\": \"src\", \"rule\": \"read_by_every_iteration\"}, \{\"place\": \"k\", \"rule\": \"read_by_every_iteration\"}]"), scale);
+  assertAbout(sameJson(scale, "parallel_loops.1.places", "[\{\"place\": \"x\", \"rule\": \"element_of_iteration\"}]"), scale);
+  assertAbout(jsonAt(scale, "parallel_loops.0.range").startsWith("\{"), scale);
+  let quiet = inspectFunction(sai, "quiet");
+  assertAbout(!hasField(quiet, "", "parallel_loops"), quiet);
+}
+
+// `code.explain` gives the rule of each `parallel for` code, and
+// `code.check` gives its repair, running the loop in order (03 §10.02).
+test "acceptsExplainingAndRepairingTheParallelForCodes" {
+  let root = saiProject("", "let main(): i64 \{let mut out: Vec<i64> = Vec.new();let mut total: i64 = 0;Vec.push(mut out, 0);Vec.push(mut out, 0);parallel for (let i in 0..1) \{ out[i] = out[i + 1]; }parallel for (let i in 0..2) \{ total = total + 1; }return total;}");
+  let sai = saiAt(root);
+
+  let rules: Array<(str, str), 2> = [
+    ("O0020", "ownership.parallel_conflict"),
+    ("O0021", "ownership.parallel_shared_write"),
+  ];
+
+  for (let (code, rule) in rules) {
+    let explained = call(sai, "code.explain", "\{\"diagnostic_code\": \"{code}\"}");
+    assertAbout(textAt(explained, "rule") == rule, explained);
+  }
+
+  let rootText = jsonText(root);
+  let checked = call(sai, "code.check", "\{\"project_root\": {rootText}}");
+  let codes: Array<str, 2> = ["O0020", "O0021"];
+
+  for (let code in codes) {
+    let count = lenAt(checked, "diagnostics");
+    let mut index: usize = 0;
+
+    while (index < count && textAt(checked, "diagnostics.{index}.code") != code) {
+      index = index + 1;
+    }
+
+    // No such code in the check.
+    assertAbout(index < count, checked);
+    let found = at(checked, "diagnostics.{index}");
+    let repairs = lenAt(found, "repairs");
+    let mut any = false;
+    let mut each: usize = 0;
+
+    while (each < repairs) {
+      any = any || jsonAt(found, "repairs.{each}").contains("in order");
+      each = each + 1;
+    }
+
+    assertAbout(any, found);
+  }
+}

@@ -7,7 +7,7 @@
 ## Contents
 
 - [Index](#index): each section and its row
-- [Functional programming](#functional-programming): FP §5 and §13
+- [Functional programming](#functional-programming): FP §5
 - [Testing](#testing): Testing §5 to §9
 - [Future extensions](#future-extensions)
 - [From the codebase review](#from-the-codebase-review-rows-20-72-231-341)
@@ -17,15 +17,12 @@
 | Section | Row |
 | --- | --- |
 | [FP §5](#fp-5-variant-typed-errors-row-194) variants given to a generic parameter | 194 |
-| [FP §13](#fp-13-column-queries-on-tables-row-61) column queries | 61 |
 | [Testing §5](#testing-5-trait-laws-for-free-row-45) | 45 |
 | [Testing §6](#testing-6-the-report-row-46) | 46 |
 | [Testing §9](#testing-9-token-cost-for-agents-row-70) | 70 |
 | [Enum-indexed arrays and bit sets](#enum-indexed-arrays-and-bit-sets-row-210) | 210 |
 | [C header import](#c-header-import-row-229) | 229 |
-| [Handle tables as their own type](#handle-tables-as-their-own-type-row-230) | 230 |
 | [Bundled cross-compilation](#bundled-cross-compilation-row-232) | 232 |
-| [Error return traces](#error-return-traces-row-233) | 233 |
 | [Allocation-failure sweeps in tests](#allocation-failure-sweeps-in-tests-row-234) | 234 |
 | [Abort cleanup](#abort-cleanup-row-236) | 236 |
 | [UI components for `wasm32-browser`](#ui-components-for-wasm32-browser-row-237) | 237 |
@@ -39,35 +36,9 @@ The aim is that the functional version of a program is also its shortest version
 
 `examples/calculator/` is a calculator written in a functional style: the parser is a recursion that passes the position by value and returns `(value, next)`, and one syntax tree evaluates as `i64` and as an exact fraction through a user trait. It checks with no diagnostics. The gap in FP §5 was hit while writing it, and its "today" claim was checked against the parser and checker.
 
-In this part, a bare `§N` means FP §N.
-
 ### FP §5. Variant-typed errors (row 194)
 
 **Today.** A written variant takes its union's type where a union is expected (01 §05.03), but `okOr`'s error is a type parameter, so `okOr($, CalcError.Overflow { at: at })` infers `E` as the variant `CalcError.Overflow`, and `|> try` fails with T0057; `.Overflow { at: at }` there is T0092. The calculator writes a `let e: CalcError = …;` line before each such `okOr` only to fix that. The fix is in inference: the `try`'s expected `Result<_, CalcError>`, or the function's error type, should reach the variant.
-
-### Beyond syntax
-
-§5 came from writing the calculator. §13 came from a design discussion afterwards and has not been tried on a program. It addresses a cause §5 leaves alone: data is expensive to write. Its "today" claims are taken from 03, 06 and the prelude, not from running the checker.
-
-### FP §13. Column queries on tables (row 61)
-
-**Today.** A query over a table is written as a row loop or as a chain over `Table.rows`, and a chain reads every column of each row it visits.
-
-**Proposal.** A chain over a `Table<T>` whose steps are written with field shorthand (06 §15.08) names the columns it reads. When the chain meets the fusion rule, it compiles to one loop over those columns only; the other columns are never touched.
-
-```struck
-let alive = players |> rows |> filter(.health > 0.0) |> map(.position) |> collect;
-// one pass over the `health` and `position` columns
-```
-
-**Why it matters.** This is the one place where the functional form can be faster than the loop most people write, because it states which columns it needs. The first baseline has table iteration at 3.73 times Rust (07), the weakest result of the suite, so the measurement to try it against already exists.
-
-**Rules.**
-
-- The shorthand's parameter is a `Row<T>` view of the table.
-- The columns a fused table chain reads are a fact in `symbol.inspect`'s `pipelines`.
-
-**Cost.** Lowering work in the chain code: a `Row` view that is never materialized, with each field access lowered to its column.
 
 ## Testing
 
@@ -282,20 +253,6 @@ seen.insert(Color.Red);
 4. **Server rendering.** Should the same components render to a string on native and `wasm32-wasi` targets, with the browser runtime hydrating the result?
 5. **SAI.** What does `symbol.inspect` report for a component: its props as a signature, the signals it reads and writes, and its handlers' effects?
 
-### Error return traces (row 233)
-
-**Gap.** `try` returns an `Err` to the caller with no record of where it came from ([§09.05](../design/03-functional/09.05-error-handling-and-panic-model.md)). A `Result.unwrap` that panics five calls up reports only its own location. Finding where the error started means reading every caller, which costs a person time and an agent tokens.
-
-**Extension.** As in Zig, each `try` that propagates an `Err` writes its source location into a small, fixed-size buffer kept for the current thread. When the panic report hook runs, or code asks for it, the trace lists the path the error took. Writing to the buffer doesn't allocate and doesn't unwind. When the trace is full, the oldest entries are dropped.
-
-**Why additive.** The trace changes no value and no control flow. Only the report hook's output gains lines.
-
-**Open questions.**
-
-1. **Cost.** A build mode doesn't change what a program reports when it fails ([04 §11.04.09](../design/04-compiler/11.04-optimization-priorities/11.04.09-build-modes.md) rule 5), so the trace is on in every mode. What does the buffer cost a hot `try` in a `release` build?
-2. **Reset.** When does the trace start over: when an `Err` is first created, or when a `Result` is matched and the error handled?
-3. **SAI.** Should a test failure or a panic produced through `struck run` return the trace as structured data, with spans an agent can open?
-
 ### Allocation-failure sweeps in tests (row 234)
 
 **Gap.** Every allocating operation has a `try` variant that returns `Result` on out of memory ([§06.03](../design/02-memory/06.03-allocation.md)). The error paths after those calls run only when memory actually runs out, so tests almost never reach them.
@@ -342,21 +299,6 @@ C strings need a type that knows where they end. As Zig's `[:0]u8` does, a null-
 
 1. **Size.** Headers for every target make the install larger. Are targets downloaded on first use instead?
 2. **Which libc.** musl for static Linux builds, glibc when linking with system libraries, or both?
-
-### Handle tables as their own type (row 230)
-
-**Gap.** Whether a table has stable row identities is set by `@handles` on the row type's declaration ([02 §07.02](../design/02-memory/07.02-column-and-row-access/index.md)), not by the container type. A reader of `mut t: Table<Player>` can't tell whether `pushHandle`, `get`, `getMut` and `removeHandle` exist, or whether the header is 24 or 48 bytes, without opening `Player`'s declaration. A row type is also locked into one mode: a handle-free scratch `Table<Player>` can't sit next to a handle-based one. T0068 (`type.table_without_handles`) exists only because the type doesn't carry the choice.
-
-**Extension.** Two container types over the same `table` row type: `Table<T>`, plain SoA, and `HandleTable<T>`, which has every `Table` operation plus the handle operations and the generation bookkeeping. `@handles` goes away. A handle operation on a `Table` is then an ordinary missing-operation error, which could keep a hint pointing at `HandleTable`. `Handle<T>` stays keyed by the row type, and a handle still means something only for the table that issued it. This follows Rust, where `Vec<T>` and a slot map are separate types.
-
-**Why additive.** It isn't, once 1.0 ships: removing `@handles` breaks existing declarations. Done before 1.0, it replaces the `@handles` design. Done after 1.0, `HandleTable<T>` is added and `@handles` stays as a deprecated spelling until a new edition removes it.
-
-**Open questions.**
-
-1. **Name.** `HandleTable<T>` (says what it adds, pairs with `Handle<T>`), `SlotTable<T>` (names the mechanism) or `Pool<T>` (short, but doesn't say SoA).
-2. **Shared API.** Should the common operations (`push`, `remove`, `swapRemove`, `sortBy`, `retain`, `extend`, `clear`, column and row access) be listed twice in [02 §07.06](../design/02-memory/07.06-standard-collection-api/index.md), or come from a shared trait? Listing them twice is simpler.
-3. **SAI.** `type.inspect`'s `table: { handles }` (1.6.0) would move to the container type, and removing the field is a breaking SAI change.
-4. **What changes.** Parser (`TableOptions`), `src/typecheck/tables.rs`, the interpreter's `Handles`, T0068 in the catalog, the `tables/` fixtures, docs 01, 02 and 06, and the TextMate grammar. Estimate: half a day to a day.
 
 ## From the codebase review (rows 20, 72, 231, 341)
 

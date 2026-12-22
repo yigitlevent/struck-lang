@@ -1,0 +1,229 @@
+// The `struck` command line. Each command is an adapter over SAI operations
+// (05 §14.01): it adds no checking of its own, and anything that checks
+// source runs on a large stack through `Sai.call`.
+
+import command_line:api(runApi);
+import command_line:build(runBuild);
+import command_line:check(runCheck, runReplay);
+import command_line:context(runContext);
+import command_line:explain(explainSymbol, explainUsage, runExplain);
+import command_line:fix(runFix);
+import command_line:fmt(runFmt);
+import command_line:init(runInit);
+import command_line:inspect(runInspect);
+import command_line:package(runPackage);
+import command_line:parse(parseLine);
+import command_line:run(runInterpreted, runScript, runWatching);
+import command_line:tests(runTest);
+import jsonrpc(serve);
+import lsp(runStdio);
+import project:packages(compilerVersion);
+
+
+// The command line the process was started with, the program's name first,
+// and the status the process ends with.
+export let runCli(args: Vec<String>): i32 {
+  let line = parseLine(args);
+
+  match (line) {
+    | Version => {
+        writeStdout("struck {compilerVersion()}\n");
+        return 0;
+      }
+    | Stdio => {
+        return serveStdio();
+      }
+    | Lsp => {
+        return i32.from(runStdio());
+      }
+    | Text { text, failed } => {
+        if (failed) {
+          Console.error(text.trimEnd());
+          return usageError();
+        }
+
+        writeStdout(text);
+        return 0;
+      }
+    | Command { command } => {
+        return runCommand(command);
+      }
+    | Failure { message, usage } => {
+        Console.error("error: {message}\n\nUsage: struck {usage}\n\nFor more information, try '--help'.");
+        return usageError();
+      }
+  };
+}
+
+// The status of a usage or project error.
+export let usageError(): i32 { return 2; }
+
+// Writes `text` to standard output. A reader that stopped reading ends the
+// process with status 0: what it read is all it wanted.
+export let writeStdout(text: str): unit {
+  let mut bytes: Vec<u8> = Vec.new();
+
+  for (let byte in String.bytes(text)) {
+    Vec.push(mut bytes, byte);
+  }
+
+  let mut output = Console.output();
+  let written = output.writeAll(bytes);
+  let flushed = output.flush();
+
+  if (Result.isErr(written) || Result.isErr(flushed)) {
+    Process.exit(0);
+  }
+}
+
+// `text` and a newline, written as `writeStdout` writes.
+export let writeLine(text: str): unit {
+  writeStdout(String.withText(String.from(text), "\n"));
+}
+
+// The project root a command works on: `--root`, or the working directory,
+// as an absolute path (05 §13.05).
+export let projectRoot(root: Option<String>, command: str): Result<String, i32> {
+  let mut path = String.new();
+
+  if (root is .Some(given)) {
+    path = given.clone();
+  }
+  else {
+    match (Directory.current()) {
+      | Ok { value } => {
+          path = value.text.clone();
+        }
+      | Err { error } => {
+          Console.error("struck {command}: can't read the working directory: {error}");
+          return Result.Err { error: usageError() };
+        }
+    };
+  }
+
+  if (!Directory.exists(path)) {
+    Console.error("struck {command}: the project root `{path}` is not a directory");
+    return Result.Err { error: usageError() };
+  }
+
+  return match (Path.of(path).canonical()) {
+    | Ok { value }  => { Result.Ok { value: value.text.clone() } }
+    | Err { error } => { Result.Ok { value: path } }
+  };
+}
+
+// `struck --stdio`: the semantic model as JSON-RPC, one message a line, with
+// the working directory as the project root.
+let serveStdio(): i32 {
+  let root = match (Directory.current()) {
+    | Ok { value } => {
+        value.text.clone()
+      }
+    | Err { error } => {
+        Console.error("failed to determine project root: {error}");
+        return 1;
+      }
+  };
+
+  let sai = Sai.new(root);
+  let mut input = BufferedReader.new(Console.input());
+  let mut output = Console.output();
+
+  match (serve(mut input, mut output, sai)) {
+    | Ok { value } => {
+        return 0;
+      }
+    | Err { error } => {
+        Console.error("JSON-RPC stdio failed: {error}");
+        return 1;
+      }
+  };
+}
+
+let runCommand(command: CliCommand): i32 {
+  match (command) {
+    | Build { root, target, mode, emit, out, link, libraries, json, clean } => {
+        let request = Request {
+          root: root.clone();
+          target: target.clone();
+          mode: mode;
+          emit: emit;
+          out: out.clone();
+          link: link.clone();
+          libraries: libraries.clone();
+          json: json;
+          clean: clean;
+        };
+
+        return runBuild(request);
+      }
+    | Check { root, json, format, replay, verify } => {
+        if (replay is .Some(edits)) {
+          return runReplay(root, edits, verify);
+        }
+
+        return runCheck(root, json, format);
+      }
+    | Fix { root } => {
+        return runFix(root);
+      }
+    | Fmt { root, paths, check } => {
+        return runFmt(root, paths, check);
+      }
+    | Explain { code, name, examples, root, json } => {
+        return runExplainCommand(code, name, examples, root, json);
+      }
+    | Init { name, kind, githubWorkflow } => {
+        return runInit(name, kind, githubWorkflow);
+      }
+    | Api { what } => {
+        return runApi(what);
+      }
+    | Context { arguments } => {
+        return runContext(arguments);
+      }
+    | Inspect { what } => {
+        return runInspect(what);
+      }
+    | Package { what } => {
+        return runPackage(what);
+      }
+    | Run { script, arguments } => {
+        return runScript(script, arguments);
+      }
+    | RunInterpreted { root, arguments, watch, keep } => {
+        if (watch) {
+          return runWatching(root, arguments, keep);
+        }
+
+        return runInterpreted(root, arguments);
+      }
+    | Test { root, path, json, native, link, libraries, skip } => {
+        let options = TestOptions {
+          native: native;
+          link: link.clone();
+          libraries: libraries.clone();
+          skip: skip.clone();
+        };
+
+        return runTest(root, path, json, options);
+      }
+  };
+}
+
+// `struck explain CODE`, or `struck explain symbol NAME`.
+let runExplainCommand(code: String, name: Option<String>, examples: bool, root: Option<String>, json: bool): i32 {
+  if (code == "symbol") {
+    if (name is .Some(symbol)) {
+      return explainSymbol(root, symbol, examples, json);
+    }
+
+    return explainUsage("`struck explain symbol` needs a symbol name");
+  }
+
+  if (Option.isSome(name)) {
+    return explainUsage("a symbol name follows `symbol`: `struck explain symbol NAME`");
+  }
+
+  return runExplain(code, json);
+}

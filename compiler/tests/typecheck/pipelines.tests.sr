@@ -1,0 +1,62 @@
+import driver:test_helpers(checkCodes, checkRoot, freshRoot, writeFile);
+
+
+test "acceptsConditionalPipelineAndLoopExpressionConstraints" {
+  let source = "let add(left: i32, right: i32): i32 \{ return left + right; }let increment(value: i32): i32 \{ return value + 1; }let main(flag: bool): i32 \{ let selected = if (flag) \{ 1 } else \{ 2 }; let piped = selected |> add(3); let branch = if (flag) \{ piped } else \{ increment(0) }; let mut counter: i32 = +0; while (counter < 1) \{ counter = counter + 1; } for (let mut index = 0; index < 1; index = index + 1) \{ counter = counter + index; } let arithmetic = ((counter * 2) / 1) % 3 - 1; let comparison = 1 == 1 && 2 != 3; if ((flag || !flag) && comparison) \{ counter = counter + 1; } return -branch + counter + arithmetic; }";
+  assert(checkCodes("", source) == "");
+}
+
+test "acceptsPartialApplicationInFirstMiddleAndRepeatedPositions" {
+  let source = "let combine(a: i32, b: bool, c: f32): i32 \{ return a; }let main(): i32 \{ let first = combine($, true, 1.0); let middle = combine(1, $, 2.0); let both = combine($, false, $); return first(1) + middle(true) + both(2, 3.0); }";
+  let root = freshRoot("partialApplication{source}");
+  writeFile(root, "src/main.sr", source);
+  let (_, checked) = checkRoot(root);
+  assert(Vec.len(checked.diagnostics) == 0);
+
+  // The program's own closures, not the prelude's: by parameter count, and
+  // whether the first is an `i32`, a `bool` or a `f32`.
+  let mut count = 0;
+  let mut onlyInteger = false;
+  let mut onlyBool = false;
+  let mut integerAndFloat = false;
+
+  for (let expression in FileVec.items(checked.expressions)) {
+    if (expression.range.path == "src/main.sr" && expression.ty is Closure { lambda: lambda, parameters: parameters } && lambda == expression.node) {
+      count = count + 1;
+
+      if (Vec.len(parameters) == 1 && parameters[0] is Integer { signed: true, bits: 32 }) {
+        onlyInteger = true;
+      }
+
+      if (Vec.len(parameters) == 1 && parameters[0] is Bool) {
+        onlyBool = true;
+      }
+
+      if (Vec.len(parameters) == 2 && parameters[0] is Integer { signed: true, bits: 32 } && parameters[1] is Float { bits: 32 }) {
+        integerAndFloat = true;
+      }
+    }
+  }
+
+  assert(count == 3);
+  assert(onlyInteger);
+  assert(onlyBool);
+  assert(integerAndFloat);
+}
+
+test "rejectsCallingAPartialApplicationWithWrongArguments" {
+  let source = "let combine(a: i32, b: bool, c: f32): i32 \{ return a; }let main(): i32 \{ let both = combine($, false, $); return both(2); }";
+  assert(checkCodes("", source) == "T0005");
+}
+
+// The piped value fills the `$` slot and is not
+// also inserted first (03 §09.04).
+test "acceptsAPipelinePlaceholderInAMiddleSlot" {
+  let source = "let combine(a: i32, b: bool, c: f32): i32 \{ return a; }let main(): i32 \{ let flag: bool = true; let first: i32 = flag |> combine(1, $, 2.0); return first |> combine($, false, 3.0); }";
+  assert(checkCodes("", source) == "");
+}
+
+test "rejectsAPipelineValueThatDoesNotFitThePlaceholderSlot" {
+  let source = "let combine(a: i32, b: bool, c: f32): i32 \{ return a; }let main(): i32 \{ let count: i32 = 1; return count |> combine(1, $, 2.0); }";
+  assert(checkCodes("", source) == "T0002");
+}

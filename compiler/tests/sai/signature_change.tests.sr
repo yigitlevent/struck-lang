@@ -1,0 +1,234 @@
+import sai:test_helpers(call, callError, canonicalAt, lenAt, readAt, saiAt, saiProject, textAt);
+
+
+// `signature.change`.
+
+let schemaText(): str {
+  return "type Square = \{ side: i32; }\n\nimpl Square = \{\n  let scaled(this, by: i32): i32;\n}\n";
+}
+
+let code(): str {
+  return "impl Square = \{\n  let scaled(this, by) \{ return this.side * by; }\n}\n\nlet scale(x: i32, y: i32): i32 \{ return x * y; }\n\nlet noisy(): i32 \{\n  print(\"noisy\");\n  return 1;\n}\n\nlet main(): i32 \{\n  let s = Square \{ side: 2; };\n  return scale(1, 2) + s.scaled(3) + Square.scaled(s, 4) + scale(noisy(), 1);\n}\n";
+}
+
+// The project of `schemaText` and `source`: its root.
+let project(source: str): String { return saiProject(schemaText(), source); }
+
+let function(name: str): String {
+  return "\{\"module\": \"main\", \"name\": \"{name}\", \"kind\": \"function\"}";
+}
+
+let method(): String {
+  return String.from("\{\"module\": \"main\", \"name\": \"Square.scaled\", \"kind\": \"method\"}");
+}
+
+let changeOf(sai: Sai, symbol: str, parameters: str): Json {
+  return call(sai, "signature.change", "\{\"symbol\": {symbol}, \"parameters\": {parameters}}");
+}
+
+let refused(sai: Sai, params: str): SaiError {
+  let .Operation { error } = callError(sai, "signature.change", params) else {
+    panic("a refusal");
+  };
+
+  return error;
+}
+
+// The number of uses of the function or method `name` of `src/main.sr`,
+// as `symbol.references` finds them.
+let uses(root: str, name: str): usize {
+  let text = readAt(root, "src/main.sr");
+  let offset = Option.expect(text.find("let {name}("), "the declaration") + 4;
+  let result = call(saiAt(root), "symbol.references", "\{\"path\": \"src/main.sr\", \"offset\": {offset}}");
+  let count = lenAt(result, "references");
+  let mut found: usize = 0;
+  let mut index: usize = 0;
+
+  while (index < count) {
+    if (canonicalAt(result, "references.{index}.declaration") == "false") {
+      found = found + 1;
+    }
+
+    index = index + 1;
+  }
+
+  return found;
+}
+
+// Changes `symbol`, then checks `symbol.references` finds as many uses as
+// before (04 §11.03.25), and gives the new `src/main.sr`.
+let changed(root: str, symbol: str, needle: str, parameters: str): (Json, String) {
+  let before = uses(root, needle);
+  let result = changeOf(saiAt(root), symbol, parameters);
+  assert(uses(root, needle) == before);
+  return (result, readAt(root, "src/main.sr"));
+}
+
+// `changed`, for the new `src/main.sr` alone.
+let changedSource(root: str, symbol: str, needle: str, parameters: str): String {
+  let (result, source) = changed(root, symbol, needle, parameters);
+  return source;
+}
+
+test "acceptsRenamingAParameterAndItsUses" {
+  let root = project(code());
+  let (result, source) = changed(root, function("scale"), "scale", "[\{\"from\": \"x\", \"name\": \"a\"}, \{\"from\": \"y\"}]");
+  assert(source.contains("let scale(a: i32, y: i32): i32 \{ return a * y; }"));
+  assert(source.contains("scale(1, 2)"));
+  assert(canonicalAt(result, "diagnostics") == "[]");
+}
+
+test "acceptsReorderingParametersAndArguments" {
+  let root = project(code());
+  let source = changedSource(root, function("scale"), "scale", "[\{\"from\": \"y\"}, \{\"from\": \"x\"}]");
+  assert(source.contains("let scale(y: i32, x: i32): i32"));
+  assert(source.contains("scale(2, 1)"));
+  assert(source.contains("scale(1, noisy())"));
+}
+
+test "acceptsRetypingAParameterWithTheErrorsItLeaves" {
+  let root = project(code());
+  let (result, source) = changed(root, function("scale"), "scale", "[\{\"from\": \"x\", \"type\": \"i64\"}, \{\"from\": \"y\"}]");
+  assert(source.contains("let scale(x: i64, y: i32): i32"));
+  assert(lenAt(result, "diagnostics") > 0);
+}
+
+test "acceptsChangingAModeAndTheMarksAtCalls" {
+  let written = code().replace("return scale(1, 2)", "let mut n = 1;\n  return scale(n, 2)");
+  let root = project(written);
+  let source = changedSource(root, function("scale"), "scale", "[\{\"from\": \"x\", \"mode\": \"mut\"}, \{\"from\": \"y\"}]");
+  assert(source.contains("let scale(mut x: i32, y: i32): i32"));
+  assert(source.contains("scale(mut n, 2)"));
+}
+
+test "acceptsAddingAParameterWithItsArgument" {
+  let root = project(code());
+  let (result, source) = changed(root, function("scale"), "scale", "[\{\"from\": \"x\"}, \{\"from\": \"y\"}, \{\"name\": \"z\", \"type\": \"i32\", \"argument\": \"0\"}]");
+  assert(source.contains("let scale(x: i32, y: i32, z: i32): i32"));
+  assert(source.contains("scale(1, 2, 0)"));
+  assert(source.contains("scale(noisy(), 1, 0)"));
+  assert(canonicalAt(result, "diagnostics") == "[]");
+}
+
+test "acceptsRemovingAParameterWhoseArgumentsOnlyRead" {
+  let root = project(code());
+  let (result, source) = changed(root, function("scale"), "scale", "[\{\"from\": \"x\"}]");
+  assert(source.contains("let scale(x: i32): i32"));
+  assert(source.contains("scale(1)"));
+  assert(source.contains("scale(noisy())"));
+  // The body still names `y`.
+  assert(lenAt(result, "diagnostics") > 0);
+}
+
+test "rejectsRemovingAParameterWhoseArgumentHasAnEffect" {
+  let root = project(code());
+  let scale = function("scale");
+  let error = refused(saiAt(root), "\{\"symbol\": {scale}, \"parameters\": [\{\"from\": \"y\"}]}");
+  assert(error.saiCode == "signature.effectful_argument");
+  assert(textAt(error.details, "parameter") == "x");
+  assert(readAt(root, "src/main.sr") == code());
+}
+
+test "acceptsACallInAPipelineStage" {
+  let written = code().replace("return scale(1, 2)", "let piped = 5 |> scale(6);\n  let filled = 7 |> scale(8, $);\n  return piped + filled + scale(1, 2)");
+  let root = project(written);
+  let source = changedSource(root, function("scale"), "scale", "[\{\"from\": \"x\"}, \{\"from\": \"y\"}, \{\"name\": \"z\", \"type\": \"i32\", \"argument\": \"0\"}]");
+  assert(source.contains("5 |> scale(6, 0)"));
+  assert(source.contains("7 |> scale(8, $, 0)"));
+}
+
+test "rejectsMovingThePipedParameter" {
+  let written = code().replace("return scale(1, 2)", "let piped = 5 |> scale(6);\n  return piped + scale(1, 2)");
+  let root = project(written);
+  let scale = function("scale");
+  let error = refused(saiAt(root), "\{\"symbol\": {scale}, \"parameters\": [\{\"from\": \"y\"}, \{\"from\": \"x\"}]}");
+  assert(error.saiCode == "signature.unsupported_call");
+}
+
+test "acceptsAMethodWithItsSchemaSignatureAndBothCallForms" {
+  let root = project(code());
+  let (result, source) = changed(root, method(), "scaled", "[\{\"from\": \"by\"}, \{\"name\": \"extra\", \"type\": \"i32\", \"argument\": \"0\"}]");
+  assert(readAt(root, "types/main.srd").contains("let scaled(this, by: i32, extra: i32): i32;"));
+  assert(source.contains("let scaled(this, by, extra) \{"));
+  assert(source.contains("s.scaled(3, 0)"));
+  assert(source.contains("Square.scaled(s, 4, 0)"));
+  assert(canonicalAt(result, "diagnostics") == "[]");
+}
+
+test "acceptsRenamingAMethodParameterInBothFiles" {
+  let root = project(code());
+  let source = changedSource(root, method(), "scaled", "[\{\"from\": \"by\", \"name\": \"factor\"}]");
+  assert(readAt(root, "types/main.srd").contains("let scaled(this, factor: i32): i32;"));
+  assert(source.contains("let scaled(this, factor) \{ return this.side * factor; }"));
+}
+
+test "acceptsADryRunWritingNothing" {
+  let root = project(code());
+  let scale = function("scale");
+  let result = call(saiAt(root), "signature.change", "\{\"symbol\": {scale}, \"dry_run\": true, \"parameters\": [\{\"from\": \"y\"}, \{\"from\": \"x\"}]}");
+  assert(lenAt(result, "edits") > 0);
+  assert(readAt(root, "src/main.sr") == code());
+}
+
+test "acceptsAnUnchangedListWritingNothing" {
+  let root = project(code());
+  let result = changeOf(saiAt(root), function("scale"), "[\{\"from\": \"x\"}, \{\"from\": \"y\"}]");
+  assert(canonicalAt(result, "edits") == "[]");
+  assert(readAt(root, "src/main.sr") == code());
+}
+
+test "rejectsAStaleExpectedSnapshot" {
+  let root = project(code());
+  let scale = function("scale");
+  let error = refused(saiAt(root), "\{\"symbol\": {scale}, \"expected_snapshot\": \"stale\", \"parameters\": [\{\"from\": \"y\"}, \{\"from\": \"x\"}]}");
+  assert(error.saiCode == "snapshot.mismatch");
+}
+
+test "rejectsAnUnknownOrRepeatedParameter" {
+  let root = project(code());
+  let sai = saiAt(root);
+  let scale = function("scale");
+
+  let lists: Array<str, 5> = [
+    "[\{\"from\": \"w\"}]",
+    "[\{\"from\": \"x\"}, \{\"from\": \"x\"}]",
+    "[\{\"from\": \"x\"}, \{\"from\": \"y\", \"name\": \"x\"}]",
+    "[\{\"from\": \"x\", \"name\": \"not a name\"}]",
+    "[\{\"from\": \"x\", \"type\": \"i32<\"}]",
+  ];
+
+  for (let parameters in lists) {
+    let error = refused(sai, "\{\"symbol\": {scale}, \"parameters\": {parameters}}");
+    assert(error.saiCode == "signature.invalid");
+  }
+}
+
+test "rejectsANewParameterWithoutItsArgumentOrType" {
+  let root = project(code());
+  let sai = saiAt(root);
+  let scale = function("scale");
+
+  let additions: Array<str, 2> = [
+    "\{\"name\": \"z\", \"type\": \"i32\"}",
+    "\{\"name\": \"z\", \"argument\": \"0\"}",
+  ];
+
+  for (let added in additions) {
+    let error = refused(sai, "\{\"symbol\": {scale}, \"parameters\": [\{\"from\": \"x\"}, \{\"from\": \"y\"}, {added}]}");
+    assert(error.saiCode == "signature.invalid");
+  }
+}
+
+test "rejectsASymbolThatIsNotAFunction" {
+  let root = project(code());
+  let error = refused(saiAt(root), "\{\"symbol\": \{\"module\": \"main\", \"name\": \"Square\", \"kind\": \"type\"}, \"parameters\": []}");
+  assert(error.saiCode == "signature.unsupported");
+}
+
+test "rejectsAFunctionNamedAsAValueWhenItsTypeChanges" {
+  let written = code().replace("return scale(1, 2)", "let f = scale;\n  return f(1, 2)");
+  let root = project(written);
+  let scale = function("scale");
+  let error = refused(saiAt(root), "\{\"symbol\": {scale}, \"parameters\": [\{\"from\": \"y\"}, \{\"from\": \"x\"}]}");
+  assert(error.saiCode == "signature.unsupported_call");
+}

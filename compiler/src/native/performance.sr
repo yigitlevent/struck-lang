@@ -1,0 +1,772 @@
+import ast(joinTexts);
+import ir:print(typeText);
+import llvm:types(isMemory);
+import native(clangAvailable, llvmIrAt, preludeLocator, prepareFrom, writeText);
+import project:known(knownQualified, knownTable);
+import project:packages:strings(ioMessage, stripPrefix);
+
+
+// Performance facts of a native build (04 §11.04): what the program
+// allocates, copies and moves, how it calls, which bounds checks stay, which
+// chains fuse, and what the optimizers did. Sections are kept apart:
+// guaranteed facts come from the checked program and its IR after the IR
+// passes, and are the same for the same input; estimates are the compiler's
+// guesses; optimizer remarks come from `clang` and depend on its version;
+// unavailable data says what the report lacks.
+
+// The performance report of `checked`'s entry function `entry` built at
+// `level` (`-O0`, `-O2`).
+export let performance(checked: CheckedProject, entry: str, level: str): Result<PerformanceReport, NativeError> {
+  let prepared = prepareFrom(checked, Option.Some {
+    value: String.from(entry);
+  }, Passes.forLevel(level)) |> try;
+
+  let module: View<IrModule> = prepared.program.module;
+  let locator = preludeLocator(checked, module.files);
+  let catalog = knownTable();
+
+  let mut report = PerformanceReport {
+    entry: String.from(entry);
+    level: String.from(level);
+    guaranteed: Vec.new();
+    estimates: Vec.new();
+    optimizer: Vec.new();
+    unavailable: Vec.new();
+  };
+
+  for (let function in module.functions) {
+    // The bounds checks a loop's copy tests once, before it.
+    let tested = provenChecks(prepared.remarks, function.symbol);
+    functionFacts(module, function, tested, locator, catalog, mut report.guaranteed);
+  }
+
+  pipelineFacts(checked, mut report.guaranteed);
+  parallelFacts(checked, mut report.guaranteed);
+  let tick = String.from("`");
+
+  for (let remark in prepared.remarks) {
+    let mut outcome = String.from("missed");
+
+    if (remark.applied) {
+      outcome = String.from("applied");
+    }
+
+    let message = sourceSymbols(remark.message, tick);
+
+    Vec.push(mut report.guaranteed, Fact {
+      kind: String.from("pass");
+      function: remark.function.clone();
+      at: placeOf(locator, remark.loc);
+      detail: "{remark.pass} {outcome}: {message}";
+    });
+  }
+
+  let costs = module.instantiations();
+
+  for (let cost in costs) {
+    Vec.push(mut report.estimates, Fact {
+      kind: String.from("code size");
+      function: cost.symbol.clone();
+      at: Option.None;
+      detail: "{sourceName(cost.symbol)}: {cost.size} IR statements and terminators";
+    });
+  }
+
+  optimizerRemarks(checked, entry, level, mut report);
+  Vec.push(mut report.unavailable, String.from("measured run times: no benchmark has run"));
+  return Result.Ok { value: report };
+}
+
+// The chains of the program: how each runs.
+let pipelineFacts(checked: CheckedProject, mut out: Vec<Fact>): unit {
+  for (let pipeline in checked.analysis.pipelines) {
+    let mut steps: Vec<String> = Vec.new();
+
+    for (let step in pipeline.steps) {
+      Vec.push(mut steps, "`{step}`");
+    }
+
+    let listed = joinTexts(steps, ", ");
+    let chain = "{listed} into `{pipeline.consumer}`";
+    let mut detail = "{chain} run as one loop, with no intermediate collection";
+
+    if (!pipeline.fused) {
+      let mut reason = String.from("not fused");
+      let why: View<Option<String>> = pipeline.reason;
+
+      if (why is .Some(given)) {
+        reason = given.clone();
+      }
+
+      detail = "{chain} run step by step: {reason}";
+    }
+
+    Vec.push(mut out, Fact {
+      kind: String.from("fusion");
+      function: String.new();
+      at: rangePlace(checked, pipeline.range);
+      detail: detail;
+    });
+  }
+}
+
+let parallelFacts(checked: CheckedProject, mut out: Vec<Fact>): unit {
+  for (let parallelLoop in checked.analysis.parallelLoops) {
+    Vec.push(mut out, Fact {
+      kind: String.from("parallel");
+      function: String.new();
+      at: rangePlace(checked, parallelLoop.range);
+      detail: String.from("`parallel for` split into one run of neighbouring iterations per worker, the first `count % workers` runs one longer; the workers need no scratch memory, and the first parallel loop of a run starts them (04 §11.02)");
+    });
+  }
+}
+
+// `path:line:column` of a source range, when the project has a source map.
+let rangePlace(checked: CheckedProject, range: SourceRange): Option<String> {
+  let map = checked.project.sourceMap();
+
+  if (map is .Ok { value }) {
+    if (value.lineColumn(range) is .Some(place)) {
+      return Option.Some { value: "{range.path}:{place.line}:{place.column}" };
+    }
+  }
+
+  return Option.None;
+}
+
+// The abort blocks of the function `symbol` that remarks say a loop's copy
+// tests once.
+let provenChecks(remarks: Vec<Remark>, symbol: str): Vec<u32> {
+  let mut tested: Vec<u32> = Vec.new();
+
+  for (let remark in remarks) {
+    if (remark.function == symbol) {
+      for (let check in remark.provenChecks) {
+        Vec.push(mut tested, check);
+      }
+    }
+  }
+
+  return tested;
+}
+
+let holdsBlock(tested: Vec<u32>, number: u32): bool {
+  for (let check in tested) {
+    if (check == number) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The place of `loc` for a reader.
+let placeOf(locator: Locator, loc: Option<Loc>): Option<String> {
+  if (loc is .Some(found)) {
+    return Option.Some { value: locator.place(found) };
+  }
+
+  return Option.None;
+}
+
+// A fact of `function` at `loc`; in a block that was inlined it names the
+// call it was inlined at, and where it came from.
+let factOf(function: IrFunction, locator: Locator, inlined: Option<Loc>, kind: str, loc: Option<Loc>, detail: String): Fact {
+  if (inlined is .Some(call)) {
+    let mut text = "{detail}, inlined";
+
+    if (placeOf(locator, loc) is .Some(origin)) {
+      text = "{detail}, inlined from {origin}";
+    }
+
+    return Fact {
+      kind: String.from(kind);
+      function: function.symbol.clone();
+      at: placeOf(locator, Option.Some { value: call });
+      detail: text;
+    };
+  }
+
+  return Fact {
+    kind: String.from(kind);
+    function: function.symbol.clone();
+    at: placeOf(locator, loc);
+    detail: detail.clone();
+  };
+}
+
+// The guaranteed facts of one function, in block order. `tested` holds
+// the abort blocks of the bounds checks tested once before their loop.
+let functionFacts(module: IrModule, function: IrFunction, tested: Vec<u32>, locator: Locator, catalog: Vec<ProjectKnown>, mut out: Vec<Fact>): unit {
+  for (let number in 0..Vec.len(function.blocks)) {
+    // Where the block being read was inlined, when it was.
+    let block: View<IrBlock> = function.blocks[number];
+    let inlined = block.inlinedAt;
+
+    for (let statement in block.statements) {
+      statementFacts(module, function, locator, inlined, statement, mut out);
+    }
+
+    let isTested = holdsBlock(tested, u32.fromLossy(number));
+    terminatorFacts(module, function, locator, catalog, inlined, block.terminator, isTested, mut out);
+  }
+}
+
+let statementFacts(module: IrModule, function: IrFunction, locator: Locator, inlined: Option<Loc>, statement: IrStatement, mut out: Vec<Fact>): unit {
+  let loc = statement.loc;
+  let kind: View<StatementKind> = statement.kind;
+
+  if (kind is .Assign { place: _, value }) {
+    valueFacts(module, function, locator, inlined, value, loc, mut out);
+  }
+  else if (kind is .Resize { buffer: _, old: _, new: _, ok: _ }) {
+    Vec.push(mut out, factOf(function, locator, inlined, "allocation", loc, String.from("a buffer resize: it allocates, grows or frees")));
+  }
+  else if (kind is .TableResize { row: _, columns: _, count: _, old: _, new: _, ok: _ }) {
+    Vec.push(mut out, factOf(function, locator, inlined, "allocation", loc, String.from("a table's columns resized: they allocate, grow or free")));
+  }
+}
+
+let valueFacts(module: IrModule, function: IrFunction, locator: Locator, inlined: Option<Loc>, value: Rvalue, loc: Option<Loc>, mut out: Vec<Fact>): unit {
+  if (value is .Aggregate { kind, operands }) {
+    if (kind is .Box) {
+      let mut detail = String.from("a box");
+
+      if (Vec.len(operands) > 1) {
+        detail = String.from("a box in an arena");
+      }
+
+      Vec.push(mut out, factOf(function, locator, inlined, "allocation", loc, detail));
+    }
+    else {
+      for (let operand in operands) {
+        movedFact(module, function, locator, inlined, operand, loc, mut out);
+      }
+    }
+  }
+  else if (value is .Reserve { ty, arena: _ }) {
+    let shown = sourceType(module, ty);
+    Vec.push(mut out, factOf(function, locator, inlined, "allocation", loc, "memory set aside for a `{shown}` (a `try` form)"));
+  }
+  else if (value is .Use { operand }) {
+    movedFact(module, function, locator, inlined, operand, loc, mut out);
+  }
+}
+
+let terminatorFacts(module: IrModule, function: IrFunction, locator: Locator, catalog: Vec<ProjectKnown>, inlined: Option<Loc>, terminator: IrTerminator, tested: bool, mut out: Vec<Fact>): unit {
+  let loc = terminator.loc;
+  let kind: View<TerminatorKind> = terminator.kind;
+
+  if (kind is .Call { callee, args, destination: _, next: _ }) {
+    callFacts(module, function, locator, catalog, inlined, callee, args, loc, mut out);
+  }
+  else if (kind is .Return { value }) {
+    movedFact(module, function, locator, inlined, value, loc, mut out);
+  }
+  else if (kind is .Abort { kind: cause }) {
+    if (cause is .Bounds { index, length: _ }) {
+      let mut detail = String.from("kept: the index is only known at run time");
+
+      if (tested) {
+        detail = String.from("tested once before the loop");
+      }
+      else if (index is .Const { value: _ }) {
+        detail = String.from("kept: the length is only known at run time");
+      }
+
+      Vec.push(mut out, factOf(function, locator, inlined, "bounds check", loc, detail));
+    }
+  }
+}
+
+let callFacts(module: IrModule, function: IrFunction, locator: Locator, catalog: Vec<ProjectKnown>, inlined: Option<Loc>, callee: Callee, args: Vec<Operand>, loc: Option<Loc>, mut out: Vec<Fact>): unit {
+  for (let arg in args) {
+    movedFact(module, function, locator, inlined, arg, loc, mut out);
+  }
+
+  if (callee is .Direct { symbol }) {
+    if (allocatingPreludeOperation(module, catalog, symbol) is .Some(name)) {
+      Vec.push(mut out, factOf(function, locator, inlined, "allocation", loc, "a call to `{name}`, which allocates"));
+    }
+
+    Vec.push(mut out, factOf(function, locator, inlined, "static call", loc, "`{sourceName(symbol)}`"));
+  }
+  else if (callee is .Indirect { pointer: _ }) {
+    Vec.push(mut out, factOf(function, locator, inlined, "dynamic call", loc, String.from("through a function value")));
+  }
+  else if (callee is .Dynamic { slot }) {
+    Vec.push(mut out, factOf(function, locator, inlined, "dynamic call", loc, "through a `dyn` value's vtable, slot {slot}"));
+  }
+}
+
+// A copy or move of a whole local that lives in memory: a `memcpy` of its
+// bytes.
+let movedFact(module: IrModule, function: IrFunction, locator: Locator, inlined: Option<Loc>, operand: Operand, loc: Option<Loc>, mut out: Vec<Fact>): unit {
+  if (operand is .Copy { place }) {
+    movedPlace(module, function, locator, inlined, "copy", place, loc, mut out);
+  }
+  else if (operand is .Move { place }) {
+    movedPlace(module, function, locator, inlined, "move", place, loc, mut out);
+  }
+}
+
+let movedPlace(module: IrModule, function: IrFunction, locator: Locator, inlined: Option<Loc>, kind: str, place: IrPlace, loc: Option<Loc>, mut out: Vec<Fact>): unit {
+  if (localType(function, place) is .Some(ty)) {
+    if (isMemory(ty)) {
+      let shown = sourceType(module, ty);
+      Vec.push(mut out, factOf(function, locator, inlined, kind, loc, "a `{shown}`"));
+    }
+  }
+}
+
+// `Ty.name` when `symbol` is a prelude operation that allocates (02 §07.06),
+// as `Rc.new` is.
+let allocatingPreludeOperation(module: IrModule, catalog: Vec<ProjectKnown>, symbol: str): Option<String> {
+  let mut found = false;
+  let mut path: Option<String> = Option.None;
+
+  for (let function in module.functions) {
+    if (!found && function.symbol == symbol) {
+      found = true;
+      let instance: View<Option<Instance>> = function.instance;
+
+      if (instance is .Some(details)) {
+        path = Option.Some { value: details.generic.clone() };
+      }
+      else if (stripPrefix(symbol, "_S.") is .Some(rest)) {
+        path = Option.Some { value: String.from(rest) };
+      }
+    }
+  }
+
+  if (path is .Some(full)) {
+    if (stripPrefix(full, "core.") is .Some(name)) {
+      if (knownQualified(catalog, name) is .Some(entry)) {
+        if (entry.allocates) {
+          return Option.Some { value: String.from(name) };
+        }
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// A function symbol or type name as the source writes it (04 §11.04):
+// without `_S.`, the `core` module or the default `Global` allocator.
+let sourceName(name: str): String {
+  let mut current = String.from(name);
+
+  if (stripPrefix(name, "_S.") is .Some(rest)) {
+    current = String.from(rest);
+  }
+
+  let mut core = current.clone();
+
+  if (stripPrefix(current, "core.") is .Some(rest)) {
+    core = String.from(rest);
+  }
+
+  let without = core.replace(", Global>", ">");
+  return without.replace("<Global>", "");
+}
+
+// `text` with each symbol between `quote`s (`` `_S.core.Vec.new<i32>` ``)
+// as the source writes it.
+let sourceSymbols(text: str, quote: str): String {
+  let mut out = String.new();
+  let mut position: usize = 0;
+
+  for (let part in String.split(text, quote)) {
+    if (position > 0) {
+      String.push(mut out, quote);
+    }
+
+    if (position % 2 == 1 && part.startsWith("_S.")) {
+      String.push(mut out, sourceName(part));
+    }
+    else {
+      String.push(mut out, part);
+    }
+
+    position = position + 1;
+  }
+
+  return out;
+}
+
+// The types of `types` as the source writes them, with commas.
+let sourceTypes(module: IrModule, types: Vec<IrType>): String {
+  let mut parts: Vec<String> = Vec.new();
+
+  for (let ty in types) {
+    Vec.push(mut parts, sourceType(module, ty));
+  }
+
+  return joinTexts(parts, ", ");
+}
+
+// A type as the source writes it.
+let sourceType(module: IrModule, ty: IrType): String {
+  if (ty is .Named { index }) {
+    let at = usize.fromLossy(index);
+
+    if (at < Vec.len(module.types)) {
+      let definition: View<TypeDef> = module.types[at];
+      return sourceName(definition.name);
+    }
+  }
+
+  if (ty is .Dyn { index }) {
+    let at = usize.fromLossy(index);
+
+    if (at < Vec.len(module.dyns)) {
+      let definition: View<DynDef> = module.dyns[at];
+      let shown = sourceName(definition.name);
+      return "dyn {shown}";
+    }
+  }
+
+  if (ty is .Ptr { mutable, target }) {
+    let mut word = String.new();
+
+    if (mutable) {
+      word = String.from("mut ");
+    }
+
+    let shown = sourceType(module, target);
+    return "&{word}{shown}";
+  }
+
+  if (ty is .Array { element, length }) {
+    let shown = sourceType(module, element);
+    return "[{shown}; {length}]";
+  }
+
+  if (ty is .Tuple { elements }) {
+    let listed = sourceTypes(module, elements);
+
+    if (Vec.len(elements) == 1) {
+      return "({listed},)";
+    }
+
+    return "({listed})";
+  }
+
+  return typeText(module, ty);
+}
+
+// The type of `place` when it is a whole local.
+let localType(function: IrFunction, place: IrPlace): Option<IrType> {
+  let root: View<Root> = place.root;
+
+  if (Vec.len(place.projections) == 0) {
+    if (root is .Local { index }) {
+      let at = usize.fromLossy(index);
+
+      if (at < Vec.len(function.locals)) {
+        return Option.Some { value: function.locals[at].ty.clone() };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// LLVM's inlining and vectorization remarks, or why the report lacks them.
+let optimizerRemarks(checked: CheckedProject, entry: str, level: str, mut report: PerformanceReport): unit {
+  match (llvmRemarks(checked, entry, level)) {
+    | Ok { value } => {
+        match (value) {
+          | Some { value: found } => {
+              report.optimizer = found;
+            }
+          | None => {
+              Vec.push(mut report.unavailable, "LLVM remarks: `clang` doesn't optimize at {level}, so it neither inlines nor vectorizes");
+            }
+        };
+      }
+    | Err { error } => {
+        Vec.push(mut report.unavailable, "LLVM remarks: {error}");
+      }
+  };
+}
+
+// LLVM's inlining and vectorization remarks on the program at `level`:
+// `None` at `-O0`, an error when `clang` can't give them.
+let llvmRemarks(checked: CheckedProject, entry: str, level: str): Result<Option<Vec<Fact>>, String> {
+  if (level == "-O0") {
+    return Result.Ok { value: Option.None };
+  }
+
+  if (!clangAvailable()) {
+    return Result.Err { error: String.from("`clang` is not on PATH") };
+  }
+
+  let ir = Result.mapErr(llvmIrAt(checked, entry, level), (error) => error.text()) |> try;
+  let dir = Result.mapErr(Scratch.create(), (error) => error.text()) |> try;
+  let result = llvmRemarksIn(dir, checked, entry, level, move ir);
+  dir.remove();
+  return result;
+}
+
+// The rest of the function above, in the scratch folder `dir`.
+let llvmRemarksIn(dir: Scratch, checked: CheckedProject, entry: str, level: str, move ir: String): Result<Option<Vec<Fact>>, String> {
+  Result.mapErr(writeText(dir.join("program.ll"), ir), (error) => error.text()) |> try;
+  // A later `-Rpass=` replaces an earlier one, so one pattern each.
+  let command = Command.new("clang").folder(dir.path).arg(level).arg("-c").arg("-w").arg("-o").arg("program.o").arg("program.ll").arg("-Rpass=^(inline|loop-vectorize)$").arg("-Rpass-missed=^(inline|loop-vectorize)$");
+  let output = Result.mapErr(command.output(), (error) => "couldn't run `clang` ({ioMessage(error)})") |> try;
+
+  if (!output.status.success()) {
+    return Result.Err { error: String.from("`clang` couldn't compile the program") };
+  }
+
+  let text = String.fromUtf8Lossy(output.stderr);
+  let mut facts: Vec<Fact> = Vec.new();
+  let quote = String.from("'");
+
+  for (let line in text.lines()) {
+    // `path:line:column: remark: message`, or for LLVM IR input
+    // `remark: path:line:column: message`.
+    if (remarkSplit(line) is .Some(parts)) {
+      let (place, rest) = parts.clone();
+      Vec.push(mut facts, remarkFact(place, rest, quote));
+    }
+  }
+
+  return Result.Ok { value: Option.Some { value: facts } };
+}
+
+// A remark's place and the rest of its line.
+let remarkSplit(line: str): Option<(String, String)> {
+  if (stripPrefix(line, "remark: ") is .Some(rest)) {
+    return remarkPlace(rest);
+  }
+
+  return splitOnce(line, ": remark: ");
+}
+
+// The remark `rest` (`message [-Rinline]`) at `place`.
+let remarkFact(place: String, rest: String, quote: str): Fact {
+  let mut message = rest.clone();
+  let mut tag = String.new();
+
+  if (lastIndex(rest, " [-R") is .Some(at)) {
+    message = String.from(Option.unwrap(rest.slice(0, at)));
+    tag = String.from(Option.unwrap(rest.slice(at + 4, String.len(rest))));
+  }
+
+  let mut kind = String.from("inlining");
+
+  if (tag.contains("vectorize")) {
+    kind = String.from("vectorization");
+  }
+
+  let mut trimmed = place.clone();
+
+  while (Option.isSome(stripPrefix(trimmed, "./"))) {
+    trimmed = String.from(Option.unwrap(stripPrefix(trimmed, "./")));
+  }
+
+  return Fact {
+    kind: kind;
+    function: String.new();
+    at: Option.Some { value: trimmed };
+    detail: sourceSymbols(message, quote);
+  };
+}
+
+// `text` before and after the first `separator`.
+let splitOnce(text: str, separator: str): Option<(String, String)> {
+  let at = text.find(separator) |> try;
+  let before = text.slice(0, at) |> try;
+  let after = text.slice(at + String.len(separator), String.len(text)) |> try;
+  return Option.Some { value: (String.from(before), String.from(after)) };
+}
+
+// The byte offset of the last `needle` in `text`.
+let lastIndex(text: str, needle: str): Option<usize> {
+  let mut found: Option<usize> = Option.None;
+  let mut start: usize = 0;
+  let mut more = true;
+
+  while (more) {
+    let tail = Option.unwrap(text.slice(start, String.len(text)));
+
+    if (tail.find(needle) is .Some(at)) {
+      found = Option.Some { value: start + at };
+      start = start + at + 1;
+    }
+    else {
+      more = false;
+    }
+  }
+
+  return found;
+}
+
+// Splits `path:line:column: message` after its place.
+let remarkPlace(text: str): Option<(String, String)> {
+  let mut end: usize = 0;
+  let mut complete = true;
+
+  for (let round in 0..3) {
+    if (complete) {
+      let tail = Option.unwrap(text.slice(end, String.len(text)));
+
+      if (tail.find(":") is .Some(colon)) {
+        end = end + colon + 1;
+      }
+      else {
+        complete = false;
+      }
+    }
+  }
+
+  if (!complete) {
+    return Option.None;
+  }
+
+  let place = text.slice(0, end - 1) |> try;
+  let rest = text.slice(end, String.len(text)) |> try;
+  return Option.Some { value: (String.from(place), String.from(rest.trimStart())) };
+}
+
+impl PerformanceReport = {
+  let text(this): String {
+    let mut out = "Performance of `{this.entry}` at {this.level}\n";
+    String.push(mut out, sectionText("Guaranteed", this.guaranteed));
+    String.push(mut out, sectionText("Estimates", this.estimates));
+    String.push(mut out, sectionText("Optimizer remarks", this.optimizer));
+    String.push(mut out, "\nUnavailable ({Vec.len(this.unavailable)})\n");
+
+    for (let item in this.unavailable) {
+      String.push(mut out, "  {item}\n");
+    }
+
+    return out;
+  }
+}
+
+// Whether the kind `a` with `aCount` facts comes before `b` in a section's
+// totals: most first, then by name.
+let totalBefore(aKind: str, aCount: usize, bKind: str, bCount: usize): bool {
+  if (aCount != bCount) {
+    return aCount > bCount;
+  }
+
+  return String.from(aKind).cmp(String.from(bKind)) == Ordering.Less;
+}
+
+// The position of `name` in `names`.
+let positionOf(names: Vec<String>, name: str): Option<usize> {
+  for (let at in 0..Vec.len(names)) {
+    if (names[at] == name) {
+      return Option.Some { value: at };
+    }
+  }
+
+  return Option.None;
+}
+
+// One section of the text: its totals by kind, most first, then its
+// facts by function, in the order the functions first appear.
+let sectionText(title: str, facts: Vec<Fact>): String {
+  let mut out = "\n{title} ({Vec.len(facts)})\n";
+
+  if (Vec.len(facts) == 0) {
+    return out;
+  }
+
+  // The kinds in first-seen order, and how many facts each has.
+  let mut kinds: Vec<String> = Vec.new();
+  let mut counts: Vec<usize> = Vec.new();
+  // The functions in first-seen order, and the facts of each.
+  let mut functions: Vec<String> = Vec.new();
+  let mut groups: Vec<Vec<Fact>> = Vec.new();
+
+  for (let fact in facts) {
+    if (positionOf(kinds, fact.kind) is .Some(at)) {
+      counts[at] = counts[at] + 1;
+    }
+    else {
+      Vec.push(mut kinds, fact.kind.clone());
+      Vec.push(mut counts, 1);
+    }
+
+    if (positionOf(functions, fact.function) is .Some(at)) {
+      Vec.push(mut groups[at], fact.clone());
+    }
+    else {
+      let mut first: Vec<Fact> = Vec.new();
+      Vec.push(mut first, fact.clone());
+      Vec.push(mut functions, fact.function.clone());
+      Vec.push(mut groups, move first);
+    }
+  }
+
+  sortTotals(mut kinds, mut counts);
+  let mut shown: Vec<String> = Vec.new();
+
+  for (let at in 0..Vec.len(kinds)) {
+    Vec.push(mut shown, "{kinds[at]} {counts[at]}");
+  }
+
+  let listed = joinTexts(shown, " · ");
+  String.push(mut out, "  {listed}\n");
+
+  for (let at in 0..Vec.len(functions)) {
+    String.push(mut out, groupText(functions[at], groups[at]));
+  }
+
+  return out;
+}
+
+// Sorts the totals: most first, then by name.
+let sortTotals(mut kinds: Vec<String>, mut counts: Vec<usize>): unit {
+  for (let at in 1..Vec.len(kinds)) {
+    let mut position = at;
+    let mut moving = true;
+
+    while (moving && position > 0) {
+      if (totalBefore(kinds[position], counts[position], kinds[position - 1], counts[position - 1])) {
+        let kind = kinds[position].clone();
+        let before = kinds[position - 1].clone();
+        let count = counts[position];
+        let beforeCount = counts[position - 1];
+        kinds[position - 1] = kind;
+        kinds[position] = before;
+        counts[position - 1] = count;
+        counts[position] = beforeCount;
+        position = position - 1;
+      }
+      else {
+        moving = false;
+      }
+    }
+  }
+}
+
+// The facts of one function (or of the whole program).
+let groupText(function: String, members: Vec<Fact>): String {
+  let mut name = String.from("whole program");
+
+  if (String.len(function) != 0) {
+    name = sourceName(function);
+  }
+
+  let mut out = "  {name} ({Vec.len(members)})\n";
+
+  for (let fact in members) {
+    let at: View<Option<String>> = fact.at;
+
+    if (at is .Some(place)) {
+      String.push(mut out, "    {fact.kind}: {fact.detail} ({place})\n");
+    }
+    else {
+      String.push(mut out, "    {fact.kind}: {fact.detail}\n");
+    }
+  }
+
+  return out;
+}

@@ -1,0 +1,133 @@
+// The file watcher (05 §14.01.04 "Watching"): it reads the project's files'
+// times and sizes when asked, which every system has, and says which
+// changed. `struck run --interpreted --watch` asks it every 100 ms.
+
+// The folders below the root it reads, and the one file at the root.
+let watchedFolders(): Array<str, 4> { return ["src", "types", "tests", "assets"]; }
+
+let manifestName(): str { return "struck.json"; }
+
+// Whether `path` holds source text, which the watcher keeps.
+let isSource(path: str): bool { return path.endsWith(".sr") || path.endsWith(".srd"); }
+
+// The file at `full`, as the watcher sees it; `None` when it isn't there.
+// Its text is read again only when its time or size differs from the
+// last look's, `seen`.
+let stampOf(full: str, relative: str, seen: OrderedMap<String, WatchStamp>): Option<WatchStamp> {
+  let size = match (File.size(full)) {
+    | Ok { value }     => { value }
+    | Err { error: _ } => { return Option.None; }
+  };
+
+  let modified = match (File.modified(full)) {
+    | Ok { value }     => { value.unixSeconds() * 1_000_000_000 + i64.from(value.nanosecond()) }
+    | Err { error: _ } => { 0 }
+  };
+
+  let mut text: Option<String> = Option.None;
+
+  if (OrderedMap.get(seen, String.from(relative)) is .Some(before)) {
+    if (before.modified == modified && before.size == size) {
+      return Option.Some { value: before.clone() };
+    }
+  }
+
+  if (isSource(relative)) {
+    text = Result.ok(File.readText(full));
+  }
+
+  return Option.Some { value: WatchStamp { modified: modified; size: size; text: text } };
+}
+
+// Every file below the folder `relative` of `root`, into `files`; `seen`
+// is the last look.
+let scanFolder(root: str, relative: str, seen: OrderedMap<String, WatchStamp>, mut files: OrderedMap<String, WatchStamp>): unit {
+  let full = Path.of(root).join(relative).text.clone();
+
+  let entries = match (Directory.list(full)) {
+    | Ok { value }     => { value }
+    | Err { error: _ } => { return; }
+  };
+
+  for (let entry in entries) {
+    let path = "{relative}/{entry.name}";
+
+    if (entry.kind is .Folder) {
+      scanFolder(root, path, seen, mut files);
+    }
+    else if (entry.kind is .Regular) {
+      if (stampOf(entry.path.text, path, seen) is .Some(stamp)) {
+        let _ = OrderedMap.insert(mut files, path.clone(), stamp.clone());
+      }
+    }
+  }
+}
+
+// The project's watched files, read now; `seen` is the last look.
+let scan(root: str, seen: OrderedMap<String, WatchStamp>): OrderedMap<String, WatchStamp> {
+  let mut files: OrderedMap<String, WatchStamp> = OrderedMap.new();
+  let manifest = Path.of(root).join(manifestName()).text.clone();
+
+  if (stampOf(manifest, manifestName(), seen) is .Some(stamp)) {
+    let _ = OrderedMap.insert(mut files, String.from(manifestName()), stamp.clone());
+  }
+
+  let folders = watchedFolders();
+
+  for (let folder in folders) {
+    scanFolder(root, folder, seen, mut files);
+  }
+
+  return files;
+}
+
+impl FileWatch = {
+  let new(root) {
+    return FileWatch { root: String.from(root); files: scan(root, OrderedMap.new()) };
+  }
+
+  let poll(mut this) {
+    let now = scan(this.root, this.files);
+    let mut changes: Vec<WatchChange> = Vec.new();
+
+    for (let entry in OrderedMap.entries(now)) {
+      match (OrderedMap.get(this.files, entry.key.clone())) {
+        | Some { value: before } => {
+            let edited =
+              before.modified != entry.value.modified
+              || before.size != entry.value.size
+              || before.text != entry.value.text;
+
+            if (edited) {
+              Vec.push(mut changes, WatchChange {
+                path: entry.key.clone();
+                previous: before.text.clone();
+                removed: false;
+              });
+            }
+          }
+        | None => {
+            Vec.push(mut changes, WatchChange {
+              path: entry.key.clone();
+              previous: Option.None;
+              removed: false;
+            });
+          }
+      };
+    }
+
+    for (let entry in OrderedMap.entries(this.files)) {
+      if (!OrderedMap.contains(now, entry.key.clone())) {
+        Vec.push(mut changes, WatchChange {
+          path: entry.key.clone();
+          previous: entry.value.text.clone();
+          removed: true;
+        });
+      }
+    }
+
+    Vec.sortBy(mut changes, (change) => change.path.clone());
+    this.files = now;
+    return changes;
+  }
+}

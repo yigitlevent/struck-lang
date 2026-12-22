@@ -1,0 +1,766 @@
+// A function's body, its `from` clause, and what it returns.
+import ownership(fact, receiverNode, spanRange);
+import ownership:borrow_ops(borrowOperand);
+import ownership:build(bothSides, branchValues, callParts);
+import ownership:build:sources(temporaryMessage);
+import ownership:setup(isBorrowedParameter, resultSources, writtenType);
+
+
+// O0005 for a returned view of something other than a parameter.
+export let returnedView(): str {
+  return "a returned view must view a parameter, not a value the function owns";
+}
+
+// A parameter's index in the lifetime regions counts an implicit receiver.
+let region(declaredReceiver: bool, hasReceiver: bool, index: usize): u32 {
+  if (declaredReceiver) {
+    return u32.fromLossy(index);
+  }
+
+  if (hasReceiver) {
+    return u32.fromLossy(index + 1);
+  }
+
+  return u32.fromLossy(index);
+}
+
+// A place's declaration as a safety fact reports it: the file and the byte.
+let declaredAtOf(path: str, start: u32): (String, u32) { return (String.from(path), start); }
+
+// Whether two module paths are the same.
+let samePath(left: Vec<String>, right: Vec<String>): bool {
+  if (Vec.len(left) != Vec.len(right)) {
+    return false;
+  }
+
+  let mut index: usize = 0;
+
+  while (index < Vec.len(left)) {
+    if (left[index] != right[index]) {
+      return false;
+    }
+
+    index = index + 1;
+  }
+
+  return true;
+}
+
+// A scope rebuilt from its fields: `BuildScope` implements no `Clone`.
+let copyScope(scope: BuildScope): BuildScope {
+  return BuildScope {
+    range: scope.range.clone();
+    locals: scope.locals.clone();
+    loans: scope.loans.clone();
+  };
+}
+
+impl CfgBuilder = {
+  // ---- functions and blocks ----
+
+  let function(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, function: Function, hasReceiver: bool): unit {
+    Vec.push(mut this.graph.bodies, CfgBody { blocks: Vec.new() });
+    this.body = Vec.len(this.graph.bodies) - 1;
+    this.block = this.newBlock();
+    this.exit = this.newBlock();
+    let path = module.sourcePath;
+    let declaredReceiver = Option.isSome(function.declaredReceiver());
+
+    let receiverPlace = Place {
+      declaration: this.key(receiverNode(function));
+      declaredAt: declaredAtOf(path, function.span.start);
+      name: String.from("this");
+      projections: Vec.new();
+    };
+
+    if (hasReceiver) {
+      let mut operation: SafetyOperation = SafetyOperation.BorrowShared;
+
+      if (function.declaredReceiver() is .Some(mode)) {
+        if (mode == ReceiverMode.Mutable) {
+          operation = SafetyOperation.BorrowMutable;
+        }
+        else if (mode == ReceiverMode.Consume) {
+          operation = SafetyOperation.Initialize;
+        }
+      }
+
+      let range = spanRange(path, function.span);
+
+      this.fact(range.clone(), Option.Some(receiverPlace), operation, Option.Some(LifetimeRegion.Parameter {
+        index: 0;
+      }), Vec.new());
+
+      let mut movable = false;
+
+      if (function.declaredReceiver() is .Some(mode)) {
+        movable = mode == ReceiverMode.Consume;
+      }
+
+      this.receiver = Option.Some((receiverPlace.clone(), range, movable));
+    }
+
+    let mut at: usize = 0;
+
+    while (at < Vec.len(function.parameters)) {
+      if (isBorrowedParameter(function, at)) {
+        let parameter: View<Parameter> = function.parameters[at];
+        let key = this.key(parameter.id);
+        OrderedMap.insert(mut this.borrowedParameters, key, parameter.name.clone());
+      }
+
+      at = at + 1;
+    }
+
+    let sources = resultSources(function, module, types.aliasExpansions);
+
+    for (let index in sources) {
+      let parameter: View<Parameter> = function.parameters[index];
+      let key = this.key(parameter.id);
+      OrderedMap.insert(mut this.returnable, key, region(declaredReceiver, hasReceiver, index));
+    }
+
+    let mut parameters: Vec<(Place, usize)> = Vec.new();
+    let mut index: usize = 0;
+
+    while (index < Vec.len(function.parameters)) {
+      let parameter: View<Parameter> = function.parameters[index];
+      let current = index;
+      index = index + 1;
+      // A borrowed parameter's target is the parameter itself; one that
+      // only holds views (`Option<View<P>>`) is a value.
+      let mut value = false;
+
+      if (parameter.ty is .Some(written)) {
+        value = Vec.len(written.references) == 0;
+      }
+
+      if (isBorrowedParameter(function, current) && !value) {
+        let mut target = Place {
+          declaration: this.key(parameter.id);
+          declaredAt: declaredAtOf(path, parameter.span.start);
+          name: parameter.name.clone();
+          projections: Vec.new();
+        };
+
+        if (declaredReceiver && current == 0) {
+          target = receiverPlace.clone();
+        }
+
+        let declaration = target.declaration;
+        OrderedMap.insert(mut this.references, declaration, move target);
+      }
+
+      if (declaredReceiver && current == 0) {
+        Vec.push(mut parameters, (receiverPlace.clone(), current));
+      }
+      else {
+        let place = Place {
+          declaration: this.key(parameter.id);
+          declaredAt: declaredAtOf(path, parameter.span.start);
+          name: parameter.name.clone();
+          projections: Vec.new();
+        };
+
+        let mut lifetime: Option<LifetimeRegion> = Option.None;
+
+        if (parameter.ty is .Some(written)) {
+          if (Vec.len(written.references) > 0) {
+            lifetime = Option.Some(LifetimeRegion.Parameter {
+              index: region(declaredReceiver, hasReceiver, current);
+            });
+          }
+        }
+
+        this.fact(spanRange(path, parameter.span), Option.Some(place), SafetyOperation.Initialize, lifetime, Vec.new());
+        Vec.push(mut parameters, (place, current));
+      }
+    }
+
+    if (function.body is .Some(body)) {
+      this.blockScope(context, project, types, module, body);
+    }
+
+    let exitBlock = this.exit;
+    this.terminate(Terminator.Goto { target: exitBlock });
+    // Deterministic teardown: parameters are destroyed in reverse
+    // initialization order after the locals of the body are. A consuming
+    // receiver is an owned local and is destroyed the same way unless its
+    // value was moved into a helper.
+    this.block = exitBlock;
+    let mut position = Vec.len(parameters);
+
+    while (position > 0) {
+      position = position - 1;
+      let (place, current) = parameters[position].clone();
+      let parameter: View<Parameter> = function.parameters[current];
+      let mut ty: Option<Type> = Option.None;
+
+      if (declaredReceiver && current == 0) {
+        // The checker's type of `this` carries a generic impl's arguments
+        // (`Holder<T>`), so its fields are torn down as `T`.
+        let mut consuming = false;
+
+        if (function.declaredReceiver() is .Some(mode)) {
+          consuming = mode == ReceiverMode.Consume;
+        }
+
+        if (consuming) {
+          if (NodeMap.get(types.localTypes, this.key(parameter.id)) is .Some(found)) {
+            if (found is .Named { key: _, arguments: _ }) {
+              ty = Option.Some(found.clone());
+            }
+          }
+
+          if (Option.isNone(ty)) {
+            if (this.consumingReceiverType(context, module, function.name) is .Some(owner)) {
+              ty = Option.Some(Type.Named { key: owner.clone(); arguments: Vec.new() });
+            }
+          }
+        }
+      }
+      else {
+        // `Self`, or no type in an `.sr` impl (`let add(this, other)`), is
+        // the checker's type, as the `.srd` gives it.
+        if (parameter.ty is .Some(written)) {
+          ty = writtenType(project, project.referenceIndex, types.aliasExpansions, this.module, written);
+        }
+
+        if (Option.isNone(ty)) {
+          if (NodeMap.get(types.localTypes, this.key(parameter.id)) is .Some(found)) {
+            if (found is .Named { key: _, arguments: _ }) {
+              ty = Option.Some(found.clone());
+            }
+          }
+        }
+      }
+
+      this.push(Op.Drop { place: place; range: spanRange(path, parameter.span); ty: ty });
+    }
+
+    this.terminate(Terminator.Return);
+  }
+
+  // The receiver type of a `this: Self` (consuming) method.
+  let consumingReceiverType(this, context: OwnershipContext, module: ResolvedModule, methodName: str): Option<SymbolKey> {
+    let modulePath = module.modulePath;
+    let mut found: Option<SymbolKey> = Option.None;
+    let entries = OrderedMap.entries(context.receiverModes);
+
+    for (let entry in entries) {
+      if (Option.isNone(found)) {
+        if (entry.key is (target, name)) {
+          if (name == methodName && entry.value == ReceiverMode.Consume && samePath(target.module.clone(), modulePath.clone())) {
+            found = Option.Some(target.clone());
+          }
+        }
+      }
+    }
+
+    return found;
+  }
+
+  let returnStatement(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, value: Option<Box<Expression>>): unit {
+    if (value is .Some(returned)) {
+      if (this.isReference(context, returned)) {
+        this.returnedReference(context, project, types, module, returned);
+      }
+      else {
+        this.returnedContainer(context, project, types, module, returned);
+      }
+
+      this.returnedClosure(context, project, types, returned);
+      this.returnedSequenceFunctions(context, project, types, module, returned);
+      this.expression(context, project, types, module, returned, true, bothSides());
+      this.returnedBox(context, project, types, module, returned);
+    }
+
+    // Leaving the function ends every enclosing scope.
+    this.leaveScopes();
+    let exitBlock = this.exit;
+    this.terminate(Terminator.Goto { target: exitBlock });
+    // Code after `return` is unreachable: it lowers into a block with no
+    // predecessor, which is never checked.
+    this.block = this.newBlock();
+  }
+
+  // Ends every enclosing scope, innermost first, on the path that leaves
+  // the function.
+  let leaveScopes(mut this): unit {
+    let mut at = Vec.len(this.scopes);
+
+    while (at > 0) {
+      at = at - 1;
+      let scope = copyScope(this.scopes[at]);
+      this.exitScope(scope);
+    }
+  }
+
+  // A call of type `never` (`panic(…)`) aborts (03 §09.05): its path ends
+  // there without ending any scope, so no destructor runs. What follows
+  // lowers into a block with no predecessor.
+  let diverge(mut this, context: OwnershipContext, call: Expression): unit {
+    if (this.ty(context, call) is .Some(ty)) {
+      if (ty is .Never) {
+        this.terminate(Terminator.Return);
+        this.block = this.newBlock();
+      }
+    }
+  }
+
+  // A path that may leave the function here, as `try` does: it ends every
+  // enclosing scope; the other path continues in a new block.
+  let earlyReturn(mut this): unit {
+    let leave = this.newBlock();
+    let stay = this.newBlock();
+    this.terminate(Terminator.Branch { targets: Vec.from([leave, stay]) });
+    this.block = leave;
+    this.leaveScopes();
+    let exitBlock = this.exit;
+    this.terminate(Terminator.Goto { target: exitBlock });
+    this.block = stay;
+  }
+
+  // A returned call is returnable when everything it borrows from is (02
+  // §06.01).
+  let returnedCall(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, value: Expression, callee: Expression, arguments: Vec<View<Expression>>): unit {
+    let (receiver, mode, sources) = this.callSources(context, project, types, module, callee);
+
+    // A callee whose returns view none of its parameters returns static
+    // text (02 §06.01.01 rule 1).
+    if (sources is .Some(declared)) {
+      if (Vec.len(declared) == 0) {
+        return;
+      }
+    }
+
+    let mut lenders: Vec<View<Expression>> = Vec.new();
+
+    if (sources is .Some(indices)) {
+      let offset: usize = if (Option.isSome(mode)) {
+        1
+      }
+      else {
+        0
+      };
+
+      for (let index in indices) {
+        if (index < offset) {
+          if (receiver is .Some(owner)) {
+            Vec.push(mut lenders, owner);
+          }
+        }
+        else if (index - offset < Vec.len(arguments)) {
+          Vec.push(mut lenders, arguments[index - offset]);
+        }
+      }
+    }
+    else {
+      let mut borrowsReceiver = false;
+
+      if (receiver is .Some(owner)) {
+        if (mode is .Some(declared)) {
+          if (declared == ReceiverMode.Shared || declared == ReceiverMode.Mutable) {
+            Vec.push(mut lenders, owner);
+            borrowsReceiver = true;
+          }
+        }
+      }
+
+      let mut at: usize = 0;
+
+      while (!borrowsReceiver && at < Vec.len(arguments)) {
+        if (this.isReference(context, arguments[at])) {
+          Vec.push(mut lenders, arguments[at]);
+        }
+
+        at = at + 1;
+      }
+    }
+
+    if (Vec.len(lenders) == 0) {
+      let range = this.range(project, value);
+      this.report("O0005", returnedView(), move range);
+    }
+
+    let mut next: usize = 0;
+
+    while (next < Vec.len(lenders)) {
+      if (this.returnsTemporaryReceiver(context, project, types, receiver, lenders[next]) is .Some(typeName)) {
+        let message = temporaryMessage(typeName, "the function returns the borrow");
+        let range = this.range(project, lenders[next]);
+        this.report("O0025", message, move range);
+      }
+      else {
+        this.returnedReference(context, project, types, module, lenders[next]);
+      }
+
+      next = next + 1;
+    }
+  }
+
+  // The type of the value made for the call, when `lender` is the receiver
+  // of a returned call and is such a value, or a field of one: destroyed at
+  // the end of the return statement (02 §06.05 rule 3).
+  let returnsTemporaryReceiver(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, receiver: Option<View<Expression>>, lender: Expression): Option<String> {
+    let .Some { value: owner } = receiver else { return Option.None; };
+
+    if (owner.id != lender.id) {
+      return Option.None;
+    }
+
+    return this.temporaryNamed(context, project, types, lender);
+  }
+
+  // A returned borrow must come from a parameter the result is declared
+  // `from` (or the single borrowed parameter): the parameter itself, or a
+  // borrow of something reached through it, such as `&t.health` (02
+  // §06.01, rules 1, 2 and 4).
+  let returnedReference(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, module: ResolvedModule, value: Expression): unit {
+    // An `if` or a `match` returns one of its branches: each must qualify,
+    // but one that never ends (`panic`) gives none.
+    let branchesFound = branchValues(value);
+
+    if (Option.isSome(branchesFound)) {
+      let branches = Option.unwrap(move branchesFound);
+      let mut at: usize = 0;
+
+      while (at < Vec.len(branches)) {
+        if (!this.neverEnds(context, branches[at])) {
+          this.returnedReference(context, project, types, module, branches[at]);
+        }
+
+        at = at + 1;
+      }
+
+      return;
+    }
+
+    // `Keyword.toText(k)` returns static text (06 §15.05.01 "Text").
+    if (this.isStaticText(types, value)) {
+      return;
+    }
+
+    // A call's result is returnable when everything it borrows from is
+    // (02 §06.01): the arguments its `from` clause names, its receiver, or,
+    // for a callee without one, its single borrowed argument.
+    if (callParts(value) is .Some(parts)) {
+      if (parts is (callee, arguments)) {
+        this.returnedCall(context, project, types, module, value, callee, arguments);
+      }
+
+      return;
+    }
+
+    // A string literal borrows static text: nothing local (02 §07.03).
+    if (this.local(context, project, types, value) is .Some(named)) {
+      if (OrderedSet.contains(this.staticText, named.declaration)) {
+        return;
+      }
+    }
+
+    // A view of a global holds no loan: the global lives for the whole run
+    // (01 §04.01).
+    let mut viewed: View<Expression> = value;
+
+    if (borrowOperand(value) is .Some(operand)) {
+      if (operand is (inner, flag)) {
+        viewed = inner;
+      }
+    }
+
+    if (this.isGlobalValue(context, project, types, viewed)) {
+      return;
+    }
+
+    let mut reached: Option<(Place, Option<NodeKey>)> = Option.None;
+
+    if (borrowOperand(value) is .Some(operand)) {
+      if (operand is (inner, flag)) {
+        reached = this.borrowPlace(context, project, types, inner);
+      }
+    }
+    else {
+      reached = this.borrowPlace(context, project, types, value);
+    }
+
+    // The local a borrow of `entry.name` is rooted at: a `for` item or
+    // another local view, whose loans say what it views (02 §06.01.01 rule
+    // 1).
+    let mut root: Option<NodeKey> = Option.None;
+    let mut returned: Option<(Place, u32)> = Option.None;
+
+    if (reached is .Some(entry)) {
+      if (entry is (place, via)) {
+        let mut source = place.declaration;
+
+        if (via is .Some(through)) {
+          source = through;
+        }
+
+        root = Option.Some(source);
+
+        // A borrow through a parameter is rooted at the parameter.
+        if (source == place.declaration) {
+          if (OrderedMap.get(this.returnable, source) is .Some(index)) {
+            returned = Option.Some((place.clone(), index));
+          }
+        }
+      }
+    }
+
+    // `return r;` of a local reference (`let r = a;`, `Some { value: r }` of
+    // a parameter): what `r` may hold is known only once the whole function
+    // is lowered, loops included.
+    if (Option.isNone(returned)) {
+      let mut local: Option<NodeKey> = Option.None;
+
+      if (this.local(context, project, types, value) is .Some(named)) {
+        local = Option.Some(named.declaration);
+      }
+
+      if (Option.isNone(local)) {
+        local = root;
+      }
+
+      if (local is .Some(candidate)) {
+        if (!OrderedMap.contains(this.borrowedParameters, candidate)) {
+          this.deferReturnedLocal(context, project, types, candidate, value, true);
+          return;
+        }
+      }
+    }
+
+    if (returned is .Some(found)) {
+      if (found is (place, index)) {
+        OrderedSet.insert(mut this.usedSources, place.declaration);
+      }
+    }
+
+    let .Some(found) = returned else {
+      let range = this.range(project, value);
+      this.report("O0005", returnedView(), move range);
+      return;
+    };
+
+    let (place, index) = found;
+    let mut state: OwnershipState = OwnershipState.BorrowedShared;
+
+    if (this.ty(context, value) is .Some(ty)) {
+      if (ty is .Reference { mutable: mutable, target: _ }) {
+        if (mutable) {
+          state = OwnershipState.BorrowedMutable;
+        }
+      }
+    }
+
+    let (declaredPath, declaredStart) = place.declaredAt.clone();
+
+    let declaredAt = SourceRange {
+      path: declaredPath;
+      startByte: declaredStart;
+      endByte: declaredStart;
+    };
+
+    let range = this.range(project, value);
+
+    // A returned view lives as long as the parameter it views.
+    this.push(Op.Fact {
+      fact: fact(range, Option.Some(place), SafetyOperation.ReturnBorrow, state, Option.Some(LifetimeRegion.Parameter {
+        index: index;
+      }), Vec.from([declaredAt]));
+    });
+  }
+
+  // Whether `value` never gives a value: a `never` call such as
+  // `panic(…)`, whose own type may be the branch type it unified with.
+  let neverEnds(this, context: OwnershipContext, value: Expression): bool {
+    if (this.ty(context, value) is .Some(ty)) {
+      if (ty is .Never) {
+        return true;
+      }
+    }
+
+    if (callParts(value) is .Some(parts)) {
+      if (parts is (callee, arguments)) {
+        if (this.ty(context, callee) is .Some(calleeType)) {
+          if (calleeType is .Function { parameters: _, result: result }) {
+            let resultView: View<Type> = result;
+            return resultView is .Never;
+          }
+        }
+      }
+    }
+
+    return false;
+  }
+
+  // Records a returned local, checked by `checkReturnedLocals` once the
+  // function is lowered, against the parameters it may return here.
+  let deferReturnedLocal(mut this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, local: NodeKey, value: Expression, reference: bool): unit {
+    let mut returnable: OrderedSet<NodeKey> = OrderedSet.new();
+    let keys = OrderedMap.keys(this.returnable);
+
+    for (let key in keys) {
+      OrderedSet.insert(mut returnable, key);
+    }
+
+    let range = this.range(project, value);
+
+    Vec.push(mut this.returnedLocals, ReturnedLocal {
+      local: local;
+      range: range;
+      returnable: returnable;
+      reference: reference;
+    });
+  }
+
+  // A returned local may hold only borrows of parameters its result may
+  // return (02 §06.01): each loan is rooted at one, and each borrowed
+  // parameter it took a borrow from (`let r = a;`, `Some { value: r }` of
+  // `o`) is one. A local reference must hold at least one. Checked after
+  // `closeAliases`, so a re-point later in a loop counts.
+  let checkReturnedLocals(mut this): unit {
+    let mut taken = Mem.replace(mut this.returnedLocals, Vec.new());
+
+    for (let returned in Vec.drain(mut taken)) {
+      let mut loans: Vec<LoanId> = Vec.new();
+
+      if (OrderedMap.get(this.loansOf, returned.local) is .Some(found)) {
+        loans = found.clone();
+      }
+
+      let mut captured: OrderedSet<NodeKey> = OrderedSet.new();
+
+      if (OrderedMap.get(this.capturedParameters, returned.local) is .Some(found)) {
+        captured = found.clone();
+      }
+
+      let returnsLocal = OrderedSet.contains(returned.returnable, returned.local);
+      let parameter = OrderedMap.contains(this.borrowedParameters, returned.local) && !returnsLocal;
+      let mut roots: OrderedSet<NodeKey> = OrderedSet.new();
+      let mut seen: OrderedSet<LoanId> = OrderedSet.new();
+      let mut foreignLoan = false;
+
+      for (let loan in loans) {
+        if (!foreignLoan) {
+          if (!this.loanRoots(loan, returned.returnable, mut roots, mut seen)) {
+            foreignLoan = true;
+          }
+        }
+      }
+
+      let mut undeclared = false;
+      let capturedItems = OrderedSet.items(captured);
+
+      for (let held in capturedItems) {
+        if (!OrderedSet.contains(returned.returnable, held)) {
+          undeclared = true;
+        }
+      }
+
+      // What the returned local views, for the inferred source.
+      let rootItems = OrderedSet.items(roots);
+
+      for (let root in rootItems) {
+        if (OrderedSet.contains(returned.returnable, root)) {
+          OrderedSet.insert(mut this.usedSources, root);
+        }
+      }
+
+      let capturedAgain = OrderedSet.items(captured);
+
+      for (let held in capturedAgain) {
+        if (OrderedSet.contains(returned.returnable, held)) {
+          OrderedSet.insert(mut this.usedSources, held);
+        }
+      }
+
+      if (returnsLocal) {
+        OrderedSet.insert(mut this.usedSources, returned.local);
+      }
+
+      let unknown = returned.reference && Vec.len(loans) == 0 && OrderedSet.len(captured) == 0;
+
+      if (parameter || foreignLoan || undeclared || unknown) {
+        let mut message = String.from("a returned container may hold only views of the function's parameters");
+
+        if (returned.reference) {
+          message = String.from(returnedView());
+        }
+
+        this.report("O0005", message, returned.range.clone());
+      }
+    }
+  }
+
+  // Whether `loan` is rooted at returnable parameters, adding each one it
+  // reaches to `roots`. A loan taken of a local view (`let kind: View<K> =
+  // node.kind;`, then a binding of `kind`) is rooted where that view's own
+  // loans are (02 §06.01.01 rule 1).
+  let loanRoots(this, loan: LoanId, returnable: OrderedSet<NodeKey>, mut roots: OrderedSet<NodeKey>, mut seen: OrderedSet<LoanId>): bool {
+    if (!OrderedSet.insert(mut seen, loan)) {
+      return true;
+    }
+
+    let data: View<LoanData> = this.graph.loans[loan];
+    let mut root = data.place.declaration;
+
+    if (data.through is .Some(through)) {
+      root = through;
+    }
+
+    if (OrderedSet.contains(returnable, root)) {
+      OrderedSet.insert(mut roots, root);
+      return true;
+    }
+
+    if (OrderedMap.contains(this.borrowedParameters, root)) {
+      return false;
+    }
+
+    // A local holding a call's result views the parameters it was borrowed
+    // from (02 §06.01).
+    let mut captured: OrderedSet<NodeKey> = OrderedSet.new();
+
+    if (OrderedMap.get(this.capturedParameters, root) is .Some(found)) {
+      captured = found.clone();
+    }
+
+    let mut held: Vec<LoanId> = Vec.new();
+
+    if (OrderedMap.get(this.loansOf, root) is .Some(found)) {
+      held = found.clone();
+    }
+
+    if (Vec.len(held) == 0 && OrderedSet.len(captured) == 0) {
+      return false;
+    }
+
+    let capturedItems = OrderedSet.items(captured);
+
+    for (let item in capturedItems) {
+      if (!OrderedSet.contains(returnable, item)) {
+        return false;
+      }
+    }
+
+    let capturedAgain = OrderedSet.items(captured);
+
+    for (let item in capturedAgain) {
+      OrderedSet.insert(mut roots, item);
+    }
+
+    let mut all = true;
+
+    for (let inner in held) {
+      if (all) {
+        if (!this.loanRoots(inner, returnable, mut roots, mut seen)) {
+          all = false;
+        }
+      }
+    }
+
+    return all;
+  }
+}

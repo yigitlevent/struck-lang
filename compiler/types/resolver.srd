@@ -67,10 +67,12 @@ type ResolvedReference = {
 }
 
 // A type parameter: its name and the bounds it declares, in its list or in
-// a `where` clause, as written (`Copy`, `From<i32>`) and sorted.
+// a `where` clause, as written (`Copy`, `From<i32>`) and sorted. A
+// constant parameter (01 §05.06.06) has none.
 type TypeParameterInfo = {
   pub name: String;
   pub bounds: Vec<String>;
+  pub constant: bool;
 }
 
 // A variable a lambda uses from an enclosing scope.
@@ -144,38 +146,38 @@ type ResolvedProject = {
   pub references: Vec<ResolvedReference>;
   // `references` by the node that makes each one. Built once here; every
   // later stage looks a node's target up in it.
-  pub referenceIndex: OrderedMap<NodeKey, ReferenceTarget>;
+  pub referenceIndex: NodeMap<ReferenceTarget>;
   // Each lambda's captures, keyed by the lambda expression.
-  pub captures: OrderedMap<NodeKey, Vec<Capture>>;
+  pub captures: NodeMap<Vec<Capture>>;
   // The pipeline stages whose callee is an unqualified name found nowhere
   // in scope, keyed by that name's node: the type checker looks each up in
   // the namespace of the piped value's type (06 §15.08 "Pipeline-directed
   // names").
-  pub openStages: OrderedSet<NodeKey>;
+  pub openStages: NodeSet;
   // Each type parameter, keyed by its declaring node.
-  pub typeParameters: OrderedMap<NodeKey, TypeParameterInfo>;
+  pub typeParameters: NodeMap<TypeParameterInfo>;
   // `Self.Item` written in an `impl Trait for Type` block, keyed by the
   // type expression, mapped to the type the impl binds (`type Item =
   // i32;`), keyed by that binding's type expression.
-  pub associatedTypes: OrderedMap<NodeKey, NodeKey>;
+  pub associatedTypes: NodeMap<NodeKey>;
   // `S.Item` written where `S` is a type parameter (01 §05.06), keyed by
   // the type expression, mapped to the parameter's declaring node and the
   // associated type's name. The checker finds the bound that declares it.
-  pub projections: OrderedMap<NodeKey, (NodeKey, String)>;
+  pub projections: NodeMap<(NodeKey, String)>;
   // The type parameters, in order, of the generic impl a `Self.Item` in
   // `associatedTypes` is written in. The binding is written in the
   // schema's impl and names that impl's parameters; these stand for them.
-  pub associatedTypeParameters: OrderedMap<NodeKey, Vec<NodeKey>>;
+  pub associatedTypeParameters: NodeMap<Vec<NodeKey>>;
   // Each type parameter's trait bounds as written (`From<i32>`,
   // `Sequence<Item = E>`), keyed by the parameter; each bound's node
   // refers to its trait. `Copy` is only in `typeParameters`.
-  pub traitBounds: OrderedMap<NodeKey, Vec<TypeExpression>>;
+  pub traitBounds: NodeMap<Vec<TypeExpression>>;
   // `Self` written in a generic impl (`impl<T> Pair<T>`), keyed by its type
   // expression, mapped to the impl's target type expression.
-  pub selfTypes: OrderedMap<NodeKey, NodeKey>;
+  pub selfTypes: NodeMap<NodeKey>;
   // `where` predicates on types other than a plain type parameter (`where
   // Pair<T>: Show`), keyed by the declaring function.
-  pub wherePredicates: OrderedMap<NodeKey, Vec<WherePredicate>>;
+  pub wherePredicates: NodeMap<Vec<WherePredicate>>;
   // The validated `struck.json`; none without one or when it has errors.
   pub manifest: Option<Manifest>;
   // Each `.sr` method body paired with its `.srd` signature, whose
@@ -186,6 +188,61 @@ type ResolvedProject = {
   pub diagnostics: Vec<Diagnostic>;
 }
 
+impl SymbolKey = {
+  // A method's or a variant's key is its owner's with the name
+  // `Owner.member`: `Vec.push`, `Shape.Circle`. These are the only places
+  // that write or read that form.
+  //
+  // The name of `member` of the type, union or trait named `owner`.
+  let memberName(owner: str, member: str): String;
+  // The key of this type's method or this union's variant `member`.
+  let member(this, member: str, kind: SymbolKind): SymbolKey;
+  // `member`, reusing this key's module path.
+  let intoMember(move this, member: str, kind: SymbolKind): SymbolKey;
+  // The owner's name and the member's, when the name has both.
+  let splitMember(this): Option<(String, String)>;
+  // By module path, segment by segment, then name, then kind, as the Rust
+  // compiler orders its keys.
+  when Ord;
+}
+
+impl ResolvedModule = {
+  // The project-wide key of a node in this module.
+  let key(this, node: NodeId): NodeKey;
+}
+
+impl ResolvedProject = {
+  // No module, symbol or diagnostic.
+  let default(): ResolvedProject;
+}
+
 type SymbolIndex = OrderedMap<(String, Namespace, String), ResolverSymbol>;
 
 type ImportIndex = OrderedMap<(String, Namespace, String), SymbolKey>;
+
+// What a check keeps of its resolution, for the next check after a body
+// edit (04 §11.01.03 "Incremental checking"): the whole project's indexes,
+// and each module's own results as resolution left them.
+type FrontState = {
+  // Each module as resolution left it, before elaboration, by module id.
+  pub modules: Vec<Arc<ResolvedModule>>;
+  pub index: SymbolIndex;
+  pub imports: ImportIndex;
+  pub bindings: AssociatedBindings;
+  pub scope: PackageScope;
+  pub traits: OrderedMap<(String, String), (usize, usize)>;
+  pub oneSided: OrderedSet<(String, String, String)>;
+  pub signatures: OrderedMap<(String, String, String, String), SchemaSignature>;
+  pub invalidModules: OrderedSet<String>;
+  // The diagnostics of the passes over the whole project before the last
+  // ones, which read the results of all.
+  pub projectDiagnostics: Vec<Diagnostic>;
+  // Each module's own: its parse's, the match of its bodies with their
+  // signatures, its resolution's.
+  pub moduleDiagnostics: Vec<Vec<Diagnostic>>;
+  // Each module's bodies paired with their signatures.
+  pub modulePairs: Vec<Vec<(SourceRange, SourceRange)>>;
+  // The results, with no modules and no diagnostics, as resolution left
+  // them.
+  pub resolved: ResolvedProject;
+}

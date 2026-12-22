@@ -1,0 +1,988 @@
+import ir:parse(parseModule);
+import ir:print(printModule);
+import ir:verify(verifyModule);
+
+
+let parsed(text: str): IrModule {
+  return match (parseModule(text)) {
+    | Ok { value }  => { value }
+    | Err { error } => { panic("parses: {error.text()}") }
+  };
+}
+
+let problems(text: str): Vec<VerifyError> {
+  return match (verifyModule(parsed(text))) {
+    | Ok            => { Vec.new() }
+    | Err { error } => { error }
+  };
+}
+
+let assertRejected(text: str, kind: VerifyErrorKind): unit {
+  let mut found = false;
+  let all = problems(text);
+
+  for (let problem in all) {
+    found = found || problem.kind == kind;
+  }
+
+  assert(found);
+}
+
+// Why `text` doesn't parse.
+let parseProblem(text: str): IrParseError {
+  return match (parseModule(text)) {
+    | Ok            => { panic("the text parses") }
+    | Err { error } => { error }
+  };
+}
+
+test "rejectsALocalUsedBeforeItIsDefined" {
+  assertRejected("fn @f(_0: bool) -> i32 \{\n  let _1: i32\nbb0:\n  branch copy _0, bb1, bb2\nbb1:\n  _1 = const i32 1\n  goto bb2\nbb2:\n  return copy _1\n}\n", VerifyErrorKind.UseBeforeDefinition);
+  assertRejected("fn @f() -> i32 \{\n  let _0: (i32, i32)\nbb0:\n  _0.0 = const i32 1\n  return const i32 0\n}\n", VerifyErrorKind.UseBeforeDefinition);
+  assertRejected("fn @f(_0: [i32; 2]) -> i32 \{\n  let _1: usize\nbb0:\n  return copy _0[_1]\n}\n", VerifyErrorKind.UseBeforeDefinition);
+}
+
+test "acceptsALocalDefinedOnEveryPathAndThroughALoop" {
+  assert(Vec.len(problems("fn @f(_0: bool) -> i32 \{\n  let _1: i32\nbb0:\n  branch copy _0, bb1, bb2\nbb1:\n  _1 = const i32 1\n  goto bb3\nbb2:\n  _1 = const i32 2\n  goto bb3\nbb3:\n  branch copy _0, bb3, bb4\nbb4:\n  return copy _1\n}\n"))
+    == 0);
+}
+
+test "rejectsAUseOrDropAfterAMove" {
+  assertRejected("type %P = record \{ x: i32 }\nfn @f(_0: %P) -> %P \{\n  let _1: %P\nbb0:\n  _1 = move _0\n  return move _0\n}\n", VerifyErrorKind.UseAfterMove);
+  assertRejected("type %P = record \{ x: i32 }\nfn @f(_0: %P) -> unit \{\nbb0:\n  drop _0\n  drop _0\n  return const unit\n}\n", VerifyErrorKind.UseAfterMove);
+}
+
+test "rejectsTypeMismatches" {
+  let cases: Array<str, 9> = [
+    "fn @f(_0: i64) -> i32 \{\n  let _1: i32\nbb0:\n  _1 = copy _0\n  return copy _1\n}\n",
+    "fn @f(_0: i32, _1: i64) -> i32 \{\nbb0:\n  _0 = add copy _0, copy _1\n  return copy _0\n}\n",
+    "fn @f(_0: i32) -> i32 \{\nbb0:\n  branch copy _0, bb0, bb0\n}\n",
+    "fn @f(_0: i32) -> bool \{\nbb0:\n  return copy _0\n}\n",
+    "fn @g(_0: bool) -> unit \{\nbb0:\n  return const unit\n}\nfn @f() -> unit \{\nbb0:\n  call @g(const i32 1) then bb1\nbb1:\n  call @g() then bb2\nbb2:\n  return const unit\n}\n",
+    "type %P = record \{ x: i32 }\nfn @f() -> %P \{\n  let _0: %P\nbb0:\n  _0 = record %P(const true)\n  return move _0\n}\n",
+    "fn @f() -> u8 \{\nbb0:\n  return const u8 300\n}\n",
+    "fn @f(_0: f64) -> unit \{\n  let _1: (f64, bool)\nbb0:\n  _1 = checked add copy _0, copy _0\n  return const unit\n}\n",
+    "type %A = record \{ x: i32 }\ntype %B = record \{ y: i32 }\ndyn !D = \{ fn() -> unit }\nvtable 0 = !D for %A \{ @m }\nfn @m(_0: &%B) -> unit \{\nbb0:\n  return const unit\n}\n",
+  ];
+
+  for (let text in cases) {
+    assertRejected(text, VerifyErrorKind.TypeMismatch);
+  }
+}
+
+// A drop flag guards a drop of a value moved on some paths: the drop
+// needs the value on some path, a read on every path.
+test "acceptsAFlagGuardedDropAndRejectsADropOfNothing" {
+  assert(Vec.len(problems("type %T = record \{ a: i64 }\nfn @take(_0: %T) -> unit \{\nbb0:\n  return const unit\n}\nfn @f(_0: bool) -> unit \{\n  let _1: %T\n  let _2: bool\nbb0:\n  _1 = record %T(const i64 1)\n  _2 = const true\n  branch copy _0, bb1, bb2\nbb1:\n  _2 = const false\n  call @take(move _1) then bb2\nbb2:\n  branch copy _2, bb3, bb4\nbb3:\n  drop _1\n  goto bb4\nbb4:\n  return const unit\n}\n"))
+    == 0);
+
+  // An open drop reads the discriminant under the same flag.
+  assert(Vec.len(problems("type %U = union \{ A \{ a: i64 }, B }\nfn @take(_0: %U) -> unit \{\nbb0:\n  return const unit\n}\nfn @f(_0: bool) -> unit \{\n  let _1: %U\n  let _2: bool\n  let _3: u32\nbb0:\n  _1 = variant %U B()\n  _2 = const true\n  branch copy _0, bb1, bb2\nbb1:\n  _2 = const false\n  call @take(move _1) then bb2\nbb2:\n  branch copy _2, bb3, bb4\nbb3:\n  _3 = discriminant _1\n  drop _1\n  goto bb4\nbb4:\n  return const unit\n}\n"))
+    == 0);
+
+  assertRejected("type %T = record \{ a: i64 }\nfn @f() -> unit \{\n  let _0: %T\nbb0:\n  drop _0\n  return const unit\n}\n", VerifyErrorKind.UseBeforeDefinition);
+}
+
+test "rejectsATypeDestructorThatIsMissingOrMistyped" {
+  assertRejected("type %T = record \{ a: i64 } drop @gone\n", VerifyErrorKind.UnknownName);
+  let signatures: Array<str, 3> = ["_0: %T", "_0: &%T", "_0: &mut %T, _1: i64"];
+
+  for (let signature in signatures) {
+    let text = "type %T = record \{ a: i64 } drop @d\nfn @d({signature}) -> unit \{\nbb0:\n  return const unit\n}\n";
+    assertRejected(text, VerifyErrorKind.TypeMismatch);
+  }
+
+  assertRejected("type %T = record \{ a: i64 } drop @d\nfn @d(_0: &mut %T) -> i64 \{\nbb0:\n  return const i64 0\n}\n", VerifyErrorKind.TypeMismatch);
+}
+
+test "rejectsUnknownNamesAndBadProjections" {
+  assertRejected("fn @f() -> unit \{\nbb0:\n  goto bb7\n}\n", VerifyErrorKind.UnknownName);
+  assertRejected("fn @f() -> i32 \{\nbb0:\n  return copy _4\n}\n", VerifyErrorKind.UnknownName);
+  assertRejected("fn @f() -> unit \{\nbb0:\n  call @missing() then bb0\n}\n", VerifyErrorKind.UnknownName);
+  assertRejected("fn @f(_0: i32) -> i32 \{\nbb0:\n  return copy _0.0\n}\n", VerifyErrorKind.BadProjection);
+  assertRejected("type %U = union \{ A \{ x: i32 }, B }\nfn @f(_0: %U) -> i32 \{\nbb0:\n  return copy _0.0\n}\n", VerifyErrorKind.BadProjection);
+  assertRejected("fn @f() -> unit \{\nbb0:\n  return const unit\n}\nextern c @f() -> unit\n", VerifyErrorKind.DuplicateName);
+}
+
+test "rejectsWritesThroughASharedReferenceOrIntoAnImmutableGlobal" {
+  assertRejected("fn @f(_0: &i32) -> unit \{\nbb0:\n  _0.* = const i32 1\n  return const unit\n}\n", VerifyErrorKind.InvalidWrite);
+  assertRejected("fn @f(_0: &i32) -> unit \{\n  let _1: &mut i32\nbb0:\n  _1 = ref mut _0.*\n  return const unit\n}\n", VerifyErrorKind.InvalidWrite);
+  assertRejected("global $g: i32 = const i32 0\nfn @f() -> unit \{\nbb0:\n  $g = const i32 1\n  return const unit\n}\n", VerifyErrorKind.InvalidWrite);
+}
+
+test "rejectsMalformedFunctionsCallsAndUnions" {
+  let cases: Array<str, 8> = [
+    "fn @f() -> unit \{\n}\n",
+    "fn @g() -> unit \{\nbb0:\n  return const unit\n}\nfn @f() -> unit \{\nbb0:\n  call @g()\n}\n",
+    "fn @g() -> i32 \{\nbb0:\n  return const i32 1\n}\nfn @f() -> unit \{\nbb0:\n  call @g() then bb1\nbb1:\n  return const unit\n}\n",
+    "fn @f() -> unit \{\n  let _0: str\nbb0:\n  return const unit\n}\n",
+    "type %U = union \{ A = 1, B }\n",
+    "type %U = union repr(u8) \{ A = 1, B = 1 }\n",
+    "global import $g: i32 = const i32 0\n",
+    "global $g: i32\n",
+  ];
+
+  for (let text in cases) {
+    assertRejected(text, VerifyErrorKind.Malformed);
+  }
+}
+
+// A global `let` that isn't constant is a mutable global that starts
+// zeroed, written on first use.
+test "acceptsAMutableGlobalThatStartsZeroed" {
+  assert(Vec.len(problems("global mut $g: i32\nglobal mut $ready: bool = const false\nfn @f() -> unit \{\nbb0:\n  $g = const i32 1\n  $ready = const true\n  return const unit\n}\n"))
+    == 0);
+}
+
+test "rejectsMalformedTextWithItsPosition" {
+  let first = parseProblem("fn @f() -> unit \{\nbb0:\n  return frob _0\n}\n");
+  assert(first.line == 3 && first.message.contains("copy"));
+  assert(parseProblem("fn @f() -> %Missing \{\nbb0:\n  abort unreachable\n}\n").message.contains("%Missing"));
+  assert(parseProblem("fn @f() -> unit \{\nbb1:\n  abort unreachable\n}\n").message.contains("bb0"));
+  assert(parseProblem("type %P = record align(12) \{ x: i32 }\n").message.contains("power of two"));
+  assert(parseProblem("type %P = record flatten(y) \{ x: i32 }\n").message.contains("`y`"));
+}
+
+test "rejectsAnIrErrorWithItsPlace" {
+  let found = problems("fn @f(_0: i32) -> i32 \{\nbb0:\n  goto bb1\nbb1:\n  _0 = const true\n  return copy _0\n}\n");
+  assert(Vec.len(found) == 1);
+  assert(found[0].text() == "@f bb1[0]: the assigned value is `bool`, but `i32` is needed");
+}
+
+test "acceptsGenericInstantiationsListedWithTheirCodeSize" {
+  let module = parsed("file \"src/main.sr\"\nfn @\"_S.main.id<i32>\"(_0: i32 \"x\") -> i32 instance \"main.id\" [i32] \{\nbb0:\n  return copy _0\n}\n");
+  let costs = module.instantiations();
+  assert(Vec.len(costs) == 1);
+  assert(costs[0].symbol == "_S.main.id<i32>");
+  assert(costs[0].generic == "main.id");
+
+  assert(costs[0].arguments
+    == Vec.from([InstanceArgument.Type { ty: IrType.Int { kind: IntKind.I32 } }]));
+
+  assert(costs[0].size == 1);
+}
+
+// A constant parameter's number is an instance argument too (01 §05.06.06).
+test "acceptsAConstantArgumentOfAnInstance" {
+  let text = "file \"src/main.sr\"\nfn @\"_S.main.count<i32, 3>\"(_0: [i32; 3] \"a\") -> usize instance \"main.count\" [i32, 3] \{\nbb0:\n  return const usize 3\n}\n";
+  let module = parsed(text);
+  let costs = module.instantiations();
+  let mut wanted: Vec<InstanceArgument> = Vec.new();
+  Vec.push(mut wanted, InstanceArgument.Type { ty: IrType.Int { kind: IntKind.I32 } });
+  Vec.push(mut wanted, InstanceArgument.Constant { value: 3 });
+  assert(costs[0].arguments == wanted);
+}
+
+test "acceptsRoundTripsOfEscapedTextAndSpecialFloats" {
+  let module = parsed("global $s: &str = const str \"tab\\t quote\\\" \\u\{1}\"\nglobal $n: f64 = const f64 NaN\nglobal $i: f32 = const f32 -inf\nglobal $e: f64 = const f64 1e-300\n");
+
+  assert(printModule(module)
+    == "global $s: &str = const str \"tab\\t quote\\\" \\u\{1}\"\nglobal $n: f64 = const f64 NaN\nglobal $i: f32 = const f32 -inf\nglobal $e: f64 = const f64 1e-300\n");
+
+  assert(Result.isOk(verifyModule(module)));
+}
+
+test "rejectsAnAtomicOperationOnAFloatPlace" {
+  assertRejected("fn @f(_0: &f64) -> f64 \{\n  let _1: f64\nbb0:\n  _1 = atomic_load _0.*\n  return copy _1\n}\n", VerifyErrorKind.TypeMismatch);
+  assertRejected("fn @f(_0: &f64) -> unit \{\nbb0:\n  atomic_store _0.*, const f64 1.0\n  return const unit\n}\n", VerifyErrorKind.TypeMismatch);
+  assertRejected("fn @f(_0: &&i32, _1: &i32) -> unit \{\n  let _2: &i32\nbb0:\n  _2 = atomic_rmw add _0.*, copy _1\n  return const unit\n}\n", VerifyErrorKind.TypeMismatch);
+}
+
+test "rejectsAWriteThroughASharedReferenceToARecordThatIsNotACell" {
+  assertRejected("type %R = record \{ value: i32 }\nfn @f(_0: &%R) -> unit \{\nbb0:\n  _0.*.0 = const i32 1\n  return const unit\n}\n", VerifyErrorKind.InvalidWrite);
+}
+
+// The IR goldens (`tests/fixtures/ir/*.ir`) by file name, in name order.
+let irGoldens(): Vec<(String, String)> {
+  let mut files: Vec<(String, String)> = Vec.new();
+  let entries = Result.unwrap(Directory.list("../tests/fixtures/ir"));
+
+  for (let entry in entries) {
+    if (entry.name.endsWith(".ir")) {
+      Vec.push(mut files, (entry.name.clone(), Result.unwrap(File.readText(entry.path.text))));
+    }
+  }
+
+  return files;
+}
+
+test "acceptsEachGoldenParsingVerifyingAndPrintingBackUnchanged" {
+  let goldens = irGoldens();
+  assert(Vec.len(goldens) >= 5);
+  let mut failures: Vec<String> = Vec.new();
+
+  for (let golden in goldens) {
+    if (golden is (name, text)) {
+      match (parseModule(text)) {
+        | Err { error } => {
+            Vec.push(mut failures, "{name}: {error.text()}");
+          }
+        | Ok { value: module } => {
+            let verified = verifyModule(module);
+
+            if (verified is .Err { error }) {
+              Vec.push(mut failures, "{name} doesn't verify: {Vec.len(error)} errors");
+            }
+
+            if (printModule(module) != text) {
+              Vec.push(mut failures, "{name} prints back differently");
+            }
+          }
+      };
+    }
+  }
+
+  for (let failure in failures) {
+    print(failure);
+  }
+
+  assert(Vec.len(failures) == 0);
+}
+
+// Every IR construct, by name; `moduleConstructs` gives the ones a module
+// uses.
+let allConstructs(): Vec<String> {
+  let names: Array<str, 114> = [
+    "file",
+    "record",
+    "record_repr_c",
+    "record_align",
+    "record_flatten",
+    "union",
+    "union_codes",
+    "type_drop",
+    "dyn",
+    "vtable",
+    "vtable_drop",
+    "global",
+    "global_mut",
+    "global_import",
+    "global_export",
+    "extern",
+    "function_export_c",
+    "instance",
+    "loc",
+    "local_name",
+    "assign",
+    "drop",
+    "goto",
+    "branch",
+    "switch",
+    "call_direct",
+    "call_indirect",
+    "call_dynamic",
+    "call_never",
+    "return",
+    "abort_overflow",
+    "abort_divide_by_zero",
+    "abort_bounds",
+    "abort_panic",
+    "abort_boundary",
+    "abort_unreachable",
+    "abort_assert",
+    "copy",
+    "move",
+    "const_unit",
+    "const_bool",
+    "const_char",
+    "const_int",
+    "const_float",
+    "const_str",
+    "const_bytes",
+    "const_fn",
+    "binary",
+    "checked",
+    "neg",
+    "not",
+    "floor",
+    "ceil",
+    "round",
+    "trunc",
+    "compare",
+    "cast_int_to_int",
+    "cast_int_to_float",
+    "cast_float_to_int",
+    "cast_float_to_float",
+    "cast_array_to_slice",
+    "ref",
+    "ref_mut",
+    "aggregate_record",
+    "aggregate_tuple",
+    "aggregate_variant",
+    "aggregate_array",
+    "aggregate_box",
+    "repeat",
+    "free",
+    "type_box",
+    "type_buffer",
+    "resize",
+    "move_slots",
+    "atomic_store",
+    "empty_buffer",
+    "make_slice",
+    "make_slice_mut",
+    "make_str",
+    "collection_list",
+    "collection_text",
+    "collection_arena",
+    "type_arena_box",
+    "type_arena_buffer",
+    "empty_buffer_in",
+    "reserve",
+    "try_resize",
+    "collection_table",
+    "collection_handle",
+    "collection_cell",
+    "table_resize",
+    "try_table_resize",
+    "column",
+    "discriminant",
+    "atomic_load",
+    "atomic_rmw",
+    "cmpxchg",
+    "make_dyn",
+    "length",
+    "field",
+    "variant",
+    "deref",
+    "index",
+    "type_ptr",
+    "type_array",
+    "type_slice",
+    "type_str",
+    "type_tuple",
+    "type_fn",
+    "type_dyn",
+    "type_named",
+    "type_float",
+    "type_char",
+    "type_never",
+  ];
+
+  let mut all: Vec<String> = Vec.new();
+
+  for (let name in names) {
+    Vec.push(mut all, String.from(name));
+  }
+
+  return all;
+}
+
+let pick(condition: bool, yes: str, no: str): str {
+  if (condition) {
+    return yes;
+  }
+
+  return no;
+}
+
+let addConstruct(mut found: Vec<String>, name: str): unit {
+  let mut known = false;
+
+  for (let existing in found) {
+    known = known || existing == name;
+  }
+
+  if (!known) {
+    Vec.push(mut found, String.from(name));
+  }
+}
+
+let placeConstructs(place: IrPlace, mut found: Vec<String>): unit {
+  for (let projection in place.projections) {
+    if (projection is .Field { index: _ }) {
+      addConstruct(mut found, "field");
+    }
+    else if (projection is .Variant { index: _ }) {
+      addConstruct(mut found, "variant");
+    }
+    else if (projection is .Deref) {
+      addConstruct(mut found, "deref");
+    }
+    else {
+      addConstruct(mut found, "index");
+    }
+  }
+}
+
+let constantConstruct(constant: Constant): str {
+  if (constant is .Unit) {
+    return "const_unit";
+  }
+
+  if (constant is .Bool { value: _ }) {
+    return "const_bool";
+  }
+
+  if (constant is .Char { value: _ }) {
+    return "const_char";
+  }
+
+  if (constant is .Int { value: _, kind: _ }) {
+    return "const_int";
+  }
+
+  if (constant is .Float { value: _, kind: _ }) {
+    return "const_float";
+  }
+
+  if (constant is .Str { value: _ }) {
+    return "const_str";
+  }
+
+  if (constant is .Bytes { value: _ }) {
+    return "const_bytes";
+  }
+
+  return "const_fn";
+}
+
+let operandConstructs(operand: Operand, mut found: Vec<String>): unit {
+  if (operand is .Copy { place }) {
+    addConstruct(mut found, "copy");
+    placeConstructs(place, mut found);
+  }
+  else if (operand is .Move { place }) {
+    addConstruct(mut found, "move");
+    placeConstructs(place, mut found);
+  }
+  else if (operand is .Const { value }) {
+    addConstruct(mut found, constantConstruct(value));
+  }
+}
+
+let optionalPlaceConstructs(place: Option<IrPlace>, mut found: Vec<String>): unit {
+  if (place is .Some { value }) {
+    placeConstructs(value, mut found);
+  }
+}
+
+let rvalueConstructs(rvalue: Rvalue, mut found: Vec<String>): unit {
+  if (rvalue is .Use { operand }) {
+    operandConstructs(operand, mut found);
+  }
+  else if (rvalue is .Binary { op: _, left, right }) {
+    addConstruct(mut found, "binary");
+    operandConstructs(left, mut found);
+    operandConstructs(right, mut found);
+  }
+  else if (rvalue is .Repeat { operand, count: _ }) {
+    addConstruct(mut found, "repeat");
+    operandConstructs(operand, mut found);
+  }
+  else if (rvalue is .Checked { op: _, left, right }) {
+    addConstruct(mut found, "checked");
+    operandConstructs(left, mut found);
+    operandConstructs(right, mut found);
+  }
+  else if (rvalue is .Unary { op, operand }) {
+    if (op is .Neg) {
+      addConstruct(mut found, "neg");
+    }
+    else if (op is .Not) {
+      addConstruct(mut found, "not");
+    }
+    else if (op is .Floor) {
+      addConstruct(mut found, "floor");
+    }
+    else if (op is .Ceil) {
+      addConstruct(mut found, "ceil");
+    }
+    else if (op is .Round) {
+      addConstruct(mut found, "round");
+    }
+    else {
+      addConstruct(mut found, "trunc");
+    }
+
+    operandConstructs(operand, mut found);
+  }
+  else if (rvalue is .Compare { op: _, left, right }) {
+    addConstruct(mut found, "compare");
+    operandConstructs(left, mut found);
+    operandConstructs(right, mut found);
+  }
+  else if (rvalue is .Cast { kind, operand, target: _ }) {
+    if (kind is .IntToInt) {
+      addConstruct(mut found, "cast_int_to_int");
+    }
+    else if (kind is .IntToFloat) {
+      addConstruct(mut found, "cast_int_to_float");
+    }
+    else if (kind is .FloatToInt) {
+      addConstruct(mut found, "cast_float_to_int");
+    }
+    else if (kind is .FloatToFloat) {
+      addConstruct(mut found, "cast_float_to_float");
+    }
+    else if (kind is .Bits) {
+      addConstruct(mut found, "cast_bits");
+    }
+    else if (kind is .ArrayToSlice) {
+      addConstruct(mut found, "cast_array_to_slice");
+    }
+    else {
+      addConstruct(mut found, "cast_address");
+    }
+
+    operandConstructs(operand, mut found);
+  }
+  else if (rvalue is .Ref { mutable, place }) {
+    addConstruct(mut found, pick(mutable, "ref_mut", "ref"));
+    placeConstructs(place, mut found);
+  }
+  else if (rvalue is .Aggregate { kind, operands }) {
+    if (kind is .Record { ty: _ }) {
+      addConstruct(mut found, "aggregate_record");
+    }
+    else if (kind is .Tuple) {
+      addConstruct(mut found, "aggregate_tuple");
+    }
+    else if (kind is .Variant { ty: _, variant: _ }) {
+      addConstruct(mut found, "aggregate_variant");
+    }
+    else if (kind is .Array { element: _ }) {
+      addConstruct(mut found, "aggregate_array");
+    }
+    else {
+      addConstruct(mut found, "aggregate_box");
+    }
+
+    for (let operand in operands) {
+      operandConstructs(operand, mut found);
+    }
+  }
+  else if (rvalue is .AtomicLoad { place }) {
+    addConstruct(mut found, "atomic_load");
+    placeConstructs(place, mut found);
+  }
+  else if (rvalue is .AtomicRmw { op: _, place, operand }) {
+    addConstruct(mut found, "atomic_rmw");
+    placeConstructs(place, mut found);
+    operandConstructs(operand, mut found);
+  }
+  else if (rvalue is .CompareExchange { place, expected, new }) {
+    addConstruct(mut found, "cmpxchg");
+    placeConstructs(place, mut found);
+    operandConstructs(expected, mut found);
+    operandConstructs(new, mut found);
+  }
+  else if (rvalue is .Discriminant { place }) {
+    addConstruct(mut found, "discriminant");
+    placeConstructs(place, mut found);
+  }
+  else if (rvalue is .MakeDyn { pointer, vtable: _ }) {
+    addConstruct(mut found, "make_dyn");
+    operandConstructs(pointer, mut found);
+  }
+  else if (rvalue is .Length { operand }) {
+    addConstruct(mut found, "length");
+    operandConstructs(operand, mut found);
+  }
+  else if (rvalue is .EmptyBuffer { element: _, arena }) {
+    if (arena is .Some { value }) {
+      addConstruct(mut found, "empty_buffer_in");
+      operandConstructs(value, mut found);
+    }
+    else {
+      addConstruct(mut found, "empty_buffer");
+    }
+  }
+  else if (rvalue is .Reserve { ty: _, arena }) {
+    addConstruct(mut found, "reserve");
+
+    if (arena is .Some { value }) {
+      operandConstructs(value, mut found);
+    }
+  }
+  else if (rvalue is .MakeSlice { kind, start, length }) {
+    if (kind is .Shared) {
+      addConstruct(mut found, "make_slice");
+    }
+    else if (kind is .Mutable) {
+      addConstruct(mut found, "make_slice_mut");
+    }
+    else {
+      addConstruct(mut found, "make_str");
+    }
+
+    placeConstructs(start, mut found);
+    operandConstructs(length, mut found);
+  }
+  else if (rvalue is .Column { row: _, column: _, columns, capacity }) {
+    addConstruct(mut found, "column");
+    operandConstructs(columns, mut found);
+    operandConstructs(capacity, mut found);
+  }
+}
+
+let statementConstructs(kind: StatementKind, mut found: Vec<String>): unit {
+  if (kind is .Assign { place, value }) {
+    addConstruct(mut found, "assign");
+    placeConstructs(place, mut found);
+    rvalueConstructs(value, mut found);
+  }
+  else if (kind is .Drop { place }) {
+    addConstruct(mut found, "drop");
+    placeConstructs(place, mut found);
+  }
+  else if (kind is .Free { place }) {
+    addConstruct(mut found, "free");
+    placeConstructs(place, mut found);
+  }
+  else if (kind is .Resize { buffer, old, new, ok }) {
+    addConstruct(mut found, pick(Option.isSome(ok), "try_resize", "resize"));
+    optionalPlaceConstructs(ok, mut found);
+    placeConstructs(buffer, mut found);
+    operandConstructs(old, mut found);
+    operandConstructs(new, mut found);
+  }
+  else if (kind is .AtomicStore { place, value }) {
+    addConstruct(mut found, "atomic_store");
+    placeConstructs(place, mut found);
+    operandConstructs(value, mut found);
+  }
+  else if (kind is .MoveSlots { source, target, count }) {
+    addConstruct(mut found, "move_slots");
+    placeConstructs(source, mut found);
+    placeConstructs(target, mut found);
+    operandConstructs(count, mut found);
+  }
+  else if (kind is .TableResize { row: _, columns, count, old, new, ok }) {
+    addConstruct(mut found, pick(Option.isSome(ok), "try_table_resize", "table_resize"));
+    optionalPlaceConstructs(ok, mut found);
+    placeConstructs(columns, mut found);
+    operandConstructs(count, mut found);
+    operandConstructs(old, mut found);
+    operandConstructs(new, mut found);
+  }
+}
+
+let terminatorConstructs(kind: TerminatorKind, mut found: Vec<String>): unit {
+  if (kind is .Goto { target: _ }) {
+    addConstruct(mut found, "goto");
+  }
+  else if (kind is .Branch { condition, then: _, otherwise: _ }) {
+    addConstruct(mut found, "branch");
+    operandConstructs(condition, mut found);
+  }
+  else if (kind is .Switch { value, cases: _, default: _ }) {
+    addConstruct(mut found, "switch");
+    operandConstructs(value, mut found);
+  }
+  else if (kind is .Call { callee, args, destination: _, next }) {
+    if (callee is .Direct { symbol: _ }) {
+      addConstruct(mut found, "call_direct");
+    }
+    else if (callee is .Indirect { pointer: _ }) {
+      addConstruct(mut found, "call_indirect");
+    }
+    else {
+      addConstruct(mut found, "call_dynamic");
+    }
+
+    if (Option.isNone(next)) {
+      addConstruct(mut found, "call_never");
+    }
+
+    for (let arg in args) {
+      operandConstructs(arg, mut found);
+    }
+  }
+  else if (kind is .Return { value }) {
+    addConstruct(mut found, "return");
+    operandConstructs(value, mut found);
+  }
+  else if (kind is .Abort { kind: abort }) {
+    if (abort is .Overflow) {
+      addConstruct(mut found, "abort_overflow");
+    }
+    else if (abort is .DivideByZero) {
+      addConstruct(mut found, "abort_divide_by_zero");
+    }
+    else if (abort is .Bounds { index: _, length: _ }) {
+      addConstruct(mut found, "abort_bounds");
+    }
+    else if (abort is .Panic { message: _ }) {
+      addConstruct(mut found, "abort_panic");
+    }
+    else if (abort is .Boundary { offset: _ }) {
+      addConstruct(mut found, "abort_boundary");
+    }
+    else if (abort is .Unreachable) {
+      addConstruct(mut found, "abort_unreachable");
+    }
+    else {
+      addConstruct(mut found, "abort_assert");
+    }
+  }
+}
+
+let typeConstructs(ty: IrType, mut found: Vec<String>): unit {
+  if (ty is .Ptr { mutable: _, target }) {
+    addConstruct(mut found, "type_ptr");
+    typeConstructs(target, mut found);
+  }
+  else if (ty is .Box { value }) {
+    addConstruct(mut found, "type_box");
+    typeConstructs(value, mut found);
+  }
+  else if (ty is .Buffer { element }) {
+    addConstruct(mut found, "type_buffer");
+    typeConstructs(element, mut found);
+  }
+  else if (ty is .ArenaBox { value }) {
+    addConstruct(mut found, "type_arena_box");
+    typeConstructs(value, mut found);
+  }
+  else if (ty is .ArenaBuffer { element }) {
+    addConstruct(mut found, "type_arena_buffer");
+    typeConstructs(element, mut found);
+  }
+  else if (ty is .Array { element, length: _ }) {
+    addConstruct(mut found, "type_array");
+    typeConstructs(element, mut found);
+  }
+  else if (ty is .Slice { element }) {
+    addConstruct(mut found, "type_slice");
+    typeConstructs(element, mut found);
+  }
+  else if (ty is .Str) {
+    addConstruct(mut found, "type_str");
+  }
+  else if (ty is .Tuple { elements }) {
+    addConstruct(mut found, "type_tuple");
+
+    for (let element in elements) {
+      typeConstructs(element, mut found);
+    }
+  }
+  else if (ty is .Fn { signature }) {
+    addConstruct(mut found, "type_fn");
+
+    for (let param in signature.params) {
+      typeConstructs(param, mut found);
+    }
+
+    typeConstructs(signature.result, mut found);
+  }
+  else if (ty is .Dyn { index: _ }) {
+    addConstruct(mut found, "type_dyn");
+  }
+  else if (ty is .Named { index: _ }) {
+    addConstruct(mut found, "type_named");
+  }
+  else if (ty is .Float { kind: _ }) {
+    addConstruct(mut found, "type_float");
+  }
+  else if (ty is .Char) {
+    addConstruct(mut found, "type_char");
+  }
+  else if (ty is .Never) {
+    addConstruct(mut found, "type_never");
+  }
+}
+
+let collectionConstructs(def: TypeDef, mut found: Vec<String>): unit {
+  if (def.collection is .Some { value }) {
+    if (value is .List) {
+      addConstruct(mut found, "collection_list");
+    }
+    else if (value is .Text) {
+      addConstruct(mut found, "collection_text");
+    }
+    else if (value is .Arena) {
+      addConstruct(mut found, "collection_arena");
+    }
+    else if (value is .Table { row: _ }) {
+      addConstruct(mut found, "collection_table");
+    }
+    else if (value is .Handle) {
+      addConstruct(mut found, "collection_handle");
+    }
+    else {
+      addConstruct(mut found, "collection_cell");
+    }
+  }
+}
+
+let typeDefConstructs(def: TypeDef, mut found: Vec<String>): unit {
+  collectionConstructs(def, mut found);
+
+  if (Option.isSome(def.drop)) {
+    addConstruct(mut found, "type_drop");
+  }
+
+  let kind: View<TypeDefKind> = def.kind;
+
+  if (kind is .Record { fields }) {
+    if (Option.isSome(def.align)) {
+      addConstruct(mut found, "record_align");
+    }
+
+    if (Vec.len(def.flatten) > 0) {
+      addConstruct(mut found, "record_flatten");
+    }
+
+    addConstruct(mut found, pick(def.repr is .C, "record_repr_c", "record"));
+
+    for (let field in fields) {
+      typeConstructs(field.ty, mut found);
+    }
+  }
+  else if (kind is .Union { variants }) {
+    addConstruct(mut found, pick(def.repr is .Int { kind: _ }, "union_codes", "union"));
+
+    for (let variant in variants) {
+      for (let field in variant.fields) {
+        typeConstructs(field.ty, mut found);
+      }
+    }
+  }
+}
+
+let functionConstructs(function: IrFunction, mut found: Vec<String>): unit {
+  if (function.linkage == Linkage.Export && function.abi == Abi.C) {
+    addConstruct(mut found, "function_export_c");
+  }
+
+  if (Option.isSome(function.instance)) {
+    addConstruct(mut found, "instance");
+  }
+
+  if (Option.isSome(function.loc)) {
+    addConstruct(mut found, "loc");
+  }
+
+  typeConstructs(function.result, mut found);
+
+  for (let local in function.locals) {
+    typeConstructs(local.ty, mut found);
+
+    if (Option.isSome(local.name)) {
+      addConstruct(mut found, "local_name");
+    }
+  }
+
+  for (let block in function.blocks) {
+    for (let statement in block.statements) {
+      if (Option.isSome(statement.loc)) {
+        addConstruct(mut found, "loc");
+      }
+
+      statementConstructs(statement.kind, mut found);
+    }
+
+    terminatorConstructs(block.terminator.kind, mut found);
+  }
+}
+
+// The constructs `module` uses.
+let moduleConstructs(module: IrModule, mut found: Vec<String>): unit {
+  if (Vec.len(module.files) > 0) {
+    addConstruct(mut found, "file");
+  }
+
+  for (let def in module.types) {
+    typeDefConstructs(def, mut found);
+  }
+
+  if (Vec.len(module.dyns) > 0) {
+    addConstruct(mut found, "dyn");
+  }
+
+  for (let vtable in module.vtables) {
+    addConstruct(mut found, "vtable");
+
+    if (Option.isSome(vtable.drop)) {
+      addConstruct(mut found, "vtable_drop");
+    }
+  }
+
+  for (let global in module.globals) {
+    typeConstructs(global.ty, mut found);
+
+    if (global.linkage == Linkage.Import) {
+      addConstruct(mut found, "global_import");
+    }
+    else if (global.linkage == Linkage.Export) {
+      addConstruct(mut found, "global_export");
+    }
+    else if (global.mutable) {
+      addConstruct(mut found, "global_mut");
+    }
+    else {
+      addConstruct(mut found, "global");
+    }
+
+    if (global.init is .Some { value }) {
+      if (value is .Bytes { value: _ }) {
+        addConstruct(mut found, "const_bytes");
+      }
+    }
+  }
+
+  for (let item in module.externs) {
+    addConstruct(mut found, "extern");
+
+    for (let param in item.signature.params) {
+      typeConstructs(param, mut found);
+    }
+  }
+
+  for (let function in module.functions) {
+    functionConstructs(function, mut found);
+  }
+}
+
+test "acceptsGoldensThatCoverEveryIrConstruct" {
+  let mut covered: Vec<String> = Vec.new();
+
+  let goldens = irGoldens();
+
+  for (let golden in goldens) {
+    if (golden is (name, text)) {
+      moduleConstructs(parsed(text), mut covered);
+    }
+  }
+
+  let all = allConstructs();
+  let mut missing: Vec<String> = Vec.new();
+
+  for (let name in all) {
+    let mut found = false;
+
+    for (let used in covered) {
+      found = found || used == name;
+    }
+
+    if (!found) {
+      Vec.push(mut missing, String.from(name));
+    }
+  }
+
+  for (let name in missing) {
+    print("no golden uses {name}");
+  }
+
+  assert(Vec.len(missing) == 0);
+  let mut unknown: Vec<String> = Vec.new();
+
+  for (let used in covered) {
+    let mut found = false;
+
+    for (let name in all) {
+      found = found || used == name;
+    }
+
+    if (!found) {
+      Vec.push(mut unknown, used.clone());
+    }
+  }
+
+  for (let name in unknown) {
+    print("the list lacks {name}");
+  }
+
+  assert(Vec.len(unknown) == 0);
+}

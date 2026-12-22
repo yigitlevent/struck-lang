@@ -1,0 +1,458 @@
+import driver:tree_text(treeText);
+import lexer(lex);
+import parser(parse);
+
+
+let parseText(file: str, text: str): ParseOutput {
+  let source = Result.unwrap(SourceFile.new(String.from(file), String.from(text)));
+  return parse(source, lex(source));
+}
+
+let parseCode(text: str): ParseOutput { return parseText("test.sr", text); }
+
+let parseSchema(text: str): ParseOutput { return parseText("test.srd", text); }
+
+// The codes of `output`'s diagnostics, joined with commas.
+let codes(output: ParseOutput): String {
+  let mut joined = String.new();
+
+  for (let diagnostic in output.diagnostics) {
+    if (String.len(joined) > 0) {
+      String.push(mut joined, ",");
+    }
+
+    String.push(mut joined, diagnostic.code);
+  }
+
+  return joined;
+}
+
+let hasCode(output: ParseOutput, code: str): bool {
+  for (let diagnostic in output.diagnostics) {
+    if (diagnostic.code == code) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+let clean(output: ParseOutput): bool { return Vec.len(output.diagnostics) == 0; }
+
+// Whether the printed tree of `output` holds `needle`.
+let treeHas(output: ParseOutput, needle: str): bool {
+  let text = treeText(output.tree);
+  return text.contains(needle);
+}
+
+// How many lines of the printed tree start with `prefix` once indentation is
+// left out.
+let countLines(output: ParseOutput, prefix: str): usize {
+  let text = treeText(output.tree);
+  let mut count: usize = 0;
+
+  for (let line in text.lines()) {
+    if (line.trim().startsWith(prefix)) {
+      count = count + 1;
+    }
+  }
+
+  return count;
+}
+
+// Where the first `needle` of `text` is, as the tree prints a span.
+let at(text: str, needle: str): String {
+  let start = Option.unwrap(text.find(needle));
+  return "{start} {start + String.len(needle)}";
+}
+
+// The `needle` of the printed tree comes before `later`.
+let before(output: ParseOutput, needle: str, later: str): bool {
+  let text = treeText(output.tree);
+  return Option.unwrap(text.find(needle)) < Option.unwrap(text.find(later));
+}
+
+// ---- pattern ----
+
+// A match arm ends at its `}`: no `;` needs to follow it.
+test "acceptsALastMatchArmWithoutASemicolon" {
+  let output = parseCode("let f(s: Shape): i32 \{ return match (s) \{ Circle => \{ 1 } Square => \{ 2 } }; }");
+  assert(countLines(output, "Arm ") == 2);
+  assert(clean(output));
+}
+
+// `Circle c` binds the payload.
+test "acceptsParsingAPayloadBindingPattern" {
+  let output = parseCode("let f(s: Shape): i32 \{ return match (s) \{ Circle c => \{ 1 } }; }");
+  assert(clean(output));
+  assert(treeHas(output, "VariantPattern 42 50 id=2097154 path=\"Circle\" payload=binding name=\"c\""));
+}
+
+// `_` skips a field or element.
+test "acceptsIgnoreInsideAPattern" {
+  let output = parseCode("let f(s: Shape): i32 \{ return match (s) \{ Circle \{ radius: _ } => \{ 1 } }; }");
+  assert(clean(output));
+  assert(treeHas(output, "path=\"Circle\" payload=record\n                  FieldPattern 51 60 id=2097154 name=\"radius\"\n                    IgnorePattern 59 60"));
+}
+
+// The C-style loop step accepts compound assignment.
+test "acceptsCompoundAssignmentAsAForLoopStep" {
+  let output = parseCode("let f() \{ for (let mut i = 0; i < 3; i += 1) \{ } }");
+  assert(clean(output));
+}
+
+// A tuple pattern in a `for` header destructures each element, as
+// `let (i, x) = element;` at the top of the body would.
+test "acceptsATuplePatternInAForHeader" {
+  let output = parseCode("let main() \{ for (let (i, (x, _)) in pairs) \{ use(i, x); } }");
+  assert(clean(output));
+  assert(treeHas(output, "ForEach 13 58 bindingId=2097163 binding=\"(i, (x, _))\""));
+  // The body starts with the destructuring of the element.
+  assert(treeHas(output, "Block 44 58\n              Destructure 22 33\n                TuplePattern 22 33"));
+}
+
+test "rejectsARefutableOrMutableForPattern" {
+  assert(codes(parseCode("let main() \{ for (let (1, x) in pairs) \{ } }")) == "P0015");
+  assert(codes(parseCode("let main() \{ for (let mut (i, x) in pairs) \{ } }")) == "P0015");
+}
+
+// 06 §15.10 "Let-else": `let <pattern> = <value> else <block>;` is a `match`
+// over the rest of the block, the `else` block its `_` arm.
+test "acceptsLetElseAsAMatchOverTheRestOfTheBlock" {
+  let text = "let f(o: Option<i32>): i32 \{\n  let n = 1;\n  let .Some(x) = o else \{\n    return 0;\n  };\n  let y = x + n;\n  return y;\n}\n";
+  let output = parseCode(text);
+  assert(clean(output));
+  // The binding `n`, then the match statement.
+  assert(countLines(output, "ExpressionStatement ") == 1);
+  assert(treeHas(output, "Binding 31 41 id=2097153"));
+  let whole = at(text, "let .Some(x) = o else \{\n    return 0;\n  };");
+  assert(treeHas(output, "ExpressionStatement {whole} discarded=false\n            Match {whole} "));
+  assert(treeHas(output, "Name 59 60 id=2097156"));
+  assert(countLines(output, "Arm ") == 2);
+  assert(countLines(output, "fromLetElse=true") == 0);
+  let arm = at(text, ".Some(x)");
+  assert(treeHas(output, "fromLetElse=true\n                VariantPattern {arm}"));
+  assert(!treeHas(output, "fromLetElse=false"));
+  // The first arm holds the rest of the block: `let y` and `return y`.
+  assert(treeHas(output, "Block 86 117\n                  Binding 89 103"));
+  assert(treeHas(output, "Return 106 115"));
+  // The second arm is the `_` arm, over the `else` block.
+  assert(treeHas(output, "IgnorePattern 61 65"));
+  let otherwise = at(text, "\{\n    return 0;\n  }");
+  assert(treeHas(output, "Block {otherwise}"));
+}
+
+test "acceptsLetElseWithAQualifiedVariantAndATuple" {
+  let first = parseCode("let f(s: Shape): i32 \{ let Shape.Circle \{ r } = s else \{ return 0; }; return r; }");
+  assert(clean(first));
+  assert(countLines(first, "ExpressionStatement ") == 1);
+  assert(countLines(first, "Match ") == 1);
+  assert(countLines(first, "Binding ") == 0);
+  let second = parseCode("let f(p: (i32, Option<i32>)): i32 \{ let (a, .Some(b)) = p else \{ return 0; }; return a + b; }");
+  assert(clean(second));
+  assert(countLines(second, "ExpressionStatement ") == 1);
+  assert(countLines(second, "Match ") == 1);
+  assert(countLines(second, "Binding ") == 0);
+}
+
+test "rejectsLetElseWithoutABlock" {
+  assert(hasCode(parseCode("let f(o: Option<i32>): i32 \{ let .Some(x) = o; return x; }"), "P0001"));
+  assert(hasCode(parseCode("let f(o: Option<i32>): i32 \{ let .Some(x) = o else; return x; }"), "P0001"));
+}
+
+// ---- variants and patterns ----
+
+// A dot variant with `payload` and `count` values (positional or field).
+let variantHas(text: str, payload: str, valuePrefix: str, count: usize): bool {
+  let output = parseCode(text);
+
+  return
+    clean(output)
+    && treeHas(output, "Variant ")
+    && treeHas(output, "payload={payload}")
+    && countLines(output, valuePrefix) == count;
+}
+
+test "acceptsDotVariantsWithNoPayloadAPositionOrFields" {
+  assert(variantHas("let value = .None;", "none", "Literal ", 0));
+  assert(variantHas("let value = .Some(1);", "positional", "Literal ", 1));
+  assert(variantHas("let value = .Overflow \{ at: 3 };", "record", "FieldInitializer ", 1));
+}
+
+test "acceptsOrPatternsGuardsAndPositionalPayloadsInArms" {
+  let output = parseCode("let value = match (s) \{ .Circle \{ r } | .Square \{ side: r } if (r > 1) => \{ r } Some(n) => \{ n } .Dot => \{ 0 } };");
+  assert(clean(output));
+  assert(countLines(output, "Arm ") == 3);
+  assert(treeHas(output, "OrPattern 24 59 id=6\n            VariantPattern 24 37"));
+  assert(treeHas(output, "VariantPattern 40 59"));
+  assert(treeHas(output, "Guard\n            Binary 64 69"));
+  assert(treeHas(output, "path=\"Some\" payload=positional"));
+}
+
+// 06 §15.05 "Or-patterns": an arm may start with `|`.
+test "acceptsALeadingBarBeforeAnArm" {
+  let output = parseCode("let value = match (s) \{ | .Circle | .Square => \{ 1 } | .Dot => \{ 0 } };");
+  assert(clean(output));
+  assert(countLines(output, "Arm ") == 2);
+  // The first arm is one or-pattern of two variants, the second one variant.
+  assert(countLines(output, "OrPattern ") == 1);
+  assert(countLines(output, "VariantPattern ") == 3);
+  assert(treeHas(output, "Arm 24 "));
+  assert(before(output, "OrPattern", "path=\"Dot\""));
+}
+
+test "acceptsAnOrPatternBindingOneNodeInEachPattern" {
+  let output = parseCode("let value = match (s) \{ .Circle \{ r } | .Square \{ side: r } => \{ r } };");
+  assert(treeHas(output, "OrPattern "));
+  // `r` declares one binding: both patterns name node 1.
+  assert(treeHas(output, "FieldPattern 34 35 id=1 name=\"r\""));
+  assert(treeHas(output, "BindingPattern 56 57 id=1 name=\"r\""));
+}
+
+test "acceptsIsAtComparisonPrecedenceUnderAnd" {
+  let output = parseCode("let value = o is .Some(n) && n > 2;");
+  assert(clean(output));
+  assert(treeHas(output, "Binary 12 34 id=7 operator=And\n        Is 12 25"));
+}
+
+test "acceptsAnOrPatternOnTheRightOfIs" {
+  let output = parseCode("let value = s is .Circle \{ r: _ } | .Dot;");
+  assert(clean(output));
+  assert(treeHas(output, "Is "));
+  assert(before(output, "Is ", "OrPattern"));
+  assert(countLines(output, "OrPattern ") == 1);
+}
+
+test "rejectsATrailingBarInAnOrPattern" {
+  // A `|` needs a pattern after it.
+  let output = parseCode("let value = match (s) \{ .Circle | => \{ 1 } .Dot => \{ 0 } };");
+  assert(hasCode(output, "P0001"));
+}
+
+test "acceptsIsUnderNotAsTheOperandOfNot" {
+  let output = parseCode("let value = !(x is .Some(n));");
+  assert(clean(output));
+  // `!` applies to the whole test.
+  assert(treeHas(output, "operator=Not\n        Is 13 28"));
+}
+
+// ---- recovery ----
+
+test "acceptsRecoveringToLaterDeclarationsAfterInvalidExpression" {
+  let output = parseCode("let bad = ; let good = 2; let also_bad = ; let last = 3;");
+  assert(Vec.len(output.diagnostics) == 2);
+  assert(Vec.len(output.tree.declarations) == 2);
+  assert(countLines(output, "Binding ") == 2);
+  assert(treeHas(output, "name=\"good\""));
+  assert(treeHas(output, "name=\"last\""));
+  assert(before(output, "name=\"good\"", "name=\"last\""));
+}
+
+test "acceptsRecoveringAtStatementBoundariesWithoutLosingLaterStatements" {
+  let output = parseCode("let run() \{ let broken = ; let good = 1; let also_broken = ; let last = 2; }");
+  assert(Vec.len(output.diagnostics) == 2);
+  assert(countLines(output, "Function ") == 1);
+  assert(countLines(output, "Binding ") == 2);
+  assert(treeHas(output, "name=\"good\""));
+  assert(treeHas(output, "name=\"last\""));
+  assert(before(output, "name=\"good\"", "name=\"last\""));
+}
+
+test "rejectsUnexpectedTokenWithExactSourceSpan" {
+  let output = parseCode("let value = ;");
+  let mut found = false;
+
+  for (let diagnostic in output.diagnostics) {
+    if (!found && diagnostic.code == "P0001") {
+      found = true;
+      assert(diagnostic.primary.startByte == 12);
+      assert(diagnostic.primary.endByte == 13);
+    }
+  }
+
+  assert(found);
+}
+
+test "rejectsChainedRelationalComparisons" {
+  let output = parseCode("let check() \{ let value = a < b < c; }");
+  let mut found = false;
+
+  for (let diagnostic in output.diagnostics) {
+    found = found || diagnostic.message == "relational comparisons cannot be chained";
+  }
+
+  assert(found);
+}
+
+test "acceptsParsingPubFieldsInSrdFiles" {
+  let output = parseSchema("type Bin = \{ x: i32; pub value: i32; }");
+  assert(clean(output));
+  assert(treeHas(output, "Record\n        Field 13 19 name=\"x\" pub=false"));
+  assert(treeHas(output, "Field 25 35 name=\"value\" pub=true"));
+}
+
+test "acceptsRecoveryStoppingAtAStatementOnTheNextLine" {
+  // The broken `let` ends at the line's end, not at the next `;`.
+  let output = parseCode("let main(): i32 \{\n    let x = (1 +\n    let a = 1;\n    return a;\n}");
+  assert(!clean(output));
+  // The `let a` and the `return` survive.
+  assert(countLines(output, "Binding ") == 1);
+  assert(treeHas(output, "name=\"a\""));
+  assert(countLines(output, "Return ") == 1);
+}
+
+// 06 §15.03 rule 6: a function gives its result only with `return`, so a
+// value left bare before the body's `}` is P0033 at the value, with a proven
+// repair that writes the `return`.
+test "rejectsABareResultValueWithAReturnRepair" {
+  let text = "let area(w: i32, h: i32): i32 \{ w * h }";
+  let output = parseCode(text);
+  assert(codes(output) == "P0033");
+  let diagnostic: View<Diagnostic> = output.diagnostics[0];
+  let start = usize.fromLossy(diagnostic.primary.startByte);
+  let end = usize.fromLossy(diagnostic.primary.endByte);
+  assert(Option.unwrap(text.slice(start, end)) == "w * h");
+  assert(Vec.len(diagnostic.repairs) >= 1);
+  let repair: View<Repair> = diagnostic.repairs[0];
+  assert(repair.certainty == RepairCertainty.Proven);
+  assert(Vec.len(repair.edits) == 1);
+  assert(repair.edits[0].replacement == "return w * h;");
+  let begin = usize.fromLossy(repair.edits[0].range.startByte);
+  let to = usize.fromLossy(repair.edits[0].range.endByte);
+  let mut fixed = String.from(Option.unwrap(text.slice(0, begin)));
+  String.push(mut fixed, repair.edits[0].replacement.clone());
+  String.push(mut fixed, Option.unwrap(text.slice(to, String.len(text))));
+  // The repair parses.
+  assert(clean(parseCode(fixed)));
+  // A body with no result has nothing to return: the `;` is missing.
+  assert(codes(parseCode("let f() \{ g() } let g() \{ }")) == "P0001");
+}
+
+// ---- testing ----
+
+test "acceptsATestBlock" {
+  let text = "test \"circle\" \{\n    let r = 1;\n}\ntest \"square\" \{\n}";
+  let output = parseCode(text);
+  assert(clean(output));
+  // Two tests.
+  assert(Vec.len(output.tree.declarations) == 2);
+  // The name without quotes, and its range is the string.
+  let written = at(text, "\"circle\"");
+  assert(treeHas(output, "test=\"circle\"@5-13"));
+  assert(written == "5 13");
+  // A function no user can name, numbered in file order, with no parameters
+  // and no result.
+  assert(treeHas(output, "name=\"test#0\""));
+  assert(treeHas(output, "name=\"test#1\""));
+  assert(!treeHas(output, "Parameter "));
+  assert(!treeHas(output, "Result"));
+  // The declaration's range is the whole test.
+  let end = Option.unwrap(text.find("}\n")) + 1;
+  assert(treeHas(output, "Declaration 0 {end} "));
+}
+
+test "acceptsATestWithEffects" {
+  let output = parseCode("@effects(io)\ntest \"prints\" \{\n}");
+  assert(clean(output));
+  // The attribute marks the test.
+  assert(treeHas(output, "effects=io@0-12 test=\"prints\""));
+}
+
+test "rejectsTestAsAName" {
+  let output = parseCode("let skip(test: i32): i32 \{\n    return test;\n}");
+  // Each use, and nothing else.
+  assert(codes(output) == "P0025,P0025");
+
+  // Parsing goes on with the name.
+  assert(treeHas(output, "Parameter 9 17 id=0 name=\"test\"")
+    || treeHas(output, "name=\"test\" mode=Read"));
+}
+
+test "rejectsATestWithParameters" {
+  // A test takes no parameters.
+  assert(hasCode(parseCode("test \"any\" (n: i32) \{\n}"), "P0001"));
+}
+
+test "rejectsATestInASchemaFile" {
+  // A test is code.
+  assert(hasCode(parseSchema("test \"circle\" \{\n}"), "P0004"));
+}
+
+// ---- traits ----
+
+test "rejectsParsingBodylessImplInSrd" {
+  // Empty bodyless impl.
+  assert(clean(parseSchema("impl Bin = \{ }")));
+  // Bodyless method uses `let name(): Result;` syntax (no body).
+  let second = parseSchema("impl Bin = \{ let new(): Bin; }");
+  assert(clean(second));
+  assert(treeHas(second, "path=\"Bin\""));
+  assert(countLines(second, "Function ") == 1);
+  assert(countLines(second, "Body") == 0);
+  // Mixed: bodyless + full impl methods. A method body in `.srd` is reported
+  // but still parsed.
+  let third = parseSchema("impl Vec = \{\n    let size(): usize;\n    let extend(mut this);\n    let push(mut this, value: i32) \{ let x = value; }\n}");
+  assert(codes(third) == "P0008");
+  assert(countLines(third, "Function ") == 3);
+  assert(countLines(third, "Body") == 1);
+  // The body belongs to `push`, the third.
+  assert(before(third, "name=\"push\"", "Body"));
+  assert(before(third, "name=\"extend\"", "name=\"push\""));
+}
+
+test "rejectsBodylessImplInSr" {
+  assert(codes(parseCode("impl Bin = \{ let new(): Bin; }")) == "P0009");
+}
+
+// A trait method may have a default body, the one body a `.srd` file holds.
+test "acceptsATraitMethodWithABody" {
+  let output = parseSchema("trait Shape2d = \{ let area(this): f32; let describe(this): f32 \{ return this.area(); } }");
+  assert(clean(output));
+  assert(countLines(output, "Trait ") == 1);
+  assert(countLines(output, "Function ") == 2);
+  assert(countLines(output, "Body") == 1);
+  assert(before(output, "name=\"describe\"", "Body"));
+}
+
+// An impl method's body still belongs in the mirrored `.sr` file.
+test "rejectsAnImplMethodBodyInSrd" {
+  let output = parseSchema("type Bin = \{ v: i32; } impl Bin = \{ let get(this): i32 \{ return this.v; } }");
+  assert(codes(output) == "P0008");
+  assert(output.diagnostics[0].message.contains(".sr"));
+}
+
+// A `dyn Trait` states its drop effects.
+test "acceptsDropEffectsOnADynTrait" {
+  let output = parseCode("let take(s: Box<dyn Show @effects(io)>, r: dyn Show): unit \{ }");
+  assert(clean(output));
+  // Replaces: the tree text stands for the type's `written()` form; the
+  // `Show` inside the `Box` is dynamic with the effect `io`, the borrowed one
+  // has none.
+  assert(treeHas(output, "path=\"Show\" package=- references=- dynamic=true tuple=false effects=io"));
+  assert(treeHas(output, "path=\"Show\" package=- references=- dynamic=true tuple=false effects=- "));
+  let other = parseCode("let take(s: Box<dyn Show @inline>): unit \{ }");
+  assert(codes(other) == "P0001");
+}
+
+// `a..b` is a range, written bare only as an index (a sub-slice) or as what a
+// `for` loop iterates (06 §15.10), and otherwise in parentheses
+// (02 §07.06.04 "Sequences").
+test "acceptsRangesInIndexesAndForLoops" {
+  let output = parseCode("let run() \{ for (let i in 0..n + 1) \{ use(v[i]); } let s = v[1..Vec.len(v)]; }");
+  assert(clean(output));
+  // The loop iterates a range whose end is a sum.
+  assert(treeHas(output, "ForEach "));
+  assert(treeHas(output, "Range 26 34 id=2097156\n              Literal 26 27 id=2097152 integer \"0\"\n              Binary 29 34 id=2097155 operator=Add"));
+  // The index is a range.
+  assert(treeHas(output, "Index 59 75 id=2097170\n              Name 59 60 id=2097163 name=\"v\"\n              Range 61 74"));
+  assert(hasCode(parseCode("let run() \{ let r = 0..5; }"), "P0001"));
+  assert(hasCode(parseCode("let run() \{ f(0..5); }"), "P0001"));
+  assert(hasCode(parseCode("let run() \{ let t = (0..5, 1); }"), "P0001"));
+  assert(clean(parseCode("let run() \{ let r = (0..5); f((1..n + 1)); }")));
+}
+
+// A range's ends are additive expressions on both sides (06).
+test "rejectsAComparisonAsARangeStart" {
+  let output = parseCode("let f(v: Vec<bool>, a: usize) \{ let s = &v[a < 1..2]; }");
+  assert(hasCode(output, "P0001"));
+}

@@ -1,0 +1,282 @@
+import driver:test_helpers(writeFile);
+import project:packages(compilerVersion);
+import sai:json(copyJson);
+import sai:test_helpers(assertAbout, at, call, callError, callErrorText, canonicalAt, canonicalOf, defaultSource, defaultTypes, hasField, initializeAt, jsonAt, jsonText, lenAt, parsed, saiAt, saiProject, sameJson, textAt);
+import semantic(schemaVersion);
+import target(defaultTarget);
+
+
+// Fails the test with `why` when `holds` is false.
+let assertWhy(holds: bool, why: str): unit {
+  if (!holds) {
+    panic("assertion failed: {why}");
+  }
+}
+
+// The SAI error of `method`; any other outcome fails the test.
+let saiError(sai: Sai, method: str, params: str): SaiError {
+  return match (callError(sai, method, params)) {
+    | MethodNotFound => {
+        panic("expected an SAI error from {method}, got method not found")
+      }
+    | .InvalidParams { message } => {
+        panic("expected an SAI error from {method}, got invalid params: {message}")
+      }
+    | .Operation { error: failed } => {
+        failed
+      }
+    | .Internal { message } => {
+        panic("expected an SAI error from {method}, got internal: {message}")
+      }
+    | Cancelled => {
+        panic("expected an SAI error from {method}, got cancelled")
+      }
+  };
+}
+
+// Whether calling `method` with `params` fails for its parameters.
+let failsForParams(sai: Sai, method: str, move params: Json): bool {
+  return match (sai.dispatch(method, move params)) {
+    | Ok { value: _ } => { false }
+    | Err { error }   => { error is .InvalidParams { message: _ } }
+  };
+}
+
+// The JSON object `params` with a field `bogus` holding `true` added.
+let withBogus(params: str): Json {
+  let value = parsed(params);
+  let mut fields: Vec<JsonField> = Vec.new();
+
+  if (value is .Object { fields: found }) {
+    for (let field in found) {
+      Vec.push(mut fields, JsonField { key: field.key.clone(); value: copyJson(field.value) });
+    }
+  }
+
+  Vec.push(mut fields, JsonField { key: String.from("bogus"); value: Json.Bool { value: true } });
+  return Json.Object { fields: fields };
+}
+
+test "rejectsInitializingVersionAndUnknownParameterFields" {
+  let root = saiProject(defaultTypes(), defaultSource());
+  let sai = saiAt(root);
+  let result = call(sai, "sai.initialize", "\{\"supported_schema_versions\": [\"0.9.0\", \"1.3.0\", \"1.4.0\"]}");
+  assertAbout(textAt(result, "schema_version") == "1.4.0", result);
+  assert(schemaVersion() == "1.11.0");
+  // A 1.3.0 client still negotiates 1.3.0.
+  let older = call(sai, "sai.initialize", "\{\"supported_schema_versions\": [\"1.3.0\"]}");
+  assertAbout(textAt(older, "schema_version") == "1.3.0", older);
+  assertAbout(textAt(result, "compiler_version") == compilerVersion(), result);
+  assertAbout(lenAt(result, "methods") == 29, result);
+  assertAbout(sameJson(result, "limits.default_output_budget.max_items", "200"), result);
+  assertAbout(jsonAt(result, "meta.truncated") == "false", result);
+  assert(failsForParams(sai, "sai.initialize", parsed("\{\"supported_schema_versions\": [\"1.0.0\"], \"extra\": true}")));
+  let error = saiError(sai, "sai.initialize", "\{\"supported_schema_versions\": [\"0.9.0\"]}");
+  assert(error.saiCode == "sai.unsupported_version");
+
+  let request = SaiRequest.Initialize {
+    params: InitializeParams {
+      supportedSchemaVersions: Vec.from([String.from(schemaVersion())]);
+      client: Option.None;
+      projectRoot: Option.None;
+      expectedSnapshot: Option.None;
+    };
+  };
+
+  let typed = match (sai.call(move request)) {
+    | Ok { value }           => { value }
+    | Err { error: failure } => { panic("sai.initialize failed: {callErrorText(failure)}") }
+  };
+
+  assert(typed is .Initialize { result: _ });
+}
+
+// The session root is set once, at initialize time.
+test "acceptsInitializeSetsTheSessionRootForEveryMethod" {
+  let root = saiProject(defaultTypes(), defaultSource());
+  let elsewhere = saiProject("", "let unrelated() \{ }");
+  let sai = saiAt(elsewhere);
+  call(sai, "sai.initialize", "\{\"supported_schema_versions\": [\"1.3.0\"], \"project_root\": {jsonText(root)}}");
+  let point = call(sai, "type.inspect", "\{\"type\": \{\"module\": \"main\", \"name\": \"Point\"}}");
+  assertAbout(textAt(point, "kind") == "record", point);
+  let checked = call(sai, "code.check", "\{}");
+  assertAbout(sameJson(checked, "checked_files", "[\"src/main.sr\", \"types/main.srd\"]"), checked);
+}
+
+test "rejectsInitializeUnusableRoots" {
+  let root = saiProject(defaultTypes(), defaultSource());
+  let sai = saiAt(root);
+  let relative = callError(sai, "sai.initialize", "\{\"supported_schema_versions\": [\"1.3.0\"], \"project_root\": \"relative/root\"}");
+  assertWhy(relative is .InvalidParams { message: _ }, "a relative root");
+  let missingRoot = jsonText("{root}/missing");
+  let missing = callError(sai, "sai.initialize", "\{\"supported_schema_versions\": [\"1.3.0\"], \"project_root\": {missingRoot}}");
+  let missingText = callErrorText(missing);
+  assertWhy(missingText.contains("project.not_found"), "{missingText}");
+  // A rejected root leaves the session root unchanged.
+  let checked = call(sai, "code.check", "\{}");
+  assertAbout(sameJson(checked, "checked_files", "[\"src/main.sr\", \"types/main.srd\"]"), checked);
+}
+
+test "rejectsCodeCheckARootOtherThanTheSessionRoot" {
+  let root = saiProject(defaultTypes(), defaultSource());
+  // A second project of the same files, in a folder of its own.
+  let other = saiProject(defaultTypes(), "{defaultSource()}\n");
+  let sai = saiAt(root);
+  let error = callError(sai, "code.check", "\{\"project_root\": {jsonText(other)}}");
+  let text = callErrorText(error);
+  assertWhy(text.contains("project.root_mismatch"), "{text}");
+}
+
+// acceptsTwoIdenticalChecksParseEachFileOnce: not ported, it counts the parser's runs through a Rust-only thread-local counter; the Struck SAI's `CheckCache` keeps the checked project.
+// acceptsAChangedFileIsCheckedAgain: not ported, it counts the parser's runs through a Rust-only thread-local counter; the snapshot tests below cover a changed file and an overlay.
+
+// Every result of `method` at 1.5.0 carries `snapshot`.
+let assertSnapshot(sai: Sai, method: str, params: str, snapshot: str): unit {
+  let result = call(sai, method, params);
+  assertAbout(jsonAt(result, "meta.snapshot") == jsonText(snapshot), result);
+}
+
+test "acceptsNegotiating150AndGivesEveryResultItsSnapshot" {
+  let root = saiProject(defaultTypes(), defaultSource());
+  let sai = saiAt(root);
+  let init = call(sai, "sai.initialize", "\{\"supported_schema_versions\": [\"1.4.0\", \"1.5.0\"]}");
+  assertAbout(textAt(init, "schema_version") == "1.5.0", init);
+  let snapshot = textAt(init, "meta.snapshot");
+  assertAbout(String.len(snapshot) > 0, init);
+  let triple = defaultTarget().triple.clone();
+  assertSnapshot(sai, "symbol.resolve", "\{\"module\": \"main\", \"name\": \"add\"}", snapshot);
+  assertSnapshot(sai, "symbol.inspect", "\{\"symbol\": \{\"module\": \"main\", \"name\": \"add\", \"kind\": \"function\"}}", snapshot);
+  assertSnapshot(sai, "type.inspect", "\{\"type\": \{\"module\": \"main\", \"name\": \"Point\"}}", snapshot);
+  assertSnapshot(sai, "layout.inspect", "\{\"type\": \{\"module\": \"main\", \"name\": \"Point\"}, \"target\": {jsonText(triple)}}", snapshot);
+  assertSnapshot(sai, "code.check", "\{}", snapshot);
+  assertSnapshot(sai, "code.explain", "\{\"diagnostic_code\": \"T0002\"}", snapshot);
+  assertSnapshot(sai, "code.fix", "\{}", snapshot);
+  // An overlay is part of the state a result saw.
+  let overlaid = call(sai, "code.check", "\{\"sources\": [\{\"path\": \"src/extra.sr\", \"source\": \"let f() \{ }\"}]}");
+  assertAbout(jsonAt(overlaid, "meta.snapshot") != jsonText(snapshot), overlaid);
+  // A 1.4.0 client gets no snapshot.
+  let older = initializeAt(sai, "1.4.0");
+  assertAbout(!hasField(older, "meta", "snapshot"), older);
+  let checked = call(sai, "code.check", "\{}");
+  assertAbout(!hasField(checked, "meta", "snapshot"), checked);
+}
+
+test "rejectsARequestWhoseExpectedSnapshotIsStale" {
+  let root = saiProject(defaultTypes(), defaultSource());
+  let sai = saiAt(root);
+  initializeAt(sai, "1.5.0");
+  let point = "\{\"module\": \"main\", \"name\": \"Point\"}";
+  let snapshot = jsonAt(call(sai, "code.check", "\{}"), "meta.snapshot");
+  let current = call(sai, "type.inspect", "\{\"type\": {point}, \"expected_snapshot\": {snapshot}}");
+  assertAbout(jsonAt(current, "meta.snapshot") == snapshot, current);
+  writeFile(root, "src/main.sr", "export let add(left: i32, right: i32): i32 \{ return right + left; }");
+  let now = jsonAt(call(sai, "code.check", "\{}"), "meta.snapshot");
+  assert(now != snapshot);
+  let error = saiError(sai, "type.inspect", "\{\"type\": {point}, \"expected_snapshot\": {snapshot}}");
+  assert(error.saiCode == "snapshot.mismatch");
+
+  assertAbout(canonicalAt(error.details, "")
+    == canonicalOf("\{\"expected\": {snapshot}, \"current\": {now}}"), error.details);
+
+  let fixError = saiError(sai, "code.fix", "\{\"expected_snapshot\": {snapshot}}");
+  assert(fixError.saiCode == "snapshot.mismatch");
+}
+
+test "rejectsAContinuationFromAnOlderSnapshot" {
+  let root = saiProject(defaultTypes(), defaultSource());
+  let sai = saiAt(root);
+  initializeAt(sai, "1.5.0");
+  let params = "\"type\": \{\"module\": \"main\", \"name\": \"Point\"}, \"output_budget\": \{\"max_items\": 1}";
+  let first = call(sai, "type.inspect", "\{{params}}");
+  let token = jsonText(textAt(first, "meta.continuation"));
+  writeFile(root, "src/main.sr", "export let add(left: i32, right: i32): i32 \{ return right + left; }");
+  let now = jsonAt(call(sai, "code.check", "\{}"), "meta.snapshot");
+  let error = saiError(sai, "type.inspect", "\{{params}, \"continuation\": {token}}");
+  assert(error.saiCode == "continuation.stale");
+
+  assertAbout(canonicalAt(error.details, "")
+    == canonicalOf("\{\"method\": \"type.inspect\", \"snapshot\": {now}}"), error.details);
+}
+
+// A failed `sai.initialize` changes nothing, `code.explain` needs no
+// project, and a token outlives a version change only as invalid.
+test "rejectsKeepingTheSessionWhenInitializeFailsAndExplainsWithoutAProject" {
+  let root = saiProject(defaultTypes(), defaultSource());
+  let sai = saiAt(root);
+  initializeAt(sai, "1.4.0");
+  let error = saiError(sai, "sai.initialize", "\{\"supported_schema_versions\": [\"1.5.0\"], \"expected_snapshot\": \"stale\"}");
+  assert(error.saiCode == "snapshot.mismatch");
+  let checked = call(sai, "code.check", "\{}");
+  // Still 1.4.0.
+  assertAbout(!hasField(checked, "meta", "snapshot"), checked);
+
+  let gone = saiAt("{root}/missing");
+  let explained = call(gone, "code.explain", "\{\"diagnostic_code\": \"T0002\"}");
+  assertAbout(textAt(explained, "rule") == "type.mismatch", explained);
+}
+
+test "rejectsAContinuationWhoseProjectChangedAcrossAVersionChange" {
+  let root = saiProject(defaultTypes(), defaultSource());
+  let sai = saiAt(root);
+  initializeAt(sai, "1.5.0");
+  let params = "\"type\": \{\"module\": \"main\", \"name\": \"Point\"}, \"output_budget\": \{\"max_items\": 1}";
+  let token = jsonAt(call(sai, "type.inspect", "\{{params}}"), "meta.continuation");
+  writeFile(root, "src/main.sr", "export let add(left: i32, right: i32): i32 \{ return right + left; }");
+  initializeAt(sai, "1.4.0");
+  // `continuation.stale` is 1.5.0's; an older client gets `invalid`.
+  let error = saiError(sai, "type.inspect", "\{{params}, \"continuation\": {token}}");
+  assert(error.saiCode == "continuation.invalid");
+}
+
+// Each operation of 04 §11.03.02 from `module.imports` on rejects a
+// field it doesn't know and a missing required parameter.
+test "rejectsUnknownFieldsAndMissingParametersOfTheProjectOperations" {
+  let root = saiProject(defaultTypes(), defaultSource());
+  let sai = saiAt(root);
+  let symbol = "\{\"module\": \"main\", \"name\": \"main\", \"kind\": \"function\"}";
+  let signatureParams = "\{\"symbol\": {symbol}, \"parameters\": [], \"dry_run\": true}";
+  let inspectParams = "\{\"symbol\": {symbol}, \"examples\": true}";
+
+  let methods: Array<str, 10> = [
+    "module.imports",
+    "symbol.graph",
+    "performance.inspect",
+    "change.analyze",
+    "test.run",
+    "test.list",
+    "project.describe",
+    "context.render",
+    "signature.change",
+    "symbol.inspect",
+  ];
+
+  let moduleParams = "\{\"module\": \"main\"}";
+  let empty = "\{}";
+
+  let params: Vec<String> = Vec.from([
+    String.from(moduleParams),
+    String.from(moduleParams),
+    String.from(empty),
+    String.from(empty),
+    String.from(empty),
+    String.from(empty),
+    String.from(empty),
+    String.from(moduleParams),
+    signatureParams,
+    inspectParams,
+  ]);
+
+  let mut index: usize = 0;
+
+  while (index < 10) {
+    let method = String.from(methods[index]);
+    assertWhy(failsForParams(sai, method, withBogus(params[index])), "{method} rejects an unknown field");
+    index = index + 1;
+  }
+
+  let required: Array<str, 3> = ["module.imports", "signature.change", "symbol.inspect"];
+
+  for (let method in required) {
+    assertWhy(failsForParams(sai, method, parsed("\{}")), "{method} needs its required parameters");
+  }
+}

@@ -1,0 +1,282 @@
+// The nesting limit (06 §15.17): a function's blocks may nest 5 levels deep
+// without comment; deeper is the warning W0003, and deeper than 7 the error
+// P0027. Each block of an `if`, an `else`, a loop, an `unsafe`, a `match`
+// arm, a lambda or a nested function is one level; a function's own body, a
+// block with no statements (`{ side * side }`), an `else` block that holds
+// only an `if`, and a `match` are none.
+
+// Levels past which a block is the warning W0003.
+let nestingWarning(): usize { return 5; }
+
+// Levels past which a block is the error P0027.
+let nestingLimit(): usize { return 7; }
+
+// One diagnostic per function of `module` that nests too deeply, at its
+// deepest block.
+export let nestingDiagnostics(module: Module, source: SourceFile): Vec<Diagnostic> {
+  let mut found: Vec<Diagnostic> = Vec.new();
+
+  for (let declaration in module.declarations) {
+    let kind: View<DeclarationKind> = declaration.kind;
+
+    match (kind) {
+      | Function { function } => {
+          nestingOf(mut found, function, source);
+        }
+      | Impl { declaration: implementation } => {
+          for (let method in implementation.methods) {
+            nestingOf(mut found, method, source);
+          }
+        }
+      | Type { declaration: _ } => {}
+      | Binding { binding: _ } => {}
+      | Trait { declaration: _ } => {}
+      | Import { declaration: _ } => {}
+      | Extern { declaration: _ } => {}
+    };
+  }
+
+  return found;
+}
+
+let nestingOf(mut found: Vec<Diagnostic>, function: Function, source: SourceFile): unit {
+  let mut depth = Depth { level: 0; deepest: Option.None };
+
+  // A function with no body has no deepest block.
+  if (function.body is .Some { value: body }) {
+    walkBlock(mut depth, body);
+  }
+
+  let .Some { value: deepest } = depth.deepest else { return; };
+  let (levels, block) = deepest;
+
+  if (levels <= nestingWarning()) {
+    return;
+  }
+
+  let range = source.range(block);
+  let name = function.name;
+
+  if (levels > nestingLimit()) {
+    Vec.push(mut found, Diagnostic.error("P0027", "this block is nested {levels} levels deep in `{name}`, past the limit of {nestingLimit()}; move the inner part into a function, or return early", move range));
+  }
+  else {
+    let mut diagnostic = Diagnostic.error("W0003", "this block is nested {levels} levels deep in `{name}`; past {nestingWarning()}, move the inner part into a function, or return early", move range);
+    diagnostic.severity = Severity.Warning;
+    Vec.push(mut found, move diagnostic);
+  }
+}
+
+// `visit_block` of the depth walk: a block that holds only a value nests
+// nothing.
+let visitBlock(mut depth: Depth, block: Block): unit {
+  let level: usize = if (block.holdsOnlyValue()) {
+    0
+  }
+  else {
+    1
+  };
+
+  depth.level = depth.level + level;
+
+  let deeper = match (depth.deepest) {
+    | Some { value: (deepest, _) } => { depth.level > deepest }
+    | None                         => { true }
+  };
+
+  if (deeper) {
+    depth.deepest = Option.Some { value: (depth.level, block.span) };
+  }
+
+  walkBlock(mut depth, block);
+  depth.level = depth.level - level;
+}
+
+// `visit_statement` of the depth walk: an `else` block that holds only an
+// `if`, as `else if` writes it, adds no level: the inner `if`'s blocks sit
+// beside the outer one's (06 §15.17 rule 2).
+let visitStatement(mut depth: Depth, statement: Statement): unit {
+  if (statement is If { condition: condition, thenBlock: thenBlock, elseBlock: Some { value: elseBlock }, span: _ }) {
+    if (Vec.len(elseBlock.statements) == 1 && Option.isNone(elseBlock.tail)) {
+      if (elseBlock.statements[0] is If { condition: _, thenBlock: _, elseBlock: _, span: _ }) {
+        walkExpression(mut depth, condition);
+        visitBlock(mut depth, thenBlock);
+        visitStatement(mut depth, elseBlock.statements[0]);
+        return;
+      }
+    }
+  }
+
+  walkStatement(mut depth, statement);
+}
+
+// `walk_function`, as the walk of a nested function's body.
+let walkFunction(mut depth: Depth, function: Function): unit {
+  if (function.body is Some { value: body }) {
+    visitBlock(mut depth, body);
+  }
+}
+
+let walkBlock(mut depth: Depth, block: Block): unit {
+  for (let statement in block.statements) {
+    visitStatement(mut depth, statement);
+  }
+
+  if (block.tail is Some { value: tail }) {
+    walkExpression(mut depth, tail);
+  }
+}
+
+let walkStatement(mut depth: Depth, statement: Statement): unit {
+  match (statement) {
+    | Binding { binding } => {
+        walkExpression(mut depth, binding.value);
+      }
+    | Destructure { pattern: _, value, span: _ } => {
+        walkExpression(mut depth, value);
+      }
+    | Function { function } => {
+        walkFunction(mut depth, function);
+      }
+    | Return { value, span: _ } => {
+        if (value is Some { value: inner }) {
+          walkExpression(mut depth, inner);
+        }
+      }
+    | Assignment { target, value, span: _ } => {
+        walkExpression(mut depth, target);
+        walkExpression(mut depth, value);
+      }
+    | CompoundAssignment { operator: _, target, value, span: _ } => {
+        walkExpression(mut depth, target);
+        walkExpression(mut depth, value);
+      }
+    | Expression { expression, discarded: _, span: _ } => {
+        walkExpression(mut depth, expression);
+      }
+    | Unsafe { block, span: _ } => {
+        visitBlock(mut depth, block);
+      }
+    | If { condition, thenBlock, elseBlock, span: _ } => {
+        walkExpression(mut depth, condition);
+        visitBlock(mut depth, thenBlock);
+
+        if (elseBlock is Some { value: otherwise }) {
+          visitBlock(mut depth, otherwise);
+        }
+      }
+    | ForEach { bindingId: _, binding: _, bindingSpan: _, mutable: _, iterable, body, isParallel: _, span: _ } => {
+        walkExpression(mut depth, iterable);
+        visitBlock(mut depth, body);
+      }
+    | ForC { statement: loop } => {
+        walkExpression(mut depth, loop.binding.value);
+        walkExpression(mut depth, loop.condition);
+        walkExpression(mut depth, loop.updateTarget);
+        walkExpression(mut depth, loop.updateValue);
+        visitBlock(mut depth, loop.body);
+      }
+    | While { condition, body, span: _ } => {
+        walkExpression(mut depth, condition);
+        visitBlock(mut depth, body);
+      }
+    | FieldLoop { bindingId: _, binding: _, bindingSpan: _, ty: _, body, span: _ } => {
+        visitBlock(mut depth, body);
+      }
+  };
+}
+
+let walkInitializers(mut depth: Depth, fields: Vec<RecordInitializer>): unit {
+  for (let field in fields) {
+    match (field) {
+      | Field { name: _, nameSpan: _, value } => { walkExpression(mut depth, value); }
+      | Update { value }                      => { walkExpression(mut depth, value); }
+    };
+  }
+}
+
+let walkExpression(mut depth: Depth, expression: Expression): unit {
+  let kind: View<ExpressionKind> = expression.kind;
+
+  match (kind) {
+    | Name { name: _ } => {}
+    | Literal { literal: _ } => {}
+    | Placeholder => {}
+    | Call { callee, arguments } => {
+        walkExpression(mut depth, callee);
+
+        for (let argument in arguments) {
+          walkExpression(mut depth, argument);
+        }
+      }
+    | Unary { operator: _, operand } => {
+        walkExpression(mut depth, operand);
+      }
+    | Field { value, name: _ } => {
+        walkExpression(mut depth, value);
+      }
+    | Turbofish { value, arguments: _ } => {
+        walkExpression(mut depth, value);
+      }
+    | Index { value, index } => {
+        walkExpression(mut depth, value);
+        walkExpression(mut depth, index);
+      }
+    | Range { start, end } => {
+        walkExpression(mut depth, start);
+        walkExpression(mut depth, end);
+      }
+    | Binary { operator: _, left, right } => {
+        walkExpression(mut depth, left);
+        walkExpression(mut depth, right);
+      }
+    | Tuple { elements } => {
+        for (let element in elements) {
+          walkExpression(mut depth, element);
+        }
+      }
+    | ArrayLiteral { elements } => {
+        for (let element in elements) {
+          walkExpression(mut depth, element);
+        }
+      }
+    | Record { typePath: _, fields } => {
+        walkInitializers(mut depth, fields);
+      }
+    | If { condition, thenBlock, elseBlock } => {
+        walkExpression(mut depth, condition);
+        visitBlock(mut depth, thenBlock);
+        visitBlock(mut depth, elseBlock);
+      }
+    | Match { scrutinee, arms } => {
+        walkExpression(mut depth, scrutinee);
+
+        for (let arm in arms) {
+          if (arm.guard is Some { value: guard }) {
+            walkExpression(mut depth, guard);
+          }
+
+          visitBlock(mut depth, arm.block);
+        }
+      }
+    | Variant { name: _, payload } => {
+        match (payload) {
+          | None => {}
+          | Positional { arguments } => {
+              for (let argument in arguments) {
+                walkExpression(mut depth, argument);
+              }
+            }
+          | Record { fields } => {
+              walkInitializers(mut depth, fields);
+            }
+        };
+      }
+    | Is { value, pattern: _ } => {
+        walkExpression(mut depth, value);
+      }
+    | Lambda { isMove: _, parameters: _, body, parameterSpans: _ } => {
+        visitBlock(mut depth, body);
+      }
+  };
+}

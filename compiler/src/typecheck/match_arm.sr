@@ -1,0 +1,1911 @@
+import resolver:symbols(copyTypeExpression);
+import typecheck(displayType, isNumeric);
+import typecheck:closures(isCopyType);
+import typecheck:generics(substitute);
+import typecheck:infer(isNumberLiteral);
+
+
+// A copy of `literal`: the syntax tree implements no `Clone`.
+let copyLiteral(literal: Literal): Literal {
+  if (literal is .Integer { text: text }) {
+    return Literal.Integer { text: text.clone() };
+  }
+
+  if (literal is .Float { text: text }) {
+    return Literal.Float { text: text.clone() };
+  }
+
+  if (literal is .String { text: text }) {
+    return Literal.String { text: text.clone() };
+  }
+
+  if (literal is .Character { text: text }) {
+    return Literal.Character { text: text.clone() };
+  }
+
+  if (literal is .Boolean { value: value }) {
+    return Literal.Boolean { value: value };
+  }
+
+  return Literal.Unit;
+}
+
+// A copy of a field declaration.
+let copyField(field: FieldDeclaration): FieldDeclaration {
+  return FieldDeclaration {
+    name: field.name.clone();
+    ty: copyTypeExpression(field.ty);
+    span: field.span;
+    isPub: field.isPub;
+    flatten: field.flatten;
+  };
+}
+
+let copyFields(fields: Vec<FieldDeclaration>): Vec<FieldDeclaration> {
+  let mut copied: Vec<FieldDeclaration> = Vec.new();
+
+  for (let field in fields) {
+    Vec.push(mut copied, copyField(field));
+  }
+
+  return copied;
+}
+
+// A copy of a variant declaration.
+let copyVariant(variant: VariantDeclaration): VariantDeclaration {
+  let mut fields: Option<Vec<FieldDeclaration>> = Option.None;
+
+  if (variant.fields is .Some { value: declared }) {
+    fields = Option.Some { value: copyFields(declared) };
+  }
+
+  let mut constant: Option<Literal> = Option.None;
+
+  if (variant.constant is .Some { value: literal }) {
+    constant = Option.Some { value: copyLiteral(literal) };
+  }
+
+  return VariantDeclaration {
+    name: variant.name.clone();
+    form: variant.form;
+    fields: fields;
+    constant: constant;
+    span: variant.span;
+  };
+}
+
+// Whether two declarations are one variant: the Rust compiler compares the
+// declarations whole, which the syntax tree here can't, so the name, form
+// and span decide.
+let sameVariant(left: VariantDeclaration, right: VariantDeclaration): bool {
+  return
+    left.name == right.name
+    && left.form == right.form
+    && left.span.start == right.span.start
+    && left.span.end == right.span.end;
+}
+
+// Whether a union's variants hold `variant`.
+let holdsVariant(variants: Vec<VariantDeclaration>, variant: VariantDeclaration): bool {
+  for (let held in variants) {
+    if (sameVariant(held, variant)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Whether the union `unionKey` declares `variant`.
+let unionHolds(declarations: Declarations, unionKey: SymbolKey, variant: VariantDeclaration): bool {
+  if (OrderedMap.get(declarations.typeDefinitions, unionKey) is .Some { value: found }) {
+    if (found is (_, entryDeclaration)) {
+      let definition: View<TypeDefinition> = entryDeclaration.definition;
+
+      if (definition is .Union { variants: variants }) {
+        return holdsVariant(variants, variant);
+      }
+    }
+  }
+
+  return false;
+}
+
+// Whether `name` is one of `union`'s named variants.
+let namesVariant(union: Union, name: str): bool {
+  for (let variant in union.variants) {
+    if (variant.isNamed() && variant.name == name) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The key of a named record variant's payload type, `Shape.Circle`.
+let variantKey(union: Union, variant: VariantDeclaration): SymbolKey {
+  return union.key.member(variant.name, SymbolKind.Variant);
+}
+
+// Whether two cases are one.
+let sameCase(left: MatchArmCase, right: MatchArmCase): bool {
+  if (left is .Variant { index: leftIndex }) {
+    if (right is .Variant { index: rightIndex }) {
+      return leftIndex == rightIndex;
+    }
+
+    return false;
+  }
+
+  if (left is .Literal { text: leftText }) {
+    if (right is .Literal { text: rightText }) {
+      return leftText == rightText;
+    }
+
+    return false;
+  }
+
+  return right is .Tuple;
+}
+
+let containsCase(cases: Vec<MatchArmCase>, case: MatchArmCase): bool {
+  for (let held in cases) {
+    if (sameCase(held, case)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The cases the rows' first column names.
+let headCases(rows: Vec<Vec<Space>>): Vec<MatchArmCase> {
+  let mut cases: Vec<MatchArmCase> = Vec.new();
+
+  for (let row in rows) {
+    if (Vec.len(row) > 0) {
+      if (row[0] is .Case { case: found, fields: _ }) {
+        if (!containsCase(cases, found)) {
+          Vec.push(mut cases, found.clone());
+        }
+      }
+    }
+  }
+
+  return cases;
+}
+
+// `count` spaces that cover every value.
+let anySpaces(count: usize): Vec<Space> {
+  let mut spaces: Vec<Space> = Vec.new();
+
+  for (let index in 0..count) {
+    Vec.push(mut spaces, Space.Any);
+  }
+
+  return spaces;
+}
+
+// The spaces after the first.
+let restSpaces(values: Vec<Space>): Vec<Space> {
+  let mut rest: Vec<Space> = Vec.new();
+
+  for (let index in 1..Vec.len(values)) {
+    Vec.push(mut rest, values[index].clone());
+  }
+
+  return rest;
+}
+
+// The types after the first.
+let restTypes(types: Vec<Type>): Vec<Type> {
+  let mut rest: Vec<Type> = Vec.new();
+
+  for (let index in 1..Vec.len(types)) {
+    Vec.push(mut rest, types[index].clone());
+  }
+
+  return rest;
+}
+
+// The rows that cover `case` in their first column, with that column
+// replaced by the case's `arity` fields.
+let specialize(rows: Vec<Vec<Space>>, case: MatchArmCase, arity: usize): Vec<Vec<Space>> {
+  let mut specialized: Vec<Vec<Space>> = Vec.new();
+
+  for (let row in rows) {
+    if (Vec.len(row) > 0) {
+      let mut fields: Vec<Space> = Vec.new();
+      let mut covers = false;
+
+      if (row[0] is .Case { case: other, fields: otherFields }) {
+        if (sameCase(other, case)) {
+          covers = true;
+
+          for (let field in otherFields) {
+            Vec.push(mut fields, field.clone());
+          }
+        }
+      }
+      else {
+        covers = true;
+        fields = anySpaces(arity);
+      }
+
+      if (covers) {
+        for (let index in 1..Vec.len(row)) {
+          Vec.push(mut fields, row[index].clone());
+        }
+
+        Vec.push(mut specialized, move fields);
+      }
+    }
+  }
+
+  return specialized;
+}
+
+// The rows whose first column covers every value, without that column.
+let defaultRows(rows: Vec<Vec<Space>>): Vec<Vec<Space>> {
+  let mut kept: Vec<Vec<Space>> = Vec.new();
+
+  for (let row in rows) {
+    if (Vec.len(row) > 0) {
+      if (row[0] is .Any) {
+        Vec.push(mut kept, restSpaces(row));
+      }
+    }
+  }
+
+  return kept;
+}
+
+let joinWith(parts: Vec<String>, separator: str): String {
+  let mut text = String.new();
+
+  for (let index in 0..Vec.len(parts)) {
+    if (index > 0) {
+      String.push(mut text, separator);
+    }
+
+    String.push(mut text, parts[index]);
+  }
+
+  return text;
+}
+
+// `` `a`, `b` and `c` ``.
+let quotedList(items: Vec<String>): String {
+  let count = Vec.len(items);
+
+  if (count == 0) {
+    return String.from("none");
+  }
+
+  if (count == 1) {
+    return "`{items[0]}`";
+  }
+
+  let mut init = String.new();
+
+  for (let index in 0..(count - 1)) {
+    if (index > 0) {
+      String.push(mut init, ", ");
+    }
+
+    String.push(mut init, "`{items[index]}`");
+  }
+
+  return "{init} and `{items[count - 1]}`";
+}
+
+// Whether any field pattern has a `ref mut` binding.
+let fieldsHaveRefMut(fields: Vec<FieldPattern>): bool {
+  for (let field in fields) {
+    if (field.pattern is .Some { value: inner }) {
+      if (hasRefMut(inner)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+// Whether `pattern` has a `ref mut` binding anywhere in it.
+let hasRefMut(pattern: Pattern): bool {
+  let kind: View<PatternKind> = pattern.kind;
+
+  if (kind is .Reference { mutable: mutable, name: _ }) {
+    return mutable;
+  }
+
+  if (kind is .Variant { path: _, payload: payload }) {
+    if (payload is .Record { fields: fields }) {
+      return fieldsHaveRefMut(fields);
+    }
+
+    if (payload is .Positional { patterns: elements }) {
+      for (let element in elements) {
+        if (hasRefMut(element)) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  if (kind is .Record { fields: fields }) {
+    return fieldsHaveRefMut(fields);
+  }
+
+  if (kind is .Tuple { elements: elements }) {
+    for (let element in elements) {
+      if (hasRefMut(element)) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  if (kind is .Or { patterns: elements }) {
+    for (let element in elements) {
+      if (hasRefMut(element)) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  if (kind is .Move { pattern: inner }) {
+    return hasRefMut(inner);
+  }
+
+  if (kind is .Copy { pattern: inner }) {
+    return hasRefMut(inner);
+  }
+
+  return false;
+}
+
+// The names the field patterns bind, with their nodes and whether they are
+// `mut`.
+let fieldBindings(fields: Vec<FieldPattern>, mut out: Vec<(String, NodeId, bool)>): unit {
+  for (let field in fields) {
+    if (field.pattern is .Some { value: inner }) {
+      orBindings(inner, mut out);
+    }
+    else {
+      Vec.push(mut out, (field.name.clone(), field.id, false));
+    }
+  }
+}
+
+// The names `pattern` binds, with their nodes and whether they are `mut`.
+let orBindings(pattern: Pattern, mut out: Vec<(String, NodeId, bool)>): unit {
+  let kind: View<PatternKind> = pattern.kind;
+
+  if (kind is .Binding { name: name }) {
+    Vec.push(mut out, (name.clone(), pattern.id, false));
+  }
+  else if (kind is .Reference { mutable: mutable, name: name }) {
+    Vec.push(mut out, (name.clone(), pattern.id, mutable));
+  }
+  else if (kind is .Variant { path: _, payload: payload }) {
+    if (payload is .Binding { name: name, id: node, span: _ }) {
+      Vec.push(mut out, (name.clone(), node, false));
+    }
+    else if (payload is .Record { fields: record }) {
+      fieldBindings(record, mut out);
+    }
+    else if (payload is .Positional { patterns: elements }) {
+      for (let element in elements) {
+        orBindings(element, mut out);
+      }
+    }
+  }
+  else if (kind is .Record { fields: record }) {
+    fieldBindings(record, mut out);
+  }
+  else if (kind is .Tuple { elements: elements }) {
+    for (let element in elements) {
+      orBindings(element, mut out);
+    }
+  }
+  else if (kind is .Or { patterns: elements }) {
+    for (let element in elements) {
+      orBindings(element, mut out);
+    }
+  }
+  else if (kind is .Move { pattern: inner }) {
+    orBindings(inner, mut out);
+  }
+  else if (kind is .Copy { pattern: inner }) {
+    orBindings(inner, mut out);
+  }
+}
+
+// The type of a binding when it is known: not an error or a variable.
+let knownType(ty: Option<Type>): Option<Type> {
+  if (ty is .Some { value: found }) {
+    if (!(found is .Error) && !(found is .Variable { id: _ })) {
+      return Option.Some { value: found.clone() };
+    }
+  }
+
+  return Option.None;
+}
+
+// How the names one pattern of an or-pattern binds differ from the first
+// pattern's, if they do (06 §15.05 "Or-patterns").
+let differingBinding(first: Vec<OrBinding>, other: Vec<OrBinding>): Option<String> {
+  for (let binding in first) {
+    let mut found: Option<usize> = Option.None;
+
+    for (let index in 0..Vec.len(other)) {
+      if (Option.isNone(found) && other[index].name == binding.name) {
+        found = Option.Some { value: index };
+      }
+    }
+
+    let .Some(at) = found else {
+      return Option.Some {
+        value: "this pattern doesn't bind `{binding.name}`, which the first pattern of the arm binds: each pattern binds the same names";
+      };
+    };
+
+    if (other[at].mutable != binding.mutable) {
+      return Option.Some {
+        value: "`{binding.name}` is `mut` in one pattern of the arm and not in another: write `mut` in all of them or in none";
+      };
+    }
+
+    if (knownType(binding.ty) is .Some { value: left }) {
+      if (knownType(other[at].ty) is .Some { value: right }) {
+        if (!(left == right)) {
+          return Option.Some {
+            value: "`{binding.name}` is `{displayType(left)}` in the first pattern of the arm and `{displayType(right)}` here: each pattern binds it with one type";
+          };
+        }
+      }
+    }
+  }
+
+  for (let binding in other) {
+    let mut bound = false;
+
+    for (let candidate in first) {
+      if (candidate.name == binding.name) {
+        bound = true;
+      }
+    }
+
+    if (!bound) {
+      return Option.Some {
+        value: "this pattern binds `{binding.name}`, which the first pattern of the arm doesn't: each pattern binds the same names";
+      };
+    }
+  }
+
+  return Option.None;
+}
+
+// Whether a scrutinee of this type is checked for exhaustiveness without
+// being a union.
+let isCheckedScalar(ty: Type): bool {
+  return
+    ty is .Tuple { elements: _ }
+    || ty is .Bool
+    || ty is .Integer { signed: _, bits: _ }
+    || ty is .Isize
+    || ty is .Usize
+    || ty is .Float { bits: _ }
+    || ty is .Char
+    || ty is .Str;
+}
+
+// Whether the patterns' field names are the declared fields' names.
+let anonymousRecordIndex(found: Union, fields: Vec<FieldPattern>): Option<usize> {
+  let mut position: Option<usize> = Option.None;
+
+  for (let index in 0..Vec.len(found.variants)) {
+    if (Option.isNone(position) && found.variants[index].form == VariantForm.AnonymousRecord) {
+      let declared: View<Option<Vec<FieldDeclaration>>> = found.variants[index].fields;
+
+      if (declared is .Some { value: declaredFields }) {
+        if (sameFieldNames(declaredFields, fields)) {
+          position = Option.Some { value: index };
+        }
+      }
+    }
+  }
+
+  return position;
+}
+
+let sameFieldNames(declared: Vec<FieldDeclaration>, wanted: Vec<FieldPattern>): bool {
+  for (let field in wanted) {
+    let mut found = false;
+
+    for (let candidate in declared) {
+      if (candidate.name == field.name) {
+        found = true;
+      }
+    }
+
+    if (!found) {
+      return false;
+    }
+  }
+
+  for (let candidate in declared) {
+    let mut found = false;
+
+    for (let field in wanted) {
+      if (candidate.name == field.name) {
+        found = true;
+      }
+    }
+
+    if (!found) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+impl TypeChecker = {
+  let inferMatch(mut this, project: ResolvedProject, moduleIndex: usize, scrutinee: Expression, arms: Vec<MatchArm>, expected: Option<Type>): Type {
+    let module = project.modules[moduleIndex];
+    // With no expected type, the arms whose value is a number literal share
+    // one unknown, so they take their width from another arm, in either
+    // order.
+    let mut literalArms: Option<Type> = Option.None;
+
+    if (Option.isNone(expected)) {
+      literalArms = Option.Some { value: this.freshVariable() };
+    }
+
+    let inferred = this.inferExpression(project, moduleIndex, scrutinee, Option.None);
+    // A value typed as one variant matches as its union, so its arms name
+    // the union's variants. A reference to a union is matched through it
+    // (02 §06.01.06): `Some { value: mut row }` then changes the
+    // referent's payload.
+    let mut through: Option<bool> = Option.None;
+    let resolvedScrutinee = this.resolveType(project, inferred);
+    let mut scrutineeType: Type = Type.Error;
+
+    if (resolvedScrutinee is .Reference { mutable: mutable, target: target }) {
+      if (this.matchesThrough(project, target)) {
+        through = Option.Some { value: mutable };
+        NodeMap.insert(mut this.output.elaborations, module.key(scrutinee.id), Elaboration.Read);
+        scrutineeType = this.variantUnion(project, target);
+      }
+      else {
+        scrutineeType = Type.Reference {
+          mutable: mutable;
+          target: Box.new(this.variantUnion(project, target));
+        };
+      }
+    }
+    else {
+      scrutineeType = this.variantUnion(project, resolvedScrutinee);
+    }
+
+    // A method's `this` that reads or writes its receiver holds it as a
+    // view, though its type is the receiver's own: matching it binds views
+    // too (02 §06.01.06).
+    if (Option.isNone(through)) {
+      through = this.receiverView(project, moduleIndex, scrutinee);
+    }
+
+    let union = this.unionOf(scrutineeType);
+
+    // A `mut` binding writes into the matched value, so a place it names
+    // must be writable (06 §15.03).
+    let mut writable = false;
+
+    if (through is .Some { value: mutable }) {
+      writable = mutable;
+    }
+    else {
+      writable =
+        !this.isLocalPlace(project, module, scrutinee)
+        || this.isMutablePlace(project, module, scrutinee);
+    }
+
+    let mut anyRefMut = false;
+
+    for (let arm in arms) {
+      if (hasRefMut(arm.pattern)) {
+        anyRefMut = true;
+      }
+    }
+
+    if (anyRefMut && !writable) {
+      this.error("T0024", String.from("a `mut` pattern binding writes into the matched value, which is not writable: match a `mut` place or a `ViewMut<T>`"), module.source.range(scrutinee.span));
+    }
+
+    let mut armTypes: Vec<Type> = Vec.new();
+    let mut rows: Vec<Vec<Space>> = Vec.new();
+    let mut named: OrderedSet<usize> = OrderedSet.new();
+
+    for (let arm in arms) {
+      let outer = this.state.matchedThrough;
+      this.state.matchedThrough = Option.isSome(through);
+      let alternatives = this.checkAlternatives(project, moduleIndex, arm.pattern, scrutineeType.clone(), union, named);
+      this.state.matchedThrough = outer;
+      // Each pattern of an arm counts as an arm of its own (06 §15.05
+      // "Or-patterns"); a guarded arm counts for nothing, but is still an
+      // overlap when earlier arms cover it ("Guards").
+      let mut types: Vec<Type> = Vec.new();
+      Vec.push(mut types, scrutineeType.clone());
+      let mut armRows: Vec<Vec<Space>> = Vec.new();
+      let patternKind: View<PatternKind> = arm.pattern.kind;
+
+      for (let alternative in alternatives) {
+        // An alternative with an error in its pattern counts for nothing,
+        // so its error isn't repeated as an overlap.
+        let (alternativeSpan, alternativeSpace) = alternative.clone();
+
+        if (alternativeSpace is .Some { value: space }) {
+          let mut earlier: Vec<Vec<Space>> = Vec.new();
+
+          for (let row in rows) {
+            Vec.push(mut earlier, row.clone());
+          }
+
+          for (let row in armRows) {
+            Vec.push(mut earlier, row.clone());
+          }
+
+          let mut single: Vec<Space> = Vec.new();
+          Vec.push(mut single, space.clone());
+
+          // A let-else whose pattern always matches leaves through no
+          // path; it is no overlap (06 §15.10 "Let-else").
+          if (!arm.fromLetElse && !this.useful(project, earlier, single, types.clone())) {
+            let mut range = arm.span;
+
+            if (patternKind is .Or { patterns: _ }) {
+              range = alternativeSpan;
+            }
+
+            this.error("T0026", String.from("match arm overlaps with previous arms"), module.source.range(range));
+          }
+
+          if (space is .Case { case: found, fields: _ }) {
+            if (found is .Variant { index: index }) {
+              OrderedSet.insert(mut named, index);
+            }
+          }
+
+          let mut row: Vec<Space> = Vec.new();
+          Vec.push(mut row, space.clone());
+          Vec.push(mut armRows, move row);
+        }
+      }
+
+      let guard: View<Option<Expression>> = arm.guard;
+
+      if (guard is .Some { value: condition }) {
+        this.inferExpression(project, moduleIndex, condition, Option.Some { value: Type.Bool });
+      }
+      else {
+        for (let row in Vec.drain(mut armRows)) {
+          Vec.push(mut rows, move row);
+        }
+      }
+
+      let tail: View<Option<Box<Expression>>> = arm.block.tail;
+      let mut hint: Option<Type> = Option.None;
+      let mut shared = false;
+
+      if (literalArms is .Some { value: variable }) {
+        if (tail is .Some { value: value }) {
+          if (isNumberLiteral(value)) {
+            hint = Option.Some { value: variable.clone() };
+            shared = true;
+          }
+        }
+      }
+
+      if (!shared) {
+        if (expected is .Some { value: given }) {
+          hint = Option.Some { value: given.clone() };
+        }
+        else {
+          hint = this.earlierBranchType(project, armTypes);
+        }
+      }
+
+      let mut unguided: Option<NodeKey> = Option.None;
+
+      if (Option.isNone(hint)) {
+        if (tail is .Some { value: value }) {
+          unguided = Option.Some { value: module.key(value.id) };
+        }
+      }
+
+      let outerBranch = this.state.unguidedBranch;
+      this.state.unguidedBranch = unguided;
+      let armType = this.checkBlockExpecting(project, moduleIndex, arm.block, hint);
+      Vec.push(mut armTypes, move armType);
+      this.state.unguidedBranch = outerBranch;
+
+      if (arm.fromLetElse && patternKind is .Ignore) {
+        this.checkLetElseLeaves(project, moduleIndex, arm.block);
+      }
+    }
+
+    let mut scrutineeTypes: Vec<Type> = Vec.new();
+    Vec.push(mut scrutineeTypes, scrutineeType.clone());
+    let missingRows = this.missing(project, rows, scrutineeTypes, true);
+    // Other scrutinee types are reported where a pattern doesn't fit.
+    let checked = Option.isSome(union) || isCheckedScalar(scrutineeType);
+
+    if (checked && Vec.len(missingRows) > 0) {
+      let mut names: Vec<String> = Vec.new();
+      let mut anything = false;
+
+      for (let witness in missingRows) {
+        for (let name in witness) {
+          Vec.push(mut names, name.clone());
+
+          if (name == "_") {
+            anything = true;
+          }
+        }
+      }
+
+      let message = if (anything) {
+        "match on `{displayType(scrutineeType)}` is not exhaustive: its values can't all be listed, so convert to a union or use `if`"
+      }
+      else {
+        "match expression is not exhaustive: missing {quotedList(names)}"
+      };
+
+      this.error("T0025", move message, module.source.range(scrutinee.span));
+    }
+
+    if (Vec.len(armTypes) == 0) {
+      return Type.Unit;
+    }
+
+    let mut values: Vec<Option<View<Expression>>> = Vec.new();
+
+    for (let arm in arms) {
+      let tail: View<Option<Box<Expression>>> = arm.block.tail;
+
+      if (tail is .Some { value: value }) {
+        Vec.push(mut values, Option.Some { value: value });
+      }
+      else {
+        Vec.push(mut values, Option.None);
+      }
+    }
+
+    let joined = this.readViewBranches(project, moduleIndex, move armTypes, values);
+    return this.joinBranches(project, move joined, module.source.range(scrutinee.span), "match expression arms");
+  }
+
+  // The `else` block of `let <pattern> = <value> else <block>;` leaves:
+  // every path through it returns or reaches a call of type `never` (06
+  // §15.10 "Let-else"), so the pattern's bindings hold after it.
+  let checkLetElseLeaves(mut this, project: ResolvedProject, moduleIndex: usize, block: Block): unit {
+    let module = project.modules[moduleIndex];
+
+    if (!this.blockLeaves(project, moduleIndex, block)) {
+      this.error("T0096", String.from("the `else` block of a `let` with a pattern must leave: end it with `return`, a `panic` or another call of type `never`"), module.source.range(block.span));
+    }
+  }
+
+  // `value is pattern` (01 §05.03 "`is` expressions"): whether the value
+  // matches. Its bindings are read views of the value's parts.
+  let inferIs(mut this, project: ResolvedProject, moduleIndex: usize, expression: Expression, value: Expression, pattern: Pattern): Type {
+    let module = project.modules[moduleIndex];
+    let inferred = this.inferExpression(project, moduleIndex, value, Option.None);
+    let resolved = this.resolveType(project, inferred);
+    let mut valueType = Type.Error;
+    let mut viewed = false;
+
+    if (resolved is .Reference { mutable: _, target: target }) {
+      if (this.matchesThrough(project, target)) {
+        NodeMap.insert(mut this.output.elaborations, module.key(value.id), Elaboration.Read);
+        valueType = this.variantUnion(project, target);
+        viewed = true;
+      }
+    }
+
+    if (!viewed) {
+      valueType = this.variantUnion(project, resolved);
+    }
+
+    let union = this.unionOf(valueType);
+
+    if (hasRefMut(pattern)) {
+      this.error("T0024", String.from("an `is` test reads: its bindings can't be `mut`; use `match` to change the payload"), module.source.range(expression.span));
+    }
+
+    let outer = this.state.matchedThrough;
+    this.state.matchedThrough = true;
+    let none: OrderedSet<usize> = OrderedSet.new();
+    this.checkAlternatives(project, moduleIndex, pattern, valueType, union, none);
+    this.state.matchedThrough = outer;
+    return Type.Bool;
+  }
+
+  // Checks an arm's or an `is` test's patterns against `ty`: each
+  // pattern's range and the values it covers. The patterns of an
+  // or-pattern must bind the same names, with the same types and `mut`
+  // (T0087).
+  let checkAlternatives(mut this, project: ResolvedProject, moduleIndex: usize, pattern: Pattern, ty: Type, union: Option<Union>, named: OrderedSet<usize>): Vec<(Span, Option<Space>)> {
+    let mut checked: Vec<(Span, Option<Space>)> = Vec.new();
+    let kind: View<PatternKind> = pattern.kind;
+
+    if (kind is .Or { patterns: alternatives }) {
+      let module = project.modules[moduleIndex];
+      let mut first: Vec<OrBinding> = Vec.new();
+      let mut hasFirst = false;
+
+      for (let alternative in alternatives) {
+        let space = this.checkedSpace(project, moduleIndex, alternative, ty.clone(), union, named);
+        let mut bindings: Vec<(String, NodeId, bool)> = Vec.new();
+        orBindings(alternative, mut bindings);
+        let mut typed: Vec<OrBinding> = Vec.new();
+
+        for (let binding in bindings) {
+          let (bindingName, bindingNode, bindingMutable) = binding.clone();
+          let mut bound: Option<Type> = Option.None;
+
+          if (OrderedMap.get(this.state.localTypes, module.key(bindingNode)) is .Some { value: found }) {
+            bound = Option.Some { value: this.resolveType(project, found) };
+          }
+
+          Vec.push(mut typed, OrBinding { name: bindingName; mutable: bindingMutable; ty: bound });
+        }
+
+        if (hasFirst) {
+          if (differingBinding(first, typed) is .Some { value: message }) {
+            this.error("T0087", message.clone(), module.source.range(alternative.span));
+          }
+        }
+        else {
+          first = typed;
+          hasFirst = true;
+        }
+
+        Vec.push(mut checked, (alternative.span, space));
+      }
+
+      return checked;
+    }
+
+    let space = this.checkedSpace(project, moduleIndex, pattern, ty, union, named);
+    Vec.push(mut checked, (pattern.span, space));
+    return checked;
+  }
+
+  // The values `pattern` covers, or none when it reported an error.
+  let checkedSpace(mut this, project: ResolvedProject, moduleIndex: usize, pattern: Pattern, ty: Type, union: Option<Union>, named: OrderedSet<usize>): Option<Space> {
+    let reported = Vec.len(this.output.diagnostics);
+    let space = this.checkPattern(project, moduleIndex, pattern, ty, union, named);
+
+    if (Vec.len(this.output.diagnostics) == reported) {
+      return space;
+    }
+
+    return Option.None;
+  }
+
+  // The union named by `ty`, if it is one.
+  let unionOf(this, ty: Type): Option<Union> {
+    if (ty is .Named { key: key, arguments: arguments }) {
+      if (OrderedMap.get(this.declarations.typeDefinitions, key.clone()) is .Some { value: found }) {
+        let (foundModule, foundEntry) = found.clone();
+        let definition: View<TypeDefinition> = foundEntry.definition;
+
+        if (definition is .Union { variants: variants }) {
+          let mut copied: Vec<VariantDeclaration> = Vec.new();
+
+          for (let variant in variants) {
+            Vec.push(mut copied, copyVariant(variant));
+          }
+
+          return Option.Some {
+            value: Union { key: key.clone(); arguments: arguments.clone(); variants: copied };
+          };
+        }
+      }
+    }
+
+    return Option.None;
+  }
+
+  // Binds the part `node` of type `ty`: a view of it when it is matched
+  // through a reference and isn't `Copy` (02 §06.01.06 "`for` bindings and
+  // patterns"), else the part itself.
+  let bindPart(mut this, project: ResolvedProject, moduleIndex: usize, node: NodeId, ty: Type): unit {
+    let module = project.modules[moduleIndex];
+    let resolved = this.resolveType(project, ty);
+    let mut views = this.state.matchedThrough;
+
+    if (resolved is .Error || resolved is .Never || resolved is .Variable { id: _ } || resolved is .Reference { mutable: _, target: _ }) {
+      views = false;
+    }
+
+    if (views && isCopyType(resolved, this.declarations.copyTypes)) {
+      views = false;
+    }
+
+    if (views) {
+      NodeMap.insert(mut this.output.elaborations, module.key(node), Elaboration.ViewBinding);
+      let view = Type.Reference { mutable: false; target: Box.new(ty.clone()) };
+      this.bind(module, node, move view);
+    }
+    else {
+      this.bind(module, node, ty.clone());
+    }
+  }
+
+  // Checks `pattern` against a value of type `ty`, binds the names it
+  // declares, and returns the values it covers; none when it is malformed.
+  // `named` is the variants earlier arms named, for the repair of an
+  // unknown variant.
+  let checkPattern(mut this, project: ResolvedProject, moduleIndex: usize, pattern: Pattern, ty: Type, union: Option<Union>, named: OrderedSet<usize>): Option<Space> {
+    let module = project.modules[moduleIndex];
+    let kind: View<PatternKind> = pattern.kind;
+
+    if (kind is .Move { pattern: inner }) {
+      return this.checkPattern(project, moduleIndex, inner, ty, union, named);
+    }
+
+    if (kind is .Copy { pattern: inner }) {
+      return this.checkPattern(project, moduleIndex, inner, ty, union, named);
+    }
+
+    if (kind is .Binding { name: name }) {
+      if (union is .Some { value: found }) {
+        if (namesVariant(found, name)) {
+          this.bindingReusesVariant(module, pattern.span, name, found, true);
+          return Option.None;
+        }
+      }
+
+      this.bindPart(project, moduleIndex, pattern.id, ty);
+      return Option.Some { value: Space.Any };
+    }
+
+    if (kind is .Reference { mutable: mutable, name: name }) {
+      if (union is .Some { value: found }) {
+        if (namesVariant(found, name)) {
+          this.bindingReusesVariant(module, pattern.span, name, found, true);
+          return Option.None;
+        }
+      }
+
+      // `mut name` on a `&mut T` binds it as it is (02 §06.01.06).
+      if (mutable) {
+        if (this.resolveType(project, ty) is .Reference { mutable: true, target: _ }) {
+          this.bind(module, pattern.id, ty.clone());
+          NodeMap.insert(mut this.output.elaborations, module.key(pattern.id), Elaboration.BindAsIs);
+          return Option.Some { value: Space.Any };
+        }
+      }
+
+      let borrowed = Type.Reference { mutable: mutable; target: Box.new(ty.clone()) };
+      this.bind(module, pattern.id, move borrowed);
+      return Option.Some { value: Space.Any };
+    }
+
+    if (kind is .Ignore) {
+      return Option.Some { value: Space.Any };
+    }
+
+    if (kind is .Literal { literal: literal }) {
+      if (union is .Some { value: found }) {
+        let text = literal.sourceText();
+        let mut position: Option<usize> = Option.None;
+
+        for (let index in 0..Vec.len(found.variants)) {
+          if (Option.isNone(position) && found.variants[index].form == VariantForm.LiteralValue && found.variants[index].name == text) {
+            position = Option.Some { value: index };
+          }
+        }
+
+        if (position is .Some { value: index }) {
+          return Option.Some {
+            value: Space.Case { case: MatchArmCase.Variant { index: index }; fields: Vec.new() };
+          };
+        }
+
+        this.unknownVariant(module, pattern, text, found, named);
+        return Option.None;
+      }
+
+      let expression = Expression {
+        id: pattern.id;
+        kind: ExpressionKind.Literal { literal: copyLiteral(literal) };
+        span: pattern.span;
+      };
+
+      // `1` against a `u8` scrutinee is a `u8` (06 §15.09).
+      let mut guide: Option<Type> = Option.None;
+
+      if (isNumeric(this.resolveType(project, ty))) {
+        guide = Option.Some { value: ty.clone() };
+      }
+
+      let literalType = this.inferExpression(project, moduleIndex, expression, guide);
+      this.unify(project, ty.clone(), move literalType, module.source.range(pattern.span), "match pattern");
+
+      return Option.Some {
+        value: Space.Case {
+          case: MatchArmCase.Literal { text: literal.sourceText() };
+          fields: Vec.new();
+        };
+      };
+    }
+
+    if (kind is .Variant { path: path, payload: payload }) {
+      let .Some(found) = union else {
+        this.notAUnion(module, pattern, ty);
+        return Option.None;
+      };
+
+      if (Vec.len(path) == 0) {
+        return Option.None;
+      }
+
+      let name = path[Vec.len(path) - 1].clone();
+      let mut qualifierMatches = false;
+
+      if (Vec.len(path) == 1) {
+        qualifierMatches = true;
+      }
+      else if (Vec.len(path) == 2) {
+        qualifierMatches = path[0] == found.key.name;
+      }
+
+      let mut position: Option<usize> = Option.None;
+
+      if (qualifierMatches) {
+        for (let index in 0..Vec.len(found.variants)) {
+          if (Option.isNone(position) && found.variants[index].isNamed() && found.variants[index].name == name) {
+            position = Option.Some { value: index };
+          }
+        }
+      }
+
+      let .Some(index) = position else {
+        this.unknownVariant(module, pattern, joinWith(path.clone(), "."), found, named);
+        return Option.None;
+      };
+
+      if (Vec.len(path) == 1) {
+        this.referToVariant(module, pattern, found, name);
+      }
+
+      let .Some(fields) = this.checkPayload(project, moduleIndex, pattern, found, index, payload) else {
+        return Option.None;
+      };
+
+      return Option.Some {
+        value: Space.Case { case: MatchArmCase.Variant { index: index }; fields: fields };
+      };
+    }
+
+    if (kind is .Record { fields: fields }) {
+      let mut position: Option<usize> = Option.None;
+
+      if (union is .Some { value: found }) {
+        position = anonymousRecordIndex(found, fields);
+      }
+
+      if (union is .Some { value: found }) {
+        if (position is .Some { value: index }) {
+          let .Some(spaces) = this.checkRecordPayload(project, moduleIndex, pattern, found, index, fields) else {
+            return Option.None;
+          };
+
+          return Option.Some {
+            value: Space.Case { case: MatchArmCase.Variant { index: index }; fields: spaces };
+          };
+        }
+      }
+
+      let mut names: Vec<String> = Vec.new();
+
+      for (let field in fields) {
+        Vec.push(mut names, field.name.clone());
+      }
+
+      this.error("T0028", "no anonymous record variant of `{displayType(ty)}` has exactly the fields {quotedList(names)}", module.source.range(pattern.span));
+      return Option.None;
+    }
+
+    // Only an arm's or an `is` test's whole pattern is an or-pattern;
+    // `checkAlternatives` checks it.
+    if (kind is .Or { patterns: alternatives }) {
+      for (let alternative in alternatives) {
+        this.checkPattern(project, moduleIndex, alternative, ty.clone(), union, named);
+      }
+
+      return Option.None;
+    }
+
+    if (kind is .Tuple { elements: elements }) {
+      let resolved = this.resolveType(project, ty);
+
+      if (resolved is .Tuple { elements: types }) {
+        if (Vec.len(types) == Vec.len(elements)) {
+          let mut spaces: Vec<Space> = Vec.new();
+
+          for (let index in 0..Vec.len(elements)) {
+            let elementUnion = this.unionOf(this.resolveType(project, types[index]));
+            let none: OrderedSet<usize> = OrderedSet.new();
+            let space = this.checkPattern(project, moduleIndex, elements[index], types[index].clone(), elementUnion, none);
+
+            if (space is .Some { value: found }) {
+              Vec.push(mut spaces, found.clone());
+            }
+            else {
+              Vec.push(mut spaces, Space.Any);
+            }
+          }
+
+          return Option.Some { value: Space.Case { case: MatchArmCase.Tuple; fields: spaces } };
+        }
+      }
+
+      this.error("T0028", "a tuple pattern can't match a value of type `{displayType(ty)}`", module.source.range(pattern.span));
+      return Option.None;
+    }
+
+    return Option.None;
+  }
+
+  // A reference from a variant a pattern names alone, `Circle` or
+  // `.Circle`, to the variant, for tools (01 §05.03 "Cheap variants").
+  let referToVariant(mut this, module: ResolvedModule, pattern: Pattern, union: Union, name: str): unit {
+    let mut dotted = false;
+
+    if (module.source.slice(pattern.span) is .Some { value: text }) {
+      dotted = String.len(text) > 0 && String.byteAt(text, 0) == b'.';
+    }
+
+    let mut start = pattern.span.start;
+
+    if (dotted) {
+      start = start + 1;
+    }
+
+    let span = Span { start: start; end: start + u32.fromLossy(String.len(name)) };
+    let variant = union.key.member(name, SymbolKind.Variant);
+    let node = module.key(pattern.id);
+
+    let reference = ResolvedReference {
+      name: variant.name.clone();
+      range: module.source.range(span);
+      node: node;
+      target: ReferenceTarget.Global { key: variant };
+    };
+
+    NodeMap.insert(mut this.output.patternReferences, node, move reference);
+  }
+
+  // Checks a variant pattern's payload against the variant's declaration
+  // and returns the spaces of the variant's fields, in declaration order.
+  let checkPayload(mut this, project: ResolvedProject, moduleIndex: usize, pattern: Pattern, union: Union, index: usize, payload: VariantPayload): Option<Vec<Space>> {
+    let module = project.modules[moduleIndex];
+    let variant = union.variants[index];
+    let declared = this.variantFieldTypes(project, union, index);
+
+    if (payload is .None) {
+      return Option.Some { value: anySpaces(Vec.len(declared)) };
+    }
+
+    if (payload is .Binding { name: name, id: node, span: span }) {
+      if (namesVariant(union, name)) {
+        this.bindingReusesVariant(module, span, name, union, false);
+        return Option.None;
+      }
+
+      if (this.adoptedSchema(variant) is .Some { value: schemaModule }) {
+        this.bind(module, node, Type.Named { key: schemaModule.clone(); arguments: Vec.new() });
+      }
+      else if (Option.isSome(variant.fields)) {
+        this.bind(module, node, Type.Named {
+          key: variantKey(union, variant);
+          arguments: union.arguments.clone();
+        });
+      }
+      else {
+        this.payloadMismatch(module, pattern, "unit variant `{variant.name}` has no payload to bind");
+        return Option.None;
+      }
+
+      return Option.Some { value: anySpaces(Vec.len(declared)) };
+    }
+
+    if (payload is .Record { fields: fields }) {
+      return this.checkRecordPayload(project, moduleIndex, pattern, union, index, fields);
+    }
+
+    // `Some(n)`: the variant's one field, by position (01 §05.03 "Cheap
+    // variants").
+    if (payload is .Positional { patterns: elements }) {
+      let expression = Expression {
+        id: pattern.id;
+        kind: ExpressionKind.Placeholder;
+        span: pattern.span;
+      };
+
+      let .Some(field) = this.positionalField(project, moduleIndex, expression, union, index, Vec.len(elements)) else {
+        return Option.None;
+      };
+
+      NodeMap.insert(mut this.output.positionalPatterns, module.key(pattern.id), move field);
+      let (firstName, fieldType) = declared[0].clone();
+      let resolved = this.resolveType(project, fieldType);
+      let fieldUnion = this.unionOf(resolved);
+      let none: OrderedSet<usize> = OrderedSet.new();
+      let space = this.checkPattern(project, moduleIndex, elements[0], fieldType, fieldUnion, none);
+      let mut spaces: Vec<Space> = Vec.new();
+
+      if (space is .Some { value: found }) {
+        Vec.push(mut spaces, found.clone());
+      }
+      else {
+        Vec.push(mut spaces, Space.Any);
+      }
+
+      return Option.Some { value: spaces };
+    }
+
+    return Option.None;
+  }
+
+  // The spaces of a record payload `fields` of the variant at `index`.
+  let checkRecordPayload(mut this, project: ResolvedProject, moduleIndex: usize, pattern: Pattern, union: Union, index: usize, fields: Vec<FieldPattern>): Option<Vec<Space>> {
+    let module = project.modules[moduleIndex];
+    let variant = union.variants[index];
+    let declared = this.variantFieldTypes(project, union, index);
+
+    if (Option.isNone(this.variantFields(variant))) {
+      this.payloadMismatch(module, pattern, "record pattern on unit variant `{variant.name}` is invalid — use `{variant.name}` directly");
+      return Option.None;
+    }
+
+    let mut spaces = anySpaces(Vec.len(declared));
+
+    for (let field in fields) {
+      let mut position: Option<usize> = Option.None;
+
+      for (let at in 0..Vec.len(declared)) {
+        let (declaredName, declaredType) = declared[at].clone();
+
+        if (Option.isNone(position) && declaredName == field.name) {
+          position = Option.Some { value: at };
+        }
+      }
+
+      if (position is .Some { value: at }) {
+        let (fieldName, fieldType) = declared[at].clone();
+
+        if (field.pattern is .Some { value: inner }) {
+          let resolved = this.resolveType(project, fieldType.clone());
+          let fieldUnion = this.unionOf(resolved);
+          let none: OrderedSet<usize> = OrderedSet.new();
+          let space = this.checkPattern(project, moduleIndex, inner, fieldType, fieldUnion, none);
+
+          if (space is .Some { value: found }) {
+            spaces[at] = found.clone();
+          }
+          else {
+            spaces[at] = Space.Any;
+          }
+        }
+        else {
+          this.bindPart(project, moduleIndex, field.id, fieldType);
+        }
+      }
+      else {
+        let mut names: Vec<String> = Vec.new();
+
+        for (let entry in declared) {
+          let (entryName, entryType) = entry.clone();
+          Vec.push(mut names, move entryName);
+        }
+
+        this.error("T0006", "variant `{variant.name}` has no field `{field.name}`; its fields are {quotedList(names)}", module.source.range(field.span));
+      }
+    }
+
+    return Option.Some { value: spaces };
+  }
+
+  // The fields a variant's record payload declares, with the index of the
+  // module that declares them. None for a unit, numeric-code or literal
+  // variant. The syntax tree has no `Clone`, so the fields are rebuilt.
+  let variantFields(this, variant: VariantDeclaration): Option<(usize, Vec<FieldDeclaration>)> {
+    if (variant.fields is .Some { value: fields }) {
+      for (let entry in OrderedMap.values(this.declarations.typeDefinitions)) {
+        if (unionHolding(entry, variant) is .Some(entryModule)) {
+          return Option.Some { value: (entryModule, copyFields(fields)) };
+        }
+      }
+
+      return Option.None;
+    }
+
+    if (this.adoptedSchema(variant) is .Some { value: schemaModule }) {
+      if (OrderedMap.get(this.declarations.typeDefinitions, schemaModule.clone()) is .Some { value: found }) {
+        return fieldsOfDeclaration(found);
+      }
+    }
+
+    return Option.None;
+  }
+
+  // Each field of a variant's payload with its type, in declaration order.
+  // A record payload's fields are the union's own, declared in its module:
+  // no search of the project's types.
+  let variantFieldTypes(mut this, project: ResolvedProject, union: Union, index: usize): Vec<(String, Type)> {
+    let mut result: Vec<(String, Type)> = Vec.new();
+    let variant: View<VariantDeclaration> = union.variants[index];
+
+    if (variant.fields is .Some { value: fields }) {
+      let mut declaredIn: Option<usize> = Option.None;
+
+      if (OrderedMap.get(this.declarations.typeDefinitions, union.key.clone()) is .Some { value: found }) {
+        if (found is (module, _)) {
+          declaredIn = Option.Some { value: module };
+        }
+      }
+
+      if (declaredIn is .Some(module)) {
+        let map = this.typeSubstitution(project, union.key.clone(), union.arguments.clone());
+
+        for (let field in fields) {
+          let ty = this.declaredType(project, module, field.ty);
+          Vec.push(mut result, (field.name.clone(), substitute(ty, map)));
+        }
+
+        return result;
+      }
+    }
+
+    let .Some(located) = this.variantFields(union.variants[index]) else { return result; };
+    let (declaredIn, fields) = located;
+    let map = this.typeSubstitution(project, union.key.clone(), union.arguments.clone());
+
+    for (let field in fields) {
+      let ty = this.declaredType(project, declaredIn, field.ty);
+      Vec.push(mut result, (field.name.clone(), substitute(ty, map)));
+    }
+
+    return result;
+  }
+
+  // The type a bare variant `| Rectangle` adopts: a schema or record named
+  // like the variant in the union's own module (06 §15.05.01). A type of
+  // another module with that name leaves the variant a unit variant.
+  let adoptedSchema(this, variant: VariantDeclaration): Option<SymbolKey> {
+    if (!variant.isNamed() || Option.isSome(variant.fields) || Option.isSome(variant.constant)) {
+      return Option.None;
+    }
+
+    let .Some { value: unions } = OrderedMap.get(this.declarations.variantUnions, variant.name.clone()) else {
+      return Option.None;
+    };
+
+    for (let unionKey in unions) {
+      if (unionHolds(this.declarations, unionKey, variant)) {
+        let key = SymbolKey {
+          module: unionKey.module.clone();
+          name: variant.name.clone();
+          kind: SymbolKind.Type;
+        };
+
+        if (this.namesRecord(key.clone())) {
+          return Option.Some { value: key };
+        }
+
+        return Option.None;
+      }
+    }
+
+    return Option.None;
+  }
+
+  // Whether `key` names a schema or record.
+  let namesRecord(this, key: SymbolKey): bool {
+    if (OrderedMap.get(this.declarations.typeDefinitions, key) is .Some { value: found }) {
+      if (found is (_, foundDeclaration)) {
+        let adopted: View<TypeDefinition> = foundDeclaration.definition;
+        return adopted is .Schema { fields: _ } || adopted is .Record { fields: _ };
+      }
+    }
+
+    return false;
+  }
+
+  // The type a destructuring `let` pattern asks for: a tuple of its
+  // elements' shapes, each name or `_` a fresh variable.
+  let patternShape(mut this, pattern: Pattern): Type {
+    let kind: View<PatternKind> = pattern.kind;
+
+    if (kind is .Tuple { elements: elements }) {
+      let mut shapes: Vec<Type> = Vec.new();
+
+      for (let element in elements) {
+        Vec.push(mut shapes, this.patternShape(element));
+      }
+
+      return Type.Tuple { elements: shapes };
+    }
+
+    return this.freshVariable();
+  }
+
+  // Binds a destructuring `let` pattern's names to their element types.
+  let bindLetPattern(mut this, project: ResolvedProject, moduleIndex: usize, pattern: Pattern, ty: Type): unit {
+    let module = project.modules[moduleIndex];
+    let kind: View<PatternKind> = pattern.kind;
+    let resolved = this.resolveType(project, ty);
+
+    if (kind is .Tuple { elements: elements }) {
+      if (resolved is .Tuple { elements: types }) {
+        if (Vec.len(elements) == Vec.len(types)) {
+          for (let index in 0..Vec.len(elements)) {
+            this.bindLetPattern(project, moduleIndex, elements[index], types[index].clone());
+          }
+        }
+      }
+    }
+    else if (kind is .Binding { name: _ }) {
+      let key = module.key(pattern.id);
+      OrderedMap.insert(mut this.state.localTypes, key, ty.clone());
+      OrderedMap.insert(mut this.state.localMutability, key, false);
+    }
+    else if (kind is .Reference { mutable: mutable, name: _ }) {
+      // `mut name` (02 §06.01.06): a `&mut T` part is bound as it is; an
+      // owned part is a writable binding.
+      if (mutable) {
+        let key = module.key(pattern.id);
+        OrderedMap.insert(mut this.state.localTypes, key, ty.clone());
+        let owned = !(resolved is .Reference { mutable: _, target: _ });
+        OrderedMap.insert(mut this.state.localMutability, key, owned);
+        NodeMap.insert(mut this.output.elaborations, key, Elaboration.BindAsIs);
+      }
+    }
+  }
+
+  let bind(mut this, module: ResolvedModule, node: NodeId, move ty: Type): unit {
+    OrderedMap.insert(mut this.state.localTypes, module.key(node), move ty);
+  }
+
+  // The cases of `ty`, each with its field types, or none when its values
+  // can't all be listed.
+  let cases(mut this, project: ResolvedProject, ty: Type): Option<Vec<(MatchArmCase, Vec<Type>)>> {
+    let resolved = this.resolveType(project, ty);
+    let mut all: Vec<(MatchArmCase, Vec<Type>)> = Vec.new();
+
+    if (resolved is .Tuple { elements: elements }) {
+      Vec.push(mut all, (MatchArmCase.Tuple, elements.clone()));
+      return Option.Some { value: all };
+    }
+
+    if (resolved is .Bool) {
+      Vec.push(mut all, (MatchArmCase.Literal { text: String.from("true") }, Vec.new()));
+      Vec.push(mut all, (MatchArmCase.Literal { text: String.from("false") }, Vec.new()));
+      return Option.Some { value: all };
+    }
+
+    let .Some(union) = this.unionOf(resolved) else { return Option.None; };
+
+    for (let index in 0..Vec.len(union.variants)) {
+      let fields = this.variantFieldTypes(project, union, index);
+      let mut types: Vec<Type> = Vec.new();
+
+      for (let field in fields) {
+        let (fieldName, fieldType) = field.clone();
+        Vec.push(mut types, move fieldType);
+      }
+
+      Vec.push(mut all, (MatchArmCase.Variant { index: index }, types));
+    }
+
+    return Option.Some { value: all };
+  }
+
+  // The field types of `case` of `ty`.
+  let caseFields(mut this, project: ResolvedProject, ty: Type, case: MatchArmCase): Vec<Type> {
+    if (case is .Literal { text: _ }) {
+      return Vec.new();
+    }
+
+    if (case is .Tuple) {
+      if (this.resolveType(project, ty) is .Tuple { elements: elements }) {
+        let mut copied: Vec<Type> = Vec.new();
+
+        for (let element in elements) {
+          Vec.push(mut copied, element.clone());
+        }
+
+        return copied;
+      }
+
+      return Vec.new();
+    }
+
+    if (case is .Variant { index: index }) {
+      if (this.cases(project, ty) is .Some { value: all }) {
+        if (index < Vec.len(all)) {
+          let mut copied: Vec<Type> = Vec.new();
+
+          let (indexCase, indexFields) = all[index].clone();
+
+          for (let field in indexFields) {
+            Vec.push(mut copied, field.clone());
+          }
+
+          return copied;
+        }
+      }
+    }
+
+    return Vec.new();
+  }
+
+  // Whether the value vector `values` (of `types`) has a value no row of
+  // `rows` covers.
+  let useful(mut this, project: ResolvedProject, rows: Vec<Vec<Space>>, values: Vec<Space>, types: Vec<Type>): bool {
+    if (Vec.len(values) == 0) {
+      return Vec.len(rows) == 0;
+    }
+
+    let rest = restSpaces(values);
+    let restOfTypes = restTypes(types);
+
+    if (values[0] is .Case { case: case, fields: fields }) {
+      let fieldTypes = this.caseFields(project, types[0].clone(), case.clone());
+      let specialized = specialize(rows, case.clone(), Vec.len(fields));
+      let mut nextValues: Vec<Space> = Vec.new();
+
+      for (let field in fields) {
+        Vec.push(mut nextValues, field.clone());
+      }
+
+      for (let space in rest) {
+        Vec.push(mut nextValues, space.clone());
+      }
+
+      let mut nextTypes: Vec<Type> = Vec.new();
+
+      for (let field in fieldTypes) {
+        Vec.push(mut nextTypes, field.clone());
+      }
+
+      for (let held in restOfTypes) {
+        Vec.push(mut nextTypes, held.clone());
+      }
+
+      return this.useful(project, specialized, nextValues, nextTypes);
+    }
+
+    let heads = headCases(rows);
+
+    if (this.cases(project, types[0].clone()) is .Some { value: all }) {
+      let mut every = true;
+
+      for (let entry in all) {
+        let (entryCase, entryFields) = entry.clone();
+
+        if (!containsCase(heads, entryCase)) {
+          every = false;
+        }
+      }
+
+      if (every) {
+        for (let entry in all) {
+          let (entryCase, entryFields) = entry.clone();
+          let arity = Vec.len(entryFields);
+          let specialized = specialize(rows, entryCase.clone(), arity);
+          let mut nextValues = anySpaces(arity);
+
+          for (let space in rest) {
+            Vec.push(mut nextValues, space.clone());
+          }
+
+          let mut nextTypes: Vec<Type> = Vec.new();
+
+          for (let field in entryFields) {
+            Vec.push(mut nextTypes, field.clone());
+          }
+
+          for (let held in restOfTypes) {
+            Vec.push(mut nextTypes, held.clone());
+          }
+
+          if (this.useful(project, specialized, nextValues, nextTypes)) {
+            return true;
+          }
+        }
+
+        return false;
+      }
+    }
+
+    return this.useful(project, defaultRows(rows), rest, restOfTypes);
+  }
+
+  // The value vectors of `types` that no row of `rows` covers, written as
+  // patterns (`_` for any value). `listCases` splits the first column into
+  // its cases even when no row names one, to list every missing variant of
+  // the scrutinee.
+  let missing(mut this, project: ResolvedProject, rows: Vec<Vec<Space>>, types: Vec<Type>, listCases: bool): Vec<Vec<String>> {
+    let mut found: Vec<Vec<String>> = Vec.new();
+
+    if (Vec.len(types) == 0) {
+      if (Vec.len(rows) == 0) {
+        Vec.push(mut found, Vec.new());
+      }
+
+      return found;
+    }
+
+    let first = types[0].clone();
+    let rest = restTypes(types);
+    let namedAny = Vec.len(headCases(rows)) > 0;
+
+    if (this.cases(project, first.clone()) is .Some { value: all }) {
+      if (namedAny || listCases) {
+        for (let entry in all) {
+          let (entryCase, entryFields) = entry.clone();
+          let arity = Vec.len(entryFields);
+          let specialized = specialize(rows, entryCase.clone(), arity);
+          let mut nextTypes: Vec<Type> = Vec.new();
+
+          for (let field in entryFields) {
+            Vec.push(mut nextTypes, field.clone());
+          }
+
+          for (let held in rest) {
+            Vec.push(mut nextTypes, held.clone());
+          }
+
+          let witnesses = this.missing(project, specialized, nextTypes, false);
+
+          for (let witness in witnesses) {
+            let mut fields: Vec<String> = Vec.new();
+
+            for (let at in 0..arity) {
+              Vec.push(mut fields, witness[at].clone());
+            }
+
+            let shown = this.displayCase(project, first.clone(), entryCase.clone(), fields);
+            let mut row: Vec<String> = Vec.new();
+            Vec.push(mut row, move shown);
+
+            for (let at in arity..Vec.len(witness)) {
+              Vec.push(mut row, witness[at].clone());
+            }
+
+            Vec.push(mut found, move row);
+          }
+        }
+
+        return found;
+      }
+    }
+
+    let inner = this.missing(project, defaultRows(rows), rest, false);
+
+    for (let witness in inner) {
+      let mut row: Vec<String> = Vec.new();
+      Vec.push(mut row, String.from("_"));
+
+      for (let part in witness) {
+        Vec.push(mut row, part.clone());
+      }
+
+      Vec.push(mut found, move row);
+    }
+
+    return found;
+  }
+
+  // `case` of `ty` written as a pattern, with the fields that aren't `_`.
+  let displayCase(mut this, project: ResolvedProject, ty: Type, case: MatchArmCase, fields: Vec<String>): String {
+    if (case is .Literal { text: text }) {
+      return text.clone();
+    }
+
+    if (case is .Tuple) {
+      let shown5 = joinWith(fields, ", ");
+      return "({shown5})";
+    }
+
+    let mut index: usize = 0;
+
+    if (case is .Variant { index: at }) {
+      index = at;
+    }
+
+    let .Some(union) = this.unionOf(this.resolveType(project, ty)) else {
+      return String.from("_");
+    };
+
+    let names = this.variantFieldTypes(project, union, index);
+    let mut shown: Vec<String> = Vec.new();
+
+    for (let at in 0..Vec.len(names)) {
+      if (at < Vec.len(fields) && fields[at] != "_") {
+        let (fieldName, _) = names[at].clone();
+        Vec.push(mut shown, "{fieldName}: {fields[at]}");
+      }
+    }
+
+    let variant = union.variants[index].clone();
+
+    if (Vec.len(shown) == 0) {
+      return variant.name.clone();
+    }
+
+    if (variant.form == VariantForm.AnonymousRecord) {
+      let shown6 = joinWith(shown, ", ");
+      return "\{ {shown6} }";
+    }
+
+    let shown7 = joinWith(shown, ", ");
+    return "{variant.name} \{ {shown7} }";
+  }
+
+  // Reports a binding named like one of `union`'s variants. Inside a field
+  // the name can only have meant the variant, so the repair qualifies it.
+  let bindingReusesVariant(mut this, module: ResolvedModule, span: Span, name: str, union: Union, repair: bool): unit {
+    let mut diagnostic = Diagnostic.error("T0033", "binding `{name}` reuses the name of variant `{union.key.name}.{name}`; to match the variant, write `{union.key.name}.{name}`", module.source.range(span));
+
+    if (repair) {
+      let mut edits: Vec<TextEdit> = Vec.new();
+
+      Vec.push(mut edits, TextEdit {
+        range: module.source.range(span);
+        replacement: "{union.key.name}.{name}";
+      });
+
+      Vec.push(mut diagnostic.repairs, Repair {
+        label: "match the variant `{union.key.name}.{name}`";
+        certainty: RepairCertainty.Suggested;
+        edits: edits;
+      });
+    }
+
+    Vec.push(mut this.output.diagnostics, move diagnostic);
+  }
+
+  // Reports a name that isn't one of the union's variants. The repairs
+  // offer each variant no earlier arm named.
+  let unknownVariant(mut this, module: ResolvedModule, pattern: Pattern, name: str, union: Union, named: OrderedSet<usize>): unit {
+    let mut diagnostic = Diagnostic.error("T0031", "`{name}` is not a variant of `{union.key.name}`; every variant must be named, and an arm can't be a catch-all binding", module.source.range(pattern.span));
+
+    for (let index in 0..Vec.len(union.variants)) {
+      if (!OrderedSet.contains(named, index)) {
+        let variant = union.variants[index];
+        let mut edits: Vec<TextEdit> = Vec.new();
+
+        Vec.push(mut edits, TextEdit {
+          range: module.source.range(pattern.span);
+          replacement: variant.name.clone();
+        });
+
+        Vec.push(mut diagnostic.repairs, Repair {
+          label: "match `{variant.name}`";
+          certainty: RepairCertainty.Suggested;
+          edits: edits;
+        });
+      }
+    }
+
+    Vec.push(mut this.output.diagnostics, move diagnostic);
+  }
+
+  let notAUnion(mut this, module: ResolvedModule, pattern: Pattern, ty: Type): unit {
+    if (ty is .Error || ty is .Variable { id: _ }) {
+      return;
+    }
+
+    this.payloadMismatch(module, pattern, "a variant pattern needs a union scrutinee, found `{displayType(ty)}`");
+  }
+
+  let payloadMismatch(mut this, module: ResolvedModule, pattern: Pattern, move message: String): unit {
+    this.error("T0028", move message, module.source.range(pattern.span));
+  }
+
+  // Some(mutable) when `scrutinee` names a method's `this` that reads
+  // (false) or writes (true) its receiver; none otherwise.
+  let receiverView(this, project: ResolvedProject, moduleIndex: usize, scrutinee: Expression): Option<bool> {
+    let module = project.modules[moduleIndex];
+    let kind: View<ExpressionKind> = scrutinee.kind;
+
+    if (!(kind is .Name { name: _ })) {
+      return Option.None;
+    }
+
+    let .Some(target) = this.references.get(project.referenceIndex, module.key(scrutinee.id)) else {
+      return Option.None;
+    };
+
+    let .Local { name: _, declaration: _, node: node } = target else { return Option.None; };
+
+    if (!OrderedSet.contains(this.state.modeViews, node)) {
+      return Option.None;
+    }
+
+    let .Some(declared) = OrderedMap.get(this.state.localTypes, node) else { return Option.None; };
+    let ty = this.resolveType(project, declared);
+
+    // A `Copy` value is matched by copy, as before.
+    if (ty is .Reference { mutable: _, target: _ } || isCopyType(ty, this.declarations.copyTypes)) {
+      return Option.None;
+    }
+
+    if (NodeMap.get(this.output.parameterModes, node) is .Some { value: mode }) {
+      if (mode == ParameterMode.Read) {
+        return Option.Some { value: false };
+      }
+
+      if (mode == ParameterMode.Mut) {
+        return Option.Some { value: true };
+      }
+    }
+
+    return Option.None;
+  }
+
+  // Whether a pattern matches a value of type `target` through a view of
+  // it, its bindings views of the parts: a union or a tuple (02 §06.01.06).
+  let matchesThrough(this, project: ResolvedProject, target: Type): bool {
+    if (Option.isSome(this.unionOf(this.variantUnion(project, target)))) {
+      return true;
+    }
+
+    return this.resolveType(project, target) is .Tuple;
+  }
+}
+
+// The module of `entry` when it declares a union that holds `variant`.
+let unionHolding(entry: (usize, TypeDeclaration), variant: VariantDeclaration): Option<usize> {
+  if (entry is (entryModule, entryDeclaration)) {
+    let definition: View<TypeDefinition> = entryDeclaration.definition;
+
+    if (definition is .Union { variants: variants } && holdsVariant(variants, variant)) {
+      return Option.Some(entryModule);
+    }
+  }
+
+  return Option.None;
+}
+
+// A schema's or a record's fields, rebuilt, with its module.
+let fieldsOfDeclaration(found: (usize, TypeDeclaration)): Option<(usize, Vec<FieldDeclaration>)> {
+  if (found is (foundModule, foundDeclaration)) {
+    let definition: View<TypeDefinition> = foundDeclaration.definition;
+
+    if (definition is .Schema { fields: fields }) {
+      return Option.Some { value: (foundModule, copyFields(fields)) };
+    }
+
+    if (definition is .Record { fields: fields }) {
+      return Option.Some { value: (foundModule, copyFields(fields)) };
+    }
+  }
+
+  return Option.None;
+}

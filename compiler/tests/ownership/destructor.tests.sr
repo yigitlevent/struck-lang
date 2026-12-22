@@ -1,0 +1,151 @@
+import driver:test_helpers(analyzeSource, checkSource, hasCode);
+import ownership:test_helpers(countCode, pTypes);
+
+
+let binDrop(): str {
+  return "type Bin = \{ value: i32; }impl Bin = \{ let drop(mut this): unit; }";
+}
+
+// Whether `place` is the local `name`, or its field `field` (the local
+// itself when `field` is empty).
+let placeIs(place: SafetyPlaceInfo, name: str, field: str): bool {
+  let mut rooted = false;
+
+  if (place.root is PlaceRoot.Local { name: local }) {
+    rooted = local == name;
+  }
+
+  if (!rooted) {
+    return false;
+  }
+
+  if (String.len(field) == 0) {
+    return Vec.len(place.projections) == 0;
+  }
+
+  if (Vec.len(place.projections) != 1) {
+    return false;
+  }
+
+  if (place.projections[0] is PlaceProjection.Field { name: projected }) {
+    return projected == field;
+  }
+
+  return false;
+}
+
+// Whether `fact` is a destruction of the local `name`, or of its field
+// `field`.
+let destroysLocal(fact: SafetyFact, name: str, field: str): bool {
+  if (fact.operation is SafetyOperation.Destroy) {
+    if (fact.place is Option.Some { value: place }) {
+      return placeIs(place, name, field);
+    }
+  }
+
+  return false;
+}
+
+test "acceptsDestructorBodiesWithProvenPureCalls" {
+  let project = checkSource("type Bin = \{ value: i32; }impl Bin = \{ let drop(mut this): unit; }", "let leaf(value: i32) \{ }let step(value: i32) \{ leaf(value); }impl Bin = \{ let drop(mut this) \{ step(this.value); } }");
+  assert(Vec.len(project) == 0);
+}
+
+test "rejectsDestructorMisdeclarations" {
+  let noReceiver = checkSource("type Bin = \{ value: i32; }impl Bin = \{ let drop(): unit; }", "impl Bin = \{ let drop() \{ } }");
+  assert(hasCode(noReceiver, "O0009"));
+
+  let consuming = checkSource("type Bin = \{ value: i32; }impl Bin = \{ let drop(move this: Self): unit; }", "impl Bin = \{ let drop(move this: Self) \{ } }");
+  assert(hasCode(consuming, "O0009"));
+
+  let shared = checkSource("type Bin = \{ value: i32; }impl Bin = \{ let drop(this): unit; }", "impl Bin = \{ let drop(this) \{ } }");
+  assert(hasCode(shared, "O0009"));
+
+  let foreignParameter = checkSource("type Bin = \{ value: i32; }impl Bin = \{ let drop(value: i32): unit; }", "impl Bin = \{ let drop(value: i32) \{ } }");
+  assert(hasCode(foreignParameter, "O0009"));
+
+  let withResult = checkSource("type Bin = \{ value: i32; }impl Bin = \{ let drop(mut this) : i32; }", "impl Bin = \{ let drop(mut this): i32 \{ return 1; } }");
+  assert(hasCode(withResult, "O0009"));
+}
+
+test "rejectsDirectDestructorCalls" {
+  let project = checkSource("type Bin = \{ value: i32; }impl Bin = \{ let drop(mut this): unit; }", "impl Bin = \{ let drop(mut this) \{ } }let main() \{ let b: Bin = Bin \{ value: 1 }; b.drop(); }");
+  assert(hasCode(project, "O0009"));
+}
+
+test "acceptsTrackingDestructionObligationsInReverseInitializationOrder" {
+  let output = analyzeSource("type Bin = \{ value: i32; }impl Bin = \{ let drop(mut this): unit; }", "impl Bin = \{ let drop(mut this) \{ } }let main() \{ let a: Bin = Bin \{ value: 1 }; let b: Bin = Bin \{ value: 2 }; }");
+  let names: Array<str, 2> = ["a", "b"];
+
+  for (let name in names) {
+    // The destruction of the local, linked to the declaring destructor body.
+    let mut roots: usize = 0;
+    let mut linked = false;
+    let mut initialized = false;
+    // Field destruction obligations appear for the `value` field of each
+    // record.
+    let mut fields: usize = 0;
+
+    for (let fact in output.safetyFacts) {
+      if (destroysLocal(fact, name, "")) {
+        roots += 1;
+
+        for (let range in fact.related) {
+          if (range.path.contains("main.sr")) {
+            linked = true;
+          }
+        }
+
+        if (fact.state is OwnershipState.Initialized) {
+          initialized = true;
+        }
+      }
+
+      if (destroysLocal(fact, name, "value")) {
+        fields += 1;
+      }
+    }
+
+    // Missing destruction of the local.
+    assert(roots >= 1);
+    // The destruction must link its destructor body.
+    assert(linked);
+    assert(initialized);
+    // Missing field destruction of `value`.
+    assert(fields >= 1);
+  }
+}
+
+test "acceptsArithmeticAndLocalHelpersInDestructors" {
+  let diagnostics = checkSource("type Bin = \{ value: i32; }impl Bin = \{ let drop(mut this): unit; }", "impl Bin = \{ let drop(mut this) \{ let twice(value: i32): i32 \{ return value + value; } let total = twice(this.value) * 2; } }");
+  assert(Vec.len(diagnostics) == 0);
+}
+
+test "acceptsForeignTeardownCallsInsideUnsafeInDestructors" {
+  let diagnostics = checkSource("type Bin = \{ value: i32; }impl Bin = \{ let drop(mut this): unit; }", "extern \"C\" \{ @effects() import let release(handle: i32): i32; }impl Bin = \{ let drop(mut this) \{ unsafe \{ release(this.value); } } }");
+  assert(Vec.len(diagnostics) == 0);
+}
+
+// Found by the SAI fuzzer: T0030 is reported on the schema module, so the
+// code module is still checked, and dropping an infinitely sized record
+// recursed through its fields until the stack overflowed.
+test "rejectsDroppingAnInfinitelySizedRecordTerminates" {
+  let output = analyzeSource("type Bin = \{ main: Bin; }type A = \{ b: B; } type B = \{ a: A; }", "let consume(move value: Bin) \{ }let main(flag: bool, move value: Bin, move pair: A) \{ if (flag) \{ consume(move value); } consume(move value); }");
+  assert(hasCode(output.diagnostics, "T0030"));
+}
+
+// A block's local can't be dropped while a view or a
+// container declared outside the block still borrows it.
+test "rejectsALocalDroppedWhileAnOuterHolderBorrowsIt" {
+  let sources: Array<str, 3> = [
+    "let main(flag: bool): i32 \{ let p = P \{ x: 1; }; let mut r: View<P> = p; if (flag) \{ let q = P \{ x: 2; }; r = q; } return r.x; }",
+    "let main(flag: bool): i32 \{ let mut v: Vec<View<P>> = Vec.new(); if (flag) \{ let q = P \{ x: 1; }; Vec.push(mut v, q); } let n = Vec.len(v); return 0; }",
+    "let main(flag: bool): i32 \{ let p = P \{ x: 1; }; let rp: View<P> = p; let mut o = Option.Some \{ value: rp }; if (flag) \{ let q = P \{ x: 2; }; o = Option.Some \{ value: q }; } return match (o) \{ Some \{ value: r } => \{ r.x } None => \{ 0 } }; }",
+  ];
+
+  for (let source in sources) {
+    let diagnostics = checkSource(pTypes(), source);
+    assert(countCode(diagnostics, "O0004") == 1);
+    assert(diagnostics[0].message.contains("still borrowed"));
+  }
+}

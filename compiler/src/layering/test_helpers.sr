@@ -1,0 +1,169 @@
+import docs:test_helpers(hasText, readText, shown);
+
+
+// The layering of the compiler's modules (04 §11.01 "Module layering"): the
+// dependencies of each top-level module of `src/`, read from its `import`
+// lines. A module depends on another when a file of it, outside its tests
+// and test helpers, imports a module below the other.
+
+let sourceRoot(): str { return "../compiler/src"; }
+
+// The top-level modules of `src/`: its folders and its `.sr` files, but not
+// the program's entry, `main`.
+export let topModules(): Vec<String> {
+  let mut modules: Vec<String> = Vec.new();
+  let .Ok { value: entries } = Directory.list(sourceRoot()) else { return modules; };
+
+  for (let entry in entries) {
+    // A folder is a module of its own name; a file, of its name without `.sr`.
+    let mut name = String.new();
+
+    if (entry.kind is .Folder) {
+      name = entry.name.clone();
+    }
+    else if (entry.name.endsWith(".sr")) {
+      name = String.from(Option.unwrapOr(entry.name.slice(0, String.len(entry.name) - 3), ""));
+    }
+
+    if (String.len(name) > 0 && name != "main" && !hasText(modules, name)) {
+      Vec.push(mut modules, move name);
+    }
+  }
+
+  return modules;
+}
+
+// Every `.sr` file below `folder` that is not test-only: no `tests` folder,
+// no `tests.sr` and no `test_helpers.sr`.
+let codeFilesBelow(folder: str, mut files: Vec<String>): unit {
+  let .Ok { value: entries } = Directory.list(folder) else { return; };
+
+  for (let entry in entries) {
+    if (entry.kind is .Folder) {
+      if (entry.name != "tests") {
+        codeFilesBelow(entry.path.text, mut files);
+      }
+    }
+    else if (entry.name.endsWith(".sr") && entry.name != "tests.sr" && entry.name != "test_helpers.sr") {
+      Vec.push(mut files, entry.path.text.clone());
+    }
+  }
+}
+
+// The files of module `module`: `src/<module>.sr` and the files below
+// `src/<module>/`.
+let filesOf(module: str): Vec<String> {
+  let mut files: Vec<String> = Vec.new();
+  let own = "{sourceRoot()}/{module}.sr";
+
+  if (File.exists(own)) {
+    Vec.push(mut files, move own);
+  }
+
+  let folder = "{sourceRoot()}/{module}";
+  codeFilesBelow(folder, mut files);
+  return files;
+}
+
+// The module an `import` line names, its top-level part: `import a:b(c);`
+// gives `a`.
+let importedModule(line: str): Option<String> {
+  if (!line.startsWith("import ")) {
+    return Option.None;
+  }
+
+  let rest = line.slice(String.len("import "), String.len(line)) |> try;
+  let open = rest.find("(") |> try;
+  let path = rest.slice(0, open) |> try;
+  let top = Sequence.first(path.split(":")) |> try;
+  return Option.Some { value: String.from(top.trim()) };
+}
+
+// The modules each top-level module imports, one edge for each pair, with
+// the first place it does.
+export let moduleEdges(modules: Vec<String>): Vec<ModuleEdge> {
+  let mut edges: Vec<ModuleEdge> = Vec.new();
+
+  for (let module in modules) {
+    let files = filesOf(module);
+
+    for (let file in files) {
+      let text = readText(file);
+      let place = shown(file);
+      let mut number: usize = 0;
+
+      for (let line in text.lines()) {
+        number = number + 1;
+
+        if (importedModule(line) is .Some(needed)) {
+          if (needed != module && hasText(modules, needed) && !hasEdge(edges, module, needed)) {
+            Vec.push(mut edges, ModuleEdge {
+              module: module.clone();
+              needs: needed.clone();
+              at: "{place}:{number}";
+            });
+          }
+        }
+      }
+    }
+  }
+
+  return edges;
+}
+
+export let hasEdge(edges: Vec<ModuleEdge>, module: str, needs: str): bool {
+  for (let edge in edges) {
+    if (edge.module == module && edge.needs == needs) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The place of the edge from `module` to `needs`.
+export let edgeAt(edges: Vec<ModuleEdge>, module: str, needs: str): String {
+  for (let edge in edges) {
+    if (edge.module == module && edge.needs == needs) {
+      return edge.at.clone();
+    }
+  }
+
+  return String.new();
+}
+
+// A path from `start` back to `start`, if its dependencies lead there:
+// `a -> b (place) -> a (place)`.
+export let circle(edges: Vec<ModuleEdge>, start: str): Option<String> {
+  let mut seen: Vec<String> = Vec.new();
+  let mut stackModules: Vec<String> = Vec.new();
+  let mut stackPaths: Vec<String> = Vec.new();
+  Vec.push(mut stackModules, String.from(start));
+  Vec.push(mut stackPaths, String.from(start));
+
+  while (Vec.len(stackModules) > 0) {
+    let last = Vec.len(stackModules) - 1;
+    let module = Vec.remove(mut stackModules, last);
+    let path = Vec.remove(mut stackPaths, last);
+
+    for (let edge in edges) {
+      if (edge.module == module) {
+        let next = edge.needs.clone();
+        let place = edge.at.clone();
+        let longer = "{path} -> {next} ({place})";
+
+        if (next == start) {
+          return Option.Some { value: longer };
+        }
+
+        if (!hasText(seen, next)) {
+          Vec.push(mut seen, next.clone());
+          Vec.push(mut stackModules, move next);
+          Vec.push(mut stackPaths, move longer);
+        }
+      }
+    }
+  }
+
+  return Option.None;
+}

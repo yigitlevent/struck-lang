@@ -7,8 +7,21 @@ type NodeId = nominal u32;
 
 type Module = {
   pub declarations: Vec<Declaration>;
-  // One past the largest node id in the module.
-  pub nodeCount: u32;
+  // How the module numbers its nodes, kept for the nodes made after parsing.
+  pub numbers: NodeNumbers;
+}
+
+// How a module numbers its nodes (04 §11.01.01 "Query-based architecture"
+// rule 1). A node id is a slot and a count in it: slot 0 holds the
+// declarations' nodes, and each function, method or test body, in the order
+// of the file, has a slot of its own, so an edit inside one body moves no id
+// outside it. A body past the first 1,023, or a slot past 2,097,151 nodes,
+// takes its ids from one shared range above the slots instead.
+type NodeNumbers = {
+  // The next count of each slot opened so far.
+  next: Vec<u32>;
+  // The next id of the shared range, from its start.
+  spill: u32;
 }
 
 type Declaration = {
@@ -164,19 +177,24 @@ type ReferenceKind =
   | Shared
   | Mutable;
 
-// `T: Copy + Ord = i32` (06 §15.16 `type_param`), identified by its node
+// `T: Copy + Ord = i32` or `const N: usize` (06 §15.16 `type_param`), identified by its node
 // (01 §05.05).
 type TypeParameter = {
   pub id: NodeId;
   pub name: String;
   pub bounds: Vec<TypeExpression>;
   pub default: Option<TypeExpression>;
+  // `const N: usize` (01 §05.06.06): a number, not a type, and neither
+  // bounds nor a default.
+  pub constant: bool;
   pub span: Span;
 }
 
-// One `where` predicate, `T: Copy + Ord`.
+// One `where` predicate, `T: Copy + Ord`, or `fields(T): Eq` when `fields`
+// (01 §05.10).
 type WherePredicate = {
   pub ty: TypeExpression;
+  pub fields: bool;
   pub bounds: Vec<TypeExpression>;
   pub span: Span;
 }
@@ -390,6 +408,9 @@ type Statement =
   // `let (a, (b, _)) = value;`: a tuple pattern bound by value.
   | Destructure { pattern: Pattern; value: Box<Expression>; span: Span }
   | While { condition: Box<Expression>; body: Box<Block>; span: Span }
+  // `for field (name in T) { … }`: the body once per field of the record
+  // `T`, `name` standing for the field (01 §05.10).
+  | FieldLoop { bindingId: NodeId; binding: String; bindingSpan: Span; ty: TypeExpression; body: Box<Block>; span: Span }
 
 type ForCStatement = {
   pub binding: Binding;
@@ -557,6 +578,13 @@ impl NodeId = {
 
 impl Capabilities = {
   when Copy;
+  // ` + Send + Sync` as written after a `dyn` type, in that order; empty
+  // when it states none (03 §10.01).
+  let written(this): String;
+  // The names it states, in order.
+  let names(this): Vec<String>;
+  // Whether it states every capability `other` states.
+  let covers(this, other: Capabilities): bool;
 }
 
 impl VariantForm = {
@@ -589,4 +617,65 @@ impl UnaryOperator = {
 
 impl BinaryOperator = {
   when Copy;
+  // How tightly the operator binds, loosest first (06 §15.11): two
+  // operators of one level chain left to right.
+  let precedence(this): u8;
+  // The operator trait method an arithmetic or bit operator calls on a user
+  // type, or its compound assignment's: `add`, `bitXorAssign` (01 §05.04.02).
+  let traitMethod(this, assigning: bool): Option<str>;
+}
+
+impl NodeNumbers = {
+  // The numbers of a module with only the declarations' slot.
+  let new(): NodeNumbers;
+  // A slot for the next body, or the shared range past the last slot.
+  let openSlot(mut this): u32;
+  // A node id not yet used, in `slot`, or in the shared range when the
+  // slot is full or isn't one.
+  let take(mut this, slot: u32): NodeId;
+  // `take` in the slot of `near`, for a node made beside it.
+  let takeNear(mut this, near: NodeId): NodeId;
+  // Notes that `id` is used, so `take` never gives it again.
+  let observe(mut this, id: NodeId): unit;
+  // Whether `take` has given `id`.
+  let gave(this, id: NodeId): bool;
+  // Each slot's next count, then the shared range's: `3 10 7 / 0`.
+  let text(this): String;
+}
+
+impl VariantDeclaration = {
+  // Whether the variant has a name that can be written in a path
+  // (`Shape.Circle`); anonymous record and literal variants don't.
+  let isNamed(this): bool;
+}
+
+impl Literal = {
+  // The literal as it is written in source, for names and messages.
+  let sourceText(this): String;
+}
+
+impl TypeExpression = {
+  // The type as written: `&From<Pair<i32, bool>>`. Callable types are
+  // written `dyn Fn(...)`.
+  let written(this): String;
+}
+
+impl Function = {
+  // The receiver mode when the first parameter is `this`, `mut this` or
+  // `move this`; `None` when there is no `this`-named first parameter.
+  let declaredReceiver(this): Option<ReceiverMode>;
+}
+
+impl Block = {
+  // Whether the block holds only a value: a tail, or a lambda's
+  // `=> expression` body.
+  let holdsOnlyValue(this): bool;
+  // The expression of a lambda written `=> expression`, with no braces.
+  let expressionBody(this): Option<View<Expression>>;
+}
+
+impl Expression = {
+  // Whether this condition tests a pattern with `is` where its bindings
+  // reach: alone, or through `&&` and `||` (01 §05.03 "`is` expressions").
+  let testsPattern(this): bool;
 }

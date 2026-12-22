@@ -26,6 +26,9 @@ let main() {
 | `args.flags` | The words that start with `-`, in order |
 | `args.positional` | The other words, in order |
 | `args.has(flag)` | Whether the flag was given, written with its dashes |
+| `Args.parseWith(words, specs)` | `words` read with the options `specs` lists: a switch, a value in the next word or after `=`, a value that may start with `-`, an optional value; a short name takes its value attached (`-lm`); errors are worded as `clap` words them |
+| `ArgSpec.flag(name, short)`, `ArgSpec.value(name, short)`, `ArgSpec.hyphenValue(name)`, `ArgSpec.optionalValue(name, missing)` | The kinds of option |
+| `args.value(name)`, `args.valuesOf(name)` | The last value of an option, or every value in order |
 | `help(name, usage)` | `name` colored, then `usage` |
 
 `cli` depends on `color`. A project that uses `color` itself adds it to its own `dependencies`: a dependency's dependency is not in scope.

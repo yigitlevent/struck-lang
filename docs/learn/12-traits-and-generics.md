@@ -252,21 +252,21 @@ let main() {
 src/main.sr:3:13: error[T0051]: `main:Money` has no `Sub` impl, so `-` is not defined for it; add `when Sub` to `main:Money`'s block
 ```
 
-To change how a type compares, write its trait. A task is ranked by its priority alone:
+To change how a type compares, write its trait. A chore is ranked by its priority alone:
 
 ```struck-types
-type Task = {
+type Chore = {
   priority: i32;
   name: String;
 }
 
-impl Task = {
+impl Chore = {
   when Ord;
 }
 ```
 
 ```struck
-impl Task = {
+impl Chore = {
   when Ord {
     let cmp(this, other) {
       return this.priority.cmp(other.priority);
@@ -277,8 +277,8 @@ impl Task = {
 
 ```struck
 let main() {
-  let urgent = Task { priority: 1; name: String.from("fix") };
-  let later = Task { priority: 5; name: String.from("tidy") };
+  let urgent = Chore { priority: 1; name: String.from("fix") };
+  let later = Chore { priority: 5; name: String.from("tidy") };
   print("{urgent < later} {later < urgent}");
 }
 ```

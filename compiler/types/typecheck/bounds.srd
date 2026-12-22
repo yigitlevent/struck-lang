@@ -30,3 +30,114 @@ type ArgumentShape =
   | Float
   | Placeholder
   | Typed { ty: Type }
+
+// Trait bounds (01 §05.04 and §05.06). A type parameter's bounds name
+// traits, with their arguments and the associated types they pin
+// (`S: Sequence<Item = E>`). A method call on a `T` finds its method through
+// `T`'s bounds; a call several impls of one generic trait could answer picks
+// the impl by its argument types; and a type argument satisfies a trait
+// bound when an impl of the trait exists for it. A method that takes the
+// written type arguments of a call takes them as `explicit`, the type
+// expressions, with `explicitModule`, the module they are written in.
+impl TypeChecker = {
+  // Every bound the type parameter at `node` holds: those it declares and
+  // those they imply (01 §05.04.09).
+  let heldBounds(this, node: NodeKey): Vec<Bound>;
+  // Converts every type parameter's trait bounds (T0035 for a wrong number
+  // of trait arguments, T0041 for an associated type the trait doesn't
+  // declare).
+  let convertBounds(mut this, project: ResolvedProject): unit;
+  let predicateBound(mut this, project: ResolvedProject, moduleIndex: usize, ty: Type, expression: TypeExpression): Option<PredicateBound>;
+  let convertBound(mut this, project: ResolvedProject, moduleIndex: usize, selfType: Type, expression: TypeExpression): Option<Bound>;
+  // A bound as it reads with its types resolved: `Sequence<Item = i32>`.
+  let boundText(this, project: ResolvedProject, bound: Bound): String;
+  // The type of a trait's method as the trait declares it, without the
+  // receiver; `Self` and the trait's parameters are still parameters.
+  let traitMethodType(mut this, project: ResolvedProject, traitModule: usize, method: Function): Type;
+  // The methods named `name` that `parameter`'s bounds declare, typed for
+  // `parameter`. An associated type the bound leaves open is a projection,
+  // `S.Item` (01 §05.06).
+  let boundMethods(mut this, project: ResolvedProject, parameter: NodeKey, name: str, range: SourceRange, explicit: Option<Vec<TypeExpression>>, explicitModule: usize, site: NodeKey): Vec<Candidate>;
+  // The methods named `name` that `bounds` give a value of `selfType`: a type
+  // parameter's bounds, or the `where` predicates on a type (`where Pair<T>:
+  // Show`).
+  let methodsOfBounds(mut this, project: ResolvedProject, selfType: Type, bounds: Vec<Bound>, name: str, range: SourceRange, explicit: Option<Vec<TypeExpression>>, explicitModule: usize, site: NodeKey): Vec<Candidate>;
+  let boundMethodCandidate(mut this, project: ResolvedProject, selfType: Type, bound: Bound, name: str, range: SourceRange, explicit: Option<Vec<TypeExpression>>, explicitModule: usize, site: NodeKey): Option<Candidate>;
+  // The methods of each trait a value is coerced to `dyn` of.
+  let dynamicTraitMethods(mut this, project: ResolvedProject): OrderedMap<SymbolKey, DynamicTraitMethods>;
+  // The method `name` of the `@dyn` trait `dynamic` names, typed with its
+  // arguments and associated types. `Self` appears only in `this`, which the
+  // declaration check made sure of.
+  let dynamicTraitMethod(mut this, project: ResolvedProject, dynamic: Type, name: str): Option<Candidate>;
+  // T0036 for a method no bound of `parameter` declares, naming the trait to
+  // add when exactly one declares it.
+  let reportMissingBoundMethod(mut this, parameter: str, name: str, range: SourceRange): unit;
+  // The impls of one generic trait that each give `receiver` a method `name`,
+  // when there are several; one is picked per call.
+  let implOverloads(this, receiver: Type, name: str): Option<Vec<Candidate>>;
+  // Every impl of a trait that gives `receiver` a method `name`.
+  let implCandidates(this, receiver: Type, name: str): Vec<Candidate>;
+  // The type whose method `name` a value of `ty` calls (06 §15.06).
+  let ownerFor(this, ty: Type, name: str): Option<SymbolKey>;
+  // A call that several methods could answer: the one whose parameters take
+  // the arguments is called. None is T0045, several T0046.
+  let inferOverloadedCall(mut this, project: ResolvedProject, moduleIndex: usize, call: Expression, callee: Expression, name: str, candidates: Vec<Candidate>, arguments: Vec<Expression>): Type;
+  // The argument types of the chosen candidate, unified with the arguments.
+  let unifyChosenArguments(mut this, project: ResolvedProject, moduleIndex: usize, arguments: Vec<Expression>, shapes: Vec<ArgumentShape>, parameters: Vec<Type>): Vec<Type>;
+  // An unmarked value given to a read parameter is lent for the call (02
+  // §06.01.06 "Modes").
+  let lendToRead(mut this, project: ResolvedProject, moduleIndex: usize, argument: Expression, parameter: Type): unit;
+  // The candidates whose parameters take arguments of these shapes.
+  let fittingCandidates(this, project: ResolvedProject, candidates: Vec<Candidate>, shapes: Vec<ArgumentShape>): Vec<usize>;
+  // Whether the parameters of `candidate` take arguments of these shapes.
+  let candidateFits(this, project: ResolvedProject, candidate: Candidate, shapes: Vec<ArgumentShape>): bool;
+  // `ty` resolved all through, with each number literal no use has fixed read
+  // as its default, `i32` or `f32`.
+  let withDefaultLiterals(this, project: ResolvedProject, ty: Type): Type;
+  let inferLiteralArguments(mut this, project: ResolvedProject, moduleIndex: usize, arguments: Vec<Expression>, shapes: Vec<ArgumentShape>): unit;
+  // Records which method the call through `callee` (`receiver.name`)
+  // resolved to: how, and the trait as written (empty for none) with its
+  // arguments.
+  let recordMethodCall(mut this, project: ResolvedProject, moduleIndex: usize, callee: Expression, candidate: Candidate): unit;
+  // Records how a method called through a bound takes `this`, keyed by the
+  // receiver expression, for the ownership checker.
+  let recordBoundReceiver(mut this, project: ResolvedProject, moduleIndex: usize, callee: Expression, receiver: Option<ReceiverMode>): unit;
+  // The impls of `bound`'s trait that `ty` and the bound's arguments match,
+  // each instantiated, checked `depth` impls deep.
+  let matchingImplementationsAt(this, project: ResolvedProject, ty: Type, bound: Bound, depth: usize): Vec<Implementation>;
+  // The impls of `traitKey` whose target `ty` is an instance of, with the
+  // impl's type parameters replaced by what they matched and the impl's
+  // bounds met: `impl<T: Ord> Ord for Pair<T>` for `Pair<i32>`. With
+  // `arguments`, only the impls at those trait arguments. A parameter left
+  // unmatched, because `ty` still holds an inference variable, becomes an
+  // error type, which unifies with anything.
+  let instantiatedImplementations(this, project: ResolvedProject, ty: Type, traitKey: SymbolKey, arguments: Option<Vec<Type>>, depth: usize): Vec<Implementation>;
+  let instantiateMatch(this, project: ResolvedProject, implementation: Implementation, ty: Type, mut bindings: UnorderedMap<NodeKey, Type>, depth: usize): Option<Implementation>;
+  // Whether each impl parameter, bound to a type, meets the parameter's
+  // bounds: `T: Show` in `impl<T: Show> Show for Pair<T>`.
+  let implBoundsHold(this, project: ResolvedProject, parameters: Vec<NodeKey>, bindings: UnorderedMap<NodeKey, Type>, depth: usize): bool;
+  // The associated types and arguments `ty`'s one matching impl (or bound,
+  // for a type parameter) gives `bound`, as pairs to unify.
+  let boundEquations(this, project: ResolvedProject, ty: Type, bound: Bound): Option<Vec<(Type, Type)>>;
+  let boundEquationsWith(this, project: ResolvedProject, ty: Type, bound: Bound, depth: usize, move known: Option<Vec<Implementation>>): Option<Vec<(Type, Type)>>;
+  let boundEquationsAt(this, project: ResolvedProject, ty: Type, bound: Bound, depth: usize): Option<Vec<(Type, Type)>>;
+  // The pairs to unify when `concrete` coerces to the `dyn Trait` `dynamic`:
+  // `None` when `concrete` has no impl of the trait, or more than one that
+  // could match.
+  let dynamicTraitEquations(this, project: ResolvedProject, dynamic: Type, concrete: Type): Option<Vec<(Type, Type)>>;
+  // Whether `ty` satisfies the trait bound `bound`, its parameters already
+  // substituted: an impl of the trait for `ty` with the bound's arguments and
+  // pinned associated types, or, for a type parameter, a bound of its own
+  // that says as much.
+  let satisfiesTraitBound(this, project: ResolvedProject, ty: Type, bound: Bound): bool;
+  let satisfiesTraitBoundAt(this, project: ResolvedProject, ty: Type, bound: Bound, depth: usize): bool;
+  // Unifies what the impls of the bounds of each pending instantiation from
+  // `since` on fix: `first(mut counter)` with `S: Sequence<Item = E>` makes
+  // `E` the `Item` of `Counter`. Equations that don't hold are left for
+  // `checkInstantiations` to report.
+  let applyBoundEquations(mut this, project: ResolvedProject, since: usize): unit;
+  // Unifies what the bounds of the type parameter `node` fix, once it is
+  // given `argument`: the associated types its impls bind and the signature
+  // of its `Fn` bound.
+  let applyParameterEquations(mut this, project: ResolvedProject, node: NodeKey, argument: Type, map: UnorderedMap<NodeKey, Type>, range: SourceRange): unit;
+}

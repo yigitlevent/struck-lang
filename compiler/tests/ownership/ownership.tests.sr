@@ -1,0 +1,395 @@
+import driver:test_helpers(analyzeSource, checkCodes, checkSource, checkSourceAllowing, hasCode, mainRoot, resolveRoot);
+import driver:test_helpers(codes);
+import ownership:test_helpers(checked, countCode, operatorDiagnostics);
+
+
+// The messages of the related locations of the diagnostics with `code`.
+let relatedMessages(diagnostics: Vec<Diagnostic>, code: str): Vec<String> {
+  let mut messages: Vec<String> = Vec.new();
+
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.code == code) {
+      for (let note in diagnostic.related) {
+        Vec.push(mut messages, note.message.clone());
+      }
+    }
+  }
+
+  return messages;
+}
+
+let hasMessage(messages: Vec<String>, text: str): bool {
+  for (let message in messages) {
+    if (message == text) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The name of the local a fact's place is rooted at, or "".
+let rootLocal(fact: SafetyFact): String {
+  let place: View<Option<SafetyPlaceInfo>> = fact.place;
+
+  if (place is Some { value: info }) {
+    let root: View<PlaceRoot> = info.root;
+
+    if (root is Local { name: name, declaration: _ }) {
+      return name.clone();
+    }
+  }
+
+  return String.new();
+}
+
+// Whether the fact's place has no projection.
+let isWhole(fact: SafetyFact): bool {
+  let place: View<Option<SafetyPlaceInfo>> = fact.place;
+
+  if (place is Some { value: info }) {
+    return Vec.len(info.projections) == 0;
+  }
+
+  return false;
+}
+
+// The field a fact's place projects to when it is the only projection, or "".
+let onlyField(fact: SafetyFact): String {
+  let place: View<Option<SafetyPlaceInfo>> = fact.place;
+
+  if (place is Some { value: info }) {
+    if (Vec.len(info.projections) == 1) {
+      let projection: View<PlaceProjection> = info.projections[0];
+
+      if (projection is Field { name: name }) {
+        return name.clone();
+      }
+    }
+  }
+
+  return String.new();
+}
+
+let isDestroy(fact: SafetyFact): bool { return fact.operation is .Destroy; }
+
+let isPartiallyMoved(fact: SafetyFact): bool { return fact.state is .PartiallyMoved; }
+
+test "rejectsUseAfterMoveButAllowsCopyingScalarValues" {
+  let diagnostics = checkSource("type Bin = \{ value: i32; }", "let consume(move value: Bin) \{ }let main(move value: Bin, scalar: i32): i32 \{consume(move value);consume(move value);let scalarCopy = scalar;return scalar + scalarCopy; }");
+  assert(countCode(diagnostics, "O0001") == 1);
+}
+
+test "rejectsReinitializingAMovedMutableValue" {
+  let diagnostics = checkSource("type Bin = \{ value: i32; }", "let consume(move value: Bin) \{ }let main(move value: Bin) \{let mut owned: Bin = value;consume(move owned);owned = Bin \{ value: 2; };consume(move owned); }");
+  assert(!hasCode(diagnostics, "O0001"));
+}
+
+test "rejectsTrackingPartialMovesOfRecordFields" {
+  let diagnostics = checkSource("type Bin = \{ value: i32; }type Pair = \{ left: Bin; right: Bin; }", "let consumeBox(move value: Bin) \{ }let consumePair(move value: Pair) \{ }let main(move value: Pair) \{consumeBox(move value.left);consumeBox(move value.right);consumePair(move value); }");
+  assert(hasCode(diagnostics, "O0001"));
+}
+
+test "rejectsConservativelyMergesMovesAcrossConditionalBranches" {
+  let diagnostics = checkSource("type Bin = \{ value: i32; }", "let consume(move value: Bin) \{ }let main(flag: bool, move value: Bin) \{if (flag) \{ consume(move value); }consume(move value); }");
+  assert(hasCode(diagnostics, "O0001"));
+}
+
+test "rejectsRecordConstructionConsumesFieldValues" {
+  let diagnostics = checkSource("type Bin = \{ value: i32; }type Pair = \{ left: Bin; right: Bin; }", "let useRef(value: Bin) \{ }let main(move left: Bin, move right: Bin) \{let pair = Pair \{ left: left; right: right };useRef(left); }");
+  assert(hasCode(diagnostics, "O0001"));
+}
+
+test "acceptsMovingAConsumingReceiverIntoHelpers" {
+  let allowed = checkSource("type Bin = \{ value: i32; }impl Bin = \{ let eat(move this: Self): unit; }", "let take(move value: Bin) \{ }impl Bin = \{ let eat(move this: Self) \{ take(move this); } }let main() \{ let b: Bin = Bin \{ value: 1 }; b.eat(); }");
+  assert(Vec.len(allowed) == 0);
+}
+
+test "rejectsConsumingMethodCallsMoveTheReceiverAtTheCallSite" {
+  let diagnostics = checkSource("type Bin = \{ value: i32; }impl Bin = \{ let eat(move this: Self): unit; let look(move this: Self): unit; }", "let peek(move value: Bin) \{ }impl Bin = \{let eat(move this: Self) \{ }let look(move this: Self) \{ peek(move this); }}let main() \{let mut b: Bin = Bin \{ value: 1 };b.eat();b.look();b.eat(); }");
+  assert(hasCode(diagnostics, "O0001"));
+}
+
+test "acceptsTransferringDestructionObligationWhenValueMoves" {
+  let output = analyzeSource("type Bin = \{ value: i32; }impl Bin = \{ let drop(mut this): unit; }", "impl Bin = \{ let drop(mut this) \{ } }let consume(move value: Bin) \{ }let main(move value: Bin) \{let b: Bin = value;consume(move b); }");
+  let mut destroyed = false;
+
+  for (let fact in output.safetyFacts) {
+    if (isDestroy(fact) && rootLocal(fact) == "b") {
+      destroyed = true;
+    }
+  }
+
+  // The moved value `b` must not be destroyed again.
+  assert(!destroyed);
+}
+
+test "acceptsSkippingMovedFieldsWhenDestroyingPartiallyMovedRecords" {
+  let output = analyzeSource("type Bin = \{ value: i32; }type Pair = \{ left: Bin; right: Bin; }impl Bin = \{ let drop(mut this): unit; }", "impl Bin = \{ let drop(mut this) \{ } }let useBox(move value: Bin) \{ }let main() \{let pair: Pair = Pair \{ left: Bin \{ value: 1 }; right: Bin \{ value: 2 }; };useBox(move pair.left); }");
+  let mut rootPartial = false;
+  let mut rightDestroyed = false;
+  let mut leftDestroyed = false;
+
+  for (let fact in output.safetyFacts) {
+    if (isDestroy(fact) && rootLocal(fact) == "pair") {
+      if (isWhole(fact) && isPartiallyMoved(fact)) {
+        rootPartial = true;
+      }
+
+      if (onlyField(fact) == "right") {
+        rightDestroyed = true;
+      }
+
+      if (onlyField(fact) == "left") {
+        leftDestroyed = true;
+      }
+    }
+  }
+
+  // The root of `pair` is recorded as partially moved.
+  assert(rootPartial);
+  // The unmoved field `pair.right` is still destroyed.
+  assert(rightDestroyed);
+  // The moved field `pair.left` is not destroyed twice.
+  assert(!leftDestroyed);
+}
+
+test "acceptsBareThisDefaultingToSharedReceiver" {
+  let project = checkSource("type Bin = \{ value: i32; }impl Bin = \{ let read(this) : i32; }", "impl Bin = \{ let read(this): i32 \{ return this.value; } }let main(move b: Bin): i32 \{ return b.read(); }");
+  assert(Vec.len(project) == 0);
+}
+
+// A move in a loop body is a use-after-move on the next
+// iteration.
+test "rejectsMovesRepeatedByWhileLoops" {
+  let diagnostics = checkSource("type Bin = \{ value: i32; }", "let consume(move value: Bin) \{ }let main(move value: Bin, count: i32) \{let mut index = 0;while (index < count) \{ consume(move value); index = index + 1; } }");
+  assert(countCode(diagnostics, "O0001") == 1);
+
+  for (let diagnostic in diagnostics) {
+    if (diagnostic.code == "O0001") {
+      assert(Vec.len(diagnostic.related) == 1);
+    }
+  }
+}
+
+test "rejectsMovesRepeatedByCStyleForLoops" {
+  let diagnostics = checkSource("type Bin = \{ value: i32; }", "let consume(move value: Bin) \{ }let main(move value: Bin) \{for (let mut index = 0; index < 3; index = index + 1) \{ consume(move value); } }");
+  assert(countCode(diagnostics, "O0001") == 1);
+}
+
+test "acceptsLoopsThatReinitializeAMovedValue" {
+  let diagnostics = checkSource("type Bin = \{ value: i32; }", "let consume(move value: Bin) \{ }let main(move value: Bin, count: i32) \{let mut owned: Bin = value;let mut index = 0;while (index < count) \{ consume(move owned); owned = Bin \{ value: index; }; index = index + 1; } }");
+  assert(Vec.len(diagnostics) == 0);
+}
+
+test "rejectsLoopMovesOnceForNestedLoops" {
+  let diagnostics = checkSource("type Bin = \{ value: i32; }", "let consume(move value: Bin) \{ }let main(move value: Bin, count: i32) \{let mut outer = 0;while (outer < count) \{let mut inner = 0;while (inner < count) \{ consume(move value); inner = inner + 1; }outer = outer + 1; } }");
+  assert(countCode(diagnostics, "O0001") == 1);
+}
+
+// A type parameter is `Copy` only through its bound.
+test "rejectsUsingAMovedValueOfATypeParameter" {
+  let diagnostics = checkSource("", "let keep<T>(move value: T): T \{ return value; }let twice<T>(move value: T): T \{ let first = keep(move value); return keep(move value); }");
+  assert(codes(diagnostics) == "O0001");
+}
+
+test "acceptsComparingUserValuesWithoutMovingThem" {
+  let diagnostics = operatorDiagnostics("let main(move v: Version, move w: Version, move rows: Rows): f32 \{let same = v == w;let older = v < w;let again = v != w && w >= v;let first: View<Vec2> = rows[0];let x = rows[0].x;return first.x + x; }");
+  assert(codes(diagnostics) == "");
+}
+
+test "rejectsMovingAValueOutOfAnIndex" {
+  let diagnostics = operatorDiagnostics("let main(move rows: Rows): Vec2 \{ let taken = rows[0]; return taken; }");
+  assert(codes(diagnostics) == "O0010");
+}
+
+// 03 §09.04: the stage input is evaluated before the call's other arguments,
+// so `b |> f(b.value, $)` moves `b` before reading `b.value`.
+test "rejectsReadingAStageInputAfterTheStageMovedIt" {
+  let diagnostics = checked("let f(n: i32, move b: Bin): i32 \{ return n; }let main() \{ let b = Bin \{ value: 1; }; let n = b |> f(b.value, move $); }");
+  assert(countCode(diagnostics, "O0001") == 1);
+}
+
+// An index in an assignment target is evaluated: a move in it counts (02 §07.03).
+test "rejectsUsingAValueMovedInAnAssignmentIndex" {
+  let diagnostics = checkSource("", "let take(move v: Vec<usize>): usize \{ return 0; } let main(): usize \{ let mut v: Vec<usize> = Vec.new(); Vec.push(mut v, 1); let w: Vec<usize> = Vec.new(); v[take(move w)] = 2; return take(move w); }");
+  assert(countCode(diagnostics, "O0001") == 1);
+}
+
+// Every index in a place is evaluated, not only the outermost one.
+test "rejectsUsingAValueMovedInANestedIndex" {
+  let texts: Array<str, 4> = [
+    "let n = v[take(move w)].x;",
+    "let r: View<i32> = v[take(move w)].x;",
+    "v[take(move w)].x = 2;",
+    "v[take(move w)].x += 2;",
+  ];
+
+  for (let text in texts) {
+    let diagnostics = checkSource("type P = \{ x: i32; }", "let take(move v: Vec<usize>): usize \{ return 0; } let main(): usize \{ let mut v: Vec<P> = Vec.new(); Vec.push(mut v, P \{ x: 1; }); let w: Vec<usize> = Vec.new(); {text} return take(move w); }");
+    assert(countCode(diagnostics, "O0001") == 1);
+  }
+}
+
+// A tuple moves what it is built from.
+test "rejectsUsingAValueMovedIntoATuple" {
+  let diagnostics = checkSource("type P = \{ x: i32; }", "let main(): i32 \{ let p = P \{ x: 1; }; let t = (p, 2); let q = p; return 0; }");
+  assert(countCode(diagnostics, "O0001") == 1);
+}
+
+// 04 §11.01 "What an error switches off": an error switches the later
+// passes off for the function it is in, not for the file.
+
+test "rejectsAMoveErrorInAFunctionBesideOneWithATypeError" {
+  let diagnostics = checkSource("type Bin = \{ value: i32; }", "let consume(move value: Bin) \{ }let wrong(): i32 \{ return true; }let main(move value: Bin): i32 \{ consume(move value); consume(move value); return 0; }");
+  assert(countCode(diagnostics, "T0002") == 1);
+  assert(countCode(diagnostics, "O0001") == 1);
+}
+
+test "acceptsNoMoveErrorInTheFunctionThatHasTheTypeError" {
+  let diagnostics = checkSource("type Bin = \{ value: i32; }", "let consume(move value: Bin) \{ }let main(move value: Bin): i32 \{ consume(move value); consume(move value); return true; }");
+  assert(countCode(diagnostics, "T0002") == 1);
+  assert(countCode(diagnostics, "O0001") == 0);
+}
+
+test "acceptsNoMoveErrorInACallerOfAFunctionWithABrokenSignature" {
+  let types = "type Bin = \{ value: i32; }";
+  let source = "let consume(value: Missing): Bin \{ return Bin \{ value: 1 }; }let main(move value: Bin): i32 \{ let made = consume(value); consume(value); return 0; }let other(move value: Bin): i32 \{ let kept = value; let again = value; return 0; }";
+  // The resolver reports `Missing`, so this is the whole pipeline.
+  let resolved = resolveRoot(mainRoot(types, source));
+  assert(countCode(resolved.diagnostics, "R0007") == 1);
+  let diagnostics = checkSourceAllowing(types, source, "R0007");
+  // `main` calls what the checker couldn't type; `other` doesn't.
+  assert(countCode(diagnostics, "O0001") == 1);
+}
+
+test "acceptsNoLaterPassInAFileWithAnErrorOutsideEveryFunction" {
+  let diagnostics = checkSource("type Bin = \{ value: i32; }", "let LIMIT: i32 = true;let consume(move value: Bin) \{ }let main(move value: Bin): i32 \{ consume(move value); consume(move value); return 0; }");
+  assert(countCode(diagnostics, "O0001") == 0);
+}
+
+// `Option<T>` and `Result<T, E>` are `Copy` when their payloads are
+// (02 §06.01).
+test "acceptsAnOptionOfACopyPayloadUsedTwice" {
+  let diagnostics = checkSource("", "let main(): i64 \{let o: Option<i64> = Option.Some \{ value: 4 };let p = o;let q = o;return match (p) \{ Some \{ value: v } => \{ v } None => \{ 0 } }; }");
+  assert(Vec.len(diagnostics) == 0);
+}
+
+test "acceptsAResultOfCopyPayloadsUsedTwice" {
+  let diagnostics = checkSource("", "let main(): i64 \{let r: Result<i64, bool> = Result.Ok \{ value: 4 };let p = r;let q = r;return match (q) \{ Ok \{ value: v } => \{ v } Err \{ error: e } => \{ 0 } }; }");
+  assert(Vec.len(diagnostics) == 0);
+}
+
+test "rejectsUseAfterMoveOfAnOptionOfString" {
+  let diagnostics = checkSource("", "let main(): usize \{let o: Option<String> = Option.Some \{ value: String.from(\"a\") };let p = o;let q = o;return 0; }");
+  assert(countCode(diagnostics, "O0001") == 1);
+}
+
+test "acceptsArrayFilledWithOptionNone" {
+  let diagnostics = checkSource("", "let main(): usize \{let slots: Array<Option<i64>, 26> = Array.filled(Option.None);return 26; }");
+  assert(Vec.len(diagnostics) == 0);
+}
+
+// 02 §06.01.04 "A `let` from a place": a `let` with no type from a
+// parameter of a `Copy` type copies the value, whatever the mode.
+test "acceptsALetThatCopiesAMutParameter" {
+  let cases: Array<(str, str, str), 7> = [
+    ("swap", "", "let swap(mut a: i32, mut b: i32): unit \{ let kept = a; a = b; b = kept; }"),
+    ("returned copy", "", "let f(mut a: i32, b: i32): i32 \{ let t = a; a = b; return t; }"),
+    ("read parameter", "", "let f(a: i32): i32 \{ let t = a; return t + a; }"),
+    ("field of a mut parameter", "type P = \{ x: i32; }", "let f(mut p: P): i32 \{ let x = p.x; p.x = 1; return x; }"),
+    ("mut this", "type C = \{ n: i32; }\nimpl C = \{ let bump(mut this): i32; }", "impl C = \{ let bump(mut this): i32 \{ let old = this.n; this.n = old + 1; return old; } }"),
+    ("Copy record", "type V = \{ x: i32; }\nimpl V = \{ when Copy; }", "let f(mut v: V): V \{ let old = v; v.x = 2; return old; }"),
+    ("mut for variable", "", "let f(mut xs: Vec<i32>): i32 \{ let mut s = 0; for (let mut x in xs) \{ let k = x; x = 0; s = s + k; } return s; }"),
+  ];
+
+  let mut failing = String.new();
+
+  for (let (name, types, source) in cases) {
+    let found = checkCodes(types, source);
+
+    if (found != "") {
+      failing = "{failing}{name}: {found}; ";
+    }
+  }
+
+  assert(failing == "");
+}
+
+// 06 §15.03 "Records, moves and borrows" rule 1: a spread takes the fields
+// not written, and copies those that are `Copy`, so it moves nothing out of
+// a view when every one of them is.
+test "acceptsASpreadOfCopyFieldsFromAView" {
+  let found = checkCodes("type Q = \{ health: f32; armor: f32; }\ntype S = \{ name: String; health: f32; }", "let b(player: Q): Q \{ return \{ health: 1.0; ...player }; }\nlet c(player: S, move name: String): S \{ return \{ name: name; ...player }; }\nlet main() \{}");
+  // A spread of `Copy` fields moves nothing.
+  assert(found == "");
+}
+
+test "rejectsASpreadOfAnOwnedFieldFromAView" {
+  let found = checkCodes("type S = \{ name: String; health: f32; }", "let c(player: S): S \{ return \{ health: 1.0; ...player }; }\nlet main() \{}");
+  // The spread takes `name`.
+  assert(found == "O0010");
+}
+
+test "rejectsLendingAPartlyMovedValueWithOneDiagnostic" {
+  // `mut book` lends `book` after `book.title` moved: one use of a moved
+  // value, reported once (02 §06.01.03 rule 9).
+  let diagnostics = checkSource("type Book = \{ title: String; pages: i32; }", "let addPages(mut book: Book, more: i32) \{ book.pages += more; }\n         let main() \{\n           let mut book = Book \{ title: String.from(\"Dune\"); pages: 412 };\n           let t = book.title;\n           addPages(mut book, 20);\n           print(t);\n         }");
+  assert(countCode(diagnostics, "O0001") == 1);
+  assert(countCode(diagnostics, "O0004") == 0);
+}
+
+// 02 §06.01.04 "A `let` from a place" rule 2: reading the root through a
+// borrow while the binding lives leaves the `let` a view.
+test "acceptsReadingTheRootWhileALetViewsItsField" {
+  let cases: Array<(str, str), 2> = [
+    ("read argument, binding read in a string part", "let pagesOf(book: Book): i32 \{ return book.pages; }\nlet main() \{ let book = Book \{ title: String.from(\"Dune\"); pages: 412 }; let p = book.title; let n = pagesOf(book); print(\"\{n} \{p}\"); }"),
+    ("a second view of the field", "let main() \{ let book = Book \{ title: String.from(\"Dune\"); pages: 412 }; let p = book.title; let q = book.title; print(\"\{q} \{p}\"); }"),
+  ];
+
+  let mut failing = String.new();
+
+  for (let (name, source) in cases) {
+    let found = checkCodes("type Book = \{ title: String; pages: i32; }", source);
+
+    if (found != "") {
+      failing = "{failing}{name}: {found}; ";
+    }
+  }
+
+  assert(failing == "");
+}
+
+// 02 §06.01.04 "A `let` from a place" rule 1: a second `let` that takes
+// the field still moves it, and the first `let`'s view conflicts with it.
+test "rejectsASecondLetThatMovesTheFieldAFirstOneViews" {
+  let found = checkCodes("type Book = \{ title: String; pages: i32; }", "let keep(move title: String) \{ }\nlet main() \{ let book = Book \{ title: String.from(\"Dune\"); pages: 412 }; let p = book.title; let q = book.title; keep(move q); print(p); }");
+  // The second `let` takes the field.
+  assert(found != "");
+}
+
+// 02 §06.01.04 "A `let` from a place" rule 6: an error that follows from a
+// `let`'s choice names it, with the binding as a related location.
+test "rejectsAWriteWhileALetViewsThePlaceNamingTheView" {
+  let diagnostics = checkSource("type Entry = \{ name: String; label: String; }", "let rename(mut entry: Entry): usize \{\n           let name = entry.name;\n           entry.name = String.from(\"x\");\n           return String.len(name);\n         }");
+  let notes = relatedMessages(diagnostics, "O0004");
+  assert(hasMessage(notes, "`name` is a view of `entry.name` here, because no use takes it"));
+}
+
+test "rejectsAUseAfterALetMovedTheFieldNamingWhy" {
+  let types = "type Book = \{ title: String; pages: i32; }\ntype Shelf = \{ book: Book; label: String; }";
+  let rootUsed = checkSource(types, "let addPages(mut book: Book, more: i32) \{ book.pages += more; }\n         let main() \{\n           let mut book = Book \{ title: String.from(\"Dune\"); pages: 412 };\n           let t = book.title;\n           addPages(mut book, 20);\n           print(t);\n         }");
+  let rootNotes = relatedMessages(rootUsed, "O0001");
+  assert(hasMessage(rootNotes, "`t` takes `book.title` here, because `book` is used while `t` is"));
+  let declared = checkSource(types, "let main() \{\n           let shelf = Shelf \{ book: Book \{ title: String.from(\"Dune\"); pages: 412 }; label: String.from(\"A\") };\n           let inside = shelf.book;\n           print(\"\{inside.title} \{shelf.book.pages}\");\n         }");
+  let declaredNotes = relatedMessages(declared, "O0001");
+  assert(hasMessage(declaredNotes, "`inside` takes `shelf.book` here, because its type holds `Book`, which the package declares"));
+}
+
+// 02 §06.01.06: a view of a `Copy` value given to a method that takes
+// `this` by value gives a copy, as an operator does, and moves nothing.
+test "acceptsAByValueMethodOnAViewOfACopyValue" {
+  let found = checkCodes("", "let step(mut state: u64): u64 \{\n           state = state.wrappingAdd(3);\n           let z = state;\n           return z;\n         }\nlet main() \{ let mut s: u64 = 1; let _ = step(mut s); }");
+  // The receiver is copied.
+  assert(found == "");
+}

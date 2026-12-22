@@ -1,0 +1,1480 @@
+import project:prelude(preludeModule);
+import resolver:schemas(duplicateTypeParameter);
+import resolver:symbols(isBuiltinBound);
+import typecheck(containsUnresolvedVariable, displayType, isBox, isPreludeType, unresolvedVariables);
+import typecheck:bounds(substituteBound);
+import typecheck:closures(isCopyType);
+import typecheck:fn_bounds(fnBoundText);
+import typecheck:symbols(writtenAsConstant);
+import typecheck:threads(holdsClosure);
+
+
+// Generics: type parameters, substitution (01 §05.06), instantiation at
+// each use, and the compiler-known bound `Copy`.
+
+// How many distinct instantiations expansion records before it stops.
+let instantiationLimit(): usize { return 4096; }
+
+// How deeply generic types may nest in an instantiation's arguments.
+// Polymorphic recursion (`f<T>` calling `f<Pair<T>>`) nests one level more
+// each time, so expansion stops there.
+let instantiationDepth(): usize { return 32; }
+
+// Everything in `items`, taken out: the field is left empty.
+let takeItems<T>(mut items: Vec<T>): Vec<T> {
+  let mut taken: Vec<T> = Vec.new();
+
+  for (let item in Vec.drain(mut items)) {
+    Vec.push(mut taken, move item);
+  }
+
+  return taken;
+}
+
+// Whether `module` is the prelude's module path.
+let isPreludeModule(module: Vec<String>): bool {
+  return Vec.len(module) == 1 && module[0] == String.from(preludeModule());
+}
+
+// A copy of `parameters`, which the syntax tree gives no `clone` for.
+export let duplicateParameters(parameters: Vec<TypeParameter>): Vec<TypeParameter> {
+  let mut copies: Vec<TypeParameter> = Vec.new();
+
+  for (let parameter in parameters) {
+    Vec.push(mut copies, duplicateTypeParameter(parameter));
+  }
+
+  return copies;
+}
+
+// `T ↦ argument` for each of `parameters` and the `arguments` given them
+// in order.
+export let parameterMap(parameters: Vec<NodeKey>, arguments: Vec<Type>): UnorderedMap<NodeKey, Type> {
+  let mut map: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+  let mut at: usize = 0;
+
+  while (at < Vec.len(parameters) && at < Vec.len(arguments)) {
+    let _ = UnorderedMap.insert(mut map, parameters[at], arguments[at].clone());
+    at = at + 1;
+  }
+
+  return map;
+}
+
+let substituteAll(types: Vec<Type>, map: UnorderedMap<NodeKey, Type>): Vec<Type> {
+  let mut all: Vec<Type> = Vec.new();
+
+  for (let ty in types) {
+    Vec.push(mut all, substitute(ty, map));
+  }
+
+  return all;
+}
+
+// A `dyn Trait`'s associated types with `map` applied.
+let substituteAssociated(associated: Vec<(String, Type)>, map: UnorderedMap<NodeKey, Type>): Vec<(String, Type)> {
+  let mut all: Vec<(String, Type)> = Vec.new();
+
+  for (let pair in associated) {
+    let (associatedName, associatedType) = pair.clone();
+    Vec.push(mut all, (associatedName, substitute(associatedType, map)));
+  }
+
+  return all;
+}
+
+// Replaces each type parameter in `ty` that `map` names (01 §05.06). The
+// replacement is not substituted again.
+export let substitute(ty: Type, map: UnorderedMap<NodeKey, Type>): Type {
+  if (UnorderedMap.len(map) == 0) {
+    return ty.clone();
+  }
+
+  if (ty is Parameter { node: node, name: _, bounds: _ }) {
+    if (UnorderedMap.get(map, node) is Some { value: found }) {
+      return found.clone();
+    }
+
+    return ty.clone();
+  }
+
+  if (ty is Named { key: key, arguments: arguments }) {
+    return Type.Named { key: key.clone(); arguments: substituteAll(arguments, map) };
+  }
+
+  if (ty is Tuple { elements: elements }) {
+    return Type.Tuple { elements: substituteAll(elements, map) };
+  }
+
+  if (ty is Reference { mutable: mutable, target: target }) {
+    let viewed = substitute(target, map);
+
+    // `View<str>` and `View<Slice<T>>` name `str` and `Slice<T>`
+    // (02 §06.01.07): `View<T>` at `T = str` is `str`, as when written.
+    let targetType: View<Type> = target;
+
+    if (!mutable && targetType is Parameter { node: _, name: _, bounds: _ }) {
+      if (viewed is Reference { mutable: viewedMutable, target: innerTarget }) {
+        if (!viewedMutable && isUnsizedViewTarget(innerTarget)) {
+          return Type.Reference { mutable: false; target: Box.new(innerTarget.clone()) };
+        }
+      }
+    }
+
+    return Type.Reference { mutable: mutable; target: Box.new(viewed.clone()) };
+  }
+
+  if (ty is Function { parameters: parameters, result: result }) {
+    return Type.Function {
+      parameters: substituteAll(parameters, map);
+      result: Box.new(substitute(result, map));
+    };
+  }
+
+  if (ty is Closure { lambda: lambda, parameters: parameters, result: result, generics: generics }) {
+    return Type.Closure {
+      lambda: lambda;
+      parameters: substituteAll(parameters, map);
+      result: Box.new(substitute(result, map));
+      generics: substituteAll(generics, map);
+    };
+  }
+
+  if (ty is DynamicFunction { parameters: parameters, result: result, effects: effects, capabilities: capabilities }) {
+    return Type.DynamicFunction {
+      parameters: substituteAll(parameters, map);
+      result: Box.new(substitute(result, map));
+      effects: effects;
+      capabilities: capabilities;
+    };
+  }
+
+  if (ty is DynamicTrait { traitKey: traitKey, arguments: arguments, associated: associated, effects: effects, capabilities: capabilities }) {
+    return Type.DynamicTrait {
+      traitKey: traitKey.clone();
+      arguments: substituteAll(arguments, map);
+      associated: substituteAssociated(associated, map);
+      effects: effects;
+      capabilities: capabilities;
+    };
+  }
+
+  if (ty is Projection { base: base, traitKey: traitKey, arguments: arguments, associated: associated }) {
+    return Type.Projection {
+      base: Box.new(substitute(base, map));
+      traitKey: traitKey.clone();
+      arguments: substituteAll(arguments, map);
+      associated: associated.clone();
+    };
+  }
+
+  return ty.clone();
+}
+
+// A view of `element`, `ViewMut` when `mutable`. A read view of a read view
+// of `str` or a slice is that view (02 §06.01.07): a loop over a
+// `Slice<str>` binds each element as a `str`.
+export let viewOf(mutable: bool, move element: Type): Type {
+  if (!mutable) {
+    if (element is Reference { mutable: innerMutable, target: target }) {
+      if (!innerMutable && isUnsizedViewTarget(target)) {
+        return Type.Reference { mutable: false; target: Box.new(target.clone()) };
+      }
+    }
+  }
+
+  return Type.Reference { mutable: mutable; target: Box.new(move element) };
+}
+
+// `str` or `Slice<T>`: what a read view of an unsized value views.
+export let isUnsizedViewTarget(ty: Type): bool {
+  if (ty is Str) {
+    return true;
+  }
+
+  if (ty is Named { key: key, arguments: _ }) {
+    return isPreludeType(key, "Slice");
+  }
+
+  return false;
+}
+
+// One of the prelude's number bounds, as a type parameter's bounds list it:
+// a `T` with one is `Copy`, `Send` and `Sync`, as every number is
+// (01 §05.04.09).
+let isNumberBound(name: String): bool {
+  return
+    name == String.from("Number")
+    || name == String.from("Integer")
+    || name == String.from("Float");
+}
+
+// Whether `ty` satisfies the compiler-known bound `bound`: `Copy` is the
+// built-in copy rule; a type parameter satisfies the bounds it declares.
+export let satisfiesBound(ty: Type, bound: str, copyTypes: CopyTypes): bool {
+  if (ty is Error || ty is Variable { id: _ }) {
+    return true;
+  }
+
+  if (ty is Parameter { node: _, name: _, bounds: bounds }) {
+    let wanted = String.from(bound);
+    let implied = bound == "Copy" || bound == "Send" || bound == "Sync";
+
+    for (let declared in bounds) {
+      if (declared == wanted || (isNumberBound(declared.clone()) && implied)) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  if (bound == "Copy") {
+    return isCopyType(ty.clone(), copyTypes);
+  }
+
+  return false;
+}
+
+impl TypeChecker = {
+  let parameterType(this, project: ResolvedProject, node: NodeKey): Type {
+    let mut name = String.new();
+    let mut bounds: Vec<String> = Vec.new();
+
+    if (NodeMap.get(project.typeParameters, node) is Some { value: info }) {
+      name = info.name.clone();
+      bounds = info.bounds.clone();
+    }
+
+    return Type.Parameter { node: node; name: name; bounds: bounds };
+  }
+
+  let typeGenerics(this, project: ResolvedProject, key: SymbolKey): Option<(usize, Vec<TypeParameter>)> {
+    let mut owner = key.clone();
+
+    if (key.kind == SymbolKind.Variant) {
+      let .Some { value: parent } = this.variantParentKey(key.clone()) else { return Option.None; };
+      owner = parent;
+    }
+
+    let .Some { value: found } = OrderedMap.get(this.declarations.typeDefinitions, owner) else {
+      return Option.None;
+    };
+
+    if (found is (foundModule, foundDefinition)) {
+      return Option.Some((foundModule.clone(), duplicateParameters(foundDefinition.typeParameters)));
+    }
+
+    return Option.None;
+  }
+
+  let typeSubstitution(this, project: ResolvedProject, key: SymbolKey, arguments: Vec<Type>): UnorderedMap<NodeKey, Type> {
+    let mut map: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+    let .Some { value: found } = this.typeGenerics(project, key) else { return map; };
+    let (foundModule, foundParameters) = found.clone();
+    let module = project.modules[foundModule];
+    let mut at: usize = 0;
+
+    while (at < Vec.len(foundParameters) && at < Vec.len(arguments)) {
+      let _ = UnorderedMap.insert(mut map, module.key(foundParameters[at].id), arguments[at].clone());
+      at = at + 1;
+    }
+
+    return map;
+  }
+
+  let declaredType(mut this, project: ResolvedProject, moduleIndex: usize, expression: TypeExpression): Type {
+    let module = project.modules[moduleIndex];
+    let key = module.key(expression.id);
+
+    if (UnorderedMap.get(this.declarations.declaredTypes, key) is Some { value: found }) {
+      return found.clone();
+    }
+
+    if (UnorderedMap.get(this.addedDeclaredTypes, key) is Some { value: found }) {
+      return found.clone();
+    }
+
+    let ty = this.typeFromExpression(project, module, expression);
+    let _ = UnorderedMap.insert(mut this.addedDeclaredTypes, key, ty.clone());
+    return ty;
+  }
+
+  let instantiateNamed(mut this, project: ResolvedProject, key: SymbolKey, range: SourceRange): Type {
+    if (OrderedMap.contains(this.declarations.aliases, key.clone())) {
+      return this.instantiateAlias(project, key);
+    }
+
+    let .Some { value: found } = this.typeGenerics(project, key.clone()) else {
+      return Type.Named { key: key.clone(); arguments: Vec.new() };
+    };
+
+    let (foundModule, foundParameters) = found.clone();
+
+    if (Vec.len(foundParameters) == 0) {
+      return Type.Named { key: key.clone(); arguments: Vec.new() };
+    }
+
+    let module = project.modules[foundModule];
+    let mut nodes: Vec<NodeKey> = Vec.new();
+    let mut arguments: Vec<Type> = Vec.new();
+
+    for (let parameter in foundParameters) {
+      Vec.push(mut nodes, module.key(parameter.id));
+      Vec.push(mut arguments, this.freshVariable());
+    }
+
+    let mut owner = key.clone();
+
+    if (this.variantParentKey(key.clone()) is Some { value: parent }) {
+      owner = parent.clone();
+    }
+
+    let written = Vec.len(arguments);
+    let enclosing = this.enclosingGeneric();
+
+    Vec.push(mut this.deferred.pendingInstantiations, PendingInstantiation {
+      generic: Generic.Symbol { key: owner.clone() };
+      name: owner.name.clone();
+      parameters: nodes;
+      arguments: arguments.clone();
+      range: range.clone();
+      isFunction: false;
+      written: written;
+      site: Option.None;
+      enclosing: enclosing;
+    });
+
+    return Type.Named { key: key.clone(); arguments: arguments };
+  }
+
+  let namedTypeFromExpression(mut this, project: ResolvedProject, module: ResolvedModule, expression: TypeExpression, key: SymbolKey): Type {
+    // `Box<dyn Fn(A) -> R>` and `Box<dyn Trait>` own a value of any size.
+    let boxed = isBox(key.clone());
+    let given = Vec.len(expression.arguments);
+    let none: (usize, Vec<TypeParameter>) = (0, Vec.new());
+    let found = Option.unwrapOr(this.typeGenerics(project, key.clone()), move none);
+    let (declaredIn, parameters) = found;
+
+    // `Array<i32>`: a constant parameter left without its number
+    // (01 §05.06.06).
+    if (given < Vec.len(parameters) && parameters[given].constant) {
+      let missing = parameters[given].name.clone();
+      this.error("T0102", "`{key.name}`'s `{missing}` is a number, and none is given, as in `Array<f32, 4>`", module.source.range(expression.span));
+      return Type.Error;
+    }
+
+    let mut written: Vec<Type> = Vec.new();
+    let mut index: usize = 0;
+
+    for (let argument in expression.arguments) {
+      let mut constant: Option<String> = Option.None;
+
+      if (index < Vec.len(parameters) && parameters[index].constant) {
+        constant = Option.Some { value: "`{key.name}`'s `{parameters[index].name}`" };
+      }
+
+      Vec.push(mut written, this.writtenArgument(project, module, argument, index, boxed, constant));
+      index = index + 1;
+    }
+
+    let completed = this.completeArguments(project, declaredIn, parameters, move written, Option.None);
+
+    if (Option.isNone(completed)) {
+      let message = genericArityMessage(key.name, parameters, given);
+      this.error("T0035", move message, module.source.range(expression.span));
+      return Type.Error;
+    }
+
+    let arguments = Option.unwrap(move completed);
+
+    if (Vec.len(parameters) > 0) {
+      let declaring = project.modules[declaredIn];
+      // A variant instantiates its union (`Maybe.Some<i32>` is `Maybe<i32>`).
+      let mut owner = key.clone();
+
+      if (this.variantParentKey(key.clone()) is Some { value: parent }) {
+        owner = parent.clone();
+      }
+
+      let mut nodes: Vec<NodeKey> = Vec.new();
+
+      for (let parameter in parameters) {
+        Vec.push(mut nodes, declaring.key(parameter.id));
+      }
+
+      let count = Vec.len(arguments);
+      let enclosing = this.enclosingGeneric();
+
+      Vec.push(mut this.deferred.pendingInstantiations, PendingInstantiation {
+        generic: Generic.Symbol { key: owner.clone() };
+        name: owner.name.clone();
+        parameters: nodes;
+        arguments: arguments.clone();
+        range: module.source.range(expression.span);
+        isFunction: false;
+        written: count;
+        site: Option.None;
+        enclosing: enclosing;
+      });
+    }
+
+    return Type.Named { key: key.clone(); arguments: arguments };
+  }
+
+  // The type of the argument at `index` of a written named type. Only the
+  // boxed value may be a `dyn`; `A` is a plain type. The argument of a
+  // constant parameter, `constant` naming it, is a number.
+  let writtenArgument(mut this, project: ResolvedProject, module: ResolvedModule, argument: TypeExpression, index: usize, boxed: bool, constant: Option<String>): Type {
+    if (constant is Some { value: what }) {
+      return this.constantArgument(project, module, argument, what);
+    }
+
+    if (boxed && index == 0) {
+      if (argument.callable is Some { value: callableType }) {
+        return this.callableType(project, module, argument, callableType, true);
+      }
+
+      if (argument.dynamic) {
+        return this.dynamicTraitType(project, module, argument, true);
+      }
+    }
+
+    return this.typeFromExpression(project, module, argument);
+  }
+
+  // The argument of the constant parameter `what` names (01 §05.06.06): a
+  // literal, a constant parameter in scope, or a module-level `usize`
+  // constant whose value is a literal. Anything else is T0102.
+  let constantArgument(mut this, project: ResolvedProject, module: ResolvedModule, argument: TypeExpression, what: str): Type {
+    if (argument.constant is Some { value: length }) {
+      return Type.Length { value: length };
+    }
+
+    let plain =
+      Vec.len(argument.path) == 1
+      && Vec.len(argument.arguments) == 0
+      && Vec.len(argument.references) == 0
+      && Option.isNone(argument.callable)
+      && !argument.tuple
+      && !argument.dynamic;
+
+    if (plain) {
+      if (this.references.get(project.referenceIndex, module.key(argument.id)) is .Some(target)) {
+        if (target is .Local { name: _, declaration: _, node }) {
+          if (isConstantParameter(project, node)) {
+            return this.parameterType(project, node);
+          }
+        }
+
+        if (target is .Global { key }) {
+          if (OrderedMap.get(this.declarations.constantValues, key.clone()) is .Some(value)) {
+            return Type.Length { value: value };
+          }
+
+          if (key.kind == SymbolKind.Value && writtenAsConstant(project, key)) {
+            this.error("T0103", "{what} names `{key.name}`, a global whose value the checker can't fold: write it as integer arithmetic over `usize` literals and other such globals, as in `let N: usize = BLOCK * 2;`", module.source.range(argument.span));
+            return Type.Error;
+          }
+        }
+      }
+    }
+
+    this.error("T0102", "{what} is a number: a `usize` literal, a constant parameter or a module-level `usize` constant, as in `Array<f32, 4>`", module.source.range(argument.span));
+    return Type.Error;
+  }
+
+  let completeArguments(mut this, project: ResolvedProject, declaredIn: usize, parameters: Vec<TypeParameter>, move written: Vec<Type>, thisType: Option<(NodeKey, Type)>): Option<Vec<Type>> {
+    if (Vec.len(written) > Vec.len(parameters)) {
+      return Option.None;
+    }
+
+    let module = project.modules[declaredIn];
+    let mut arguments = written;
+    let mut map: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+    let mut at: usize = 0;
+
+    while (at < Vec.len(arguments)) {
+      let _ = UnorderedMap.insert(mut map, module.key(parameters[at].id), arguments[at].clone());
+      at = at + 1;
+    }
+
+    if (thisType is Some { value: pair }) {
+      let (thisNode, thisArgument) = pair.clone();
+      let _ = UnorderedMap.insert(mut map, thisNode, move thisArgument);
+    }
+
+    let mut index = Vec.len(arguments);
+
+    while (index < Vec.len(parameters)) {
+      let parameter: View<TypeParameter> = parameters[index];
+      let defaultWritten: View<Option<TypeExpression>> = parameter.default;
+      let .Some { value: default } = defaultWritten else { return Option.None; };
+      let ty = substitute(this.declaredType(project, declaredIn, default), map);
+      let _ = UnorderedMap.insert(mut map, module.key(parameter.id), ty.clone());
+      Vec.push(mut arguments, move ty);
+      index = index + 1;
+    }
+
+    return Option.Some(arguments);
+  }
+
+  let instantiateFunction(mut this, project: ResolvedProject, generic: Generic, ty: Type, explicit: Option<Vec<TypeExpression>>, explicitModule: usize, range: SourceRange, site: NodeKey): Type {
+    let found = this.functionGenerics(generic.clone());
+
+    if (Option.isNone(found)) {
+      if (explicit is Some { value: written }) {
+        if (Vec.len(written) > 0) {
+          let name = this.genericName(project, generic.clone());
+          let count = Vec.len(written);
+          let message = "`{name}` takes no type arguments, but {count} were given";
+          this.error("T0035", move message, move range.clone());
+          return Type.Error;
+        }
+      }
+
+      return ty.clone();
+    }
+
+    let (declaredIn, parameters) = Option.unwrap(move found);
+    let name = this.genericName(project, generic.clone());
+    let mut arguments: Vec<Type> = Vec.new();
+
+    if (explicit is Some { value: written }) {
+      let module = project.modules[explicitModule];
+      let mut converted: Vec<Type> = Vec.new();
+
+      let mut index: usize = 0;
+
+      for (let argument in written) {
+        if (index < Vec.len(parameters) && parameters[index].constant) {
+          let what = "`{name}`'s `{parameters[index].name}`";
+          Vec.push(mut converted, this.constantArgument(project, module, argument, what));
+        }
+        else {
+          Vec.push(mut converted, this.typeFromExpression(project, module, argument));
+        }
+
+        index = index + 1;
+      }
+
+      let count = Vec.len(converted);
+      let completed = this.completeArguments(project, declaredIn, parameters, move converted, Option.None);
+
+      if (Option.isNone(completed)) {
+        let message = genericArityMessage(name, parameters, count);
+        this.error("T0035", move message, move range.clone());
+        return Type.Error;
+      }
+
+      arguments = Option.unwrap(move completed);
+    }
+    else {
+      for (let parameter in parameters) {
+        Vec.push(mut arguments, this.freshVariable());
+      }
+    }
+
+    let declaring = project.modules[declaredIn];
+    let mut nodes: Vec<NodeKey> = Vec.new();
+
+    for (let parameter in parameters) {
+      Vec.push(mut nodes, declaring.key(parameter.id));
+    }
+
+    let map = parameterMap(nodes, arguments);
+    let written = Vec.len(arguments);
+    let enclosing = this.enclosingGeneric();
+
+    Vec.push(mut this.deferred.pendingInstantiations, PendingInstantiation {
+      generic: generic.clone();
+      name: name;
+      parameters: nodes;
+      written: written;
+      arguments: arguments;
+      range: range.clone();
+      isFunction: true;
+      site: Option.Some(site);
+      enclosing: enclosing;
+    });
+
+    return substitute(this.resolveType(project, ty.clone()), map);
+  }
+
+  let functionGenerics(this, generic: Generic): Option<(usize, Vec<TypeParameter>)> {
+    let mut found = OrderedMap.get(this.addedGenerics, generic.clone());
+
+    if (Option.isNone(found)) {
+      found = OrderedMap.get(this.declarations.genericFunctions, generic);
+    }
+
+    if (found is Some { value: held }) {
+      let (foundModule, foundParameters) = held.clone();
+
+      if (Vec.len(foundParameters) > 0) {
+        return Option.Some((foundModule, duplicateParameters(foundParameters)));
+      }
+    }
+
+    return Option.None;
+  }
+
+  let genericName(this, project: ResolvedProject, generic: Generic): String {
+    if (generic is Symbol { key: key }) {
+      return key.name.clone();
+    }
+
+    if (generic is Local { node: node }) {
+      for (let reference in project.references) {
+        let target: View<ReferenceTarget> = reference.target;
+
+        if (target is Local { name: _, declaration: _, node: declared }) {
+          if (declared == node) {
+            return reference.name.clone();
+          }
+        }
+      }
+    }
+
+    return String.new();
+  }
+
+  let enterGeneric(mut this, project: ResolvedProject, generic: Generic, moduleIndex: usize, parameters: Vec<TypeParameter>, local: bool): bool {
+    if (Vec.len(parameters) == 0) {
+      return false;
+    }
+
+    let module = project.modules[moduleIndex];
+    let mut types: Vec<Type> = Vec.new();
+
+    for (let parameter in parameters) {
+      Vec.push(mut types, this.parameterType(project, module.key(parameter.id)));
+    }
+
+    Vec.push(mut this.state.genericScopes, GenericScope {
+      generic: generic.clone();
+      parameters: types;
+      local: local;
+    });
+
+    return true;
+  }
+
+  let leaveGeneric(mut this, entered: bool): unit {
+    if (entered) {
+      let _ = Vec.remove(mut this.state.genericScopes, Vec.len(this.state.genericScopes) - 1);
+    }
+  }
+
+  let scopeGenerics(this): Vec<Generic> {
+    let mut generics: Vec<Generic> = Vec.new();
+
+    for (let scope in this.state.genericScopes) {
+      Vec.push(mut generics, scope.generic.clone());
+    }
+
+    return generics;
+  }
+
+  let enclosingGeneric(this): Option<Generic> {
+    let count = Vec.len(this.state.genericScopes);
+
+    if (count == 0) {
+      return Option.None;
+    }
+
+    return Option.Some(this.state.genericScopes[count - 1].generic.clone());
+  }
+
+  let enclosingGenericArguments(this): Vec<Type> {
+    let scopes: View<Vec<GenericScope>> = this.state.genericScopes;
+    let mut start: usize = 0;
+    let mut at = Vec.len(scopes);
+    let mut found = false;
+
+    // The nearest scope that isn't a local function's.
+    while (at > 0 && !found) {
+      at = at - 1;
+
+      if (!scopes[at].local) {
+        start = at;
+        found = true;
+      }
+    }
+
+    let mut types: Vec<Type> = Vec.new();
+    at = start;
+
+    while (at < Vec.len(scopes)) {
+      for (let parameter in scopes[at].parameters) {
+        Vec.push(mut types, parameter.clone());
+      }
+
+      at = at + 1;
+    }
+
+    return types;
+  }
+
+  let checkInstantiations(mut this, project: ResolvedProject): unit {
+    let mut uses: Vec<GenericUse> = Vec.new();
+    let mut waiting = takeItems(mut this.deferred.pendingInstantiations);
+
+    for (let pending in Vec.drain(mut waiting)) {
+      let arguments = this.resolvedArguments(project, pending);
+
+      if (!this.reportsAmbiguity(pending, arguments)) {
+        this.checkInstantiation(project, pending, arguments, mut uses);
+      }
+    }
+
+    this.expandInstantiations(project, move uses);
+  }
+
+  let resolvedArguments(mut this, project: ResolvedProject, pending: PendingInstantiation): Vec<Type> {
+    let mut arguments: Vec<Type> = Vec.new();
+
+    for (let argument in pending.arguments) {
+      Vec.push(mut arguments, this.resolveType(project, argument.clone()));
+    }
+
+    return arguments;
+  }
+
+  let reportsAmbiguity(mut this, pending: PendingInstantiation, arguments: Vec<Type>): bool {
+    let mut unresolved = false;
+
+    for (let argument in arguments) {
+      if (containsUnresolvedVariable(argument.clone())) {
+        unresolved = true;
+      }
+    }
+
+    if (!unresolved) {
+      return false;
+    }
+
+    // One report per ambiguity: a later instantiation that only waits on
+    // variables already reported is not reported again.
+    let mut variables: OrderedSet<u32> = OrderedSet.new();
+
+    for (let argument in arguments) {
+      unresolvedVariables(argument.clone(), mut variables);
+    }
+
+    if (OrderedSet.isSubset(variables, this.state.ambiguousVariables)) {
+      return true;
+    }
+
+    for (let variable in OrderedSet.items(variables)) {
+      let _ = OrderedSet.insert(mut this.state.ambiguousVariables, variable);
+    }
+
+    let mut placeholders = String.new();
+    let mut at: usize = 0;
+
+    while (at < pending.written) {
+      if (at > 0) {
+        String.push(mut placeholders, ", ");
+      }
+
+      String.push(mut placeholders, "_");
+      at = at + 1;
+    }
+
+    let name = pending.name.clone();
+    let mut message = "cannot infer the type arguments of `{name}`; give the value a type: `{name}<{placeholders}>`";
+
+    if (pending.isFunction) {
+      message = "cannot infer the type arguments of `{name}`; write them with the turbofish: `{name}::<{placeholders}>(…)`";
+    }
+
+    this.error("T0003", move message, pending.range.clone());
+    return true;
+  }
+
+  let checkInstantiation(mut this, project: ResolvedProject, pending: PendingInstantiation, arguments: Vec<Type>, mut uses: Vec<GenericUse>): unit {
+    this.checkUserTypeArguments(pending, arguments);
+    this.recordTypeArguments(pending, arguments);
+    this.checkBuiltinBounds(project, pending, arguments);
+    let map = parameterMap(pending.parameters.clone(), arguments.clone());
+    this.checkBounds(project, pending, arguments, map);
+    this.checkPredicates(project, pending, map);
+
+    Vec.push(mut uses, GenericUse {
+      enclosing: pending.enclosing.clone();
+      generic: pending.generic.clone();
+      parameters: pending.parameters.clone();
+      arguments: arguments.clone();
+      range: Option.Some(pending.range.clone());
+    });
+  }
+
+  let checkUserTypeArguments(mut this, pending: PendingInstantiation, arguments: Vec<Type>): unit {
+    let mut userType = false;
+
+    if (pending.generic is Symbol { key: key }) {
+      userType = !pending.isFunction && !isPreludeModule(key.module.clone());
+    }
+
+    if (!userType) {
+      return;
+    }
+
+    let mut holdsReferences = false;
+    let mut holdsBorrows = false;
+
+    for (let argument in arguments) {
+      if (holdsReference(argument.clone())) {
+        holdsReferences = true;
+      }
+
+      if (holdsBorrow(argument.clone())) {
+        holdsBorrows = true;
+      }
+    }
+
+    if (holdsReferences) {
+      let name = pending.name.clone();
+      let message = "`{name}` is a user type, and user types can't hold references; only compiler-known types such as `Option` can";
+      this.error("T0024", move message, pending.range.clone());
+    }
+    else if (holdsBorrows) {
+      // A closure holds only the views it captures, known once the capture
+      // kinds are final.
+      Vec.push(mut this.deferred.closureTypeArguments, (pending.name.clone(), pending.range.clone(), arguments.clone()));
+    }
+  }
+
+  let recordTypeArguments(mut this, pending: PendingInstantiation, arguments: Vec<Type>): unit {
+    if (pending.site is Some { value: site }) {
+      let mut pairs: Vec<(NodeKey, Type)> = Vec.new();
+      let mut at: usize = 0;
+
+      while (at < Vec.len(pending.parameters) && at < Vec.len(arguments)) {
+        Vec.push(mut pairs, (pending.parameters[at], arguments[at].clone()));
+        at = at + 1;
+      }
+
+      let _ = NodeMap.insert(mut this.output.typeArguments, site, move pairs);
+    }
+  }
+
+  let checkBuiltinBounds(mut this, project: ResolvedProject, pending: PendingInstantiation, arguments: Vec<Type>): unit {
+    let mut at: usize = 0;
+
+    while (at < Vec.len(pending.parameters) && at < Vec.len(arguments)) {
+      this.checkParameterBuiltins(project, pending, pending.parameters[at], arguments[at].clone());
+      at = at + 1;
+    }
+  }
+
+  let checkParameterBuiltins(mut this, project: ResolvedProject, pending: PendingInstantiation, node: NodeKey, argument: Type): unit {
+    let .Some { value: info } = NodeMap.get(project.typeParameters, node) else { return; };
+
+    for (let bound in info.bounds) {
+      if (isBuiltinBound(bound)) {
+        this.checkBuiltinBound(project, pending, info.name.clone(), bound.clone(), argument.clone());
+      }
+    }
+  }
+
+  let checkBuiltinBound(mut this, project: ResolvedProject, pending: PendingInstantiation, parameterName: String, bound: String, argument: Type): unit {
+    if (Capability.ofBound(bound) is Some { value: capability }) {
+      let name = pending.name.clone();
+      let neededBy = "the bound `{parameterName}: {bound}` of `{name}`";
+      let resolved = this.resolveType(project, argument.clone());
+
+      if (holdsClosure(resolved.clone())) {
+        Vec.push(mut this.deferred.pendingCapabilityChecks, PendingCapabilityCheck {
+          ty: resolved;
+          capability: capability;
+          neededBy: neededBy;
+          range: pending.range.clone();
+        });
+
+        return;
+      }
+
+      let outcome = this.capability(project, resolved.clone(), capability);
+
+      if (outcome is Err { error: reasons }) {
+        let message = this.threadSafetyMessage(project, resolved.clone(), capability, neededBy, reasons.clone());
+        this.error("T0079", move message, pending.range.clone());
+      }
+
+      return;
+    }
+
+    if (!satisfiesBound(argument, bound, this.declarations.copyTypes)) {
+      let shown = displayType(argument.clone());
+      let name = pending.name.clone();
+      let message = "`{shown}` does not satisfy the bound `{parameterName}: {bound}` of `{name}`";
+      this.error("T0037", move message, pending.range.clone());
+    }
+  }
+
+  let checkBounds(mut this, project: ResolvedProject, pending: PendingInstantiation, arguments: Vec<Type>, map: UnorderedMap<NodeKey, Type>): unit {
+    let mut at: usize = 0;
+
+    while (at < Vec.len(pending.parameters) && at < Vec.len(arguments)) {
+      this.checkParameterBounds(project, pending, pending.parameters[at], arguments[at].clone(), map);
+      at = at + 1;
+    }
+  }
+
+  let checkParameterBounds(mut this, project: ResolvedProject, pending: PendingInstantiation, node: NodeKey, argument: Type, map: UnorderedMap<NodeKey, Type>): unit {
+    let .Some { value: info } = NodeMap.get(project.typeParameters, node) else { return; };
+    let name = info.name.clone();
+
+    if (UnorderedMap.get(this.declarations.fnBounds, node) is Some { value: fnBound }) {
+      this.checkFnBound(project, pending, name.clone(), argument.clone(), fnBound.clone(), map);
+    }
+
+    let mut bounds: Vec<Bound> = Vec.new();
+
+    if (UnorderedMap.get(this.declarations.parameterBounds, node) is Some { value: declared }) {
+      bounds = declared.clone();
+    }
+
+    for (let bound in bounds) {
+      this.checkTraitBound(project, pending, name.clone(), argument.clone(), bound.clone(), map);
+    }
+  }
+
+  let checkFnBound(mut this, project: ResolvedProject, pending: PendingInstantiation, name: String, argument: Type, bound: FnBound, map: UnorderedMap<NodeKey, Type>): unit {
+    let (boundParameters, boundResult) = bound.clone();
+    let substituted: FnBound = (substituteAll(boundParameters, map), substitute(boundResult, map));
+    let (substitutedParameters, substitutedResult) = substituted.clone();
+
+    if (this.satisfiesFnBound(project, argument.clone(), substituted.clone())) {
+      return;
+    }
+
+    let mut parameters: Vec<Type> = Vec.new();
+
+    for (let ty in substitutedParameters) {
+      Vec.push(mut parameters, this.resolveType(project, ty.clone()));
+    }
+
+    let resolved: FnBound = (parameters, this.resolveType(project, substitutedResult));
+    let shown = displayType(argument.clone());
+    let text = fnBoundText(resolved);
+    let owner = pending.name.clone();
+    let message = "`{shown}` does not satisfy the bound `{name}: {text}` of `{owner}`";
+    this.error("T0037", move message, pending.range.clone());
+  }
+
+  let checkTraitBound(mut this, project: ResolvedProject, pending: PendingInstantiation, name: String, argument: Type, bound: Bound, map: UnorderedMap<NodeKey, Type>): unit {
+    // The compiler gives `Reflect` to records (01 §05.10).
+    if (Vec.len(bound.traitKey.module) == 1 && bound.traitKey.module[0] == "core" && bound.traitKey.name == "Reflect") {
+      this.checkReflectBound(project, pending, name, argument);
+      return;
+    }
+
+    let substituted = substituteBound(bound, map);
+
+    if (this.satisfiesTraitBound(project, argument.clone(), substituted.clone())) {
+      return;
+    }
+
+    if (this.predicateHolds(project, pending.enclosing.clone(), argument.clone(), substituted.clone())) {
+      return;
+    }
+
+    let shown = displayType(argument.clone());
+    let text = this.boundText(project, substituted.clone());
+    let owner = pending.name.clone();
+    let note = this.derivedBoundNote(project, argument.clone(), substituted.traitKey.clone());
+    let message = "`{shown}` does not satisfy the bound `{name}: {text}` of `{owner}`{note}";
+    this.error("T0037", move message, pending.range.clone());
+  }
+
+  let checkPredicates(mut this, project: ResolvedProject, pending: PendingInstantiation, map: UnorderedMap<NodeKey, Type>): unit {
+    this.checkFieldPredicates(project, pending, map);
+    let predicateItems = this.predicatesOf(pending.generic.clone());
+
+    for (let predicate in predicateItems) {
+      let (written, predicateBound) = predicate.clone();
+      let actual = this.resolveType(project, substitute(written.clone(), map));
+      let bound: View<PredicateBound> = predicateBound;
+      let mut holds = true;
+      let mut text = String.new();
+      let mut note = String.new();
+
+      if (bound is Trait { bound: declared }) {
+        let substituted = substituteBound(declared.clone(), map);
+
+        holds =
+          this.satisfiesTraitBound(project, actual.clone(), substituted.clone())
+          || this.predicateHolds(project, pending.enclosing.clone(), actual.clone(), substituted.clone());
+
+        text = this.boundText(project, substituted.clone());
+        note = this.derivedBoundNote(project, actual.clone(), substituted.traitKey.clone());
+      }
+      else if (bound is Builtin { name: builtinName }) {
+        holds = this.satisfiesBuiltinBound(project, actual.clone(), builtinName);
+        text = builtinName.clone();
+      }
+
+      if (!holds) {
+        let shown = displayType(actual.clone());
+        let shownBound = displayType(written.clone());
+        let owner = pending.name.clone();
+        let message = "`{shown}` does not satisfy the bound `{shownBound}: {text}` of `{owner}`{note}";
+        this.error("T0037", move message, pending.range.clone());
+      }
+    }
+  }
+
+  let expandInstantiations(mut this, project: ResolvedProject, move mut uses: Vec<GenericUse>): unit {
+    let mut inside: OrderedMap<Generic, Vec<GenericUse>> = OrderedMap.new();
+    let mut pending: Vec<(GenericUse, UnorderedMap<NodeKey, Type>)> = Vec.new();
+
+    for (let genericUse in Vec.drain(mut uses)) {
+      if (genericUse.enclosing is Some { value: enclosing }) {
+        if (!OrderedMap.contains(inside, enclosing.clone())) {
+          let _ = OrderedMap.insert(mut inside, enclosing.clone(), Vec.new());
+        }
+
+        if (OrderedMap.getMut(mut inside, enclosing.clone()) is Some { value: list }) {
+          Vec.push(mut list, genericUse.clone());
+        }
+      }
+      else {
+        Vec.push(mut pending, (genericUse.clone(), UnorderedMap.new()));
+      }
+    }
+
+    // Reverse, so the worklist (a stack) visits uses in source order.
+    Vec.reverse(mut pending);
+    let mut seen: OrderedSet<(Generic, Vec<(NodeKey, Type)>)> = OrderedSet.new();
+    let mut reported: OrderedSet<(String, u32, u32)> = OrderedSet.new();
+
+    while (Vec.len(pending) > 0 && OrderedSet.len(this.output.instantiations) < instantiationLimit()) {
+      let (genericUse, environment) = Vec.remove(mut pending, Vec.len(pending) - 1);
+      this.expandUse(project, genericUse, environment, inside, mut pending, mut seen, mut reported);
+    }
+  }
+
+  let expandUse(mut this, project: ResolvedProject, genericUse: GenericUse, environment: UnorderedMap<NodeKey, Type>, inside: OrderedMap<Generic, Vec<GenericUse>>, mut pending: Vec<(GenericUse, UnorderedMap<NodeKey, Type>)>, mut seen: OrderedSet<(Generic, Vec<(NodeKey, Type)>)>, mut reported: OrderedSet<(String, u32, u32)>): unit {
+    let arguments = substituteAll(genericUse.arguments.clone(), environment);
+    let mut naming = false;
+    let mut growing = false;
+
+    for (let argument in arguments) {
+      if (namesParameter(argument.clone())) {
+        naming = true;
+      }
+
+      if (typeDepth(argument.clone()) > instantiationDepth()) {
+        growing = true;
+      }
+    }
+
+    if (naming) {
+      return;
+    }
+
+    if (growing) {
+      this.reportGrowingUse(project, genericUse, environment, mut reported);
+      return;
+    }
+
+    // A generic type inside an argument is instantiated too; the types
+    // inside it are reached when it is.
+    this.recordNestedUses(project, arguments.clone(), mut pending);
+    // A local generic function sees the bodies around it.
+    let mut body: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+
+    if (genericUse.generic is Local { node: _ }) {
+      body = environment.clone();
+    }
+
+    let mut at: usize = 0;
+
+    while (at < Vec.len(genericUse.parameters) && at < Vec.len(arguments)) {
+      let _ = UnorderedMap.insert(mut body, genericUse.parameters[at], arguments[at].clone());
+      at = at + 1;
+    }
+
+    let _ = OrderedSet.insert(mut this.output.instantiations, GenericsInstantiation {
+      generic: genericUse.generic.clone();
+      arguments: arguments.clone();
+    });
+
+    let mut key: Vec<(NodeKey, Type)> = Vec.new();
+
+    for (let entry in UnorderedMap.entries(body)) {
+      Vec.push(mut key, (entry.key, entry.value.clone()));
+    }
+
+    Vec.sort(mut key);
+
+    if (!OrderedSet.insert(mut seen, (genericUse.generic.clone(), key))) {
+      return;
+    }
+
+    if (OrderedMap.get(inside, genericUse.generic.clone()) is Some { value: inner }) {
+      for (let item in inner) {
+        Vec.push(mut pending, (GenericUse {
+          enclosing: Option.None;
+          generic: item.generic.clone();
+          parameters: item.parameters.clone();
+          arguments: item.arguments.clone();
+          range: item.range.clone();
+        }, body.clone()));
+      }
+    }
+  }
+
+  let recordNestedUses(mut this, project: ResolvedProject, arguments: Vec<Type>, mut pending: Vec<(GenericUse, UnorderedMap<NodeKey, Type>)>): unit {
+    for (let argument in arguments) {
+      let nestedItems = namedArguments(argument.clone());
+
+      for (let nested in nestedItems) {
+        let (nestedKey, nestedArguments) = nested.clone();
+
+        if (this.typeUse(project, nestedKey, nestedArguments) is Some { value: found }) {
+          let recorded = OrderedSet.contains(this.output.instantiations, GenericsInstantiation {
+            generic: found.generic.clone();
+            arguments: found.arguments.clone();
+          });
+
+          if (!recorded) {
+            Vec.push(mut pending, (found.clone(), UnorderedMap.new()));
+          }
+        }
+      }
+    }
+  }
+
+  let typeUse(this, project: ResolvedProject, key: SymbolKey, arguments: Vec<Type>): Option<GenericUse> {
+    let .Some { value: found } = this.typeGenerics(project, key.clone()) else {
+      return Option.None;
+    };
+
+    let (foundModule, foundParameters) = found.clone();
+
+    if (Vec.len(foundParameters) == 0) {
+      return Option.None;
+    }
+
+    let module = project.modules[foundModule];
+    let mut owner = key.clone();
+
+    if (this.variantParentKey(key.clone()) is Some { value: parent }) {
+      owner = parent.clone();
+    }
+
+    let mut parameters: Vec<NodeKey> = Vec.new();
+
+    for (let parameter in foundParameters) {
+      Vec.push(mut parameters, module.key(parameter.id));
+    }
+
+    return Option.Some(GenericUse {
+      enclosing: Option.None;
+      generic: Generic.Symbol { key: owner };
+      parameters: parameters;
+      arguments: arguments.clone();
+      range: Option.None;
+    });
+  }
+
+  let reportGrowingUse(mut this, project: ResolvedProject, genericUse: GenericUse, environment: UnorderedMap<NodeKey, Type>, mut reported: OrderedSet<(String, u32, u32)>): unit {
+    let written: View<Option<SourceRange>> = genericUse.range;
+    let .Some { value: range } = written else { return; };
+
+    if (!OrderedSet.insert(mut reported, (range.path.clone(), range.startByte, range.endByte))) {
+      return;
+    }
+
+    // The first written argument that grows.
+    let mut at: usize = 0;
+    let mut found = false;
+    let mut parameter = String.new();
+    let mut shown = String.new();
+
+    while (at < Vec.len(genericUse.parameters) && at < Vec.len(genericUse.arguments) && !found) {
+      let argument = substitute(genericUse.arguments[at].clone(), environment);
+
+      if (typeDepth(argument.clone()) > instantiationDepth()) {
+        found = true;
+        shown = displayType(genericUse.arguments[at].clone());
+
+        if (NodeMap.get(project.typeParameters, genericUse.parameters[at]) is Some { value: info }) {
+          parameter = info.name.clone();
+        }
+      }
+
+      at = at + 1;
+    }
+
+    if (!found) {
+      return;
+    }
+
+    let name = this.genericName(project, genericUse.generic.clone());
+    let message = "`{name}` is instantiated with `{shown}` for `{parameter}` inside itself, so its instantiations never end (polymorphic recursion); keep the type arguments of a recursive call the same";
+    this.error("T0071", move message, range.clone());
+  }
+}
+
+// How deeply named types nest in `ty`: `i32` is 0, `Pair<i32>` is 1.
+let typeDepth(ty: Type): usize {
+  if (ty is Named { key: _, arguments: arguments }) {
+    return 1 + deepest(arguments);
+  }
+
+  if (ty is Tuple { elements: elements }) {
+    return deepest(elements);
+  }
+
+  if (ty is Reference { mutable: _, target: target }) {
+    return typeDepth(target);
+  }
+
+  if (callableParts(ty) is Some { value: parts }) {
+    let (partParameters, partResult) = parts.clone();
+    let parametersDepth = deepest(partParameters);
+    let resultDepth = typeDepth(partResult);
+
+    if (parametersDepth > resultDepth) {
+      return parametersDepth;
+    }
+
+    return resultDepth;
+  }
+
+  if (ty is DynamicTrait { traitKey: _, arguments: _, associated: _, effects: _, capabilities: _ }) {
+    return deepest(dynamicTraitTypes(ty));
+  }
+
+  return 0;
+}
+
+// The deepest of `types`.
+let deepest(types: Vec<Type>): usize {
+  let mut most: usize = 0;
+
+  for (let ty in types) {
+    let depth = typeDepth(ty.clone());
+
+    if (depth > most) {
+      most = depth;
+    }
+  }
+
+  return most;
+}
+
+// A `dyn Trait`'s arguments, then its associated types; empty for every
+// other type.
+let dynamicTraitTypes(ty: Type): Vec<Type> {
+  let mut types: Vec<Type> = Vec.new();
+
+  if (ty is DynamicTrait { traitKey: _, arguments: arguments, associated: associated, effects: _, capabilities: _ }) {
+    for (let argument in arguments) {
+      Vec.push(mut types, argument.clone());
+    }
+
+    for (let pair in associated) {
+      let (associatedName, associatedType) = pair.clone();
+      Vec.push(mut types, move associatedType);
+    }
+  }
+
+  return types;
+}
+
+// The parameters and result of a function, a closure or a `dyn Fn`.
+let callableParts(ty: Type): Option<(Vec<Type>, Type)> {
+  if (ty is Function { parameters: parameters, result: result }) {
+    return Option.Some((parameters.clone(), result.clone()));
+  }
+
+  if (ty is Closure { lambda: _, parameters: parameters, result: result, generics: _ }) {
+    return Option.Some((parameters.clone(), result.clone()));
+  }
+
+  if (ty is DynamicFunction { parameters: parameters, result: result, effects: _, capabilities: _ }) {
+    return Option.Some((parameters.clone(), result.clone()));
+  }
+
+  return Option.None;
+}
+
+// Whether `ty` names a type parameter anywhere.
+export let namesParameter(ty: Type): bool {
+  if (ty is Parameter { node: _, name: _, bounds: _ }) {
+    return true;
+  }
+
+  if (ty is Named { key: _, arguments: arguments }) {
+    return anyNamesParameter(arguments);
+  }
+
+  if (ty is Tuple { elements: elements }) {
+    return anyNamesParameter(elements);
+  }
+
+  if (ty is Reference { mutable: _, target: target }) {
+    return namesParameter(target);
+  }
+
+  if (ty is Closure { lambda: _, parameters: _, result: _, generics: generics }) {
+    if (anyNamesParameter(generics)) {
+      return true;
+    }
+  }
+
+  if (callableParts(ty) is Some { value: parts }) {
+    let (partParameters, partResult) = parts.clone();
+    return anyNamesParameter(partParameters) || namesParameter(partResult);
+  }
+
+  if (ty is DynamicTrait { traitKey: _, arguments: _, associated: _, effects: _, capabilities: _ }) {
+    return anyNamesParameter(dynamicTraitTypes(ty));
+  }
+
+  return false;
+}
+
+let anyNamesParameter(types: Vec<Type>): bool {
+  for (let ty in types) {
+    if (namesParameter(ty.clone())) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The outermost generic named types in `ty`, with their arguments:
+// `Wrap<Pair<i32>>` in `&Wrap<Pair<i32>>`.
+let namedArguments(ty: Type): Vec<(SymbolKey, Vec<Type>)> {
+  let mut found: Vec<(SymbolKey, Vec<Type>)> = Vec.new();
+  let mut stack: Vec<Type> = Vec.new();
+  Vec.push(mut stack, ty.clone());
+
+  while (Vec.len(stack) > 0) {
+    let current = Vec.remove(mut stack, Vec.len(stack) - 1);
+
+    if (current is Named { key: key, arguments: arguments }) {
+      if (Vec.len(arguments) > 0) {
+        Vec.push(mut found, (key.clone(), arguments.clone()));
+      }
+    }
+    else if (current is Reference { mutable: _, target: target }) {
+      Vec.push(mut stack, target.clone());
+    }
+    else if (current is Tuple { elements: elements }) {
+      pushReversed(mut stack, elements.clone());
+    }
+    else if (callableParts(current.clone()) is Some { value: parts }) {
+      let (partParameters, partResult) = parts.clone();
+      Vec.push(mut stack, move partResult);
+      pushReversed(mut stack, partParameters);
+    }
+  }
+
+  return found;
+}
+
+// Puts `types` on `stack` last first, so the first is taken first.
+let pushReversed(mut stack: Vec<Type>, types: Vec<Type>): unit {
+  let mut at = Vec.len(types);
+
+  while (at > 0) {
+    at = at - 1;
+    Vec.push(mut stack, types[at].clone());
+  }
+}
+
+// Whether `ty` is or holds a reference, closures aside.
+let holdsReference(ty: Type): bool {
+  if (ty is Reference { mutable: _, target: _ }) {
+    return true;
+  }
+
+  if (ty is Named { key: _, arguments: arguments }) {
+    for (let argument in arguments) {
+      if (holdsReference(argument.clone())) {
+        return true;
+      }
+    }
+  }
+
+  if (ty is Tuple { elements: elements }) {
+    for (let element in elements) {
+      if (holdsReference(element.clone())) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+// Whether a value of `ty` may hold a borrow: a reference, or a closure,
+// which holds what it captures.
+export let holdsBorrow(ty: Type): bool {
+  if (ty is Reference { mutable: _, target: _ }) {
+    return true;
+  }
+
+  if (ty is Closure { lambda: _, parameters: _, result: _, generics: _ }) {
+    return true;
+  }
+
+  if (ty is Named { key: _, arguments: arguments }) {
+    for (let argument in arguments) {
+      if (holdsBorrow(argument.clone())) {
+        return true;
+      }
+    }
+  }
+
+  if (ty is Tuple { elements: elements }) {
+    for (let element in elements) {
+      if (holdsBorrow(element.clone())) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+export let genericArityMessage(name: String, parameters: Vec<TypeParameter>, given: usize): String {
+  let mut required: usize = 0;
+
+  for (let parameter in parameters) {
+    if (Option.isNone(parameter.default)) {
+      required = required + 1;
+    }
+  }
+
+  let all = Vec.len(parameters);
+  let mut expected = String.from("no type arguments");
+
+  if (all > 0 && required == all) {
+    expected = "{all} type argument(s)";
+  }
+  else if (all > 0) {
+    expected = "{required} to {all} type arguments";
+  }
+
+  return "`{name}` takes {expected}, but {given} were given";
+}
+
+// Whether the type parameter declared at `node` is a constant parameter,
+// `const N: usize` (01 §05.06.06).
+export let isConstantParameter(project: ResolvedProject, node: NodeKey): bool {
+  if (NodeMap.get(project.typeParameters, node) is Some { value: info }) {
+    return info.constant;
+  }
+
+  return false;
+}

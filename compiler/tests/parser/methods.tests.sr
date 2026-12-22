@@ -1,0 +1,1032 @@
+import driver:tree_text(treeText);
+import lexer(lex);
+import lexer(isReservedWord);
+import parser(parse);
+
+
+let parseText(path: str, text: str): ParseOutput {
+  let source = Result.unwrap(SourceFile.new(String.from(path), String.from(text)));
+  return parse(source, lex(source));
+}
+
+let parseCode(text: str): ParseOutput { return parseText("test.sr", text); }
+
+let parseSchema(text: str): ParseOutput { return parseText("test.srd", text); }
+
+// A schema module and a code module, as one output.
+let parseFiles(types: str, code: str): ParseOutput {
+  let mut out = parseSchema(types);
+  let mut result = parseCode(code);
+
+  for (let declaration in Vec.drain(mut result.tree.declarations)) {
+    Vec.push(mut out.tree.declarations, move declaration);
+  }
+
+  for (let diagnostic in Vec.drain(mut result.diagnostics)) {
+    Vec.push(mut out.diagnostics, move diagnostic);
+  }
+
+  return out;
+}
+
+// The codes of `output`'s diagnostics, joined with commas.
+let codes(output: ParseOutput): String {
+  let mut joined = String.new();
+
+  for (let diagnostic in output.diagnostics) {
+    if (String.len(joined) > 0) {
+      String.push(mut joined, ",");
+    }
+
+    String.push(mut joined, diagnostic.code);
+  }
+
+  return joined;
+}
+
+let hasCode(output: ParseOutput, code: str): bool {
+  for (let diagnostic in output.diagnostics) {
+    if (diagnostic.code == code) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+let clean(output: ParseOutput): bool { return Vec.len(output.diagnostics) == 0; }
+
+// How many diagnostics have `code` and a message with `fragment`.
+let countMessages(output: ParseOutput, code: str, fragment: str): usize {
+  let mut count: usize = 0;
+
+  for (let diagnostic in output.diagnostics) {
+    if (diagnostic.code == code && diagnostic.message.contains(fragment)) {
+      count = count + 1;
+    }
+  }
+
+  return count;
+}
+
+// Whether the one diagnostic of `text` (as `test.sr`) is `code`.
+let onlyCode(text: str, code: str): bool { return codes(parseCode(text)) == code; }
+
+let tree(output: ParseOutput): String { return treeText(output.tree); }
+
+// How many times `needle` is in `text`.
+let occurrences(text: str, needle: str): usize {
+  let mut count: usize = 0;
+  let mut offset: usize = 0;
+  let total = String.len(text);
+  let mut more = true;
+
+  while (more) {
+    let rest = String.from(text.slice(offset, total) |> Option.unwrapOr(""));
+
+    if (rest.find(needle) is Some { value: at }) {
+      count = count + 1;
+      offset = offset + at + String.len(needle);
+    }
+    else {
+      more = false;
+    }
+  }
+
+  return count;
+}
+
+// What is after the last `marker` in `text`, or all of it.
+let lastAfter(text: str, marker: str): String {
+  let mut rest = String.from(text);
+  let mut more = true;
+
+  while (more) {
+    if (rest.find(marker) is Some { value: at }) {
+      let next = String.from(rest.slice(at + String.len(marker), String.len(rest))
+        |> Option.unwrapOr(""));
+
+      rest = next;
+    }
+    else {
+      more = false;
+    }
+  }
+
+  return rest;
+}
+
+// Every ` id=<n>` of a tree text, in order.
+let idsOf(text: str): Vec<u32> {
+  let mut ids: Vec<u32> = Vec.new();
+  let mut offset: usize = 0;
+  let total = String.len(text);
+  let mut more = true;
+
+  while (more) {
+    let rest = String.from(text.slice(offset, total) |> Option.unwrapOr(""));
+
+    if (rest.find(" id=") is Some { value: at }) {
+      let mut cursor = offset + at + 4;
+      let mut value: u32 = 0;
+
+      while (cursor < total && String.byteAt(text, cursor) >= b'0' && String.byteAt(text, cursor) <= b'9') {
+        value = value * 10 + u32.from(String.byteAt(text, cursor) - b'0');
+        cursor = cursor + 1;
+      }
+
+      Vec.push(mut ids, value);
+      offset = cursor;
+    }
+    else {
+      more = false;
+    }
+  }
+
+  return ids;
+}
+
+let allDistinct(ids: Vec<u32>): bool {
+  let mut index: usize = 0;
+
+  while (index < Vec.len(ids)) {
+    let mut other = index + 1;
+
+    while (other < Vec.len(ids)) {
+      if (ids[index] == ids[other]) {
+        return false;
+      }
+
+      other = other + 1;
+    }
+
+    index = index + 1;
+  }
+
+  return true;
+}
+
+let allGiven(ids: Vec<u32>, numbers: NodeNumbers): bool {
+  for (let id in ids) {
+    if (!numbers.gave(NodeId.from(id.clone()))) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+let importCount(output: ParseOutput): usize {
+  let mut count: usize = 0;
+
+  for (let declaration in output.tree.declarations) {
+    if (declaration.kind is Import { declaration: _ }) {
+      count = count + 1;
+    }
+  }
+
+  return count;
+}
+
+let externCount(output: ParseOutput): usize {
+  let mut count: usize = 0;
+
+  for (let declaration in output.tree.declarations) {
+    if (declaration.kind is Extern { declaration: _ }) {
+      count = count + 1;
+    }
+  }
+
+  return count;
+}
+
+let implCount(output: ParseOutput): usize {
+  let mut count: usize = 0;
+
+  for (let declaration in output.tree.declarations) {
+    if (declaration.kind is Impl { declaration: _ }) {
+      count = count + 1;
+    }
+  }
+
+  return count;
+}
+
+// The bounds written on the type parameters and `where` clauses of every
+// function, joined with `|`.
+let boundsWritten(output: ParseOutput): String {
+  let mut joined = String.new();
+
+  for (let declaration in output.tree.declarations) {
+    if (declaration.kind is Function { function: function }) {
+      for (let parameter in function.typeParameters) {
+        for (let bound in parameter.bounds) {
+          if (String.len(joined) > 0) {
+            String.push(mut joined, "|");
+          }
+
+          String.push(mut joined, bound.written());
+        }
+      }
+
+      for (let predicate in function.whereClause) {
+        for (let bound in predicate.bounds) {
+          if (String.len(joined) > 0) {
+            String.push(mut joined, "|");
+          }
+
+          String.push(mut joined, bound.written());
+        }
+      }
+    }
+  }
+
+  return joined;
+}
+
+// The type of parameter `parameter` of function declaration `index`, as
+// written.
+let parameterWritten(output: ParseOutput, index: usize, parameter: usize): String {
+  let kind: View<DeclarationKind> = output.tree.declarations[index].kind;
+
+  if (kind is Function { function: function } && function.parameters[parameter].ty is Some { value: ty }) {
+    return ty.written();
+  }
+
+  return String.new();
+}
+
+// Each `when` section: its trait, its target, its associated types, its
+// method count and its trait's argument count.
+let describeSections(output: ParseOutput): String {
+  let mut joined = String.new();
+
+  for (let declaration in output.tree.declarations) {
+    if (declaration.kind is Impl { declaration: implementation } && implementation.section && implementation.traitRef is Some { value: traitRef }) {
+      String.push(mut joined, traitRef.path[0].clone());
+      String.push(mut joined, "/");
+      String.push(mut joined, implementation.target.path[0].clone());
+      String.push(mut joined, "/");
+
+      for (let binding in implementation.associatedTypes) {
+        String.push(mut joined, binding.name.clone());
+        String.push(mut joined, "=");
+        String.push(mut joined, binding.ty.path[0].clone());
+      }
+
+      String.push(mut joined, "/");
+      String.push(mut joined, String.of(Vec.len(implementation.methods)));
+      String.push(mut joined, "/");
+      String.push(mut joined, String.of(Vec.len(traitRef.arguments)));
+      String.push(mut joined, ";");
+    }
+  }
+
+  return joined;
+}
+
+// One `export` on a schema declaration: P0007 with the repair that deletes
+// the word, and the declaration stays.
+let exportOnSchema(text: str, kind: str): bool {
+  let output = parseText("main.srd", text);
+  let message = "`export` is not allowed on {kind} declarations";
+
+  if (Vec.len(output.diagnostics) != 1) {
+    return false;
+  }
+
+  let diagnostic = output.diagnostics[0].clone();
+
+  return
+    diagnostic.code == "P0007"
+    && diagnostic.message == message
+    && Vec.len(diagnostic.repairs) > 0
+    && Vec.len(diagnostic.repairs[0].edits) > 0
+    && diagnostic.repairs[0].edits[0].range.startByte == 0
+    && diagnostic.repairs[0].edits[0].range.endByte == 7
+    && Vec.len(output.tree.declarations) == 1;
+}
+
+test "acceptsParsingRecordsUnionsImplMethodsAndFunctions" {
+  let output = parseFiles("type Rectangle = \{ width: f32; height: f32; }type Shape = | Circle \{ radius: f32 } | Rectangle | Triangle = 66 | Hexagon;", "impl Rectangle = \{let area(): f32 \{ return this.width * this.height; }}let getArea(rect: Rectangle): f32 \{ return rect.area(); }");
+
+  assert(clean(output));
+  assert(Vec.len(output.tree.declarations) == 4);
+  let shape: View<DeclarationKind> = output.tree.declarations[1].kind;
+
+  assert(shape is Type { declaration: declared }
+    && declared.definition is Union { variants: variants }
+    && Vec.len(variants) == 4);
+
+  assert(tree(output).contains("name=\"Triangle\" form=Named fields=none constant=integer \"66\""));
+  assert(output.tree.declarations[2].kind is Impl { declaration: _ });
+}
+
+// `Fn(A) -> R` is a bound, in type parameters and `where` clauses; without
+// `dyn` it is never a type.
+test "acceptsFnBoundsInTypeParametersAndWhereClauses" {
+  let output = parseCode("let apply<F: Fn(i32, bool) -> i32 + Copy>(f: F): i32 \{ return f(1, true); }let twice<G>(g: G): i32 where G: Fn(i32) -> i32 \{ return g(1); }");
+
+  assert(clean(output));
+  assert(boundsWritten(output) == "Fn(i32, bool) -> i32|Copy|Fn(i32) -> i32");
+}
+
+test "rejectsFnWithoutDynAsAType" {
+  assert(onlyCode("let call(f: Fn(i32) -> i32) \{ }", "P0001"));
+}
+
+test "rejectsEachRemovedReferenceFormAsASyntaxError" {
+  let output = parseCode("let borrow(value: &i32, nested: &&i32) \{let ref shared = value;let mut local: i32 = 1;let ref mut exclusive = local;let copied = &local;let changed = &mut local;let result = *value;}");
+
+  // No removed reference form is in the grammar (02 §06.01.06 "Modes"):
+  // each is P0001, and parsing goes on after it.
+  let mut found = String.new();
+
+  for (let diagnostic in output.diagnostics) {
+    String.push(mut found, diagnostic.code.clone());
+    String.push(mut found, ":");
+    String.push(mut found, lastAfter(diagnostic.message, "found "));
+    String.push(mut found, ";");
+  }
+
+  assert(found == "P0001:`&`;P0001:`&`;P0001:`ref`;P0001:`ref`;P0001:`&`;P0001:`&`;P0001:`*`;");
+}
+
+// 06 §15.16: `export` on a `.srd` declaration is P0007, with the proven
+// repair that deletes the word; the declaration stays.
+test "rejectsExportOnASchemaDeclaration" {
+  assert(exportOnSchema("export type P = \{ x: i32; }", "type"));
+  assert(exportOnSchema("export table T \{ x: i32; }", "table"));
+  assert(exportOnSchema("export trait Area = \{ let area(this): f32; }", "trait"));
+}
+
+// Forbid export on import/extern/impl declarations
+test "rejectsExportOnImportDeclaration" {
+  let output = parseCode("export import foo(x);");
+
+  assert(hasCode(output, "P0007"));
+  // The declaration is dropped, so no import in the tree.
+  assert(importCount(output) == 0);
+}
+
+test "rejectsExportOnExternDeclaration" {
+  let output = parseCode("export extern \"C\" \{ import foo(): i32; }");
+
+  assert(hasCode(output, "P0007"));
+  assert(externCount(output) == 0);
+}
+
+test "rejectsExportOnImplDeclaration" {
+  let output = parseCode("export impl Vec = \{ let push(value: i32) \{ let _ = value; } }");
+
+  assert(hasCode(output, "P0007"));
+  assert(implCount(output) == 0);
+}
+
+test "rejectsSelfAsTypeDefinitionName" {
+  assert(hasCode(parseSchema("type Self = \{ x: i32; };"), "P0013"));
+}
+
+test "rejectsPubAsParameterName" {
+  assert(hasCode(parseCode("let foo(pub: i32): i32 \{ return pub; };"), "P0013"));
+}
+
+test "rejectsThisAsFieldName" {
+  assert(hasCode(parseSchema("type Foo = \{ this: i32; }"), "P0013"));
+}
+
+test "acceptsParsingSchemaTypesInSrdFiles" {
+  assert(clean(parseSchema("type schema Color = \{ r: f32; g: f32; b: f32; }")));
+}
+
+test "acceptsParsingThisAsParamName" {
+  assert(clean(parseCode("let foo(this: i32): i32 \{ return this; }")));
+}
+
+test "rejectsSelfAsTypeName" {
+  assert(hasCode(parseCode("struct Self \{}"), "P0001"));
+}
+
+test "acceptsParsingCompoundAssignments" {
+  assert(clean(parseCode("let inc(): i32 \{ let x: i32 = 1; x += 2; return x; }")));
+  assert(clean(parseCode("let dec(): i32 \{ let x: i32 = 1; x -= 2; return x; }")));
+  assert(clean(parseCode("let mul(): i32 \{ let x: i32 = 1; x *= 2; return x; }")));
+  assert(clean(parseCode("let div(): i32 \{ let x: i32 = 4; x /= 2; return x; }")));
+  assert(clean(parseCode("let rem(): i32 \{ let x: i32 = 5; x %= 2; return x; }")));
+}
+
+test "acceptsParsingFieldCompoundAssignment" {
+  // Parsing only; type checking is done separately.
+  assert(clean(parseCode("let inc(foo: i32): i32 \{ foo += 1; return foo; }")));
+}
+
+test "acceptsRecordUpdateMustBeTrailing" {
+  let output = parseFiles("type P = \{ x: i32; y: i32; }", "let set(value: i32, base: P): P \{return P \{ x: value; ...base; };}");
+
+  assert(clean(output));
+}
+
+test "rejectsRecordUpdateMustBeLastEntry" {
+  let output = parseFiles("type P = \{ x: i32; y: i32; }", "let base = P \{ x: 1; y: 2; };let update = P \{ ...base; x: 3; };");
+
+  assert(countMessages(output, "P0020", "last entry") == 1);
+}
+
+test "rejectsRecordDuplicateSpread" {
+  let output = parseFiles("type P = \{ x: i32; y: i32; }", "let base = P \{ x: 1; y: 2; };let update = P \{ ...base ...base; };");
+
+  assert(countMessages(output, "P0019", "duplicate") == 1);
+}
+
+test "acceptsRecordExpressionWithOnlyExplicitFields" {
+  assert(clean(parseCode("let main() \{ let point = P \{ x: 1; y: 2; }; }")));
+}
+
+// Every expression, type, parameter, binding and pattern has its own node
+// id, unique within the module.
+test "acceptsAssigningAUniqueNodeIdToEveryNode" {
+  let output = parseCode("let area(s: Shape, n: i32): i32 \{let doubled = n + n;return match (s) \{ Circle \{ radius } => \{ radius * doubled } Square => \{ doubled } };}");
+
+  assert(clean(output));
+  let ids = idsOf(tree(output));
+
+  assert(Vec.len(ids) > 10);
+  assert(allDistinct(ids));
+  assert(allGiven(ids, output.tree.numbers));
+}
+
+// `Variant { ... }` is a variant pattern with a record payload, and every
+// pattern carries its span.
+test "acceptsParsingAVariantRecordPatternAsOneVariantNode" {
+  let text = "let f(s: Shape): i32 \{ return match (s) \{ Circle \{ radius } => \{ radius } }; }";
+  let output = parseCode(text);
+
+  assert(clean(output));
+  let printed = tree(output);
+  let pattern = "Circle \{ radius }";
+  let start = Option.unwrap(text.find(pattern));
+  let end = start + String.len(pattern);
+  let field = start + 9;
+
+  assert(printed.contains("VariantPattern {start} {end} id="));
+  assert(printed.contains("path=\"Circle\" payload=record"));
+  assert(occurrences(printed, "FieldPattern") == 1);
+  assert(printed.contains("FieldPattern {field} {field + 6} id="));
+  assert(printed.contains("name=\"radius\""));
+}
+
+// Literal, tuple and anonymous record patterns.
+test "acceptsParsingLiteralTupleAndAnonymousRecordPatterns" {
+  let output = parseCode("let f(s: Shape): i32 \{ return match (s) \{ 42 => \{ 1 } (a, b) => \{ 2 } \{ side } => \{ 3 } }; }");
+
+  assert(clean(output));
+  let printed = tree(output);
+
+  assert(printed.contains("LiteralPattern"));
+  assert(printed.contains("integer \"42\""));
+  assert(occurrences(printed, "TuplePattern") == 1);
+  assert(occurrences(printed, "BindingPattern") == 2);
+  assert(occurrences(printed, "RecordPattern") == 1);
+  assert(printed.contains("FieldPattern") && printed.contains("name=\"side\""));
+}
+
+// A keyword used as a name gets a clear error.
+test "rejectsAKeywordAsAFunctionName" {
+  let output = parseCode("let table(): i32 \{ return 0; };");
+  let mut found = false;
+
+  for (let diagnostic in output.diagnostics) {
+    if (diagnostic.code == "P0013" && diagnostic.rule == "syntax.reserved_word" && diagnostic.message.contains("`table`")) {
+      found = true;
+    }
+  }
+
+  assert(found);
+}
+
+// A result has no `from` clause: what a view views is inferred from the
+// body (02 §06.01.01 rule 1).
+test "rejectsAFromClauseOnAFunctionResult" {
+  let output = parseCode("let f(a: i32, b: i32): View<i32> from a, b \{ return a; }");
+
+  assert(Vec.len(output.diagnostics) == 1);
+  let diagnostic = output.diagnostics[0].clone();
+
+  assert(diagnostic.code == "P0001" && diagnostic.message.endsWith("found `from`"));
+  assert(Vec.len(diagnostic.repairs) == 0);
+}
+
+// Constructs introduced by the new keywords are not built, so they get
+// P0002 instead of a generic parse error.
+test "rejectsUnbuiltKeywordConstructs" {
+  assert(hasCode(parseCode("const LIMIT: i32 = 1;"), "P0002"));
+}
+
+// `@effects(...)` on a function, an `.srd` method signature and an extern
+// item (03 §09.03).
+test "acceptsEffectsOnFunctionsMethodsAndExternItems" {
+  let schemaOut = parseSchema("type Logger = \{ level: i32; }impl Logger = \{ @effects(io, unsafe) let write(this): unit; }");
+  let code = parseCode("extern \"C\" \{ @effects(io) import let puts(n: i32): i32; }@effects(alloc, io) export let log(n: i32) \{ }");
+
+  assert(clean(schemaOut));
+  assert(clean(code));
+  assert(tree(schemaOut).contains("name=\"write\" recursive=false"));
+  assert(tree(schemaOut).contains("effects=io,unsafe@"));
+  assert(tree(code).contains("name=\"puts\" linkName=- linkNameSpan=- effects=io@"));
+  assert(tree(code).contains("name=\"log\" recursive=false"));
+  assert(tree(code).contains("effects=alloc,io@"));
+}
+
+// `dyn Fn(A) -> R @effects(...)` is a type.
+test "acceptsDynFnTypesWithEffects" {
+  let output = parseCode("let apply(f: dyn Fn(i32, bool) -> i32 @effects(io, alloc), mut g: dyn Fn() -> bool): i32 \{ return f(1, g()); }");
+
+  assert(clean(output));
+  let printed = tree(output);
+
+  // The first is a read parameter, the second a mutable one.
+  assert(occurrences(printed, "references=&mut") == 1);
+  assert(occurrences(printed, "Callable effects=alloc,io stated=true") == 1);
+  assert(occurrences(printed, "Callable effects=- stated=false") == 1);
+  assert(occurrences(printed, "CallableParameter") == 2);
+  assert(occurrences(printed, "CallableResult") == 2);
+  assert(printed.contains("name=\"f\" mode=Read mutable=false"));
+  assert(printed.contains("name=\"g\" mode=Mut mutable=false"));
+}
+
+test "rejectsADynFnTypeWithAnotherAttributeOrNoResult" {
+  assert(onlyCode("let apply(f: &dyn Fn(i32) -> i32 @pure) \{ }", "P0001"));
+  assert(onlyCode("let apply(f: &dyn Fn(i32)) \{ }", "P0001"));
+  assert(onlyCode("let apply(f: &dyn Fn(i32 +, i32) -> i32, x: i32) \{ }", "P0001"));
+  assert(onlyCode("let apply(f: &dyn Fn(i32) -> i32 @effects(io +, alloc), x: i32) \{ }", "P0001"));
+}
+
+// `+ Send + Sync` after a `dyn` type (03 §10.01): a `+` there always
+// extends the `dyn` type, a `dyn Fn`'s after its result.
+test "acceptsDynTypesStatingCapabilities" {
+  let output = parseCode("let apply(f: dyn Fn(i32) -> i32 + Send @effects(io), s: dyn Show + Sync + Send): unit \{ }let make(): Box<dyn Fn() -> i32 + Send> \{ }");
+
+  assert(clean(output));
+  let printed = tree(output);
+
+  assert(printed.contains("Callable effects=io stated=true"));
+  assert(occurrences(printed, "send=true") == 3);
+  assert(occurrences(printed, "sync=true") == 1);
+  assert(parameterWritten(output, 0, 1) == "dyn Show + Send + Sync");
+  assert(printed.contains("dynamic=true tuple=false effects=- send=true sync=true"));
+}
+
+test "rejectsANameAfterPlusInADynTypeThatIsNotACapability" {
+  assert(onlyCode("let apply(f: dyn Fn() -> i32 + Copy): unit \{ }", "P0022"));
+  assert(onlyCode("let apply(s: dyn Show + Ord<i32>): unit \{ }", "P0022"));
+}
+
+// Type parameters, generic arguments, `where` and the turbofish.
+test "acceptsTypeParametersWithBoundsAndDefaults" {
+  let output = parseSchema("type Pair<T: Copy + Ord, U = i32> = \{ first: T; second: U; }type Maybe<T> = | Some \{ value: T } | Nothing;");
+
+  assert(clean(output));
+  let pairKind: View<DeclarationKind> = output.tree.declarations[0].kind;
+
+  assert(pairKind is Type { declaration: pair }
+    && Vec.len(pair.typeParameters) == 2
+    && pair.typeParameters[0].name == "T"
+    && pair.typeParameters[1].name == "U");
+
+  assert(pairKind is Type { declaration: pair }
+    && Vec.len(pair.typeParameters[0].bounds) == 2
+    && pair.typeParameters[0].bounds[0].path[0] == "Copy"
+    && pair.typeParameters[0].bounds[1].path[0] == "Ord");
+
+  assert(pairKind is Type { declaration: pair }
+    && pair.typeParameters[1].default is Some { value: default }
+    && default.path[0] == "i32");
+
+  let maybeKind: View<DeclarationKind> = output.tree.declarations[1].kind;
+
+  assert(maybeKind is Type { declaration: maybe } && Vec.len(maybe.typeParameters) == 1);
+}
+
+// Constant parameters (01 §05.06.06): `const N: usize` after the type
+// parameters of a type, a trait, an impl and a function.
+test "acceptsAConstParameterOnEachDeclarationSite" {
+  let output = parseFiles("type Matrix<T, const R: usize, const C: usize> = \{ cells: Array<Array<T, C>, R>; }trait Sized<const N: usize> = \{ let size(this): usize; }impl<T, const R: usize, const C: usize> Matrix<T, R, C> = \{ let transpose(this): Matrix<T, C, R>; }", "let zeros<const N: usize>(): Array<f32, N> \{ return Array.zero(); }let three(): Array<f32, 3> \{ return zeros::<3>(); }");
+
+  assert(clean(output));
+  let printed = tree(output);
+
+  assert(occurrences(printed, "constant=true") == 6);
+  let kind: View<DeclarationKind> = output.tree.declarations[0].kind;
+
+  assert(kind is Type { declaration: matrix }
+    && Vec.len(matrix.typeParameters) == 3
+    && !matrix.typeParameters[0].constant
+    && matrix.typeParameters[1].constant
+    && matrix.typeParameters[2].name == "C"
+    && Vec.len(matrix.typeParameters[2].bounds) == 0);
+}
+
+// Without the form, a type parameter prints as before.
+test "acceptsATypeParameterTreeWithoutConstant" {
+  let printed = tree(parseCode("let first<T: Copy>(a: T): T \{ return a; }"));
+
+  assert(!printed.contains("constant=true"));
+}
+
+test "rejectsAConstParameterOfAnotherType" {
+  assert(onlyCode("let f<const N: u32>(): unit \{ }", "P0036"));
+  assert(onlyCode("let f<const N: Array<usize, 2>>(): unit \{ }", "P0036"));
+  assert(onlyCode("let f<const N>(): unit \{ }", "P0036"));
+}
+
+test "rejectsATypeParameterAfterAConstParameter" {
+  assert(onlyCode("let f<const N: usize, T>(): unit \{ }", "P0037"));
+}
+
+test "rejectsArithmeticInAConstArgument" {
+  assert(onlyCode("let f(a: Array<f32, N + 1>): unit \{ }", "P0038"));
+  assert(onlyCode("let f(a: Array<f32, 2 * 3>): unit \{ }", "P0038"));
+  assert(onlyCode("let f(): unit \{ let a = zeros::<N - 1>(); }", "P0038"));
+}
+
+test "acceptsGenericFunctionsWithWhereClauses" {
+  let output = parseCode("let larger<T: Ord, U>(a: T, b: T, extra: U): T where T: Copy, U: Copy + Ord \{ return a; }");
+
+  assert(clean(output));
+  let kind: View<DeclarationKind> = output.tree.declarations[0].kind;
+
+  assert(kind is Function { function: function } && Vec.len(function.typeParameters) == 2);
+  assert(kind is Function { function: function } && Vec.len(function.whereClause) == 2);
+
+  assert(kind is Function { function: function }
+    && function.whereClause[0].ty.path[0] == "T"
+    && Vec.len(function.whereClause[0].bounds) == 1);
+
+  assert(kind is Function { function: function }
+    && function.whereClause[1].ty.path[0] == "U"
+    && Vec.len(function.whereClause[1].bounds) == 2);
+
+  assert(kind is Function { function: function } && Option.isSome(function.body));
+}
+
+test "acceptsGenericArgumentsInTypeExpressions" {
+  let output = parseCode("let take(x: Pair<Option<i32>, ViewMut<u8>>, y: Box<dyn Fn(i32) -> i32>, z: Unit<>) \{ }");
+
+  assert(clean(output));
+  let kind: View<DeclarationKind> = output.tree.declarations[0].kind;
+
+  assert(kind is Function { function: function }
+    && function.parameters[0].ty is Some { value: first }
+    && first.path[0] == "Pair"
+    && Vec.len(first.arguments) == 2);
+
+  assert(kind is Function { function: function }
+    && function.parameters[0].ty is Some { value: first }
+    && first.arguments[0].path[0] == "Option"
+    && first.arguments[0].arguments[0].path[0] == "i32");
+
+  assert(kind is Function { function: function }
+    && function.parameters[0].ty is Some { value: first }
+    && Vec.len(first.arguments[1].references) == 1
+    && first.arguments[1].references[0] == ReferenceKind.Mutable);
+
+  assert(kind is Function { function: function }
+    && function.parameters[1].ty is Some { value: second }
+    && Option.isSome(second.arguments[0].callable));
+
+  assert(kind is Function { function: function }
+    && function.parameters[2].ty is Some { value: third }
+    && Vec.len(third.arguments) == 0);
+}
+
+// `Array<i32, 4>` takes a constant argument (02 §07.03).
+test "acceptsAConstantTypeArgument" {
+  let output = parseCode("let take(x: Array<i32, 4>) \{ }");
+
+  assert(clean(output));
+  let kind: View<DeclarationKind> = output.tree.declarations[0].kind;
+
+  assert(kind is Function { function: function }
+    && function.parameters[0].ty is Some { value: ty }
+    && ty.arguments[1].constant is Some { value: constant }
+    && constant == 4);
+
+  assert(parameterWritten(output, 0, 0) == "Array<i32, 4>");
+}
+
+// A bound pins an associated type.
+test "acceptsAssociatedTypeArgumentsInABound" {
+  let output = parseCode("let first<S: Sequence<Item = E>, E>(mut s: S): Option<E> \{ return s.next(); }");
+
+  assert(clean(output));
+  let kind: View<DeclarationKind> = output.tree.declarations[0].kind;
+
+  assert(kind is Function { function: function }
+    && function.typeParameters[0].bounds[0].path[0] == "Sequence");
+
+  assert(kind is Function { function: function }
+    && Vec.len(function.typeParameters[0].bounds[0].arguments) == 0);
+
+  assert(kind is Function { function: function }
+    && function.typeParameters[0].bounds[0].associated[0].name == "Item"
+    && function.typeParameters[0].bounds[0].associated[0].ty.path[0] == "E");
+
+  assert(kind is Function { function: function }
+    && function.typeParameters[0].bounds[0].written() == "Sequence<Item = E>");
+}
+
+// `>=` right after type arguments is `>` then `=`: `Option<i32>= ...`.
+test "acceptsAClosingAngleWrittenAgainstAnEqualsSign" {
+  assert(clean(parseCode("let main() \{ let x: Option<i32>= Option.None; }")));
+  assert(clean(parseCode("let main() \{ let x: Pair<i32, Option<i32>>= make(); }")));
+  assert(clean(parseSchema("type Holder<T>= \{ item: T; }")));
+}
+
+// `trait` declarations and `impl Trait for Type`.
+test "acceptsTraitDeclarationsWithMethodsAssociatedTypesAndParameters" {
+  let output = parseSchema("@dyn trait Shape2d = \{ let area(this): f32; }trait Stream = \{ type Item; type Key: Copy + Ord; let next(mut this): Option<Self.Item>; }trait From<T> = \{ let make(value: T): Self; }");
+
+  assert(clean(output));
+  assert(Vec.len(output.tree.declarations) == 3);
+  assert(output.tree.declarations[0].attributes[0].name == "dyn");
+
+  let first: View<DeclarationKind> = output.tree.declarations[0].kind;
+  let second: View<DeclarationKind> = output.tree.declarations[1].kind;
+  let third: View<DeclarationKind> = output.tree.declarations[2].kind;
+
+  assert(first is Trait { declaration: shape }
+    && shape.name == "Shape2d"
+    && Vec.len(shape.methods) == 1);
+
+  assert(second is Trait { declaration: stream }
+    && Vec.len(stream.associatedTypes) == 2
+    && stream.associatedTypes[0].name == "Item"
+    && stream.associatedTypes[1].name == "Key");
+
+  assert(second is Trait { declaration: stream }
+    && Vec.len(stream.associatedTypes[1].bounds) == 2
+    && stream.methods[0].name == "next");
+
+  assert(third is Trait { declaration: fromTrait } && fromTrait.typeParameters[0].name == "T");
+}
+
+test "acceptsImplTraitForTypeWithAssociatedTypes" {
+  let output = parseSchema("impl Counter = \{ when Sequence \{ type Item = i32; let next(mut this): Option<Self.Item>; } }impl Meters = \{ when From<i32> \{ let make(value: i32): Self; } }impl Vec2 = \{ when Copy; }");
+
+  assert(clean(output));
+
+  assert(describeSections(output)
+    == "Sequence/Counter/Item=i32/1/0;From/Meters//1/1;Copy/Vec2//0/0;");
+
+  let code = parseCode("impl Circle = \{ when Shape2d \{ let area(this) \{ return 1.0; } } }");
+
+  assert(clean(code));
+}
+
+test "rejectsATraitDeclarationOrAssociatedTypeInACodeModule" {
+  assert(onlyCode("trait Shape2d = \{ let area(this): f32; }", "P0003"));
+  assert(onlyCode("impl Counter = \{ when Sequence \{ type Item = i32; } }", "P0003"));
+}
+
+// `dyn Trait<A, Item = T>` is a type.
+test "acceptsDynTraitTypesWithArgumentsAndAssociatedTypes" {
+  let output = parseCode("let f(a: dyn Shape2d, mut b: dyn Sequence<Item = f32>, c: Box<dyn From<i32>>) \{ }");
+
+  assert(clean(output));
+  assert(parameterWritten(output, 0, 0) == "dyn Shape2d");
+  assert(parameterWritten(output, 0, 1) == "&mut dyn Sequence<Item = f32>");
+  assert(parameterWritten(output, 0, 2) == "Box<dyn From<i32>>");
+  let kind: View<DeclarationKind> = output.tree.declarations[0].kind;
+
+  assert(kind is Function { function: function }
+    && function.parameters[0].ty is Some { value: first }
+    && first.dynamic
+    && !Option.isSome(first.callable));
+}
+
+// Tuple types, tuple expressions and `let (a, b) = ...`.
+test "acceptsParsingTupleTypesExpressionsAndDestructuring" {
+  let output = parseCode("let f(p: (i32, View<bool>)): (i32, (u8, u8)) \{ let (a, (b, _)) = (1, (2, 3)); let t = (a, b); return (1, (2, 3)); }");
+
+  assert(clean(output));
+  let kind: View<DeclarationKind> = output.tree.declarations[0].kind;
+
+  assert(kind is Function { function: function }
+    && function.parameters[0].ty is Some { value: parameter }
+    && parameter.tuple
+    && Vec.len(parameter.arguments) == 2);
+
+  // `View<bool>` is `&bool`.
+  assert(parameterWritten(output, 0, 0) == "(i32, &bool)");
+
+  assert(kind is Function { function: function }
+    && function.result is Some { value: result }
+    && result.written() == "(i32, (u8, u8))");
+
+  assert(kind is Function { function: function }
+    && function.body is Some { value: body }
+    && body.statements[0] is Destructure { pattern: pattern, value: value, span: _ }
+    && pattern.kind is Tuple { elements: patterns }
+    && Vec.len(patterns) == 2
+    && value.kind is Tuple { elements: values }
+    && Vec.len(values) == 2);
+
+  assert(kind is Function { function: function }
+    && function.body is Some { value: body }
+    && body.statements[1] is Binding { binding: binding }
+    && binding.value.kind is Tuple { elements: elements }
+    && Vec.len(elements) == 2);
+}
+
+// A parenthesized expression is not a tuple; a tuple type has two or more
+// elements, and a `let` pattern only names, ignores or nests tuples.
+test "rejectsAOneElementTupleTypeAndARefutableLetPattern" {
+  assert(clean(parseCode("let f(): i32 \{ let x = (1); return x; }")));
+  assert(hasCode(parseCode("let f(p: (i32)) \{ }"), "P0014"));
+  assert(hasCode(parseCode("let f(): (i32,) \{ }"), "P0014"));
+  assert(hasCode(parseCode("let f() \{ let (a) = 1; }"), "P0017"));
+  assert(hasCode(parseCode("let f() \{ let (a, Some b) = (1, 2); }"), "P0015"));
+}
+
+// `table Player { ... };` declares the row record `Player`, `@sorted(column,
+// ...)` names the key columns, each with the span of its name, beside
+// `@handles` (02 §07.02.06).
+test "acceptsASortedTableDeclaration" {
+  let text = "@handles @sorted(market, seller) table Offer \{ market: u32; seller: u32; }";
+  let output = parseSchema(text);
+
+  assert(clean(output));
+  let kind: View<DeclarationKind> = output.tree.declarations[0].kind;
+
+  assert(kind is Type { declaration: offer }
+    && offer.tableOptions is Some { value: options }
+    && options.handles);
+
+  assert(kind is Type { declaration: offer }
+    && offer.tableOptions is Some { value: options }
+    && Vec.len(options.sorted) == 2);
+
+  assert(kind is Type { declaration: offer }
+    && offer.tableOptions is Some { value: options }
+    && options.sorted[0].name == "market"
+    && sourceSlice(text, options.sorted[0].span) == "market");
+
+  assert(kind is Type { declaration: offer }
+    && offer.tableOptions is Some { value: options }
+    && options.sorted[1].name == "seller"
+    && sourceSlice(text, options.sorted[1].span) == "seller");
+
+  assert(kind is Type { declaration: offer }
+    && offer.tableOptions is Some { value: options }
+    && options.sortedSpan is Some { value: span }
+    && sourceSlice(text, span) == "@sorted(market, seller)");
+}
+
+// with `@handles` before it and `@flatten` on a field (02 §07.01).
+test "acceptsATableDeclarationWithHandlesAndFlatten" {
+  let output = parseSchema("type Vec2 = \{ x: f32; y: f32; }@handles table Player \{ id: u32; @flatten position: Vec2; pub health: f32; }table Plain \{ a: i32; }");
+
+  assert(clean(output));
+  let player: View<DeclarationKind> = output.tree.declarations[1].kind;
+
+  assert(player is Type { declaration: declared } && declared.name == "Player");
+
+  assert(player is Type { declaration: declared }
+    && declared.tableOptions is Some { value: options }
+    && options.handles
+    && Vec.len(options.sorted) == 0
+    && !Option.isSome(options.sortedSpan));
+
+  assert(player is Type { declaration: declared }
+    && declared.definition is Record { fields: fields }
+    && Vec.len(fields) == 3);
+
+  assert(player is Type { declaration: declared }
+    && declared.definition is Record { fields: fields }
+    && fields[0].name == "id"
+    && !fields[0].flatten
+    && !fields[0].isPub);
+
+  assert(player is Type { declaration: declared }
+    && declared.definition is Record { fields: fields }
+    && fields[1].name == "position"
+    && fields[1].flatten
+    && !fields[1].isPub);
+
+  assert(player is Type { declaration: declared }
+    && declared.definition is Record { fields: fields }
+    && fields[2].name == "health"
+    && !fields[2].flatten
+    && fields[2].isPub);
+
+  let plain: View<DeclarationKind> = output.tree.declarations[2].kind;
+
+  assert(plain is Type { declaration: declared }
+    && declared.tableOptions is Some { value: options }
+    && !options.handles
+    && Vec.len(options.sorted) == 0
+    && !Option.isSome(options.sortedSpan));
+
+  let vec2: View<DeclarationKind> = output.tree.declarations[0].kind;
+
+  assert(vec2 is Type { declaration: declared } && !Option.isSome(declared.tableOptions));
+}
+
+test "acceptsWhenSectionsAsTraitImplsOfTheBlockType" {
+  // 01 §05.04: each section is the type's impl of its trait.
+  let text = "impl Fraction = \{let whole(n: i64): Fraction;when Ord;when Add<i64> \{ type Output = Option<Fraction>; }when Show \{ let show(this, mut out: String): unit; }}";
+  let output = parseSchema(text);
+
+  assert(clean(output));
+  let printed = tree(output);
+
+  // The block and three sections.
+  assert(occurrences(printed, "Impl ") == 4);
+  assert(occurrences(printed, "section=false") == 1);
+  assert(occurrences(printed, "section=true") == 3);
+  assert(occurrences(printed, "Function ") == 2);
+
+  assert(describeSections(output)
+    == "Ord/Fraction//0/0;Add/Fraction/Output=Option/0/1;Show/Fraction//1/0;");
+
+  // Each section's target is its own node with the written target's span.
+  let target = Option.unwrap(text.find("Fraction"));
+  let targetPrefix = "TypeExpression {target} {target + 8} id=";
+
+  assert(occurrences(printed, targetPrefix) == 4);
+  assert(allDistinct(idsOf(printed)));
+
+  // The section starts at its own text.
+  let sectionAt = Option.unwrap(text.find("when Ord"));
+
+  assert(printed.contains("Impl {sectionAt} "));
+}
+
+test "acceptsAWhenSectionWithBodiesInAGenericBlock" {
+  let output = parseCode("impl<T> Pair<T> = \{ when Show \{ let show(this, out) \{ } } }");
+
+  assert(clean(output));
+  let printed = tree(output);
+
+  assert(implCount(output) == 2);
+  // The section has the block's parameters, each its own node.
+  assert(occurrences(printed, "TypeParameter") == 2);
+  assert(allDistinct(idsOf(printed)));
+  assert(printed.contains("Body"));
+}
+
+test "rejectsAWhenSectionInATraitImpl" {
+  assert(hasCode(parseSchema("impl Fraction = \{ when Show \{ when Ord; } }"), "P0001"));
+}
+
+test "acceptsWhenAsAReservedWord" {
+  assert(isReservedWord("when"));
+}
+
+test "acceptsANominalTypeOverAPlainAndAGenericBase" {
+  let output = parseFiles("type Length = nominal f32;type Stack<T> = nominal Vec<T>;", "");
+
+  assert(clean(output));
+  let first: View<DeclarationKind> = output.tree.declarations[0].kind;
+  let second: View<DeclarationKind> = output.tree.declarations[1].kind;
+
+  assert(first is Type { declaration: length }
+    && length.definition is Nominal { ty: base }
+    && base.path[0] == "f32");
+
+  assert(second is Type { declaration: stack } && Vec.len(stack.typeParameters) == 1);
+
+  assert(second is Type { declaration: stack }
+    && stack.definition is Nominal { ty: base }
+    && base.path[0] == "Vec"
+    && Vec.len(base.arguments) == 1);
+}
+
+test "rejectsNominalWithNoBaseType" {
+  assert(codes(parseFiles("type Length = nominal;", "")) == "P0001");
+}
+
+// 01 §05.07 rule 5: `type X = T;` without `nominal` is an alias.
+test "acceptsATypeAliasOverAPlainAndAGenericType" {
+  let output = parseFiles("type Parsed = Result<(i64, usize), str>;type Pair<T> = (T, T);", "");
+
+  assert(clean(output));
+  let first: View<DeclarationKind> = output.tree.declarations[0].kind;
+  let second: View<DeclarationKind> = output.tree.declarations[1].kind;
+
+  assert(first is Type { declaration: parsed }
+    && parsed.definition is Alias { ty: target }
+    && target.path[0] == "Result"
+    && Vec.len(target.arguments) == 2);
+
+  assert(second is Type { declaration: pair } && Vec.len(pair.typeParameters) == 1);
+
+  assert(second is Type { declaration: pair }
+    && pair.definition is Alias { ty: target }
+    && target.tuple
+    && Vec.len(target.arguments) == 2);
+}
+
+test "rejectsASchemaAlias" {
+  assert(codes(parseFiles("type schema Row = i32;", "")) == "P0001");
+}

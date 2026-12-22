@@ -1,0 +1,63 @@
+import command_line:test_helpers(below, cliProject, ensureRun, exitedWith, struckIn, textOf);
+import driver:test_helpers(freshRoot);
+import sai:test_helpers(canonicalAt, parsed);
+
+
+// `struck fmt` and `struck check --format` (06 §15.15).
+
+let messy(): str { return "let main() \{   }\n"; }
+
+test "acceptsFmtWritingTheFilesThatChange" {
+  let root = cliProject("fmt", "", messy());
+  let run = struckIn(root, "fmt");
+  ensureRun(exitedWith(run, 0), "fmt succeeds", run);
+  ensureRun(run.stdout == "src/main.sr\n", "prints the changed file", run);
+  assert(textOf(below(root, "src/main.sr")) == "let main() \{}\n");
+  let again = struckIn(root, "fmt --check");
+  ensureRun(exitedWith(again, 0) && String.len(again.stdout) == 0, "now formatted", again);
+  let _ = Directory.remove(root);
+}
+
+test "rejectsFmtCheckOnAnUnformattedFileWritingNothing" {
+  let root = cliProject("fmt-check", "", messy());
+  let run = struckIn(root, "fmt --check src/main.sr");
+  ensureRun(exitedWith(run, 1), "fails", run);
+  ensureRun(run.stdout == "src/main.sr: not formatted\n", "lists it", run);
+  assert(textOf(below(root, "src/main.sr")) == messy());
+  let _ = Directory.remove(root);
+}
+
+test "rejectsFmtOnAFileWithAParseErrorLeavingItAlone" {
+  let broken = "let main(): i32 \{ return 0 }\n";
+  let root = cliProject("fmt-broken", "", broken);
+  let run = struckIn(root, "fmt");
+  ensureRun(exitedWith(run, 1), "fails", run);
+  ensureRun(run.stderr.contains("src/main.sr: not formatted (it has a syntax error)"), "says why", run);
+  assert(textOf(below(root, "src/main.sr")) == broken);
+  let _ = Directory.remove(root);
+}
+
+test "rejectsCheckFormatOnAnUnformattedProject" {
+  let root = cliProject("check-format", "", messy());
+  let run = struckIn(root, "check --format");
+  ensureRun(exitedWith(run, 1), "fails", run);
+  ensureRun(run.stdout.contains("src/main.sr: not formatted\nno errors"), "lists the file before the summary", run);
+  let json = struckIn(root, "check --format --json");
+  ensureRun(exitedWith(json, 1), "fails with --json", json);
+
+  ensureRun(canonicalAt(parsed(json.stdout), "format")
+    == "[\"src/main.sr\"]", "the unformatted files", json);
+
+  let plain = struckIn(root, "check --json");
+  ensureRun(exitedWith(plain, 0), "without --format it passes", plain);
+  let _ = Directory.remove(root);
+}
+
+test "acceptsInitThenCheckFormatWithExit0" {
+  let parent = freshRoot("cli-init-format");
+  let init = struckIn(parent, "init demo");
+  ensureRun(exitedWith(init, 0), "init succeeds", init);
+  let run = struckIn(parent, "check --format --root demo");
+  ensureRun(exitedWith(run, 0), "a new project is formatted", run);
+  let _ = Directory.remove(parent);
+}

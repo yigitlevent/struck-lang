@@ -1,0 +1,37 @@
+import sai:test_helpers(assertAbout, call, callError, callErrorText, initializeAt, saiAt, saiProject, sameJson, textAt);
+
+
+let aliasTypes(): str {
+  return "type Fault = | Empty | Bad;type Parsed = Result<(i64, usize), Fault>;type Pair<T> = (T, T);";
+}
+
+let aliasSource(): str {
+  return "let first(p: Pair<i32>): i32 \{ let (a, _) = p; return a; }let main(): i32 \{ return 0; }";
+}
+
+let inspect(sai: Sai, name: str): Json {
+  return call(sai, "type.inspect", "\{\"type\": \{\"module\": \"main\", \"name\": \"{name}\"}}");
+}
+
+// 01 §05.08: `type.inspect` gives an alias's kind and the type it names.
+test "acceptsInspectingATypeAlias" {
+  let sai = saiAt(saiProject(aliasTypes(), aliasSource()));
+  let _ = initializeAt(sai, "1.42.0");
+  let parsedAlias = inspect(sai, "Parsed");
+  assertAbout(textAt(parsedAlias, "kind") == "alias", parsedAlias);
+  assertAbout(textAt(parsedAlias, "base.kind") == "named", parsedAlias);
+  assertAbout(textAt(parsedAlias, "base.name") == "Result", parsedAlias);
+  // no fields
+  assertAbout(sameJson(parsedAlias, "fields", "[]"), parsedAlias);
+  let pair = inspect(sai, "Pair");
+  assertAbout(sameJson(pair, "type_parameters", "[\"T\"]"), pair);
+  assertAbout(textAt(pair, "base.kind") == "tuple", pair);
+}
+
+// Before 1.42.0, an alias is not a type `type.inspect` knows.
+test "acceptsNoAliasBeforeItsVersion" {
+  let sai = saiAt(saiProject(aliasTypes(), aliasSource()));
+  let _ = initializeAt(sai, "1.41.0");
+  let error = callError(sai, "type.inspect", "\{\"type\": \{\"module\": \"main\", \"name\": \"Parsed\"}}");
+  assert(callErrorText(error) == "type.not_found");
+}

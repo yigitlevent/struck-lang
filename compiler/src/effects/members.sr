@@ -1,0 +1,274 @@
+import typecheck(globalReference);
+
+
+// The members the pass checks: functions, methods and foreign items.
+
+impl EffectsMember = {
+  let module(this, project: ResolvedProject): View<ResolvedModule> {
+    return project.modules[this.moduleIndex];
+  }
+
+  let function(this, project: ResolvedProject): View<Function> {
+    let declaration: View<Declaration> = project.modules[this.moduleIndex].ast.declarations[this.declarationIndex];
+    let kind: View<DeclarationKind> = declaration.kind;
+
+    if (kind is .Function { function }) {
+      return function;
+    }
+
+    if (kind is .Impl { declaration: implementation }) {
+      return implementation.methods[this.methodIndex];
+    }
+
+    if (kind is .Trait { declaration: traitDeclaration }) {
+      return traitDeclaration.methods[this.methodIndex];
+    }
+
+    panic("a member is a function or a method");
+  }
+}
+
+// The key `node` refers to, when it refers to a declaration.
+export let referencedKey(project: ResolvedProject, node: NodeKey): Option<SymbolKey> {
+  if (NodeMap.get(project.referenceIndex, node) is .Some { value: target }) {
+    return globalReference(target);
+  }
+
+  return Option.None;
+}
+
+// The top-level functions, impl methods and trait defaults of the module at
+// `moduleIndex`, keyed as the resolver keys them.
+export let membersOf(project: ResolvedProject, moduleIndex: usize): Vec<EffectsMember> {
+  let module: View<ResolvedModule> = project.modules[moduleIndex];
+  let mut members: Vec<EffectsMember> = Vec.new();
+  let mut at: usize = 0;
+
+  for (let declaration in module.ast.declarations) {
+    let kind: View<DeclarationKind> = declaration.kind;
+
+    if (kind is .Function { function }) {
+      Vec.push(mut members, EffectsMember {
+        key: SymbolKey {
+          module: module.modulePath.clone();
+          name: function.name.clone();
+          kind: SymbolKind.Function;
+        };
+        generic: Vec.len(function.typeParameters) > 0;
+        traitKey: Option.None;
+        default: false;
+        moduleIndex: moduleIndex;
+        declarationIndex: at;
+        methodIndex: 0;
+      });
+    }
+
+    if (kind is .Impl { declaration: implementation }) {
+      addMethods(project, module, implementation, moduleIndex, at, mut members);
+    }
+
+    if (kind is .Trait { declaration: traitDeclaration }) {
+      addDefaults(module, traitDeclaration, moduleIndex, at, mut members);
+    }
+
+    at = at + 1;
+  }
+
+  return members;
+}
+
+// The methods of an impl, keyed by its target. A trait impl for a builtin
+// type or a type parameter (`impl<T: Show> Loud for T`) names no declared
+// type: its methods are keyed by the target as written.
+let addMethods(project: ResolvedProject, module: ResolvedModule, implementation: ImplDeclaration, moduleIndex: usize, at: usize, mut members: Vec<EffectsMember>): unit {
+  let mut traitKey: Option<SymbolKey> = Option.None;
+
+  if (implementation.traitRef is .Some { value: traitRef }) {
+    if (referencedKey(project, module.key(traitRef.id)) is .Some { value: key }) {
+      if (key.kind == SymbolKind.Trait) {
+        traitKey = Option.Some { value: key.clone() };
+      }
+    }
+  }
+
+  let mut targetModule = module.modulePath.clone();
+  let mut targetName = implementation.target.written();
+
+  if (referencedKey(project, module.key(implementation.target.id)) is .Some { value: target }) {
+    targetModule = target.module.clone();
+    targetName = target.name.clone();
+  }
+  else if (Option.isNone(traitKey)) {
+    return;
+  }
+
+  let mut index: usize = 0;
+
+  for (let method in implementation.methods) {
+    Vec.push(mut members, EffectsMember {
+      key: SymbolKey {
+        module: targetModule.clone();
+        name: SymbolKey.memberName(targetName, method.name);
+        kind: SymbolKind.Method;
+      };
+      generic: Vec.len(implementation.typeParameters) > 0 || Vec.len(method.typeParameters) > 0;
+      traitKey: traitKey.clone();
+      default: false;
+      moduleIndex: moduleIndex;
+      declarationIndex: at;
+      methodIndex: index;
+    });
+
+    index = index + 1;
+  }
+}
+
+// A trait's default bodies. Each is checked against its own `@effects`, as
+// `Self` is bound by the trait.
+let addDefaults(module: ResolvedModule, traitDeclaration: TraitDeclaration, moduleIndex: usize, at: usize, mut members: Vec<EffectsMember>): unit {
+  let mut index: usize = 0;
+
+  for (let method in traitDeclaration.methods) {
+    if (Option.isSome(method.body)) {
+      Vec.push(mut members, EffectsMember {
+        key: SymbolKey {
+          module: module.modulePath.clone();
+          name: SymbolKey.memberName(traitDeclaration.name, method.name);
+          kind: SymbolKind.Method;
+        };
+        generic: false;
+        traitKey: Option.None;
+        default: true;
+        moduleIndex: moduleIndex;
+        declarationIndex: at;
+        methodIndex: index;
+      });
+    }
+
+    index = index + 1;
+  }
+}
+
+// The imported foreign functions and data of `module`, with the effects
+// each has: every one without an `@effects`, which data has none of.
+export let foreignItems(module: ResolvedModule): Vec<(SymbolKey, EffectSet)> {
+  let mut items: Vec<(SymbolKey, EffectSet)> = Vec.new();
+
+  for (let declaration in module.ast.declarations) {
+    let kind: View<DeclarationKind> = declaration.kind;
+
+    if (kind is .Extern { declaration: block }) {
+      for (let item in block.items) {
+        addForeign(module, item, mut items);
+      }
+    }
+  }
+
+  return items;
+}
+
+let addForeign(module: ResolvedModule, item: ExternItem, mut items: Vec<(SymbolKey, EffectSet)>): unit {
+  match (item) {
+    | Function { function } => {
+        if (function.direction == ExternDirection.Import) {
+          let mut effects = EffectSet.everything();
+
+          if (function.effects is .Some { value: stated }) {
+            effects = stated.set;
+          }
+
+          Vec.push(mut items, (SymbolKey {
+            module: module.modulePath.clone();
+            name: function.name.clone();
+            kind: SymbolKind.Function;
+          }, effects));
+        }
+      }
+    | Data { data } => {
+        if (data.direction == ExternDirection.Import) {
+          Vec.push(mut items, (SymbolKey {
+            module: module.modulePath.clone();
+            name: data.name.clone();
+            kind: SymbolKind.Value;
+          }, EffectSet.everything()));
+        }
+      }
+  };
+}
+
+// The effects a declaration states, none without an `@effects`.
+export let statedEffects(function: Function): EffectSet {
+  if (function.effects is .Some { value: stated }) {
+    return stated.set;
+  }
+
+  return EffectSet.empty();
+}
+
+// The node of each function declared inside another function's body,
+// reachable through statement blocks. One inside an expression block is not
+// found, so a call of it is treated as unknown.
+export let nestedFunctions(project: ResolvedProject): OrderedSet<NodeKey> {
+  let mut nested: OrderedSet<NodeKey> = OrderedSet.new();
+
+  for (let module in project.modules) {
+    for (let declaration in module.ast.declarations) {
+      let kind: View<DeclarationKind> = declaration.kind;
+
+      if (kind is .Function { function }) {
+        nestedInFunction(module, function, mut nested);
+      }
+
+      if (kind is .Impl { declaration: implementation }) {
+        for (let method in implementation.methods) {
+          nestedInFunction(module, method, mut nested);
+        }
+      }
+    }
+  }
+
+  return nested;
+}
+
+let nestedInFunction(module: ResolvedModule, function: Function, mut nested: OrderedSet<NodeKey>): unit {
+  if (function.body is .Some { value: body }) {
+    nestedInBlock(module, body, mut nested);
+  }
+}
+
+let nestedInBlock(module: ResolvedModule, block: Block, mut nested: OrderedSet<NodeKey>): unit {
+  for (let statement in block.statements) {
+    if (statement is .Function { function }) {
+      OrderedSet.insert(mut nested, module.key(function.id));
+      nestedInFunction(module, function, mut nested);
+    }
+
+    if (statement is .If { condition: _, thenBlock, elseBlock, span: _ }) {
+      nestedInBlock(module, thenBlock, mut nested);
+
+      if (elseBlock is .Some { value: otherwise }) {
+        nestedInBlock(module, otherwise, mut nested);
+      }
+    }
+
+    if (statement is .ForEach { bindingId: _, binding: _, bindingSpan: _, mutable: _, iterable: _, body, isParallel: _, span: _ }) {
+      nestedInBlock(module, body, mut nested);
+    }
+
+    if (statement is .While { condition: _, body, span: _ }) {
+      nestedInBlock(module, body, mut nested);
+    }
+
+    if (statement is .FieldLoop { bindingId: _, binding: _, bindingSpan: _, ty: _, body, span: _ }) {
+      nestedInBlock(module, body, mut nested);
+    }
+
+    if (statement is .ForC { statement: written }) {
+      nestedInBlock(module, written.body, mut nested);
+    }
+
+    if (statement is .Unsafe { block: inner, span: _ }) {
+      nestedInBlock(module, inner, mut nested);
+    }
+  }
+}

@@ -1,0 +1,63 @@
+import driver:test_helpers(freshRoot, writeFile);
+import sai:replay(replayEdits);
+
+
+// A replay: edits checked one at a time through one session, each compared
+// with a fresh check (04 §11.01.03 "Incremental checking").
+
+let edit(start: usize, end: usize, text: str): SourceEdit {
+  return SourceEdit {
+    path: String.from("src/main.sr");
+    start: start;
+    end: end;
+    text: String.from(text);
+  };
+}
+
+// The steps of a verified replay of `edits` on a project of `code`.
+let replayed(code: str, edits: Vec<SourceEdit>): Result<Vec<ReplayStep>, String> {
+  let root = freshRoot("replay\u{0}{code}");
+  writeFile(root, "src/main.sr", code);
+  let steps: Arc<Mutex<Vec<ReplayStep>>> = Arc.new(Mutex.new(Vec.new()));
+  let kept = steps.clone();
+
+  let result = replayEdits(root, edits, true, (step: ReplayStep) => {
+    let mut held = Mutex.lock(kept);
+    Vec.push(mut held, step.clone());
+  });
+
+  let _ = Directory.remove(root);
+  result |> try;
+  let held = Mutex.lock(steps);
+  return Result.Ok { value: held.clone() };
+}
+
+test "acceptsAReplayWhoseEveryStepIsAFreshCheck" {
+  let code = "let twice(x: i32): i32 \{ return x * 2; }\nlet main(): i32 \{ return twice(1); }\n";
+
+  // A body changed, broken, mended, and changed again.
+  let edits = Vec.from([
+    edit(32, 37, "x + x"),
+    edit(32, 37, "true "),
+    edit(32, 37, "x - 0"),
+    edit(72, 73, "21"),
+  ]);
+
+  let steps = Result.unwrap(replayed(code, edits));
+  assert(Vec.len(steps) == 5);
+
+  for (let index in 0..Vec.len(steps)) {
+    assert(steps[index].step == index);
+    assert(Option.isNone(steps[index].difference));
+    assert(Vec.len(steps[index].passes) > 0);
+  }
+
+  assert(steps[1].errors == 0);
+  assert(steps[2].errors > 0);
+  assert(steps[3].errors == 0);
+}
+
+test "rejectsAReplayWhoseEditDoesNotApply" {
+  let found = replayed("let main() \{ }\n", Vec.from([edit(0, 999, "")]));
+  assert(Result.isErr(found));
+}

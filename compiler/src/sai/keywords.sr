@@ -1,0 +1,398 @@
+// The keywords a cursor can complete, by where it is, from a parse of the
+// file alone (04 §11.03.11; 05 §14.01.06 "Completion").
+
+import format:code(statementSpan);
+import lexer(lex);
+import lexer:helpers(keywordText, wordLiterals);
+import parser(parse);
+
+
+// The keywords and word literals that fit at `start`, where the word being
+// typed starts in `text`.
+export let keywordsAt(path: str, text: str, start: usize, end: usize): Vec<ScopeName> {
+  let mut blanked = String.from(text.slice(0, start) |> Option.unwrapOr(""));
+  String.push(mut blanked, " ".repeat(end - start));
+  String.push(mut blanked, text.slice(end, String.len(text)) |> Option.unwrapOr(""));
+
+  let .Ok(source) = SourceFile.new(String.from(path), move blanked) else { return Vec.new(); };
+
+  let parsed = parse(source, lex(source));
+  let (found, inRecord) = placeIn(parsed.tree, u32.fromLossy(start));
+  let mut place = found;
+  let before = String.from(text.slice(0, start) |> Option.unwrapOr(""));
+  let trimmed = before.trimEnd();
+
+  // A statement the parse dropped, as `let x = ` is: a statement starts
+  // only after `{`, `}` or `;`.
+  let statementStart =
+    String.len(trimmed) == 0
+    || trimmed.endsWith("\{")
+    || trimmed.endsWith("}")
+    || trimmed.endsWith(";");
+
+  if (place == KeywordPlace.Statement && !statementStart) {
+    place = KeywordPlace.Expression;
+  }
+
+  if (trimmed.endsWith("->") || (trimmed.endsWith(":") && annotates(trimmed))) {
+    if (place != KeywordPlace.TopLevel && !inRecord) {
+      place = KeywordPlace.Type;
+    }
+  }
+
+  return keywordNames(place);
+}
+
+// Whether the `:` that ends `text` starts a type: after a `)`, or after a
+// name not written first in braces or after a `;`, as a record literal's
+// field is.
+let annotates(text: str): bool {
+  let mut at = String.len(text) - 1;
+
+  while (at > 0 && String.byteAt(text, at - 1) == b' ') {
+    at = at - 1;
+  }
+
+  if (at > 0 && String.byteAt(text, at - 1) == b')') {
+    return true;
+  }
+
+  while (at > 0 && wordByte(String.byteAt(text, at - 1))) {
+    at = at - 1;
+  }
+
+  while (at > 0 && isSpace(String.byteAt(text, at - 1))) {
+    at = at - 1;
+  }
+
+  if (at == 0) {
+    return true;
+  }
+
+  let lead = String.byteAt(text, at - 1);
+  return lead != b'\{' && lead != b';';
+}
+
+let wordByte(byte: u8): bool {
+  return
+    (byte >= b'a' && byte <= b'z')
+    || (byte >= b'A' && byte <= b'Z')
+    || (byte >= b'0' && byte <= b'9')
+    || byte == b'_';
+}
+
+let isSpace(byte: u8): bool { return byte == b' ' || (byte >= 9 && byte <= 13); }
+
+// The place of `offset` in `tree`, and whether it is in a record literal.
+let placeIn(tree: Module, offset: u32): (KeywordPlace, bool) {
+  let mut finder = PlaceFinder { offset: offset; place: KeywordPlace.TopLevel; inRecord: false };
+
+  for (let declaration in tree.declarations) {
+    if (finder.holds(declaration.span) || (declaration.span.start < offset && offset <= declaration.span.end)) {
+      finder.place = KeywordPlace.Nowhere;
+      let kind: View<DeclarationKind> = declaration.kind;
+
+      match (kind) {
+        | Function { function } => {
+            finder.visitFunction(function);
+          }
+        | Impl { declaration: implementation } => {
+            finder.place = KeywordPlace.Members;
+
+            for (let method in implementation.methods) {
+              if (finder.holds(method.span)) {
+                finder.place = KeywordPlace.Nowhere;
+                finder.visitFunction(method);
+              }
+            }
+          }
+        | Trait { declaration: _ } => {
+            finder.place = KeywordPlace.Members;
+          }
+        | Binding { binding } => {
+            if (binding.value.span.start <= offset) {
+              finder.place = KeywordPlace.Expression;
+              finder.visitExpression(binding.value);
+            }
+          }
+        | Type { declaration: _ } => {}
+        | Import { declaration: _ } => {}
+        | Extern { declaration: _ } => {}
+      };
+    }
+  }
+
+  return (finder.place, finder.inRecord);
+}
+
+// The keywords of `place`, then the word literals where an expression fits.
+let keywordNames(place: KeywordPlace): Vec<ScopeName> {
+  let mut keywords: Vec<Keyword> = Vec.new();
+  let mut literals = false;
+
+  match (place) {
+    | TopLevel => {
+        keywords = Vec.from([
+          Keyword.Let,
+          Keyword.Type,
+          Keyword.Impl,
+          Keyword.Trait,
+          Keyword.Import,
+          Keyword.Export,
+          Keyword.Extern,
+          Keyword.Test,
+          Keyword.Table,
+          Keyword.Const,
+          Keyword.Unsafe,
+        ]);
+      }
+    | Members => {
+        keywords = Vec.from([Keyword.Let, Keyword.Type, Keyword.When, Keyword.Unsafe]);
+      }
+    | Statement => {
+        keywords = Vec.from([
+          Keyword.Let,
+          Keyword.If,
+          Keyword.Match,
+          Keyword.For,
+          Keyword.While,
+          Keyword.Return,
+          Keyword.Unsafe,
+          Keyword.Parallel,
+          Keyword.Move,
+          Keyword.This,
+        ]);
+
+        literals = true;
+      }
+    | Expression => {
+        keywords = Vec.from([Keyword.If, Keyword.Match, Keyword.Move, Keyword.This]);
+        literals = true;
+      }
+    | Type => {
+        keywords = Vec.from([Keyword.Dyn, Keyword.SelfType]);
+      }
+    | Nowhere => {}
+  };
+
+  let mut names: Vec<ScopeName> = Vec.new();
+
+  for (let keyword in keywords) {
+    Vec.push(mut names, keywordName(keywordText(keyword)));
+  }
+
+  if (literals) {
+    let spelled = wordLiterals();
+
+    for (let literal in spelled) {
+      Vec.push(mut names, keywordName(literal));
+    }
+  }
+
+  return names;
+}
+
+let keywordName(text: str): ScopeName {
+  return ScopeName {
+    name: String.from(text);
+    kind: SymbolAtKind.Keyword;
+    detail: Option.None;
+    symbol: Option.None;
+  };
+}
+
+impl PlaceFinder = {
+  let holds(this, span) { return span.start <= this.offset && this.offset <= span.end; }
+
+  let visitFunction(mut this, function) {
+    if (function.body is .Some(body)) {
+      // Past the body's `{` and before its `}`.
+      if (body.span.start < this.offset && this.offset < body.span.end) {
+        this.visitBlock(body);
+      }
+    }
+  }
+
+  let visitBlock(mut this, block) {
+    if (!(block.span.start < this.offset && this.offset < block.span.end)) {
+      return;
+    }
+
+    this.place = KeywordPlace.Statement;
+    this.inRecord = false;
+
+    for (let statement in block.statements) {
+      if (this.holds(statementSpan(statement))) {
+        this.place = KeywordPlace.Expression;
+        this.visitStatement(statement);
+      }
+    }
+
+    if (block.tail is .Some(tail)) {
+      if (this.holds(tail.span)) {
+        this.place = KeywordPlace.Expression;
+        this.visitExpression(tail);
+      }
+    }
+  }
+
+  let visitStatement(mut this, statement) {
+    match (statement) {
+      | Binding { binding } => {
+          this.visitExpression(binding.value);
+        }
+      | Destructure { pattern: _, value, span: _ } => {
+          this.visitExpression(value);
+        }
+      | Function { function } => {
+          this.visitFunction(function);
+        }
+      | Return { value, span: _ } => {
+          if (value is .Some { value: inner }) {
+            this.visitExpression(inner);
+          }
+        }
+      | Assignment { target, value, span: _ } => {
+          this.visitExpression(target);
+          this.visitExpression(value);
+        }
+      | CompoundAssignment { operator: _, target, value, span: _ } => {
+          this.visitExpression(target);
+          this.visitExpression(value);
+        }
+      | Expression { expression, discarded: _, span: _ } => {
+          this.visitExpression(expression);
+        }
+      | Unsafe { block, span: _ } => {
+          this.visitBlock(block);
+        }
+      | If { condition, thenBlock, elseBlock, span: _ } => {
+          this.visitExpression(condition);
+          this.visitBlock(thenBlock);
+
+          if (elseBlock is .Some { value: otherwise }) {
+            this.visitBlock(otherwise);
+          }
+        }
+      | ForEach { bindingId: _, binding: _, bindingSpan: _, mutable: _, iterable, body, isParallel: _, span: _ } => {
+          this.visitExpression(iterable);
+          this.visitBlock(body);
+        }
+      | ForC { statement: step } => {
+          this.visitExpression(step.binding.value);
+          this.visitExpression(step.condition);
+          this.visitExpression(step.updateTarget);
+          this.visitExpression(step.updateValue);
+          this.visitBlock(step.body);
+        }
+      | While { condition, body, span: _ } => {
+          this.visitExpression(condition);
+          this.visitBlock(body);
+        }
+      | FieldLoop { bindingId: _, binding: _, bindingSpan: _, ty: _, body, span: _ } => {
+          this.visitBlock(body);
+        }
+    };
+  }
+
+  let visitExpression(mut this, expression) {
+    let kind: View<ExpressionKind> = expression.kind;
+
+    // A record literal's `name: value` isn't a type annotation.
+    if (kind is Record { typePath: _, fields: _ } && this.holds(expression.span)) {
+      this.inRecord = true;
+    }
+
+    match (kind) {
+      | Name { name: _ } => {}
+      | Literal { literal: _ } => {}
+      | Placeholder => {}
+      | Call { callee, arguments } => {
+          this.visitExpression(callee);
+
+          for (let argument in arguments) {
+            this.visitExpression(argument);
+          }
+        }
+      | Unary { operator: _, operand } => {
+          this.visitExpression(operand);
+        }
+      | Field { value, name: _ } => {
+          this.visitExpression(value);
+        }
+      | Turbofish { value, arguments: _ } => {
+          this.visitExpression(value);
+        }
+      | Index { value, index } => {
+          this.visitExpression(value);
+          this.visitExpression(index);
+        }
+      | Range { start, end } => {
+          this.visitExpression(start);
+          this.visitExpression(end);
+        }
+      | Binary { operator: _, left, right } => {
+          this.visitExpression(left);
+          this.visitExpression(right);
+        }
+      | Tuple { elements } => {
+          for (let element in elements) {
+            this.visitExpression(element);
+          }
+        }
+      | ArrayLiteral { elements } => {
+          for (let element in elements) {
+            this.visitExpression(element);
+          }
+        }
+      | Record { typePath: _, fields } => {
+          for (let field in fields) {
+            match (field) {
+              | Field { name: _, nameSpan: _, value } => { this.visitExpression(value); }
+              | Update { value }                      => { this.visitExpression(value); }
+            };
+          }
+        }
+      | If { condition, thenBlock, elseBlock } => {
+          this.visitExpression(condition);
+          this.visitBlock(thenBlock);
+          this.visitBlock(elseBlock);
+        }
+      | Match { scrutinee, arms } => {
+          this.visitExpression(scrutinee);
+
+          for (let arm in arms) {
+            if (arm.guard is .Some { value: guard }) {
+              this.visitExpression(guard);
+            }
+
+            this.visitBlock(arm.block);
+          }
+        }
+      | Variant { name: _, payload } => {
+          match (payload) {
+            | None => {}
+            | Positional { arguments } => {
+                for (let argument in arguments) {
+                  this.visitExpression(argument);
+                }
+              }
+            | Record { fields } => {
+                for (let field in fields) {
+                  match (field) {
+                    | Field { name: _, nameSpan: _, value } => { this.visitExpression(value); }
+                    | Update { value }                      => { this.visitExpression(value); }
+                  };
+                }
+              }
+          };
+        }
+      | Is { value, pattern: _ } => {
+          this.visitExpression(value);
+        }
+      | Lambda { isMove: _, parameters: _, body, parameterSpans: _ } => {
+          this.visitBlock(body);
+        }
+    };
+  }
+}

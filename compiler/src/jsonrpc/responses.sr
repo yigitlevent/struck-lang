@@ -1,0 +1,74 @@
+import sai:json(copyJson);
+
+
+export let jsonrpcVersion(): str { return "2.0"; }
+
+let entry(key: str, move value: Json): JsonField {
+  return JsonField { key: String.from(key); value: value };
+}
+
+let errorResponse(move id: Option<Json>, code: i64, message: str, move data: Option<Json>): Json {
+  let mut body: Vec<JsonField> = Vec.new();
+  Vec.push(mut body, entry("code", Json.Int { value: code }));
+  Vec.push(mut body, entry("message", Json.Text { value: String.from(message) }));
+
+  if (Option.isSome(data)) {
+    Vec.push(mut body, entry("data", Option.unwrap(move data)));
+  }
+
+  let mut fields: Vec<JsonField> = Vec.new();
+  Vec.push(mut fields, entry("jsonrpc", Json.Text { value: String.from(jsonrpcVersion()) }));
+  Vec.push(mut fields, entry("id", Option.unwrapOr(move id, Json.Null)));
+  Vec.push(mut fields, entry("error", Json.Object { fields: body }));
+  return Json.Object { fields: fields };
+}
+
+export let successResponse(move id: Json, move result: Json): Json {
+  let mut fields: Vec<JsonField> = Vec.new();
+  Vec.push(mut fields, entry("jsonrpc", Json.Text { value: String.from(jsonrpcVersion()) }));
+  Vec.push(mut fields, entry("id", move id));
+  Vec.push(mut fields, entry("result", move result));
+  return Json.Object { fields: fields };
+}
+
+export let saiError(move id: Option<Json>, error: SaiError): Json {
+  let mut data: Vec<JsonField> = Vec.new();
+  Vec.push(mut data, entry("sai_code", Json.Text { value: error.saiCode.clone() }));
+  Vec.push(mut data, entry("details", copyJson(error.details)));
+
+  return errorResponse(move id, -32000, "SAI operation failed", Option.Some {
+    value: Json.Object { fields: data };
+  });
+}
+
+export let methodNotFound(move id: Option<Json>): Json {
+  return errorResponse(move id, -32601, "Method not found", Option.None);
+}
+
+let messageData(move message: String): Option<Json> {
+  let mut data: Vec<JsonField> = Vec.new();
+  Vec.push(mut data, entry("message", Json.Text { value: message }));
+  return Option.Some { value: Json.Object { fields: data } };
+}
+
+// The check a call needed was stopped (05 §14.01.06 "Stopping a check"),
+// as LSP's `RequestCancelled`.
+export let requestCancelled(move id: Option<Json>): Json {
+  return errorResponse(move id, -32800, "Request cancelled", Option.None);
+}
+
+export let invalidParams(move id: Option<Json>, move message: String): Json {
+  return errorResponse(move id, -32602, "Invalid params", messageData(move message));
+}
+
+export let internalError(move id: Option<Json>, move message: String): Json {
+  return errorResponse(move id, -32603, "Internal error", messageData(move message));
+}
+
+export let parseError(): Json {
+  return errorResponse(Option.None, -32700, "Parse error", Option.None);
+}
+
+export let invalidRequest(): Json {
+  return errorResponse(Option.None, -32600, "Invalid Request", Option.None);
+}

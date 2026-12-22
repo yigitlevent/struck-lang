@@ -1,0 +1,936 @@
+import driver:test_helpers(eachInParallel, freshRoot, writeFile);
+import interp:run_pins(canonical, fieldOf, objectJson, stringsJson, textJson);
+import manifest(bless, changedFixtures, declaredEffectsPins, effectPinConcerns, effectsPinTarget, missingEffectsPins, selected);
+import sai:json(copyJson);
+import sai:test_helpers(at, call, callErrorText, hasField, jsonText, lenAt, parsed, textAt);
+
+
+// What the conformance suite shares (04 §11.01.06): the manifest of fixtures,
+// a fixture's workspace, and the checks of one fixture against its pins.
+// Each check pushes what it finds wrong onto a list, so one failing fixture
+// doesn't hide the rest.
+
+export let fixtureRoot(): str { return "../tests/fixtures/conformance"; }
+
+export let manifestPath(): str { return "../tests/fixtures/conformance/manifest.json"; }
+
+// The target the layout checks run for.
+let layoutTarget(): str { return "x86_64-unknown-linux-gnu"; }
+
+// The fixtures are checked in this many parts, each its own test, so each
+// stays under the suite's limit for one test alone. Part `k` takes the
+// fixtures whose place in the manifest is `k` modulo this.
+export let fixtureParts(): usize { return 3; }
+
+// One fixture in this many is checked a second time, in its own workspace,
+// to show the output repeats byte for byte; a blessing checks every fixture
+// twice.
+let repeatEvery(): usize { return 8; }
+
+// Bless mode: with `STRUCK_BLESS=1`, the run that would compare the pins
+// instead derives them from the real output and rewrites the manifest.
+export let blessMode(): bool {
+  let set = Env.get("STRUCK_BLESS");
+
+  if (set is .Some(value)) {
+    return value == "1";
+  }
+
+  return false;
+}
+
+export let readManifestText(): String {
+  return match (File.readText(manifestPath())) {
+    | Ok { value }     => { value }
+    | Err { error: _ } => { panic("failed to read {manifestPath()}") }
+  };
+}
+
+// The manifest, parsed; it must list at least one project, and each project's
+// id once.
+export let loadManifest(): Json {
+  let manifest = parsed(readManifestText());
+  let count = projectCount(manifest);
+
+  if (count == 0) {
+    panic("the conformance manifest must list at least one project");
+  }
+
+  let mut ids: Vec<String> = Vec.new();
+  let mut index: usize = 0;
+
+  while (index < count) {
+    Vec.push(mut ids, textAt(projectAt(manifest, index), "id"));
+    index = index + 1;
+  }
+
+  Vec.sort(mut ids);
+  index = 1;
+
+  while (index < count) {
+    if (ids[index] == ids[index - 1]) {
+      let repeated = ids[index].clone();
+      panic("fixture ids must be unique: {repeated}");
+    }
+
+    index = index + 1;
+  }
+
+  return manifest;
+}
+
+export let projectCount(manifest: Json): usize {
+  if (manifest.get("projects") is .Some(projects)) {
+    if (projects is .Array { items }) {
+      return Vec.len(items);
+    }
+  }
+
+  return 0;
+}
+
+// A copy of the `index`th fixture of the manifest.
+export let projectAt(manifest: Json, index: usize): Json {
+  if (manifest.get("projects") is .Some(projects)) {
+    if (projects.at(index) is .Some(project)) {
+      return copyJson(project);
+    }
+  }
+
+  panic("the manifest has no fixture {index}");
+}
+
+export let joinedWith(items: Vec<String>, separator: str): String {
+  let mut text = String.new();
+  let mut index: usize = 0;
+
+  while (index < Vec.len(items)) {
+    if (index > 0) {
+      String.push(mut text, separator);
+    }
+
+    String.push(mut text, items[index]);
+    index = index + 1;
+  }
+
+  return text;
+}
+
+let stripped(text: str, suffix: str): String {
+  if (text.endsWith(suffix)) {
+    return String.from(Option.unwrap(text.slice(0, String.len(text) - String.len(suffix))));
+  }
+
+  return String.from(text);
+}
+
+// The fixture's folder below the conformance root: its `source` without
+// `tests/fixtures/conformance/` and `/src/main.sr`.
+export let fixtureDir(project: Json): String {
+  let source = textAt(project, "source");
+  let prefix = "tests/fixtures/conformance/";
+
+  if (!source.startsWith(prefix)) {
+    let id = textAt(project, "id");
+    panic("fixture `{id}`: its source is not below {prefix}");
+  }
+
+  let below = String.from(Option.unwrap(source.slice(String.len(prefix), String.len(source))));
+
+  let dir = if (below.endsWith("/src/main.sr")) {
+    stripped(below, "/src/main.sr")
+  }
+  else {
+    stripped(below, ".sr")
+  };
+
+  return dir;
+}
+
+export let fixturePath(project: Json): String { return "{fixtureRoot()}/{fixtureDir(project)}"; }
+
+// The fixture's `src/main.sr` text, the source the scan for declared
+// functions and impl methods reads.
+export let fixtureSourceText(project: Json): String {
+  let path = "{fixturePath(project)}/src/main.sr";
+
+  return match (File.readText(path)) {
+    | Ok { value }     => { value }
+    | Err { error: _ } => { panic("failed to read {path}") }
+  };
+}
+
+// Copies a folder's files, if there is one.
+let copyTree(origin: str, to: str): unit {
+  let .Ok { value: entries } = Directory.list(origin) else { return; };
+  let _ = Directory.create(to);
+
+  for (let entry in entries) {
+    let target = Path.of(to).join(entry.name).text;
+
+    if (entry.kind is .Folder) {
+      copyTree(entry.path.text, target);
+    }
+    else if (entry.kind is .Regular) {
+      let read = File.readBytes(entry.path.text);
+
+      if (read is .Ok { value: bytes }) {
+        let _ = File.writeBytes(target, bytes);
+      }
+    }
+  }
+}
+
+// Copies one file of the fixture, when it has it.
+let copyFile(origin: str, to: str): unit {
+  let read = File.readBytes(origin);
+
+  if (read is .Ok { value: bytes }) {
+    let parent = Option.unwrap(Path.of(to).parent());
+    let _ = Directory.create(parent.text);
+    let _ = File.writeBytes(to, bytes);
+  }
+}
+
+// A clean per-check project mirroring exactly one fixture as a dual-file
+// project (`src/main.sr` and, when it has one, `types/main.srd`), so each
+// fixture is checked in isolation with byte-stable source ranges. `copy`
+// names the workspace: two of one fixture differ by it. Returns its root.
+export let workspaceFor(project: Json, copyNumber: usize): String {
+  let id = textAt(project, "id");
+  let root = freshRoot("conformance\u{0}{id}\u{0}{copyNumber}");
+  let dir = fixturePath(project);
+  let typesPath = "{dir}/types/main.srd";
+  let codePath = "{dir}/src/main.sr";
+
+  let code = match (File.readText(codePath)) {
+    | Ok { value }     => { value }
+    | Err { error: _ } => { String.new() }
+  };
+
+  if (!File.exists(codePath) && !File.exists(typesPath)) {
+    panic("fixture `{id}`: cannot read src/main.sr");
+  }
+
+  if (String.len(code) > 0) {
+    writeFile(root, "src/main.sr", code);
+  }
+
+  let typesRead = File.readText(typesPath);
+
+  if (typesRead is .Ok { value: types }) {
+    if (String.len(types) > 0) {
+      writeFile(root, "types/main.srd", types);
+    }
+  }
+
+  copyTree("{dir}/tests", "{root}/tests");
+  // A fixture that reads assets (05 §14.01.08) has a manifest and an
+  // `assets/` folder.
+  copyFile("{dir}/struck.json", "{root}/struck.json");
+  copyTree("{dir}/assets", "{root}/assets");
+  // A fixture with dependencies (05 §14.01.09) holds them in `packages/`,
+  // named by path, with its lock.
+  copyFile("{dir}/struck-lock.json", "{root}/struck-lock.json");
+  copyTree("{dir}/packages", "{root}/packages");
+  return root;
+}
+
+// The paths of the test files below `dir`, relative to `base`.
+let testsTreeFiles(base: str, dir: str, mut out: Vec<String>): unit {
+  let .Ok { value: entries } = Directory.list(dir) else { return; };
+
+  for (let entry in entries) {
+    if (entry.kind is .Folder) {
+      testsTreeFiles(base, entry.path.text, mut out);
+    }
+    else if (entry.name.endsWith(".tests.sr")) {
+      let whole = entry.path.text.clone();
+
+      let relative = String.from(Option.unwrap(whole.slice(String.len(base)
+        + 1, String.len(whole))));
+
+      Vec.push(mut out, move relative);
+    }
+  }
+}
+
+// ---- The SAI requests ---------------------------------------------------
+
+// `code.check` at the largest page (04 §11.03), so a fixture's pins are never
+// cut to the default 200 items.
+export let checkOf(sai: Sai, root: str): Json {
+  return call(sai, "code.check", "\{\"project_root\": {jsonText(root)}, \"output_budget\": \{\"max_items\": 2000, \"max_bytes\": 4194304}}");
+}
+
+// The whole `symbol.inspect` payload of one pinned effects key.
+export let inspected(sai: Sai, key: str): Json {
+  let .Some { value: target } = effectsPinTarget(key) else {
+    panic("effects key `{key}` must be `<module>.<name>`");
+  };
+
+  let (module, name, kind) = target;
+  return call(sai, "symbol.inspect", "\{\"symbol\": \{\"module\": \"{module}\", \"name\": \"{name}\", \"kind\": \"{kind}\"}}");
+}
+
+let inConcern(project: Json, concerns: Vec<String>): bool {
+  let concern = textAt(project, "concern");
+
+  for (let name in concerns) {
+    if (name == concern) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The keys an `effects` pin lists.
+let effectKeys(project: Json): Vec<String> {
+  let mut keys: Vec<String> = Vec.new();
+  let pins = at(project, "effects");
+
+  if (pins is .Object { fields }) {
+    for (let field in fields) {
+      Vec.push(mut keys, field.key.clone());
+    }
+  }
+
+  return keys;
+}
+
+// ---- Pins as a blessing writes them --------------------------------------
+
+// A `code.check` payload's diagnostics in the manifest's pinned form: code,
+// rule, message, primary byte range, and the related ranges with their
+// messages.
+export let pinnedDiagnostics(payload: Json): Json {
+  let mut pinned: Vec<Json> = Vec.new();
+  let count = lenAt(payload, "diagnostics");
+  let mut index: usize = 0;
+
+  while (index < count) {
+    let diagnostic = at(payload, "diagnostics.{index}");
+    let mut fields: Vec<JsonField> = Vec.new();
+    Vec.push(mut fields, fieldOf("code", at(diagnostic, "code")));
+    Vec.push(mut fields, fieldOf("rule", at(diagnostic, "rule")));
+    Vec.push(mut fields, fieldOf("message", at(diagnostic, "message")));
+    let mut range: Vec<Json> = Vec.new();
+    Vec.push(mut range, at(diagnostic, "primary.start_byte"));
+    Vec.push(mut range, at(diagnostic, "primary.end_byte"));
+    Vec.push(mut fields, fieldOf("range", Json.Array { items: range }));
+
+    let mut related: Vec<Json> = Vec.new();
+    let mut messages: Vec<Json> = Vec.new();
+    let relatedCount = lenAt(diagnostic, "related");
+    let mut atRelated: usize = 0;
+
+    while (atRelated < relatedCount) {
+      let mut pair: Vec<Json> = Vec.new();
+      Vec.push(mut pair, at(diagnostic, "related.{atRelated}.range.start_byte"));
+      Vec.push(mut pair, at(diagnostic, "related.{atRelated}.range.end_byte"));
+      Vec.push(mut related, Json.Array { items: pair });
+      Vec.push(mut messages, at(diagnostic, "related.{atRelated}.message"));
+      atRelated = atRelated + 1;
+    }
+
+    Vec.push(mut fields, fieldOf("related", Json.Array { items: related }));
+    Vec.push(mut fields, fieldOf("related_messages", Json.Array { items: messages }));
+    Vec.push(mut pinned, objectJson(move fields));
+    index = index + 1;
+  }
+
+  return Json.Array { items: pinned };
+}
+
+// The ownership facts of a payload as the manifest's normalized
+// `operation:state` pairs, sorted the way the manifest pins them.
+let factPairs(payload: Json): Vec<String> {
+  let mut pairs: Vec<String> = Vec.new();
+  let count = lenAt(payload, "safety_facts");
+  let mut index: usize = 0;
+
+  while (index < count) {
+    let operation = textAt(payload, "safety_facts.{index}.operation");
+    let state = textAt(payload, "safety_facts.{index}.state");
+    Vec.push(mut pairs, "{operation}:{state}");
+    index = index + 1;
+  }
+
+  Vec.sort(mut pairs);
+  return pairs;
+}
+
+export let pinnedSafetyFactPairs(payload: Json): Json { return stringsJson(factPairs(payload)); }
+
+// A payload's `extern` items in the manifest's pinned form.
+export let pinnedExternItems(payload: Json): Json {
+  let mut pinned: Vec<Json> = Vec.new();
+  let count = lenAt(payload, "extern_items");
+  let mut index: usize = 0;
+
+  while (index < count) {
+    let item = at(payload, "extern_items.{index}");
+    let mut fields: Vec<JsonField> = Vec.new();
+    Vec.push(mut fields, fieldOf("name", at(item, "name")));
+    Vec.push(mut fields, fieldOf("kind", at(item, "kind")));
+    Vec.push(mut fields, fieldOf("direction", at(item, "direction")));
+    Vec.push(mut fields, fieldOf("symbol", at(item, "symbol")));
+    Vec.push(mut fields, fieldOf("mutable", at(item, "mutable")));
+    Vec.push(mut pinned, objectJson(move fields));
+    index = index + 1;
+  }
+
+  return Json.Array { items: pinned };
+}
+
+// The effects pins a blessing writes: a fixture under a concern in
+// `effectPinConcerns` pins every declared top-level function and impl method
+// of its `src/main.sr`; any other fixture keeps the keys it already pinned,
+// with refreshed values, and a fixture with no `effects` field keeps none.
+export let derivedEffectsPins(project: Json, sai: Sai): Option<Json> {
+  let mut fields: Vec<JsonField> = Vec.new();
+
+  if (inConcern(project, effectPinConcerns())) {
+    let declared = declaredEffectsPins("main", fixtureSourceText(project));
+
+    for (let key in declared) {
+      Vec.push(mut fields, fieldOf(key, at(inspected(sai, key), "effects")));
+    }
+
+    return Option.Some { value: objectJson(move fields) };
+  }
+
+  if (!hasField(project, "", "effects")) {
+    return Option.None;
+  }
+
+  let keys = effectKeys(project);
+
+  for (let key in keys) {
+    Vec.push(mut fields, fieldOf(key, at(inspected(sai, key), "effects")));
+  }
+
+  return Option.Some { value: objectJson(move fields) };
+}
+
+// Re-derives every selected fixture's `diagnostics`, `safety_fact_pairs` and
+// `extern_items` from a real `code.check` (each checked twice, so the pins
+// stay deterministic) and its `effects` from `symbol.inspect`, then writes
+// the blessed manifest. `id`, `concern`, `mode`, `source`, `layout_checks`
+// and `run` are carried over untouched.
+export let blessManifestPins(): unit {
+  let oldText = readManifestText();
+  let manifest = parsed(oldText);
+  let mut actual: OrderedMap<String, FixtureActual> = OrderedMap.new();
+  let count = projectCount(manifest);
+
+  let mut found = eachInParallel(count, (index: usize) => {
+    let project = projectAt(manifest, index);
+    let id = textAt(project, "id");
+
+    let skipped: Option<FixtureActual> = Option.None;
+
+    if (!selected(id)) {
+      return skipped;
+    }
+
+    let root = workspaceFor(project, 0);
+    let sai = Sai.new(String.from(root));
+    let first = checkOf(sai, root);
+    let secondRoot = workspaceFor(project, 1);
+    let second = checkOf(Sai.new(String.from(secondRoot)), secondRoot);
+
+    if (writtenText(first) != writtenText(second)) {
+      panic("fixture `{id}`: repeated code.check payloads must be byte-identical");
+    }
+
+    let pins = FixtureActual {
+      diagnostics: Option.Some { value: pinnedDiagnostics(first) };
+      safetyFactPairs: Option.Some { value: pinnedSafetyFactPairs(first) };
+      externItems: Option.Some { value: pinnedExternItems(first) };
+      run: Option.None;
+      effects: derivedEffectsPins(project, sai);
+    };
+
+    return Option.Some { value: pins };
+  });
+
+  let mut position: usize = 0;
+
+  for (let one in Vec.drain(mut found)) {
+    if (Option.isSome(one)) {
+      let id = String.from(textAt(projectAt(manifest, position), "id"));
+      OrderedMap.insert(mut actual, move id, Option.expect(move one, "the fixture ran"));
+    }
+
+    position = position + 1;
+  }
+
+  let newText = bless(oldText, move actual);
+  let changed = changedFixtures(oldText, newText);
+
+  let written = File.writeText(manifestPath(), newText);
+
+  if (written is .Err { error: _ }) {
+    panic("failed to write {manifestPath()}");
+  }
+
+  if (Vec.len(changed) == 0) {
+    print("bless: every fixture was already pinned correctly");
+  }
+  else {
+    let names = joinedWith(changed, ", ");
+    print("bless: re-pinned {names}");
+  }
+}
+
+export let writtenText(value: Json): String {
+  return Result.expect(value.write(), "the value writes");
+}
+
+// ---- Checks of one fixture ------------------------------------------------
+
+let note(mut failures: Vec<String>, label: str, what: str, want: str, got: str): unit {
+  Vec.push(mut failures, "{label}: {what}: expected {want}, got {got}");
+}
+
+// Notes a failure when two JSON values differ.
+let expectSame(mut failures: Vec<String>, label: str, what: str, got: Json, want: Json): unit {
+  let gotText = canonical(got);
+  let wantText = canonical(want);
+
+  if (gotText != wantText) {
+    note(mut failures, label, what, wantText, gotText);
+  }
+}
+
+// The shape rules of a fixture's pins: a valid one pins no diagnostics, an
+// invalid one at least one violation.
+let assertDiagnosticShape(project: Json, mut failures: Vec<String>): unit {
+  let id = textAt(project, "id");
+  let mode = textAt(project, "mode");
+  let valid = mode == "valid";
+  let checks = lenAt(project, "layout_checks");
+  let diagnostics = lenAt(project, "diagnostics");
+
+  if (hasField(project, "", "run") && !valid) {
+    Vec.push(mut failures, "fixture `{id}`: only a valid fixture can pin a run");
+  }
+
+  let mut anyError = false;
+  let mut index: usize = 0;
+
+  while (index < checks) {
+    let hasError = hasField(project, "layout_checks.{index}", "error");
+
+    if (hasError) {
+      anyError = true;
+    }
+
+    if (valid && hasError) {
+      Vec.push(mut failures, "fixture `{id}`: a valid fixture must not pin layout errors");
+    }
+
+    if (!valid && !hasError) {
+      Vec.push(mut failures, "invalid fixture `{id}`: a pinned layout check in an invalid fixture must expect an error");
+    }
+
+    if (hasError != (mode == "invalid")) {
+      Vec.push(mut failures, "fixture `{id}`: layout error expectations must agree with the mode");
+    }
+
+    index = index + 1;
+  }
+
+  if (valid) {
+    if (diagnostics != 0) {
+      Vec.push(mut failures, "valid fixture `{id}` must pin zero diagnostics");
+    }
+  }
+  else if (diagnostics == 0 && !anyError) {
+    Vec.push(mut failures, "invalid fixture `{id}` must pin at least one violation (diagnostic or layout error)");
+  }
+}
+
+let sortedStrings(value: Json, path: str): Vec<String> {
+  let mut items: Vec<String> = Vec.new();
+  let count = lenAt(value, path);
+  let mut index: usize = 0;
+
+  while (index < count) {
+    Vec.push(mut items, textAt(value, "{path}.{index}"));
+    index = index + 1;
+  }
+
+  Vec.sort(mut items);
+  return items;
+}
+
+// The extern items of a payload or a pin as sortable texts.
+let externTexts(value: Json, path: str): Vec<String> {
+  let mut items: Vec<String> = Vec.new();
+  let count = lenAt(value, path);
+  let mut index: usize = 0;
+
+  while (index < count) {
+    let item = at(value, "{path}.{index}");
+    let mutable = canonical(at(item, "mutable"));
+
+    let name = textAt(item, "name");
+    let kind = textAt(item, "kind");
+    let direction = textAt(item, "direction");
+    let symbol = textAt(item, "symbol");
+    Vec.push(mut items, "{name}\u{0}{kind}\u{0}{direction}\u{0}{symbol}\u{0}{mutable}");
+
+    index = index + 1;
+  }
+
+  Vec.sort(mut items);
+  return items;
+}
+
+// The diagnostics, ownership facts and extern items of a check against the
+// fixture's pins, and the files it staged.
+let assertResult(project: Json, result: Json, mut failures: Vec<String>): unit {
+  let fixtureId = textAt(project, "id");
+  let label = "fixture `{fixtureId}`";
+  let dir = fixturePath(project);
+  let mut expectedFiles: Vec<String> = Vec.new();
+  Vec.push(mut expectedFiles, String.from("src/main.sr"));
+
+  if (File.exists("{dir}/types/main.srd")) {
+    Vec.push(mut expectedFiles, String.from("types/main.srd"));
+  }
+
+  if (File.exists("{dir}/struck.json")) {
+    Vec.push(mut expectedFiles, String.from("struck.json"));
+  }
+
+  testsTreeFiles(dir, "{dir}/tests", mut expectedFiles);
+  Vec.sort(mut expectedFiles);
+  let actualFiles = sortedStrings(result, "checked_files");
+
+  if (joinedWith(actualFiles, "\n") != joinedWith(expectedFiles, "\n")) {
+    note(mut failures, label, "the staged sources must match the project layout", joinedWith(expectedFiles, ","), joinedWith(actualFiles, ","));
+  }
+
+  let wantedCount = lenAt(project, "diagnostics");
+  let gotCount = lenAt(result, "diagnostics");
+
+  if (wantedCount != gotCount) {
+    note(mut failures, label, "diagnostic count", "{wantedCount}", "{gotCount}");
+  }
+  else {
+    let mut index: usize = 0;
+
+    while (index < gotCount) {
+      let wanted = at(project, "diagnostics.{index}");
+      let got = at(result, "diagnostics.{index}");
+      let code = textAt(wanted, "code");
+      expectSame(mut failures, label, "diagnostic code", at(got, "code"), at(wanted, "code"));
+      expectSame(mut failures, label, "diagnostic rule", at(got, "rule"), at(wanted, "rule"));
+      expectSame(mut failures, label, "diagnostic message for {code}", at(got, "message"), at(wanted, "message"));
+      expectSame(mut failures, label, "primary start for {code}", at(got, "primary.start_byte"), at(wanted, "range.0"));
+      expectSame(mut failures, label, "primary end for {code}", at(got, "primary.end_byte"), at(wanted, "range.1"));
+
+      if (!hasField(got, "primary", "path")) {
+        Vec.push(mut failures, "{label}: primary path for {code}");
+      }
+
+      // Related ranges and their messages are pinned byte for byte.
+      let relatedCount = lenAt(got, "related");
+
+      if (relatedCount != lenAt(wanted, "related")) {
+        let wantedRelated = lenAt(wanted, "related");
+        note(mut failures, label, "related range count for {code}", "{wantedRelated}", "{relatedCount}");
+      }
+      else {
+        let mut atRelated: usize = 0;
+
+        while (atRelated < relatedCount) {
+          expectSame(mut failures, label, "related start for {code} #{atRelated}", at(got, "related.{atRelated}.range.start_byte"), at(wanted, "related.{atRelated}.0"));
+          expectSame(mut failures, label, "related end for {code} #{atRelated}", at(got, "related.{atRelated}.range.end_byte"), at(wanted, "related.{atRelated}.1"));
+          expectSame(mut failures, label, "related message for {code} #{atRelated}", at(got, "related.{atRelated}.message"), at(wanted, "related_messages.{atRelated}"));
+          atRelated = atRelated + 1;
+        }
+      }
+
+      index = index + 1;
+    }
+  }
+
+  // Ownership facts are compared as the normalized (operation, state) set.
+  let gotPairs = factPairs(result);
+  let wantedPairs = sortedStrings(project, "safety_fact_pairs");
+
+  if (joinedWith(gotPairs, ",") != joinedWith(wantedPairs, ",")) {
+    note(mut failures, label, "normalized (operation, state) fact pairs", joinedWith(wantedPairs, ","), joinedWith(gotPairs, ","));
+  }
+
+  // Extern items: (name, kind, direction, symbol, mutable).
+  let gotItems = externTexts(result, "extern_items");
+  let wantedItems = externTexts(project, "extern_items");
+
+  if (joinedWith(gotItems, ";") != joinedWith(wantedItems, ";")) {
+    note(mut failures, label, "extern items (name, kind, direction, symbol, mutable)", joinedWith(wantedItems, ";"), joinedWith(gotItems, ";"));
+  }
+}
+
+// Each pinned effects entry is compared with the real `symbol.inspect`
+// effects exactly, so a false "pure" fails; and a fixture under a concern in
+// `effectPinConcerns` must pin every top-level function and impl method its
+// `src/main.sr` declares, named if it misses one.
+// A copy of `object`'s field `key`, whose name may hold a `.`; `Json.Null`
+// when there is none.
+let keyed(object: Json, key: str): Json {
+  return match (object.get(key)) {
+    | Some(value) => { copyJson(value) }
+    | None        => { Json.Null }
+  };
+}
+
+let assertEffectsPins(project: Json, sai: Sai, mut failures: Vec<String>): unit {
+  let fixtureId = textAt(project, "id");
+  let label = "fixture `{fixtureId}`";
+
+  if (hasField(project, "", "effects")) {
+    let pins = at(project, "effects");
+
+    let isObject = pins is .Object { fields: _ };
+
+    if (!isObject) {
+      Vec.push(mut failures, "{label}: `effects` must pin an object");
+    }
+    else {
+      let keys = effectKeys(project);
+
+      for (let key in keys) {
+        let payload = inspected(sai, key);
+        expectSame(mut failures, label, "effects pin for `{key}` must match symbol.inspect exactly", at(payload, "effects"), keyed(pins, key));
+      }
+    }
+  }
+
+  if (inConcern(project, effectPinConcerns())) {
+    let pinned: Option<Json> = if (hasField(project, "", "effects")) {
+      Option.Some { value: at(project, "effects") }
+    }
+    else {
+      Option.None
+    };
+
+    let missing = missingEffectsPins(pinned, "main", fixtureSourceText(project));
+
+    if (Vec.len(missing) > 0) {
+      let names = joinedWith(missing, ", ");
+      Vec.push(mut failures, "{label}: must pin the declared effects of every function and method, missing {names}");
+    }
+  }
+}
+
+// The `symbol.inspect` payload of each pinned key must be byte-identical in
+// the second, separate workspace, which pins its determinism.
+let assertRepeatedEffects(project: Json, sai: Sai, again: Sai, mut failures: Vec<String>): unit {
+  let fixtureId = textAt(project, "id");
+  let label = "fixture `{fixtureId}`";
+
+  let keys = effectKeys(project);
+
+  for (let key in keys) {
+    if (writtenText(inspected(sai, key)) != writtenText(inspected(again, key))) {
+      Vec.push(mut failures, "{label}: repeated symbol.inspect payloads for `{key}` must be byte-identical");
+    }
+  }
+}
+
+// The facts `layout.inspect` gives for one pinned check.
+let assertLayout(project: Json, index: usize, mut failures: Vec<String>): unit {
+  let fixtureId = textAt(project, "id");
+  let label = "fixture `{fixtureId}`";
+  let check = at(project, "layout_checks.{index}");
+  let module = textAt(check, "module");
+  let name = textAt(check, "name");
+  let root = workspaceFor(project, 10 + index);
+  let sai = Sai.new(String.from(root));
+  let params = parsed("\{\"type\": \{\"module\": \"{module}\", \"name\": \"{name}\"}, \"target\": \"{layoutTarget()}\"}");
+  let result = sai.dispatch("layout.inspect", move params);
+
+  if (hasField(check, "", "error")) {
+    match (result) {
+      | Ok { value: _ } => {
+          let saiCode = textAt(check, "error.sai_code");
+          Vec.push(mut failures, "{label}: layout.inspect must fail with {saiCode} for {module}.{name}");
+        }
+      | Err { error } => {
+          if (error is .Operation { error: operation }) {
+            let gotCode = operation.saiCode.clone();
+            let wantedCode = textAt(check, "error.sai_code");
+
+            if (gotCode != wantedCode) {
+              note(mut failures, label, "SAI error code", wantedCode, gotCode);
+            }
+
+            expectSame(mut failures, label, "layout diagnostic code", at(operation.details, "code"), at(check, "error.code"));
+          }
+          else {
+            Vec.push(mut failures, "{label}: layout.inspect failed with an unexpected error: {callErrorText(error)}");
+          }
+        }
+    };
+
+    return;
+  }
+
+  match (result) {
+    | Err { error } => {
+        Vec.push(mut failures, "{label}: layout.inspect failed: {callErrorText(error)}");
+      }
+    | Ok { value: facts } => {
+        expectSame(mut failures, label, "representation", at(facts, "representation"), at(check, "representation"));
+        expectSame(mut failures, label, "size", at(facts, "size"), at(check, "size"));
+        expectSame(mut failures, label, "alignment", at(facts, "alignment"), at(check, "alignment"));
+        expectSame(mut failures, label, "padding", at(facts, "padding"), at(check, "padding"));
+        expectSame(mut failures, label, "union tag and payload", at(facts, "union"), at(check, "union"));
+        let gotFields = lenAt(facts, "fields");
+        let wantedFields = lenAt(check, "fields");
+
+        if (gotFields != wantedFields) {
+          note(mut failures, label, "field count", "{wantedFields}", "{gotFields}");
+        }
+        else {
+          let mut field: usize = 0;
+
+          while (field < gotFields) {
+            let got = at(facts, "fields.{field}");
+            let wanted = at(check, "fields.{field}");
+            let fieldName = textAt(wanted, "name");
+            expectSame(mut failures, label, "field name", at(got, "name"), at(wanted, "name"));
+            expectSame(mut failures, label, "field offset {fieldName}", at(got, "offset"), at(wanted, "offset"));
+            expectSame(mut failures, label, "field padding {fieldName}", at(got, "padding"), at(wanted, "padding"));
+            expectSame(mut failures, label, "field size {fieldName}", at(got, "size"), at(wanted, "size"));
+            expectSame(mut failures, label, "field alignment {fieldName}", at(got, "alignment"), at(wanted, "alignment"));
+            // A field's type is a `TypeExpr` (SAI 1.5.0); the manifest pins
+            // its name.
+            expectSame(mut failures, label, "field type {fieldName}", at(got, "type.name"), at(wanted, "type"));
+            field = field + 1;
+          }
+        }
+      }
+  };
+}
+
+// Checks one fixture against its pins: its `code.check`, its effects and its
+// layout checks, and, when `repeat`, that a second workspace gives the same
+// payloads byte for byte. Returns what is wrong, one text each.
+export let fixtureFailures(project: Json, repeat: bool): Vec<String> {
+  let mut failures: Vec<String> = Vec.new();
+  let id = textAt(project, "id");
+  let label = "fixture `{id}`";
+
+  if (!File.exists("{fixturePath(project)}/src/main.sr")) {
+    Vec.push(mut failures, "{id}: {fixturePath(project)}/src/main.sr is missing");
+    return failures;
+  }
+
+  let root = workspaceFor(project, 0);
+  let sai = Sai.new(String.from(root));
+  let first = checkOf(sai, root);
+
+  // Determinism: a second full check must reproduce the payload byte for
+  // byte.
+  if (repeat) {
+    let secondRoot = workspaceFor(project, 1);
+    let again = Sai.new(String.from(secondRoot));
+    let second = checkOf(again, secondRoot);
+
+    if (writtenText(first) != writtenText(second)) {
+      Vec.push(mut failures, "{label}: repeated code.check payloads must be byte-identical");
+    }
+
+    assertRepeatedEffects(project, sai, again, mut failures);
+  }
+
+  assertDiagnosticShape(project, mut failures);
+  assertResult(project, first, mut failures);
+  assertEffectsPins(project, sai, mut failures);
+  let checks = lenAt(project, "layout_checks");
+  let mut index: usize = 0;
+
+  while (index < checks) {
+    assertLayout(project, index, mut failures);
+    index = index + 1;
+  }
+
+  return failures;
+}
+
+// What is wrong with the selected fixtures of `part` (of `fixtureParts`), or
+// of every part when `part` is `None`; one text each, led by the fixture.
+export let partFailures(manifest: Json, part: Option<usize>): Vec<String> {
+  let count = projectCount(manifest);
+  let mut chosen: Vec<usize> = Vec.new();
+  let mut index: usize = 0;
+
+  while (index < count) {
+    let inPart = match (part) {
+      | Some { value } => { index % fixtureParts() == value }
+      | None           => { true }
+    };
+
+    if (inPart && selected(textAt(projectAt(manifest, index), "id"))) {
+      Vec.push(mut chosen, index);
+    }
+
+    index = index + 1;
+  }
+
+  let mut found = eachInParallel(Vec.len(chosen), (taken: usize) => {
+    let project = projectAt(manifest, chosen[taken]);
+    return fixtureFailures(project, taken % repeatEvery() == 0 || blessMode());
+  });
+
+  let mut failures: Vec<String> = Vec.new();
+
+  for (let some in Vec.drain(mut found)) {
+    for (let failure in some) {
+      Vec.push(mut failures, failure.clone());
+    }
+  }
+
+  return failures;
+}
+
+// Every diagnostic code the manifest pins, once each.
+export let pinnedCodes(manifest: Json): Vec<String> {
+  let mut codes: Vec<String> = Vec.new();
+  let count = projectCount(manifest);
+  let mut index: usize = 0;
+
+  while (index < count) {
+    let project = projectAt(manifest, index);
+    let diagnostics = lenAt(project, "diagnostics");
+    let mut atDiagnostic: usize = 0;
+
+    while (atDiagnostic < diagnostics) {
+      let code = textAt(project, "diagnostics.{atDiagnostic}.code");
+      let mut known = false;
+
+      for (let seen in codes) {
+        if (seen == code) {
+          known = true;
+        }
+      }
+
+      if (!known) {
+        Vec.push(mut codes, move code);
+      }
+
+      atDiagnostic = atDiagnostic + 1;
+    }
+
+    index = index + 1;
+  }
+
+  return codes;
+}

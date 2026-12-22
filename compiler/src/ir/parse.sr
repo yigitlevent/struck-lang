@@ -1,0 +1,1781 @@
+import ir(isWordChar);
+import lexer:helpers(isWhitespace);
+import lexer:scanner(scalarText);
+
+
+// Reads the IR's text form, as `printModule` writes it. `//` starts a
+// comment that runs to the end of the line.
+
+// Parses a module from its text form. Names are checked only as far as
+// parsing needs (a type or `dyn` name must be declared); `verify` checks
+// the rest.
+export let parseModule(text: str): IrParseResult<IrModule> {
+  let mut parser = IrParser.new(text);
+  parser.declareNames() |> try;
+  return parser.moduleText();
+}
+
+impl IrParseError = {
+  let text(this): String { return "{this.line}:{this.column}: {this.message}"; }
+}
+
+let done(): IrParseResult<unit> { return Result.Ok { value: () }; }
+
+let okay<T>(move value: T): IrParseResult<T> { return Result.Ok { value: value }; }
+
+// Whether `c` is an ASCII digit.
+let isDigitChar(c: char): bool {
+  let code = u32.from(c);
+  return code >= 48 && code <= 57;
+}
+
+// The value of the hexadecimal digit `c`.
+let hexValue(c: char): Option<u32> {
+  let code = u32.from(c);
+
+  if (isDigitChar(c)) {
+    return Option.Some { value: code - 48 };
+  }
+
+  if (code >= 97 && code <= 102) {
+    return Option.Some { value: code - 87 };
+  }
+
+  if (code >= 65 && code <= 70) {
+    return Option.Some { value: code - 55 };
+  }
+
+  return Option.None;
+}
+
+// The bytes `digits`, two hexadecimal digits each, stand for.
+let hexBytes(digits: String): Option<Vec<u8>> {
+  let mut bytes: Vec<u8> = Vec.new();
+  let mut high: Option<u32> = Option.None;
+
+  for (let c in String.chars(digits)) {
+    let value = hexValue(c) |> try;
+
+    if (high is .Some(upper)) {
+      Vec.push(mut bytes, u8.fromLossy(upper * 16 + value));
+      high = Option.None;
+    }
+    else {
+      high = Option.Some { value: value };
+    }
+  }
+
+  if (Option.isSome(high)) {
+    return Option.None;
+  }
+
+  return Option.Some { value: bytes };
+}
+
+impl IrParser = {
+  let new(text: str): IrParser {
+    let mut chars: Vec<char> = Vec.new();
+
+    for (let c in String.chars(text)) {
+      Vec.push(mut chars, c);
+    }
+
+    return IrParser {
+      chars: chars;
+      at: 0;
+      typeNames: UnorderedMap.new();
+      dynNames: UnorderedMap.new();
+      variantNames: Vec.new();
+    };
+  }
+
+  let declareNames(mut this): IrParseResult<unit> {
+    let mut types: u32 = 0;
+    let mut dyns: u32 = 0;
+
+    while (!this.atEnd()) {
+      if (this.eatWord("type")) {
+        let name = this.sigilName('%') |> try;
+
+        if (Option.isSome(UnorderedMap.insert(mut this.typeNames, name.clone(), types))) {
+          return this.failed("type %{name} is declared twice");
+        }
+
+        types = types + 1;
+      }
+      else if (this.eatWord("dyn")) {
+        let name = this.sigilName('!') |> try;
+
+        if (Option.isSome(UnorderedMap.insert(mut this.dynNames, name.clone(), dyns))) {
+          return this.failed("dyn !{name} is declared twice");
+        }
+
+        dyns = dyns + 1;
+      }
+
+      this.skipLine();
+    }
+
+    this.at = 0;
+    return done();
+  }
+
+  let moduleText(mut this): IrParseResult<IrModule> {
+    let mut module = IrModule.empty();
+
+    while (!this.atEnd()) {
+      this.item(mut module) |> try;
+    }
+
+    return okay(move module);
+  }
+
+  let item(mut this, mut module: IrModule): IrParseResult<unit> {
+    if (this.eatWord("file")) {
+      Vec.push(mut module.files, this.quotedText() |> try);
+      return done();
+    }
+
+    if (this.eatWord("type")) {
+      let definition = this.typeDef() |> try;
+      let mut names: Vec<String> = Vec.new();
+      let kind: View<TypeDefKind> = definition.kind;
+
+      if (kind is .Union { variants }) {
+        for (let variant in variants) {
+          Vec.push(mut names, variant.name.clone());
+        }
+      }
+
+      Vec.push(mut this.variantNames, move names);
+      Vec.push(mut module.types, move definition);
+      return done();
+    }
+
+    if (this.eatWord("dyn")) {
+      return this.dynItem(mut module);
+    }
+
+    if (this.eatWord("vtable")) {
+      return this.vtableItem(mut module);
+    }
+
+    if (this.eatWord("global")) {
+      return this.globalItem(mut module);
+    }
+
+    if (this.eatWord("extern")) {
+      return this.externItem(mut module);
+    }
+
+    if (this.eatWord("fn")) {
+      Vec.push(mut module.functions, this.function() |> try);
+      return done();
+    }
+
+    return this.failed(String.from("expected `file`, `type`, `dyn`, `vtable`, `global`, `extern` or `fn`"));
+  }
+
+  let dynItem(mut this, mut module: IrModule): IrParseResult<unit> {
+    let name = this.sigilName('!') |> try;
+    this.expect("=") |> try;
+    this.expect("\{") |> try;
+    let methods = this.list("}", IrParser.methodSignature) |> try;
+    Vec.push(mut module.dyns, DynDef { name: name; methods: methods });
+    return done();
+  }
+
+  let vtableItem(mut this, mut module: IrModule): IrParseResult<unit> {
+    let index = this.integer() |> try;
+    let next = Vec.len(module.vtables);
+
+    if (index != i128.fromLossy(next)) {
+      return this.failed("expected vtable {next}, found vtable {index}");
+    }
+
+    this.expect("=") |> try;
+    let dynType = this.dynRef() |> try;
+    this.expectWord("for") |> try;
+    let ty = this.ty() |> try;
+    this.expect("\{") |> try;
+    let methods = this.list("}", IrParser.symbolName) |> try;
+    let drop = this.dropSymbol() |> try;
+    Vec.push(mut module.vtables, Vtable { dynType: dynType; ty: ty; methods: methods; drop: drop });
+    return done();
+  }
+
+  let globalItem(mut this, mut module: IrModule): IrParseResult<unit> {
+    let linkage = this.linkage();
+    let mutable = this.eatWord("mut");
+    let symbol = this.sigilName('$') |> try;
+    this.expect(":") |> try;
+    let ty = this.ty() |> try;
+    let mut init: Option<Constant> = Option.None;
+
+    if (this.eat("=")) {
+      this.expectWord("const") |> try;
+      init = Option.Some { value: this.constant() |> try };
+    }
+
+    Vec.push(mut module.globals, IrGlobal {
+      symbol: symbol;
+      ty: ty;
+      mutable: mutable;
+      linkage: linkage;
+      init: init;
+    });
+
+    return done();
+  }
+
+  let externItem(mut this, mut module: IrModule): IrParseResult<unit> {
+    let abi = this.abi();
+    let symbol = this.symbolName() |> try;
+    let signature = this.signatureRest() |> try;
+    Vec.push(mut module.externs, Extern { symbol: symbol; abi: abi; signature: signature });
+    return done();
+  }
+
+  let typeDef(mut this): IrParseResult<TypeDef> {
+    let name = this.sigilName('%') |> try;
+    this.expect("=") |> try;
+
+    if (this.eatWord("record")) {
+      return this.recordDef(move name);
+    }
+
+    if (!this.eatWord("union")) {
+      return this.failed(String.from("expected `record` or `union`"));
+    }
+
+    let repr = this.repr() |> try;
+    this.expect("\{") |> try;
+    let variants = this.list("}", IrParser.variant) |> try;
+    let drop = this.dropSymbol() |> try;
+
+    return Result.Ok {
+      value: TypeDef {
+        name: name;
+        repr: repr;
+        align: Option.None;
+        flatten: Vec.new();
+        kind: TypeDefKind.Union { variants: variants };
+        drop: drop;
+        collection: Option.None;
+      };
+    };
+  }
+
+  let recordDef(mut this, move name: String): IrParseResult<TypeDef> {
+    let repr = this.repr() |> try;
+    let align = this.align() |> try;
+    let flattened = this.flattened() |> try;
+    this.expect("\{") |> try;
+    let fields = this.fields() |> try;
+    let mut flatten: Vec<u32> = Vec.new();
+
+    for (let wanted in flattened) {
+      let mut found = false;
+
+      for (let index in 0..Vec.len(fields)) {
+        if (!found && fields[index].name == wanted) {
+          found = true;
+          Vec.push(mut flatten, u32.fromLossy(index));
+        }
+      }
+
+      if (!found) {
+        return this.failed("no field `{wanted}` to flatten");
+      }
+    }
+
+    let collection = this.collection() |> try;
+    let drop = this.dropSymbol() |> try;
+
+    return Result.Ok {
+      value: TypeDef {
+        name: name;
+        repr: repr;
+        align: align;
+        flatten: flatten;
+        kind: TypeDefKind.Record { fields: fields };
+        drop: drop;
+        collection: collection;
+      };
+    };
+  }
+
+  let variant(mut this): IrParseResult<Variant> {
+    let name = this.variantName() |> try;
+    let mut fields: Vec<Field> = Vec.new();
+
+    if (this.eat("\{")) {
+      fields = this.fields() |> try;
+    }
+
+    let mut code: Option<i128> = Option.None;
+
+    if (this.eat("=")) {
+      code = Option.Some { value: this.integer() |> try };
+    }
+
+    return Result.Ok { value: Variant { name: name; code: code; fields: fields } };
+  }
+
+  let collection(mut this): IrParseResult<Option<Collection>> {
+    if (!this.eatWord("collection")) {
+      return Result.Ok { value: Option.None };
+    }
+
+    let word = this.ident() |> try;
+    let mut found: Collection = Collection.List;
+
+    if (word == "text") {
+      found = Collection.Text;
+    }
+    else if (word == "arena") {
+      found = Collection.Arena;
+    }
+    else if (word == "table") {
+      found = Collection.Table { row: this.typeRef() |> try };
+    }
+    else if (word == "handle") {
+      found = Collection.Handle;
+    }
+    else if (word == "cell") {
+      found = Collection.Cell;
+    }
+    else if (word != "list") {
+      return this.failed("unknown collection `{word}`");
+    }
+
+    return Result.Ok { value: Option.Some { value: found } };
+  }
+
+  let dropSymbol(mut this): IrParseResult<Option<String>> {
+    if (!this.eatWord("drop")) {
+      return Result.Ok { value: Option.None };
+    }
+
+    let symbol = this.symbolName() |> try;
+    return Result.Ok { value: Option.Some { value: symbol } };
+  }
+
+  let fields(mut this): IrParseResult<Vec<Field>> { return this.list("}", IrParser.field); }
+
+  let field(mut this): IrParseResult<Field> {
+    let name = this.ident() |> try;
+    this.expect(":") |> try;
+    let ty = this.ty() |> try;
+    return Result.Ok { value: Field { name: name; ty: ty } };
+  }
+
+  let flattened(mut this): IrParseResult<Vec<String>> {
+    if (!this.eatWord("flatten")) {
+      return Result.Ok { value: Vec.new() };
+    }
+
+    this.expect("(") |> try;
+    return this.list(")", IrParser.ident);
+  }
+
+  let align(mut this): IrParseResult<Option<u64>> {
+    if (!this.eatWord("align")) {
+      return Result.Ok { value: Option.None };
+    }
+
+    this.expect("(") |> try;
+    let value = this.integer() |> try;
+    this.expect(")") |> try;
+
+    if (u64.tryFrom(value) is .Some(bytes)) {
+      if (bytes > 0 && (bytes & (bytes - 1)) == 0) {
+        return Result.Ok { value: Option.Some { value: bytes } };
+      }
+    }
+
+    return this.failed("alignment {value} is not a power of two");
+  }
+
+  let repr(mut this): IrParseResult<Repr> {
+    if (!this.eatWord("repr")) {
+      return Result.Ok { value: Repr.Default };
+    }
+
+    this.expect("(") |> try;
+    let word = this.ident() |> try;
+    this.expect(")") |> try;
+
+    if (word == "c") {
+      return Result.Ok { value: Repr.C };
+    }
+
+    if (IntKind.named(word) is .Some(kind)) {
+      return Result.Ok { value: Repr.Int { kind: kind } };
+    }
+
+    return this.failed("unknown repr `{word}`");
+  }
+
+  let linkage(mut this): Linkage {
+    if (this.eatWord("export")) {
+      return Linkage.Export;
+    }
+
+    if (this.eatWord("import")) {
+      return Linkage.Import;
+    }
+
+    return Linkage.Internal;
+  }
+
+  let abi(mut this): Abi {
+    if (this.eatWord("c")) {
+      return Abi.C;
+    }
+
+    return Abi.Struck;
+  }
+
+  let signatureRest(mut this): IrParseResult<IrSignature> {
+    this.expect("(") |> try;
+    let params = this.list(")", IrParser.ty) |> try;
+    this.expect("->") |> try;
+    let result = this.ty() |> try;
+    return Result.Ok { value: IrSignature { params: params; result: result } };
+  }
+
+  let methodSignature(mut this): IrParseResult<IrSignature> {
+    this.expectWord("fn") |> try;
+    return this.signatureRest();
+  }
+
+  let function(mut this): IrParseResult<IrFunction> {
+    let linkage = this.linkage();
+    let abi = this.abi();
+    let symbol = this.symbolName() |> try;
+    this.expect("(") |> try;
+    let mut locals: Vec<Local> = Vec.new();
+    let mut parsed = this.list(")", IrParser.local) |> try;
+
+    for (let entry in Vec.drain(mut parsed)) {
+      let (number, declared) = entry;
+      let index = Vec.len(locals);
+
+      if (number != index) {
+        return this.failed("expected parameter _{index}, found _{number}");
+      }
+
+      Vec.push(mut locals, move declared);
+    }
+
+    let params = u32.fromLossy(Vec.len(locals));
+    this.expect("->") |> try;
+    let result = this.ty() |> try;
+    let loc = this.atLoc() |> try;
+    let instance = this.instance() |> try;
+    this.expect("\{") |> try;
+
+    while (this.eatWord("let")) {
+      let (number, declared) = this.local() |> try;
+      let index = Vec.len(locals);
+
+      if (number != index) {
+        return this.failed("expected local _{index}, found _{number}");
+      }
+
+      Vec.push(mut locals, move declared);
+    }
+
+    let mut blocks: Vec<IrBlock> = Vec.new();
+
+    while (!this.eat("}")) {
+      let label = this.ident() |> try;
+      let expected = "bb{Vec.len(blocks)}";
+
+      if (label != expected) {
+        return this.failed("expected `{expected}:`, found `{label}`");
+      }
+
+      this.expect(":") |> try;
+      Vec.push(mut blocks, this.block() |> try);
+    }
+
+    return Result.Ok {
+      value: IrFunction {
+        symbol: symbol;
+        linkage: linkage;
+        abi: abi;
+        params: params;
+        locals: locals;
+        result: result;
+        blocks: blocks;
+        loc: loc;
+        instance: instance;
+      };
+    };
+  }
+
+  let instance(mut this): IrParseResult<Option<Instance>> {
+    if (!this.eatWord("instance")) {
+      return Result.Ok { value: Option.None };
+    }
+
+    let generic = this.quotedText() |> try;
+    this.expect("[") |> try;
+    let arguments = this.list("]", IrParser.instanceArgument) |> try;
+
+    return Result.Ok {
+      value: Option.Some { value: Instance { generic: generic; arguments: arguments } };
+    };
+  }
+
+  let local(mut this): IrParseResult<(usize, Local)> {
+    let number = this.localNumber() |> try;
+    this.expect(":") |> try;
+    let ty = this.ty() |> try;
+    this.skipSpace();
+    let mut name: Option<String> = Option.None;
+
+    if (this.isAt(0, '"')) {
+      name = Option.Some { value: this.quotedText() |> try };
+    }
+
+    return Result.Ok { value: (usize.fromLossy(number), Local { ty: ty; name: name }) };
+  }
+
+  let block(mut this): IrParseResult<IrBlock> {
+    let mut statements: Vec<IrStatement> = Vec.new();
+
+    // The terminator ends the block; every other line is a statement.
+    while (true) {
+      this.skipSpace();
+      let ending = this.terminator() |> try;
+
+      if (Option.isSome(ending)) {
+        let end = this.atLoc() |> try;
+
+        return Result.Ok {
+          value: IrBlock {
+            statements: statements;
+            terminator: IrTerminator { kind: Option.unwrap(move ending); loc: end };
+            inlinedAt: Option.None;
+          };
+        };
+      }
+
+      let kind = this.statement() |> try;
+      let loc = this.atLoc() |> try;
+      Vec.push(mut statements, IrStatement { kind: kind; loc: loc });
+    }
+
+    return this.failed(String.from("expected a terminator"));
+  }
+
+  let statement(mut this): IrParseResult<StatementKind> {
+    if (this.eatWord("drop")) {
+      let place = this.place() |> try;
+      return Result.Ok { value: StatementKind.Drop { place: place } };
+    }
+
+    if (this.eatWord("free")) {
+      let place = this.place() |> try;
+      return Result.Ok { value: StatementKind.Free { place: place } };
+    }
+
+    if (this.eatWord("resize")) {
+      return this.resize(Option.None);
+    }
+
+    if (this.eatWord("try_resize")) {
+      let ok = this.placeComma() |> try;
+      return this.resize(Option.Some { value: ok });
+    }
+
+    if (this.eatWord("table_resize")) {
+      return this.tableResize(Option.None);
+    }
+
+    if (this.eatWord("try_table_resize")) {
+      let ok = this.placeComma() |> try;
+      return this.tableResize(Option.Some { value: ok });
+    }
+
+    if (this.eatWord("atomic_store")) {
+      let place = this.placeComma() |> try;
+      let value = this.operand() |> try;
+      return Result.Ok { value: StatementKind.AtomicStore { place: place; value: value } };
+    }
+
+    if (this.eatWord("move_slots")) {
+      let source = this.placeComma() |> try;
+      let target = this.placeComma() |> try;
+      let count = this.operand() |> try;
+
+      return Result.Ok {
+        value: StatementKind.MoveSlots { source: source; target: target; count: count };
+      };
+    }
+
+    let place = this.place() |> try;
+    this.expect("=") |> try;
+    let value = this.rvalue() |> try;
+    return Result.Ok { value: StatementKind.Assign { place: place; value: value } };
+  }
+
+  let resize(mut this, move ok: Option<IrPlace>): IrParseResult<StatementKind> {
+    let buffer = this.placeComma() |> try;
+    let (old, new) = this.twoOperands() |> try;
+    return Result.Ok { value: StatementKind.Resize { buffer: buffer; old: old; new: new; ok: ok } };
+  }
+
+  let tableResize(mut this, move ok: Option<IrPlace>): IrParseResult<StatementKind> {
+    let row = this.typeRef() |> try;
+    let columns = this.placeComma() |> try;
+    let count = this.operand() |> try;
+    this.expect(",") |> try;
+    let (old, new) = this.twoOperands() |> try;
+
+    return Result.Ok {
+      value: StatementKind.TableResize {
+        row: row;
+        columns: columns;
+        count: count;
+        old: old;
+        new: new;
+        ok: ok;
+      };
+    };
+  }
+
+  let placeComma(mut this): IrParseResult<IrPlace> {
+    let place = this.place() |> try;
+    this.expect(",") |> try;
+    return Result.Ok { value: place };
+  }
+
+  let terminator(mut this): IrParseResult<Option<TerminatorKind>> {
+    let mut kind: TerminatorKind = TerminatorKind.Goto { target: 0 };
+
+    if (this.eatWord("goto")) {
+      kind = TerminatorKind.Goto { target: this.blockRef() |> try };
+    }
+    else if (this.eatWord("branch")) {
+      let condition = this.operand() |> try;
+      this.expect(",") |> try;
+      let then = this.blockRef() |> try;
+      this.expect(",") |> try;
+      let otherwise = this.blockRef() |> try;
+      kind = TerminatorKind.Branch { condition: condition; then: then; otherwise: otherwise };
+    }
+    else if (this.eatWord("switch")) {
+      let value = this.operand() |> try;
+      this.expect("[") |> try;
+      let cases = this.list("]", IrParser.switchCase) |> try;
+      this.expectWord("else") |> try;
+      let default = this.blockRef() |> try;
+      kind = TerminatorKind.Switch { value: value; cases: cases; default: default };
+    }
+    else if (this.eatWord("call")) {
+      kind = this.callRest() |> try;
+    }
+    else if (this.eatWord("return")) {
+      kind = TerminatorKind.Return { value: this.operand() |> try };
+    }
+    else if (this.eatWord("abort")) {
+      kind = TerminatorKind.Abort { kind: this.abort() |> try };
+    }
+    else {
+      return Result.Ok { value: Option.None };
+    }
+
+    return Result.Ok { value: Option.Some { value: kind } };
+  }
+
+  let switchCase(mut this): IrParseResult<(i128, u32)> {
+    let value = this.integer() |> try;
+    this.expect("=>") |> try;
+    let target = this.blockRef() |> try;
+    return Result.Ok { value: (value, target) };
+  }
+
+  let callRest(mut this): IrParseResult<TerminatorKind> {
+    let mut callee: Callee = Callee.Dynamic { slot: 0 };
+
+    if (this.eatWord("dyn")) {
+      callee = Callee.Dynamic { slot: this.number() |> try };
+    }
+    else if (this.eatWord("indirect")) {
+      callee = Callee.Indirect { pointer: this.operand() |> try };
+    }
+    else {
+      callee = Callee.Direct { symbol: this.symbolName() |> try };
+    }
+
+    this.expect("(") |> try;
+    let args = this.operands(")") |> try;
+    let mut destination: Option<IrPlace> = Option.None;
+
+    if (this.eat("->")) {
+      destination = Option.Some { value: this.place() |> try };
+    }
+
+    let mut next: Option<u32> = Option.None;
+
+    if (this.eatWord("then")) {
+      next = Option.Some { value: this.blockRef() |> try };
+    }
+
+    return Result.Ok {
+      value: TerminatorKind.Call {
+        callee: callee;
+        args: args;
+        destination: destination;
+        next: next;
+      };
+    };
+  }
+
+  let abort(mut this): IrParseResult<AbortKind> {
+    let word = this.ident() |> try;
+    let mut kind: AbortKind = AbortKind.Overflow;
+
+    if (word == "divide_by_zero") {
+      kind = AbortKind.DivideByZero;
+    }
+    else if (word == "unreachable") {
+      kind = AbortKind.Unreachable;
+    }
+    else if (word == "assert") {
+      kind = AbortKind.Assert { sides: Option.None };
+    }
+    else if (word == "assert_sides") {
+      kind = AbortKind.Assert { sides: Option.Some { value: this.twoOperands() |> try } };
+    }
+    else if (word == "panic") {
+      kind = AbortKind.Panic { message: this.operand() |> try };
+    }
+    else if (word == "boundary") {
+      kind = AbortKind.Boundary { offset: this.operand() |> try };
+    }
+    else if (word == "bounds") {
+      let (index, length) = this.twoOperands() |> try;
+      kind = AbortKind.Bounds { index: index; length: length };
+    }
+    else if (word != "overflow") {
+      return this.failed("unknown abort `{word}`");
+    }
+
+    return Result.Ok { value: kind };
+  }
+
+  let rvalue(mut this): IrParseResult<Rvalue> {
+    this.skipSpace();
+
+    if (this.wordAhead("copy") || this.wordAhead("move") || this.wordAhead("const")) {
+      return Result.Ok { value: Rvalue.Use { operand: this.operand() |> try } };
+    }
+
+    let word = this.ident() |> try;
+
+    if (BinOp.named(word) is .Some(op)) {
+      let (left, right) = this.twoOperands() |> try;
+      return Result.Ok { value: Rvalue.Binary { op: op; left: left; right: right } };
+    }
+
+    if (CmpOp.named(word) is .Some(op)) {
+      let (left, right) = this.twoOperands() |> try;
+      return Result.Ok { value: Rvalue.Compare { op: op; left: left; right: right } };
+    }
+
+    if (UnOp.named(word) is .Some(op)) {
+      return Result.Ok { value: Rvalue.Unary { op: op; operand: this.operand() |> try } };
+    }
+
+    if (word == "checked") {
+      let name = this.ident() |> try;
+      let named = BinOp.named(name);
+      let .Some(op) = named else { return this.failed("unknown operation `{name}`"); };
+      let (left, right) = this.twoOperands() |> try;
+      return Result.Ok { value: Rvalue.Checked { op: op; left: left; right: right } };
+    }
+
+    if (word == "cast") {
+      let name = this.ident() |> try;
+      let named = CastKind.named(name);
+      let .Some(kind) = named else { return this.failed("unknown cast `{name}`"); };
+      let operand = this.operand() |> try;
+      this.expectWord("as") |> try;
+      let target = this.ty() |> try;
+      return Result.Ok { value: Rvalue.Cast { kind: kind; operand: operand; target: target } };
+    }
+
+    if (word == "ref") {
+      let mutable = this.eatWord("mut");
+      return Result.Ok { value: Rvalue.Ref { mutable: mutable; place: this.place() |> try } };
+    }
+
+    let aggregate = this.aggregate(word) |> try;
+
+    if (Option.isSome(aggregate)) {
+      return Result.Ok { value: Option.unwrap(move aggregate) };
+    }
+
+    let memory = this.memoryValue(word) |> try;
+
+    if (Option.isSome(memory)) {
+      return Result.Ok { value: Option.unwrap(move memory) };
+    }
+
+    return this.failed("unknown operation `{word}`");
+  }
+
+  let aggregate(mut this, word: String): IrParseResult<Option<Rvalue>> {
+    let mut kind: AggregateKind = AggregateKind.Tuple;
+    let mut close = String.from(")");
+
+    if (word == "record") {
+      kind = AggregateKind.Record { ty: this.typeRef() |> try };
+      this.expect("(") |> try;
+    }
+    else if (word == "tuple") {
+      this.expect("(") |> try;
+    }
+    else if (word == "box") {
+      kind = AggregateKind.Box;
+      this.expect("(") |> try;
+    }
+    else if (word == "variant") {
+      let index = this.typeRef() |> try;
+      let name = this.variantName() |> try;
+      let found = variantIndex(this.variantNames, index, name);
+
+      let .Some(variant) = found else {
+        return this.failed("no variant `{name}` declared before here");
+      };
+
+      kind = AggregateKind.Variant { ty: index; variant: variant };
+      this.expect("(") |> try;
+    }
+    else if (word == "array") {
+      kind = AggregateKind.Array { element: this.ty() |> try };
+      this.expect("[") |> try;
+      close = String.from("]");
+    }
+    else {
+      return Result.Ok { value: Option.None };
+    }
+
+    let operands = this.operands(close) |> try;
+
+    return Result.Ok {
+      value: Option.Some { value: Rvalue.Aggregate { kind: kind; operands: operands } };
+    };
+  }
+
+  let memoryValue(mut this, word: String): IrParseResult<Option<Rvalue>> {
+    let mut value: Rvalue = Rvalue.Use { operand: Operand.Const { value: Constant.Unit } };
+
+    if (word == "discriminant") {
+      value = Rvalue.Discriminant { place: this.place() |> try };
+    }
+    else if (word == "atomic_load") {
+      value = Rvalue.AtomicLoad { place: this.place() |> try };
+    }
+    else if (word == "atomic_rmw") {
+      let name = this.ident() |> try;
+      let named = AtomicOp.named(name);
+      let .Some(op) = named else { return this.failed("unknown atomic operation `{name}`"); };
+      let place = this.placeComma() |> try;
+      let operand = this.operand() |> try;
+      value = Rvalue.AtomicRmw { op: op; place: place; operand: operand };
+    }
+    else if (word == "cmpxchg") {
+      let place = this.placeComma() |> try;
+      let (expected, new) = this.twoOperands() |> try;
+      value = Rvalue.CompareExchange { place: place; expected: expected; new: new };
+    }
+    else if (word == "make_dyn") {
+      let pointer = this.operand() |> try;
+      this.expect(",") |> try;
+      this.expectWord("vtable") |> try;
+      let vtable = this.number() |> try;
+      value = Rvalue.MakeDyn { pointer: pointer; vtable: vtable };
+    }
+    else if (word == "length") {
+      value = Rvalue.Length { operand: this.operand() |> try };
+    }
+    else if (word == "repeat") {
+      let operand = this.operand() |> try;
+      this.expect(",") |> try;
+      this.skipSpace();
+      let count = this.digitsU64() |> try;
+      value = Rvalue.Repeat { operand: operand; count: count };
+    }
+    else if (word == "column") {
+      let row = this.typeRef() |> try;
+      let column = this.number() |> try;
+      this.expect(",") |> try;
+      let (columns, capacity) = this.twoOperands() |> try;
+      value = Rvalue.Column { row: row; column: column; columns: columns; capacity: capacity };
+    }
+    else if (word == "empty" || word == "reserve") {
+      let ty = this.ty() |> try;
+      let mut arena: Option<Operand> = Option.None;
+
+      if (this.eatWord("in")) {
+        arena = Option.Some { value: this.operand() |> try };
+      }
+
+      if (word == "empty") {
+        value = Rvalue.EmptyBuffer { element: ty; arena: arena };
+      }
+      else {
+        value = Rvalue.Reserve { ty: ty; arena: arena };
+      }
+    }
+    else if (word == "slice" || word == "str") {
+      let mut kind: SliceKind = SliceKind.Shared;
+
+      if (word == "str") {
+        kind = SliceKind.Text;
+      }
+      else if (this.eatWord("mut")) {
+        kind = SliceKind.Mutable;
+      }
+
+      let start = this.placeComma() |> try;
+      let length = this.operand() |> try;
+      value = Rvalue.MakeSlice { kind: kind; start: start; length: length };
+    }
+    else {
+      return Result.Ok { value: Option.None };
+    }
+
+    return Result.Ok { value: Option.Some { value: value } };
+  }
+
+  let twoOperands(mut this): IrParseResult<(Operand, Operand)> {
+    let left = this.operand() |> try;
+    this.expect(",") |> try;
+    let right = this.operand() |> try;
+    return Result.Ok { value: (left, right) };
+  }
+
+  let operand(mut this): IrParseResult<Operand> {
+    if (this.eatWord("copy")) {
+      return Result.Ok { value: Operand.Copy { place: this.place() |> try } };
+    }
+
+    if (this.eatWord("move")) {
+      return Result.Ok { value: Operand.Move { place: this.place() |> try } };
+    }
+
+    if (this.eatWord("const")) {
+      return Result.Ok { value: Operand.Const { value: this.constant() |> try } };
+    }
+
+    return this.failed(String.from("expected `copy`, `move` or `const`"));
+  }
+
+  let operands(mut this, close: str): IrParseResult<Vec<Operand>> {
+    return this.list(close, IrParser.operand);
+  }
+
+  let constant(mut this): IrParseResult<Constant> {
+    let word = this.ident() |> try;
+
+    if (IntKind.named(word) is .Some(kind)) {
+      if (kind.width().heldAsBits()) {
+        // Written unsigned, held as its bits (04 §11.02.06).
+        let text = this.wordOfDigits();
+
+        return match (u128.parse(text)) {
+          | Ok { value }     => { okay(Constant.Int { value: i128.fromLossy(value); kind: kind }) }
+          | Err { error: _ } => { this.failed("expected a u128, found `{text}`") }
+        };
+      }
+
+      return Result.Ok { value: Constant.Int { value: this.integer() |> try; kind: kind } };
+    }
+
+    if (word == "unit") {
+      return Result.Ok { value: Constant.Unit };
+    }
+
+    if (word == "true" || word == "false") {
+      return Result.Ok { value: Constant.Bool { value: word == "true" } };
+    }
+
+    if (word == "char") {
+      let code = this.integer() |> try;
+
+      if (u32.tryFrom(code) is .Some(scalar)) {
+        if (charOf(scalar) is .Some(c)) {
+          return Result.Ok { value: Constant.Char { value: c } };
+        }
+      }
+
+      return this.failed("{code} is not a Unicode scalar");
+    }
+
+    if (word == "f16") {
+      return this.floatConstant(FloatKind.F16);
+    }
+
+    if (word == "f32") {
+      return this.floatConstant(FloatKind.F32);
+    }
+
+    if (word == "f64") {
+      return this.floatConstant(FloatKind.F64);
+    }
+
+    if (word == "str") {
+      return Result.Ok { value: Constant.Str { value: this.quotedText() |> try } };
+    }
+
+    if (word == "bytes") {
+      let digits = this.quotedText() |> try;
+      let bytes = hexBytes(digits);
+
+      if (Option.isNone(bytes)) {
+        return this.failed("`{digits}` is not hex bytes");
+      }
+
+      return Result.Ok { value: Constant.Bytes { value: Option.unwrap(move bytes) } };
+    }
+
+    if (word == "fn") {
+      return Result.Ok { value: Constant.Function { symbol: this.symbolName() |> try } };
+    }
+
+    if (word == "image") {
+      return this.imageConstant();
+    }
+
+    return this.failed("unknown constant `{word}`");
+  }
+
+  // `image "0a00…" [0 $"main.table.0" + 0, …]` (01 §04.01 "Globals").
+  let imageConstant(mut this): IrParseResult<Constant> {
+    let digits = this.quotedText() |> try;
+    let bytes = hexBytes(digits);
+
+    if (Option.isNone(bytes)) {
+      return this.failed("`{digits}` is not hex bytes");
+    }
+
+    this.expect("[") |> try;
+    let relocations = this.list("]", IrParser.relocation) |> try;
+
+    return Result.Ok {
+      value: Constant.Image { bytes: Option.unwrap(move bytes); relocations: relocations };
+    };
+  }
+
+  let relocation(mut this): IrParseResult<Relocation> {
+    this.skipSpace();
+    let offset = this.digitsU64() |> try;
+    let symbol = this.sigilName('$') |> try;
+    this.expect("+") |> try;
+    this.skipSpace();
+    let addend = this.digitsU64() |> try;
+    return Result.Ok { value: Relocation { offset: offset; symbol: symbol; addend: addend } };
+  }
+
+  let floatConstant(mut this, kind: FloatKind): IrParseResult<Constant> {
+    this.skipSpace();
+    let start = this.at;
+
+    while (this.isAt(0, '.') || this.isAt(0, '-') || this.isAt(0, '+') || this.wordCharAhead()) {
+      this.at = this.at + 1;
+    }
+
+    let text = this.taken(start);
+
+    if (text == "NaN") {
+      return Result.Ok { value: Constant.Float { value: 0.0 / 0.0; kind: kind } };
+    }
+
+    if (text == "inf") {
+      return Result.Ok { value: Constant.Float { value: 1.0 / 0.0; kind: kind } };
+    }
+
+    if (text == "-inf") {
+      return Result.Ok { value: Constant.Float { value: -1.0 / 0.0; kind: kind } };
+    }
+
+    return match (f64.parse(text)) {
+      | Ok { value }     => { okay(Constant.Float { value: value; kind: kind }) }
+      | Err { error: _ } => { this.failed("`{text}` is not a float") }
+    };
+  }
+
+  let place(mut this): IrParseResult<IrPlace> {
+    this.skipSpace();
+    let mut root: Root = Root.Local { index: 0 };
+
+    if (this.isAt(0, '$')) {
+      root = Root.Global { symbol: this.sigilName('$') |> try };
+    }
+    else {
+      root = Root.Local { index: this.localNumber() |> try };
+    }
+
+    let mut projections: Vec<IrProjection> = Vec.new();
+    let mut more = true;
+
+    while (more) {
+      if (this.isAt(0, '.') && this.isAt(1, '*')) {
+        this.at = this.at + 2;
+        Vec.push(mut projections, IrProjection.Deref);
+      }
+      else if (this.isAt(0, '.')) {
+        this.at = this.at + 1;
+        Vec.push(mut projections, IrProjection.Field { index: this.digits() |> try });
+      }
+      else if (this.isAt(0, ':') && this.digitAt(1)) {
+        this.at = this.at + 1;
+        Vec.push(mut projections, IrProjection.Variant { index: this.digits() |> try });
+      }
+      else if (this.isAt(0, '[')) {
+        this.at = this.at + 1;
+        let index = this.localNumber() |> try;
+        this.expect("]") |> try;
+        Vec.push(mut projections, IrProjection.Index { local: index });
+      }
+      else {
+        more = false;
+      }
+    }
+
+    return Result.Ok { value: IrPlace { root: root; projections: projections } };
+  }
+
+  let ty(mut this): IrParseResult<IrType> {
+    this.skipSpace();
+
+    if (this.isAt(0, '&')) {
+      this.at = this.at + 1;
+      let mutable = this.eatWord("mut");
+      let target = this.ty() |> try;
+      return Result.Ok { value: IrType.pointer(mutable, move target) };
+    }
+
+    if (this.isAt(0, '[')) {
+      this.at = this.at + 1;
+      let element = this.boxedType() |> try;
+
+      if (this.eat(";")) {
+        this.skipSpace();
+        let length = this.digitsU64() |> try;
+        this.expect("]") |> try;
+        return Result.Ok { value: IrType.Array { element: element; length: length } };
+      }
+
+      this.expect("]") |> try;
+      return Result.Ok { value: IrType.Slice { element: element } };
+    }
+
+    if (this.isAt(0, '(')) {
+      this.at = this.at + 1;
+      return this.tupleType();
+    }
+
+    if (this.isAt(0, '%')) {
+      return Result.Ok { value: IrType.Named { index: this.typeRef() |> try } };
+    }
+
+    return this.namedType();
+  }
+
+  let boxedType(mut this): IrParseResult<Box<IrType>> {
+    let ty = this.ty() |> try;
+    return Result.Ok { value: Box.new(move ty) };
+  }
+
+  let tupleType(mut this): IrParseResult<IrType> {
+    let mut elements: Vec<IrType> = Vec.new();
+    let mut trailingComma = false;
+    let mut more = !this.eat(")");
+
+    while (more) {
+      Vec.push(mut elements, this.ty() |> try);
+      trailingComma = this.eat(",");
+
+      if (trailingComma) {
+        more = !this.eat(")");
+      }
+      else {
+        this.expect(")") |> try;
+        more = false;
+      }
+    }
+
+    if (Vec.len(elements) == 1 && !trailingComma) {
+      return this.failed(String.from("a one-element tuple type is written `(T,)`"));
+    }
+
+    return Result.Ok { value: IrType.Tuple { elements: elements } };
+  }
+
+  let namedType(mut this): IrParseResult<IrType> {
+    let word = this.ident() |> try;
+
+    if (IntKind.named(word) is .Some(kind)) {
+      return Result.Ok { value: IrType.Int { kind: kind } };
+    }
+
+    let mut ty: IrType = IrType.Unit;
+
+    if (word == "never") {
+      ty = IrType.Never;
+    }
+    else if (word == "bool") {
+      ty = IrType.Bool;
+    }
+    else if (word == "char") {
+      ty = IrType.Char;
+    }
+    else if (word == "str") {
+      ty = IrType.Str;
+    }
+    else if (word == "f16") {
+      ty = IrType.Float { kind: FloatKind.F16 };
+    }
+    else if (word == "f32") {
+      ty = IrType.Float { kind: FloatKind.F32 };
+    }
+    else if (word == "f64") {
+      ty = IrType.Float { kind: FloatKind.F64 };
+    }
+    else if (word == "fn") {
+      let signature = this.signatureRest() |> try;
+      ty = IrType.Fn { signature: Box.new(move signature) };
+    }
+    else if (word == "dyn") {
+      ty = IrType.Dyn { index: this.dynRef() |> try };
+    }
+    else if (word == "box") {
+      ty = IrType.Box { value: this.boxedType() |> try };
+    }
+    else if (word == "buffer") {
+      ty = IrType.Buffer { element: this.boxedType() |> try };
+    }
+    else if (word == "arena_box") {
+      ty = IrType.ArenaBox { value: this.boxedType() |> try };
+    }
+    else if (word == "arena_buffer") {
+      ty = IrType.ArenaBuffer { element: this.boxedType() |> try };
+    }
+    else if (word != "unit") {
+      return this.failed("unknown type `{word}`");
+    }
+
+    return Result.Ok { value: ty };
+  }
+
+  let typeRef(mut this): IrParseResult<u32> {
+    let name = this.sigilName('%') |> try;
+
+    if (UnorderedMap.get(this.typeNames, name) is .Some(index)) {
+      return Result.Ok { value: index };
+    }
+
+    return this.failed("type %{name} is not declared");
+  }
+
+  let dynRef(mut this): IrParseResult<u32> {
+    let name = this.sigilName('!') |> try;
+
+    if (UnorderedMap.get(this.dynNames, name) is .Some(index)) {
+      return Result.Ok { value: index };
+    }
+
+    return this.failed("dyn !{name} is not declared");
+  }
+
+  let atLoc(mut this): IrParseResult<Option<Loc>> {
+    if (!this.eatWord("at")) {
+      return Result.Ok { value: Option.None };
+    }
+
+    this.skipSpace();
+    let file = this.digits() |> try;
+    this.expectRaw(':') |> try;
+    let start = this.digits() |> try;
+    this.expectRaw('.') |> try;
+    this.expectRaw('.') |> try;
+    let end = this.digits() |> try;
+    return Result.Ok { value: Option.Some { value: Loc { file: file; start: start; end: end } } };
+  }
+
+  let blockRef(mut this): IrParseResult<u32> {
+    let word = this.ident() |> try;
+
+    if (word.startsWith("bb")) {
+      if (word.slice(2, String.len(word)) is .Some(digits)) {
+        if (u32.parse(digits) is .Ok { value: number }) {
+          return Result.Ok { value: number };
+        }
+      }
+    }
+
+    return this.failed("expected a block `bbN`, found `{word}`");
+  }
+
+  let localNumber(mut this): IrParseResult<u32> {
+    this.skipSpace();
+    this.expectRaw('_') |> try;
+    return this.digits();
+  }
+
+  let list<T>(mut this, close: str, item: dyn Fn(mut IrParser) -> IrParseResult<T> @effects(alloc)): IrParseResult<Vec<T>> {
+    let mut items: Vec<T> = Vec.new();
+
+    if (this.eat(close)) {
+      return Result.Ok { value: items };
+    }
+
+    let mut more = true;
+
+    while (more) {
+      let entry = item(mut this) |> try;
+      Vec.push(mut items, move entry);
+
+      if (this.eat(close)) {
+        more = false;
+      }
+      else {
+        this.expect(",") |> try;
+      }
+    }
+
+    return Result.Ok { value: items };
+  }
+
+  let symbolName(mut this): IrParseResult<String> { return this.sigilName('@'); }
+
+  let sigilName(mut this, sigil: char): IrParseResult<String> {
+    this.skipSpace();
+    this.expectRaw(sigil) |> try;
+
+    if (this.isAt(0, '"')) {
+      return this.quotedText();
+    }
+
+    let start = this.at;
+
+    while (this.isAt(0, '.') || this.isAt(0, '_') || this.wordCharAhead()) {
+      this.at = this.at + 1;
+    }
+
+    if (start == this.at) {
+      return this.failed("expected a name after `{sigil}`");
+    }
+
+    return Result.Ok { value: this.taken(start) };
+  }
+
+  let ident(mut this): IrParseResult<String> {
+    this.skipSpace();
+    let start = this.at;
+
+    while (this.isAt(0, '_') || this.wordCharAhead()) {
+      this.at = this.at + 1;
+    }
+
+    if (start == this.at) {
+      return this.failed(String.from("expected a word"));
+    }
+
+    return Result.Ok { value: this.taken(start) };
+  }
+
+  let variantName(mut this): IrParseResult<String> {
+    this.skipSpace();
+
+    if (this.isAt(0, '"')) {
+      return this.quotedText();
+    }
+
+    return this.ident();
+  }
+
+  let quotedText(mut this): IrParseResult<String> {
+    this.skipSpace();
+    this.expectRaw('"') |> try;
+    let mut out = String.new();
+
+    while (Option.isSome(this.peek())) {
+      let c = Option.unwrap(this.peek());
+      this.at = this.at + 1;
+
+      if (c == '"') {
+        return Result.Ok { value: out };
+      }
+
+      let mut written = c;
+
+      if (c == '\\') {
+        written = this.escape() |> try;
+      }
+
+      String.push(mut out, "{written}");
+    }
+
+    return this.failed(String.from("unterminated string"));
+  }
+
+  let escape(mut this): IrParseResult<char> {
+    let found = this.peek();
+    let .Some(letter) = found else { return this.failed(String.from("unterminated string")); };
+    this.at = this.at + 1;
+
+    if (letter == '"' || letter == '\\') {
+      return Result.Ok { value: letter };
+    }
+
+    if (letter == 'n') {
+      return Result.Ok { value: '\n' };
+    }
+
+    if (letter == 'r') {
+      return Result.Ok { value: '\r' };
+    }
+
+    if (letter == 't') {
+      return Result.Ok { value: '\t' };
+    }
+
+    if (letter != 'u') {
+      return this.failed("bad escape `\\{letter}`");
+    }
+
+    this.expectRaw('{') |> try;
+    let start = this.at;
+    let mut code: Option<u32> = Option.Some { value: 0 };
+
+    while (Option.isSome(this.hexAhead())) {
+      code = appendHex(code, Option.unwrapOr(this.hexAhead(), 0));
+      this.at = this.at + 1;
+    }
+
+    let digits = this.taken(start);
+    this.expectRaw('}') |> try;
+
+    if (code is .Some(scalar)) {
+      if (String.len(digits) > 0) {
+        if (charOf(scalar) is .Some(c)) {
+          return Result.Ok { value: c };
+        }
+      }
+    }
+
+    return this.failed("bad escape `\\u\{{digits}}`");
+  }
+
+  let hexAhead(this): Option<u32> {
+    let c = this.peek() |> try;
+    return hexValue(c);
+  }
+
+  let integer(mut this): IrParseResult<i128> {
+    this.skipSpace();
+    let mut text = String.new();
+
+    if (this.isAt(0, '-')) {
+      this.at = this.at + 1;
+      String.push(mut text, "-");
+    }
+
+    String.push(mut text, this.wordOfDigits());
+
+    return match (i128.parse(text)) {
+      | Ok { value }     => { okay(value) }
+      | Err { error: _ } => { this.failed("expected an integer, found `{text}`") }
+    };
+  }
+
+  // A type, or a constant parameter's number (01 §05.06.06).
+  let instanceArgument(mut this): IrParseResult<InstanceArgument> {
+    this.skipSpace();
+
+    if (this.digitAt(0)) {
+      let value = this.digitsU64() |> try;
+      return Result.Ok { value: InstanceArgument.Constant { value: value } };
+    }
+
+    let ty = this.ty() |> try;
+    return Result.Ok { value: InstanceArgument.Type { ty: ty } };
+  }
+
+  let wordOfDigits(mut this): String {
+    this.skipSpace();
+    let start = this.at;
+
+    while (this.digitAt(0)) {
+      this.at = this.at + 1;
+    }
+
+    return this.taken(start);
+  }
+
+  let number(mut this): IrParseResult<u32> {
+    this.skipSpace();
+    return this.digits();
+  }
+
+  let digits(mut this): IrParseResult<u32> {
+    let value = this.digitsU64() |> try;
+
+    if (u32.tryFrom(value) is .Some(number)) {
+      return Result.Ok { value: number };
+    }
+
+    return this.failed(String.from("number too large"));
+  }
+
+  let digitsU64(mut this): IrParseResult<u64> {
+    let start = this.at;
+
+    while (this.digitAt(0)) {
+      this.at = this.at + 1;
+    }
+
+    let text = this.taken(start);
+
+    return match (u64.parse(text)) {
+      | Ok { value }     => { okay(value) }
+      | Err { error: _ } => { this.failed(String.from("expected a number")) }
+    };
+  }
+
+  let peek(this): Option<char> { return this.peekAt(0); }
+
+  let peekAt(this, offset: usize): Option<char> {
+    let index = this.at + offset;
+
+    if (index >= Vec.len(this.chars)) {
+      return Option.None;
+    }
+
+    return Option.Some { value: this.chars[index] };
+  }
+
+  let isAt(this, offset: usize, c: char): bool {
+    if (this.peekAt(offset) is .Some(found)) {
+      return found == c;
+    }
+
+    return false;
+  }
+
+  let digitAt(this, offset: usize): bool {
+    if (this.peekAt(offset) is .Some(found)) {
+      return isDigitChar(found);
+    }
+
+    return false;
+  }
+
+  // Whether an ASCII letter or digit is at the cursor.
+  let wordCharAhead(this): bool {
+    if (this.peek() is .Some(found)) {
+      return isWordChar(found);
+    }
+
+    return false;
+  }
+
+  let taken(this, start: usize): String {
+    let mut text = String.new();
+
+    for (let index in start..this.at) {
+      String.push(mut text, "{this.chars[index]}");
+    }
+
+    return text;
+  }
+
+  let atEnd(mut this): bool {
+    this.skipSpace();
+    return this.at >= Vec.len(this.chars);
+  }
+
+  let skipSpace(mut this): unit {
+    let mut more = true;
+
+    while (more) {
+      if (this.isAt(0, '/') && this.isAt(1, '/')) {
+        this.skipLine();
+      }
+      else if (this.spaceAhead()) {
+        this.at = this.at + 1;
+      }
+      else {
+        more = false;
+      }
+    }
+  }
+
+  let spaceAhead(this): bool {
+    if (this.peek() is .Some(c)) {
+      return isWhitespace(u32.from(c));
+    }
+
+    return false;
+  }
+
+  let skipLine(mut this): unit {
+    while (this.at < Vec.len(this.chars) && this.chars[this.at] != '\n') {
+      this.at = this.at + 1;
+    }
+
+    if (this.at < Vec.len(this.chars)) {
+      this.at = this.at + 1;
+    }
+  }
+
+  // `text` is ASCII, so a byte is a character.
+  let textAhead(this, text: str): bool {
+    let mut index: usize = 0;
+
+    for (let expected in String.chars(text)) {
+      if (!this.isAt(index, expected)) {
+        return false;
+      }
+
+      index = index + 1;
+    }
+
+    return true;
+  }
+
+  let wordAhead(this, word: str): bool {
+    if (!this.textAhead(word)) {
+      return false;
+    }
+
+    if (this.peekAt(String.len(word)) is .Some(after)) {
+      return !(isWordChar(after) || after == '_');
+    }
+
+    return true;
+  }
+
+  let eatWord(mut this, word: str): bool {
+    this.skipSpace();
+
+    if (this.wordAhead(word)) {
+      this.at = this.at + String.len(word);
+      return true;
+    }
+
+    return false;
+  }
+
+  let expectWord(mut this, word: str): IrParseResult<unit> {
+    if (this.eatWord(word)) {
+      return done();
+    }
+
+    return this.failed("expected `{word}`");
+  }
+
+  let eat(mut this, symbol: str): bool {
+    this.skipSpace();
+
+    if (this.textAhead(symbol)) {
+      this.at = this.at + String.len(symbol);
+      return true;
+    }
+
+    return false;
+  }
+
+  let expect(mut this, symbol: str): IrParseResult<unit> {
+    if (this.eat(symbol)) {
+      return done();
+    }
+
+    return this.failed("expected `{symbol}`");
+  }
+
+  let expectRaw(mut this, c: char): IrParseResult<unit> {
+    if (this.isAt(0, c)) {
+      this.at = this.at + 1;
+      return done();
+    }
+
+    return this.failed("expected `{c}`");
+  }
+
+  let failed<T>(this, move message: String): IrParseResult<T> {
+    return Result.Err { error: this.error(move message) };
+  }
+
+  let error(this, move message: String): IrParseError {
+    let mut line: usize = 1;
+    let mut column: usize = 1;
+    let mut end = this.at;
+
+    if (end > Vec.len(this.chars)) {
+      end = Vec.len(this.chars);
+    }
+
+    for (let index in 0..end) {
+      if (this.chars[index] == '\n') {
+        line = line + 1;
+        column = 1;
+      }
+      else {
+        column = column + 1;
+      }
+    }
+
+    return IrParseError { line: line; column: column; message: message };
+  }
+}
+
+// The index of the variant `name` of the type `index`.
+let variantIndex(variants: Vec<Vec<String>>, index: u32, name: String): Option<u32> {
+  if (Vec.get(variants, usize.fromLossy(index)) is .Some(names)) {
+    for (let at in 0..Vec.len(names)) {
+      if (names[at] == name) {
+        return Option.Some { value: u32.fromLossy(at) };
+      }
+    }
+  }
+
+  return Option.None;
+}
+
+// `code` with the hexadecimal digit `digit` after it, unless it is past
+// every Unicode scalar.
+let appendHex(code: Option<u32>, digit: u32): Option<u32> {
+  let value = code |> try;
+
+  if (value > 0x10FFFF) {
+    return Option.None;
+  }
+
+  return Option.Some { value: value * 16 + digit };
+}
+
+// The character of a Unicode scalar; `None` for a surrogate or a number past
+// the last one.
+let charOf(scalar: u32): Option<char> {
+  if (scalar > 0x10FFFF || (scalar >= 0xD800 && scalar <= 0xDFFF)) {
+    return Option.None;
+  }
+
+  let text = scalarText(scalar);
+
+  for (let found in String.chars(text)) {
+    return Option.Some { value: found };
+  }
+
+  return Option.None;
+}

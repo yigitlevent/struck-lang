@@ -1,0 +1,231 @@
+import lexer(isReservedWord);
+import lexer:helpers(isAlpha, isAlphanumeric);
+
+
+// The text after `prefix` when `text` starts with it.
+export let stripPrefix(text: str, prefix: str): Option<String> {
+  if (!text.startsWith(prefix)) {
+    return Option.None;
+  }
+
+  let rest = text.slice(String.len(prefix), String.len(text)) |> try;
+  return Option.Some { value: String.from(rest) };
+}
+
+// The text between `prefix` and `suffix` when `text` starts with the first
+// and what follows it ends with the second.
+export let affixed(text: str, prefix: str, suffix: str): Option<String> {
+  let rest = stripPrefix(text, prefix) |> try;
+
+  if (!rest.endsWith(suffix)) {
+    return Option.None;
+  }
+
+  return Option.Some { value: rest };
+}
+
+// The text before the first `.`; all of it when there is none.
+let beforeDot(text: str): String {
+  let at = text.find(".");
+
+  if (Option.isSome(at)) {
+    return String.from(Option.unwrapOr(text.slice(0, Option.unwrap(move at)), ""));
+  }
+
+  return String.from(text);
+}
+
+// Derive a module path from an already-normalized source path.
+export let modulePathForSource(sourcePath: str): Result<Vec<String>, ProjectError> {
+  let mut parts: Vec<String> = Vec.new();
+
+  for (let part in sourcePath.split("/")) {
+    if (part != "" && part != "." && part != "..") {
+      Vec.push(mut parts, String.from(part));
+    }
+  }
+
+  let mut result: Vec<String> = Vec.new();
+  let mut index: usize = 0;
+
+  while (index < Vec.len(parts)) {
+    let component = if (index + 1 == Vec.len(parts)) {
+      beforeDot(parts[index])
+    }
+    else {
+      parts[index].clone()
+    };
+
+    if (isModuleIdentifier(component)) {
+      Vec.push(mut result, move component);
+    }
+
+    index = index + 1;
+  }
+
+  if (Vec.len(result) == 0) {
+    return Result.Err {
+      error: ProjectError.InvalidSourcePath {
+        path: String.from(sourcePath);
+        reason: String.from("source path resolves to an empty module path");
+      };
+    };
+  }
+
+  return Result.Ok { value: result };
+}
+
+let invalidPath(path: str, reason: str): ProjectError {
+  return ProjectError.InvalidSourcePath { path: String.from(path); reason: String.from(reason) };
+}
+
+// Normalize a source path relative to the project root.
+export let normalizeSourcePath(path: str): Result<String, ProjectError> {
+  if (path == "" || path.startsWith("/") || path.contains("\\")) {
+    return Result.Err { error: invalidPath(path, "expected a non-empty relative path using `/`") };
+  }
+
+  let mut output: Vec<String> = Vec.new();
+
+  for (let part in path.split("/")) {
+    if (part == ".") {
+      // A `.` part stays out of the path.
+    }
+    else if (part == "..") {
+      let count = Vec.len(output);
+
+      if (count == 0 || !isModuleIdentifier(output[count - 1])) {
+        return Result.Err {
+          error: invalidPath(path, "traversing up above the project root is not allowed");
+        };
+      }
+
+      let _ = Vec.remove(mut output, count - 1);
+    }
+    else {
+      // Check the stem, not the extension: `main.sr` is checked as `main`.
+      if (!isModuleIdentifier(beforeDot(part))) {
+        return Result.Err { error: invalidPath(path, "path component is not a valid identifier") };
+      }
+
+      Vec.push(mut output, String.from(part));
+    }
+  }
+
+  if (Vec.len(output) == 0) {
+    return Result.Err { error: invalidPath(path, "path component is not a valid identifier") };
+  }
+
+  let mut joined = String.new();
+  let mut index: usize = 0;
+
+  while (index < Vec.len(output)) {
+    if (index > 0) {
+      String.push(mut joined, "/");
+    }
+
+    String.push(mut joined, output[index]);
+    index = index + 1;
+  }
+
+  return Result.Ok { value: joined };
+}
+
+// Check whether a string is a valid module identifier (not a keyword).
+export let isModuleIdentifier(value: str): bool {
+  let length = String.len(value);
+
+  if (length == 0) {
+    return false;
+  }
+
+  let first = String.byteAt(value, 0);
+
+  if (!(isAlpha(first) || first == b'_')) {
+    return false;
+  }
+
+  // After a leading `_` the scan of the bytes past it starts after the first
+  // byte that is not `_`; a name of underscores alone is no identifier.
+  let mut start: usize = 1;
+
+  if (first == b'_') {
+    while (start < length && String.byteAt(value, start) == b'_') {
+      start = start + 1;
+    }
+
+    if (start == length) {
+      return false;
+    }
+
+    start = start + 1;
+  }
+
+  while (start < length) {
+    let byte = String.byteAt(value, start);
+
+    if (!(isAlphanumeric(byte) || byte == b'_')) {
+      return false;
+    }
+
+    start = start + 1;
+  }
+
+  return !isReservedWord(value);
+}
+
+// The bytes after the `.` of a file name, or none.
+let extensionOf(entry: DirectoryEntry): Option<String> { return entry.path.extension(); }
+
+// The I/O error of `operation` on `path` as a project error.
+export let ioError(operation: str, path: str, error: IoError): ProjectError {
+  return ProjectError.Io {
+    operation: String.from(operation);
+    path: String.from(path);
+    message: String.of(error);
+  };
+}
+
+// Recursively collect source file paths under a directory.
+//
+// Skips dotfiles, symlinks, and files without the extension `allowedExt`.
+export let collectSourcePaths(directory: str, allowedExt: str, mut paths: Vec<String>): Result<unit, ProjectError> {
+  let mut entries: Vec<DirectoryEntry> = Vec.new();
+
+  match (Directory.list(directory)) {
+    | Ok { value } => {
+        entries = value;
+      }
+    | Err { error } => {
+        return Result.Err { error: ioError("list project directory", directory, error) };
+      }
+  };
+
+  // `Directory.list` gives the entries sorted by name.
+  for (let entry in entries) {
+    if (!entry.name.startsWith(".")) {
+      collectEntry(entry, allowedExt, mut paths) |> try;
+    }
+  }
+
+  return Result.Ok { value: () };
+}
+
+// A folder's entry: a folder is walked, a file with the extension joins the
+// paths, a link is skipped.
+let collectEntry(entry: DirectoryEntry, allowedExt: str, mut paths: Vec<String>): Result<unit, ProjectError> {
+  let path = entry.path.text.clone();
+
+  if (entry.kind == EntryKind.Folder) {
+    collectSourcePaths(path, allowedExt, mut paths) |> try;
+  }
+  else if (entry.kind == EntryKind.Regular) {
+    let extension = extensionOf(entry);
+
+    if (Option.isSome(extension) && Option.unwrap(move extension) == allowedExt) {
+      Vec.push(mut paths, move path);
+    }
+  }
+
+  return Result.Ok { value: () };
+}

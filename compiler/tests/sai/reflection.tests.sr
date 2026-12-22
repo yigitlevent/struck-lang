@@ -1,0 +1,63 @@
+import sai:test_helpers(at, call, initializeAt, lenAt, saiAt, saiProject, textAt);
+
+
+// `symbol.inspect` of a type's descriptor and of a function's field loops
+// (01 §05.09 and §05.10, 1.55.0).
+
+let types(): str {
+  return "type Point = \{\n  pub x: i32;\n  pub y: i32;\n}\n\ntype Secret = \{\n  pub shown: i32;\n  hidden: bool;\n}\n\ntype Shape =\n  | Circle\n  | Square;\n\ntype Pair<T> = \{\n  pub left: T;\n  pub right: T;\n}\n";
+}
+
+let source(): str {
+  return "let count<T: Reflect>(value: T): i32 \{\n  let mut n = 0;\n\n  for field (name in T) \{\n    n = n + 1;\n  }\n\n  return n;\n}\n\nlet direct(): i32 \{\n  let mut n = 0;\n\n  for field (name in Point) \{\n    n = n + 1;\n  }\n\n  return n;\n}\n\nlet main(): i32 \{\n  return count(Point \{ x: 1; y: 2 }) + count(Pair \{ left: 1u8; right: 2u8 }) + direct();\n}\n";
+}
+
+let inspect(name: str, kind: str, version: str): Json {
+  let sai = saiAt(saiProject(types(), source()));
+  let _ = initializeAt(sai, version);
+  return call(sai, "symbol.inspect", "\{\"symbol\": \{\"module\": \"main\", \"name\": \"{name}\", \"kind\": \"{kind}\"}}");
+}
+
+test "acceptsARecordsDescriptorWithItsShapeAndFields" {
+  let result = inspect("Point", "type", "1.55.0");
+  assert(String.len(textAt(result, "descriptor.shape")) > 0);
+  assert(lenAt(result, "descriptor.fields") == 2);
+  assert(textAt(result, "descriptor.fields.1") == "y");
+  assert(Option.isNone(at(result, "descriptor").get("private_fields")));
+}
+
+test "acceptsADescriptorWithPrivateFieldsAndAUnionsVariants" {
+  let secret = inspect("Secret", "type", "1.55.0");
+  assert(textAt(secret, "descriptor.fields.0") == "shown");
+  assert(textAt(secret, "descriptor.private_fields.0") == "hidden");
+  let shape = inspect("Shape", "type", "1.55.0");
+  assert(textAt(shape, "descriptor.variants.1") == "Square");
+}
+
+test "acceptsAGenericTypeWithoutADescriptor" {
+  let result = inspect("Pair", "type", "1.55.0");
+  assert(Option.isNone(result.get("descriptor")));
+}
+
+test "acceptsTheFieldsEachInstantiationUnrolls" {
+  let result = inspect("count", "function", "1.55.0");
+  assert(lenAt(result, "field_loops") == 1);
+  assert(textAt(result, "field_loops.0.type") == "T");
+  assert(lenAt(result, "field_loops.0.unrolled") == 2);
+  // In the order of their types' text.
+  assert(textAt(result, "field_loops.0.unrolled.0.type") == "main:Pair<u8>");
+  assert(textAt(result, "field_loops.0.unrolled.0.fields.0") == "left");
+  assert(textAt(result, "field_loops.0.unrolled.1.type") == "main:Point");
+  assert(textAt(result, "field_loops.0.unrolled.1.fields.1") == "y");
+}
+
+test "acceptsALoopOverANamedRecord" {
+  let result = inspect("direct", "function", "1.55.0");
+  assert(textAt(result, "field_loops.0.type") == "main:Point");
+  assert(lenAt(result, "field_loops.0.unrolled") == 1);
+}
+
+test "acceptsNoDescriptorOrFieldLoopsBefore1_55" {
+  assert(Option.isNone(inspect("Point", "type", "1.54.0").get("descriptor")));
+  assert(Option.isNone(inspect("count", "function", "1.54.0").get("field_loops")));
+}

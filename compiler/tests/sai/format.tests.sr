@@ -1,0 +1,122 @@
+import driver:test_helpers(writeFile);
+import format(format);
+import project:prelude(codeLayers, preludeLayers, schemaLayers);
+import sai:test_helpers(at, call, callError, lenAt, readAt, saiAt, saiProject, sameJson, textAt);
+
+
+let messyTypes(): str { return "type Point = \{ x: i32; y: i32; }\n"; }
+
+let messySource(): str { return "let main(): i32 \{   return 0; }\n"; }
+
+// 06 §15.15: `code.format` writes each file in the canonical layout.
+test "acceptsFormattingTheProjectInPlace" {
+  let root = saiProject(messyTypes(), messySource());
+  let sai = saiAt(root);
+  let result = call(sai, "code.format", "\{}");
+  let types = readAt(root, "types/main.srd");
+  let code = readAt(root, "src/main.sr");
+  assert(types == "type Point = \{\n  x: i32;\n  y: i32;\n}\n");
+  assert(code == "let main(): i32 \{ return 0; }\n");
+  let edits = at(result, "edits");
+  assert(edits is .Array { items: _ });
+  assert(lenAt(result, "edits") == 2);
+  assert(sameJson(result, "skipped", "[]"));
+  let again = call(sai, "code.format", "\{}");
+  // Formatting twice changes nothing.
+  assert(sameJson(again, "edits", "[]"));
+}
+
+test "acceptsAFormatDryRunWithOverlaysWritingNothing" {
+  let root = saiProject(messyTypes(), messySource());
+  let sai = saiAt(root);
+  let result = call(sai, "code.format", "\{\"path\": \"src/main.sr\", \"dry_run\": true, \"sources\": [\{\"path\": \"src/main.sr\", \"source\": \"let main(): i32 \{ return 1 ; }\"}]}");
+  // One file asked for; the overlay's text is formatted.
+  assert(lenAt(result, "edits") == 1);
+  assert(textAt(result, "edits.0.replacement") == "let main(): i32 \{ return 1; }\n");
+  // Nothing written.
+  assert(readAt(root, "src/main.sr") == messySource());
+}
+
+test "rejectsFormattingAFileWithAParseError" {
+  let root = saiProject(messyTypes(), "let main(): i32 \{ return 0 }\n");
+  let sai = saiAt(root);
+  let error = callError(sai, "code.format", "\{\"path\": \"src/main.sr\"}");
+
+  if (error is .Operation { error: refused }) {
+    assert(refused.saiCode == "format.unavailable");
+    assert(textAt(refused.details, "reason") == "syntax_error");
+  }
+  else {
+    panic("expected a refused format");
+  }
+
+  let result = call(sai, "code.format", "\{}");
+  // The whole project skips it.
+  assert(sameJson(result, "skipped", "[\{ \"path\": \"src/main.sr\", \"reason\": \"syntax_error\" }]"));
+  // Left alone.
+  assert(readAt(root, "src/main.sr") == "let main(): i32 \{ return 0 }\n");
+}
+
+test "rejectsFormatOverlaysWithoutDryRun" {
+  let root = saiProject(messyTypes(), messySource());
+  let sai = saiAt(root);
+  let error = callError(sai, "code.format", "\{\"sources\": [\{\"path\": \"src/main.sr\", \"source\": \"\"}]}");
+  assert(error is .InvalidParams { message } && message.contains("dry_run"));
+}
+
+// 05 §13.08: a test file is formatted with the project's other modules.
+test "acceptsFormattingATestFile" {
+  let root = saiProject("", "let main(): i32 \{\n    return 0;\n}\n");
+  writeFile(root, "tests/main.tests.sr", "test   \"main\" \{ let x = main(); }\n");
+  let sai = saiAt(root);
+  let _ = call(sai, "code.format", "\{}");
+  let tests = readAt(root, "tests/main.tests.sr");
+  // The test file in the canonical layout.
+  assert(tests == "test \"main\" \{\n  let x = main();\n}\n");
+}
+
+// 04 §11.03.10: with `dry_run`, a `path` that is no project source path and
+// that an overlay names is formatted alone, as an editor's text.
+test "acceptsFormattingAnOverlayThatIsNoModule" {
+  let root = saiProject(messyTypes(), messySource());
+  let sai = saiAt(root);
+  let result = call(sai, "code.format", "\{\"path\": \"stl/src/core/core.sr\", \"dry_run\": true, \"sources\": [\{\"path\": \"stl/src/core/core.sr\", \"source\": \"let one(): i32 \{   return 1; }\"}]}");
+
+  // The overlay's text alone, at its path.
+  assert(lenAt(result, "edits") == 1
+    && textAt(result, "edits.0.range.path") == "stl/src/core/core.sr"
+    && textAt(result, "edits.0.replacement") == "let one(): i32 \{ return 1; }\n");
+
+  // Nothing written.
+  assert(readAt(root, "src/main.sr") == messySource());
+}
+
+test "rejectsFormattingAPathThatIsNoModuleAndNoOverlay" {
+  let root = saiProject(messyTypes(), messySource());
+  let sai = saiAt(root);
+  let _ = callError(sai, "code.format", "\{\"path\": \"stl/src/core/core.sr\", \"dry_run\": true, \"sources\": []}");
+}
+
+// Whether the text of the stl file `path` lays out alone.
+let laysOutAlone(move path: String, move text: String): bool {
+  let .Ok { value: source } = SourceFile.new(move path, move text) else {
+    panic("a layer file fits a source file");
+  };
+
+  return Result.isOk(format(source));
+}
+
+// 02 §08.02: every layer file of the prelude lays out alone.
+test "acceptsFormattingEveryPreludeLayerFileAlone" {
+  let layers = preludeLayers();
+  let schemas = schemaLayers();
+  let codes = codeLayers();
+  let mut index: usize = 0;
+
+  while (index < Vec.len(layers)) {
+    let layer = layers[index].clone();
+    assert(laysOutAlone("stl/types/core/{layer}.srd", schemas[index].clone()));
+    assert(laysOutAlone("stl/src/core/{layer}.sr", codes[index].clone()));
+    index = index + 1;
+  }
+}

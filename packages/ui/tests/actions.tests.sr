@@ -1,0 +1,207 @@
+let ms(count: i64): Duration { return Duration.fromMillis(count); }
+
+let said(text: str): Option<String> { return Option.Some(String.from(text)); }
+
+let isStep(step: String, name: str): bool { return step == String.from(name); }
+
+let opened(): Box<dyn Fn(Result<String, String>) -> Option<String> @effects(alloc)> {
+  return Box.new((result: Result<String, String>) => {
+    let shown: String = match (result) {
+      | Ok { value }  => { "read {value}" }
+      | Err { error } => { "failed {error}" }
+    };
+
+    return Option.Some(shown);
+  });
+}
+
+let written(): Box<dyn Fn(Result<unit, String>) -> Option<String> @effects(alloc)> {
+  return Box.new((result: Result<unit, String>) => {
+    let shown: String = match (result) {
+      | Ok { value: _ } => { String.from("written") }
+      | Err { error }   => { "not written {error}" }
+    };
+
+    return Option.Some(shown);
+  });
+}
+
+let fetched(): Box<dyn Fn(Result<HttpResponse, String>) -> Option<String> @effects(alloc)> {
+  return Box.new((result: Result<HttpResponse, String>) => {
+    let shown: String = match (result) {
+      | Ok { value }  => { "status {value.status} {value.body}" }
+      | Err { error } => { "no response {error}" }
+    };
+
+    return Option.Some(shown);
+  });
+}
+
+let loaded(): Box<dyn Fn(Option<String>) -> Option<String> @effects(alloc)> {
+  return Box.new((value: Option<String>) => {
+    let shown: String = match (value) {
+      | Some { value: kept } => { "loaded {kept}" }
+      | None                 => { String.from("nothing stored") }
+    };
+
+    return Option.Some(shown);
+  });
+}
+
+// Each step is logged, then asks for the work its name says.
+let update(mut log: String, step: String): Action<String> {
+  String.push(mut log, step.clone());
+  String.push(mut log, ";");
+
+  if (isStep(step, "set")) {
+    return Action.batch(Vec.from([
+      Action.after(ms(300), String.from("late")),
+      Action.after(ms(100), String.from("early")),
+    ]));
+  }
+
+  if (isStep(step, "early")) {
+    return Action.after(ms(50), String.from("chained"));
+  }
+
+  if (isStep(step, "copy")) {
+    return Action.copyText("clip");
+  }
+
+  if (isStep(step, "paste")) {
+    return Action.readClipboard(Box.new((text: String) => Option.Some("pasted {text}")));
+  }
+
+  if (isStep(step, "save")) {
+    return Action.store("note", "milk");
+  }
+
+  if (isStep(step, "load")) {
+    return Action.load("note", loaded());
+  }
+
+  if (isStep(step, "load other")) {
+    return Action.load("other", loaded());
+  }
+
+  if (isStep(step, "open")) {
+    return Action.readFile("notes.txt", opened());
+  }
+
+  if (isStep(step, "write")) {
+    return Action.writeFile("notes.txt", "milk", written());
+  }
+
+  if (isStep(step, "fetch")) {
+    return Action.request(HttpRequest.get("https://example.com/notes"), fetched());
+  }
+
+  if (isStep(step, "both")) {
+    return Action.batch(Vec.from([
+      Action.readFile("a.txt", opened()),
+      Action.readFile("b.txt", opened()),
+    ]));
+  }
+
+  if (isStep(step, "quit")) {
+    return Action.quit();
+  }
+
+  return Action.none();
+}
+
+let view(log: String): Element<String> { return Element.text(log); }
+
+let app(): Driver<String, String> {
+  return Driver.new(String.new(), Program.of(Box.new(update), Box.new(view)), Size.of(40.0, 2.0));
+}
+
+test "an action other than nothing asks for work" {
+  let timer: Action<String> = Action.after(ms(10), String.from("x"));
+  assert(!timer.isNone());
+  let quit: Action<String> = Action.quit();
+  assert(!Action.batch(Vec.from([Action.none(), quit])).isNone());
+  let copied: Action<String> = Action.copyText("x");
+  assert(copied is .CopyText { text } && text == String.from("x"));
+}
+
+test "a timer fires at its time and not before, in time order" {
+  let mut driver = app();
+  driver.send(String.from("set"));
+  driver.advance(ms(99));
+  assert(driver.model() == String.from("set;"));
+  driver.advance(ms(1));
+  assert(driver.model() == String.from("set;early;"));
+  driver.advance(ms(1000));
+  assert(driver.model() == String.from("set;early;chained;late;"));
+}
+
+test "a timer set by a timer's message within the time fires too" {
+  let mut driver = app();
+  driver.send(String.from("set"));
+  driver.advance(ms(160));
+  assert(driver.model() == String.from("set;early;chained;"));
+}
+
+test "the clipboard and the store answer at once" {
+  let mut driver = app();
+  driver.send(String.from("copy"));
+  driver.send(String.from("paste"));
+  driver.send(String.from("load"));
+  driver.send(String.from("save"));
+  driver.send(String.from("load"));
+  driver.send(String.from("load other"));
+
+  assert(driver.model()
+    == String.from("copy;paste;pasted clip;load;nothing stored;save;load;loaded milk;load other;nothing stored;"));
+
+  assert(driver.clipboard() == String.from("clip"));
+  assert(driver.stored("note") == said("milk"));
+}
+
+test "a file read waits for its reply, and a failure reaches it" {
+  let mut driver = app();
+  driver.send(String.from("open"));
+  assert(driver.pending() == String.from("read notes.txt"));
+  assert(driver.replyText(0, "milk"));
+  assert(driver.pending() == String.new());
+  driver.send(String.from("open"));
+  assert(driver.replyFailure(0, "no such file"));
+  assert(!driver.replyText(0, "late"));
+  assert(driver.model() == String.from("open;read milk;open;failed no such file;"));
+}
+
+test "a write and a request wait for theirs" {
+  let mut driver = app();
+  driver.send(String.from("write"));
+  driver.send(String.from("fetch"));
+  assert(driver.pending() == String.from("write notes.txt\nrequest GET https://example.com/notes"));
+  assert(!driver.replyText(1, "not a response"));
+  assert(driver.replyResponse(1, HttpResponse.of(200, "milk")));
+  assert(driver.replyDone(0));
+  assert(driver.model() == String.from("write;fetch;status 200 milk;written;"));
+}
+
+test "the actions of a batch wait apart" {
+  let mut driver = app();
+  driver.send(String.from("both"));
+  assert(driver.pending() == String.from("read a.txt\nread b.txt"));
+  assert(driver.replyText(1, "b"));
+  assert(driver.replyText(0, "a"));
+  assert(driver.model() == String.from("both;read b;read a;"));
+}
+
+test "quit is kept" {
+  let mut driver = app();
+  assert(!driver.quitted());
+  driver.send(String.from("quit"));
+  assert(driver.quitted());
+  assert(Slice.len(driver.actions()) == 1);
+}
+
+test "a request has a method, headers and a body" {
+  let request = HttpRequest.post("https://example.com", "\{}").header("Accept", "text/plain");
+  assert(request.method == String.from("POST"));
+  assert(Vec.len(request.headers) == 1);
+  assert(request.body == String.from("\{}"));
+}

@@ -1,5 +1,6 @@
 import diagnostic:catalog(diagnosticCodeCatalog, explainDiagnosticCode);
 import diagnostic:render(renderHuman, renderMachine);
+import project:known(privateTypes);
 
 
 let sourcesOf(path: str, text: str): SourceMap {
@@ -88,4 +89,143 @@ test "a render error names the file or the range" {
   };
 
   assert(invalid.message() == "range 2..9 is invalid for source `a.sr`");
+}
+
+// R0023's text names every type only the standard library may name
+// (04 §11.02.16).
+test "acceptsR0023TextNamingEveryPrivateType" {
+  let .Some(entry) = explainDiagnosticCode("R0023") else { panic("R0023 is in the catalog"); };
+
+  let text = "{entry.summary} {entry.cause}";
+
+  let names = privateTypes();
+
+  for (let name in names) {
+    assert(text.contains("`{name}`"));
+  }
+}
+
+// Every code `src/` emits is in the catalog: the string literals shaped
+// like a code, in every file but the catalog's own.
+test "acceptsEveryEmittedCodeAsInTheCatalog" {
+  let missing = uncataloguedCodes(cataloguedCodes());
+  assert(Vec.len(missing) == 0);
+}
+
+test "rejectsACatalogWithoutAnEmittedCode" {
+  let all = cataloguedCodes();
+  let mut kept: Vec<String> = Vec.new();
+
+  for (let code in all) {
+    if (code != "P0001") {
+      Vec.push(mut kept, code.clone());
+    }
+  }
+
+  let missing = uncataloguedCodes(kept);
+  assert(Vec.len(missing) == 1 && missing[0] == "P0001");
+}
+
+let cataloguedCodes(): Vec<String> {
+  let mut codes: Vec<String> = Vec.new();
+
+  let catalog = diagnosticCodeCatalog();
+
+  for (let entry in catalog) {
+    Vec.push(mut codes, entry.code.clone());
+  }
+
+  return codes;
+}
+
+// The codes `src/` emits that `catalogued` lacks, each once.
+let uncataloguedCodes(catalogued: Vec<String>): Vec<String> {
+  let mut emitted: Vec<String> = Vec.new();
+  let mut folders: Vec<String> = Vec.from([String.from("src")]);
+
+  while (Vec.len(folders) > 0) {
+    let folder = Vec.remove(mut folders, Vec.len(folders) - 1);
+
+    let entries = Result.unwrap(Directory.list(folder));
+
+    for (let entry in entries) {
+      if (entry.kind is .Folder) {
+        Vec.push(mut folders, entry.path.text.clone());
+      }
+      else if (entry.name.endsWith(".sr") && entry.name != "catalog.sr") {
+        let text = Result.unwrap(File.readText(entry.path.text));
+        codeLiterals(mut emitted, text);
+      }
+    }
+  }
+
+  let mut missing: Vec<String> = Vec.new();
+
+  for (let code in emitted) {
+    if (!listed(catalogued, code) && !listed(missing, code)) {
+      Vec.push(mut missing, code.clone());
+    }
+  }
+
+  return missing;
+}
+
+let listed(codes: Vec<String>, code: str): bool {
+  for (let found in codes) {
+    if (found == code) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The string literals of `text` shaped like a diagnostic code: `"X0000"`
+// with X a code's letter.
+let codeLiterals(mut codes: Vec<String>, text: str): unit {
+  let letters = "LPRTOUAFBMW";
+  let mut start: usize = 0;
+
+  while (start + 7 <= String.len(text)) {
+    let first = String.byteAt(text, start);
+    let letter = String.byteAt(text, start + 1);
+
+    if (first == b'"' && String.byteAt(text, start + 6) == b'"' && isLetter(letters, letter) && digitsAt(text, start + 2)) {
+      let .Some(code) = text.slice(start + 1, start + 6) else { panic("a code is ASCII"); };
+
+      Vec.push(mut codes, String.from(code));
+    }
+
+    start = start + 1;
+  }
+}
+
+let isLetter(letters: str, byte: u8): bool {
+  let mut index: usize = 0;
+
+  while (index < String.len(letters)) {
+    if (String.byteAt(letters, index) == byte) {
+      return true;
+    }
+
+    index = index + 1;
+  }
+
+  return false;
+}
+
+let digitsAt(text: str, at: usize): bool {
+  let mut index = at;
+
+  while (index < at + 4) {
+    let byte = String.byteAt(text, index);
+
+    if (byte < b'0' || byte > b'9') {
+      return false;
+    }
+
+    index = index + 1;
+  }
+
+  return true;
 }

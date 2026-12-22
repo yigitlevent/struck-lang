@@ -1,0 +1,220 @@
+// `struck context`: SAI `context.render` with every page joined, as Struck
+// source or SAI's JSON (05 §13.04 "Project context").
+import command_line(projectRoot, usageError, writeStdout);
+import command_line:api(remove, revision);
+import command_line:graph(targetOf);
+import sai(maximumMaxBytes, maximumMaxItems, saiError);
+
+
+// `struck context`: the exit status.
+export let runContext(arguments: ContextArgs): i32 {
+  let located = projectRoot(arguments.root.clone(), "context");
+
+  if (located is .Err(code)) {
+    return code;
+  }
+
+  let root = Result.unwrap(move located);
+  let mut given: usize = 0;
+
+  if (Option.isSome(arguments.path)) {
+    given = given + 1;
+  }
+
+  if (Option.isSome(arguments.symbol)) {
+    given = given + 1;
+  }
+
+  if (Option.isSome(arguments.module)) {
+    given = given + 1;
+  }
+
+  if (Option.isSome(arguments.changed)) {
+    given = given + 1;
+  }
+
+  if (given != 1) {
+    return contextUsage("give one of a path, `--symbol`, `--module` and `--changed`");
+  }
+
+  let sai = Sai.newest(root.clone());
+
+  let format = if (arguments.json) {
+    ContextFormat.Json
+  }
+  else {
+    ContextFormat.Struck
+  };
+
+  let mut params = ContextRenderParams {
+    path: arguments.path.clone();
+    module: arguments.module.clone();
+    symbol: Option.None;
+    base: Option.None;
+    format: Option.Some { value: format };
+    sources: Option.None;
+    outputBudget: Option.Some {
+      value: OutputBudgetRequest {
+        maxBytes: Option.Some { value: maximumMaxBytes() };
+        maxItems: Option.Some { value: maximumMaxItems() };
+      };
+    };
+    continuation: Option.None;
+    expectedSnapshot: Option.None;
+  };
+
+  if (arguments.symbol is .Some(name)) {
+    let found = targetOf(sai, root, name);
+
+    if (found is .Err(message)) {
+      return contextUsage(message);
+    }
+
+    let target = Result.unwrap(move found);
+
+    if (target is .Symbol { symbol }) {
+      params.symbol = Option.Some { value: symbol.clone() };
+    }
+    else {
+      return contextUsage("`{name}` is not a symbol");
+    }
+  }
+
+  let mut copies: Vec<String> = Vec.new();
+
+  if (arguments.changed is .Some(name)) {
+    let made = revision(root, name);
+
+    if (made is .Err(message)) {
+      return contextUsage(message);
+    }
+
+    let path = Result.unwrap(move made);
+
+    params.base = Option.Some {
+      value: ChangeBase { root: Option.Some { value: path.clone() }; sources: Option.None };
+    };
+
+    Vec.push(mut copies, move path);
+  }
+
+  let result = whole(sai, move params);
+  remove(copies);
+
+  if (result is .Err(message)) {
+    return contextUsage(message);
+  }
+
+  let rendered = Result.unwrap(move result);
+
+  if (arguments.json) {
+    match (rendered.toJson().write()) {
+      | Ok { value }  => { writeStdout("{value}\n"); }
+      | Err { error } => { return contextUsage(String.of(error)); }
+    };
+  }
+  else {
+    let text = itemsText(rendered);
+    writeStdout(text);
+  }
+
+  return 0;
+}
+
+let contextUsage(message: str): i32 {
+  Console.error("struck context: {message}");
+  return usageError();
+}
+
+// Every page of `context.render`, joined.
+let whole(sai: Sai, move mut params: ContextRenderParams): Result<ContextRenderResult, String> {
+  let mut items: Vec<ContextItem> = Vec.new();
+  let mut diagnostics: Vec<Diagnostic> = Vec.new();
+  let mut format: Option<ContextFormat> = Option.None;
+  let mut meta: Option<ResultMeta> = Option.None;
+  let mut more = true;
+
+  while (more) {
+    let answered = sai.call(SaiRequest.ContextRender { params: params.clone() });
+
+    if (answered is .Err(error)) {
+      return Result.Err { error: saiError(error) };
+    }
+
+    let response = Result.unwrap(move answered);
+
+    let .ContextRender { result: page } = response else {
+      return Result.Err { error: String.from("SAI answered another method") };
+    };
+
+    for (let item in page.items) {
+      Vec.push(mut items, item.clone());
+    }
+
+    for (let diagnostic in page.diagnostics) {
+      Vec.push(mut diagnostics, diagnostic.clone());
+    }
+
+    if (Option.isNone(format)) {
+      format = Option.Some { value: page.format.clone() };
+    }
+
+    meta = Option.Some { value: page.meta.clone() };
+
+    if (page.meta.continuation is .Some(token)) {
+      params.continuation = Option.Some { value: token.clone() };
+    }
+    else {
+      more = false;
+    }
+  }
+
+  let .Some { value: shownFormat } = format else {
+    return Result.Err { error: String.from("no result") };
+  };
+
+  let .Some { value: shownMeta } = meta else {
+    return Result.Err { error: String.from("no result") };
+  };
+
+  return Result.Ok {
+    value: ContextRenderResult {
+      format: shownFormat;
+      diagnostics: diagnostics;
+      items: items;
+      meta: shownMeta;
+    };
+  };
+}
+
+// The items as source: each file's path as a comment above its first item,
+// and a blank line between items.
+let itemsText(result: ContextRenderResult): String {
+  let mut text = String.new();
+  let mut path: Option<String> = Option.None;
+
+  for (let item in result.items) {
+    let mut same = false;
+
+    if (path is .Some(current)) {
+      same = current == item.path;
+    }
+
+    if (same) {
+      String.push(mut text, "\n");
+    }
+    else {
+      if (Option.isSome(path)) {
+        String.push(mut text, "\n");
+      }
+
+      String.push(mut text, "// {item.path}\n");
+      path = Option.Some { value: item.path.clone() };
+    }
+
+    String.push(mut text, item.text);
+    String.push(mut text, "\n");
+  }
+
+  return text;
+}

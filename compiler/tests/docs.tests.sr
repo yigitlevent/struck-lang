@@ -1,0 +1,376 @@
+import docs:test_helpers(anchorsOf, citationProblems, designPages, docsRoot, exists, fileName, filesWith, folderOf, hasText, isOutsideLink, joinWith, linkTargets, normalized, proseLines, readText, roadmapPages, shown, sitePages, tail, withoutCodeSpans);
+
+
+// The design pages in `docs/design/` are the language reference. These
+// tests keep them reachable and timeless: every link between pages leads to
+// a page and a heading, every section the code cites exists, no page links
+// to a plan, the roadmap or a draft, no page says when something happens,
+// `docs/SUMMARY.md` lists the docs site's pages, and the site highlights the
+// lexer's keywords.
+
+// Every page of the site, with the pages that are not design pages.
+let allSitePages(): Vec<String> {
+  let mut pages = sitePages();
+  let roadmap = roadmapPages();
+
+  for (let page in roadmap) {
+    Vec.push(mut pages, page.clone());
+  }
+
+  return pages;
+}
+
+test "rejectsDesignLinksToPlansAndTheRoadmap" {
+  let mut found: Vec<String> = Vec.new();
+  let pages = sitePages();
+
+  for (let page in pages) {
+    let text = readText(page);
+    let lines = proseLines(text);
+
+    for (let line in lines) {
+      let targets = linkTargets(line.text);
+
+      for (let target in targets) {
+        if (target.contains("plan/") || target.contains("roadmap")) {
+          Vec.push(mut found, "{shown(page)}:{line.number}: {target}");
+        }
+      }
+    }
+  }
+
+  for (let problem in found) {
+    print(problem);
+  }
+
+  // Plans and the roadmap change all the time; a design page links neither.
+  assert(Vec.len(found) == 0);
+}
+
+// What is wrong with the link `target` on `lineNumber` of `page`, if anything.
+let linkProblem(page: str, lineNumber: usize, target: str): Option<String> {
+  let mut path = String.from(target);
+  let mut anchor = String.new();
+  let hash = target.find("#");
+
+  if (Option.isSome(hash)) {
+    let at = Option.unwrap(move hash);
+    path = String.from(Option.unwrapOr(target.slice(0, at), ""));
+    anchor = tail(target, at + 1);
+  }
+
+  let mut file = String.from(page);
+
+  if (String.len(path) > 0) {
+    file = normalized("{folderOf(page)}/{path}");
+  }
+
+  if (!exists(file)) {
+    return Option.Some { value: "{shown(page)}:{lineNumber}: {target}: no such file" };
+  }
+
+  if (String.len(anchor) > 0 && File.exists(file)) {
+    let anchors = anchorsOf(readText(file));
+
+    if (!hasText(anchors, anchor)) {
+      return Option.Some { value: "{shown(page)}:{lineNumber}: {target}: no such heading" };
+    }
+  }
+
+  return Option.None;
+}
+
+test "acceptsEveryDesignLink" {
+  let mut found: Vec<String> = Vec.new();
+  let pages = sitePages();
+  assert(Vec.len(pages) > 50);
+
+  for (let page in pages) {
+    let text = readText(page);
+    let lines = proseLines(text);
+
+    for (let line in lines) {
+      let outside = withoutCodeSpans(line.text);
+      let targets = linkTargets(outside);
+
+      for (let target in targets) {
+        if (!isOutsideLink(target) && String.len(target) > 0) {
+          let problem = linkProblem(page, line.number, target);
+
+          if (Option.isSome(problem)) {
+            Vec.push(mut found, Option.unwrap(move problem));
+          }
+        }
+      }
+    }
+  }
+
+  for (let problem in found) {
+    print(problem);
+  }
+
+  assert(Vec.len(found) == 0);
+}
+
+// The files whose comments and messages cite the design: the compiler, the
+// editor's extension, the shared tests' folder and the agent guides.
+let citingFiles(): Vec<String> {
+  let mut files: Vec<String> = Vec.new();
+  filesWith("../compiler", "sr srd c h ts md", "fixtures node_modules out .out target", mut files);
+  filesWith("../editors", "sr srd c h ts md", "fixtures node_modules out .out target", mut files);
+  filesWith("../tests", "sr srd c h ts md", "fixtures node_modules out .out target", mut files);
+  Vec.push(mut files, String.from("../AGENTS.md"));
+  return files;
+}
+
+test "acceptsEveryCitedSection" {
+  let files = citingFiles();
+  let found = citationProblems(files);
+
+  for (let problem in found) {
+    print(problem);
+  }
+
+  assert(Vec.len(files) > 100);
+
+  // The citations of the design lead to a section and a heading.
+  assert(Vec.len(found) == 0);
+}
+
+let timeWords(): Array<str, 19> {
+  return [
+    "today",
+    "tomorrow",
+    "yesterday",
+    "yet",
+    "currently",
+    "shipped",
+    "for now",
+    "until then",
+    "at the moment",
+    "so far",
+    "no longer",
+    "in the future",
+    "proposed",
+    "proposal",
+    "planned",
+    "nowadays",
+    "soon",
+    "eventually",
+    "already",
+  ];
+}
+
+// Whether `line` holds `word` with no letter or digit beside it.
+let holdsWhole(line: str, word: str): bool {
+  let mut start: usize = 0;
+  let mut more = true;
+
+  while (more) {
+    let rest = tail(line, start);
+    let found = rest.find(word);
+    more = false;
+
+    if (Option.isSome(found)) {
+      let at = start + Option.unwrap(move found);
+      let end = at + String.len(word);
+      let mut before = true;
+      let mut after = true;
+
+      if (at > 0) {
+        before = !alphanumeric(String.byteAt(line, at - 1));
+      }
+
+      if (end < String.len(line)) {
+        after = !alphanumeric(String.byteAt(line, end));
+      }
+
+      if (before && after) {
+        return true;
+      }
+
+      start = at + 1;
+      more = start < String.len(line);
+    }
+  }
+
+  return false;
+}
+
+let alphanumeric(byte: u8): bool {
+  return
+    (byte >= b'a' && byte <= b'z')
+    || (byte >= b'A' && byte <= b'Z')
+    || (byte >= b'0' && byte <= b'9');
+}
+
+test "rejectsTimeWordsInDesignPages" {
+  let words = timeWords();
+  let mut found: Vec<String> = Vec.new();
+  let pages = designPages();
+  assert(Vec.len(pages) > 50);
+
+  for (let page in pages) {
+    // The version history says when each change came: it is the one page
+    // about time.
+    if (!fileName(page).endsWith("changelog.md")) {
+      let text = readText(page);
+      let lines = proseLines(text);
+
+      for (let line in lines) {
+        let plain = withoutCodeSpans(line.text).toAsciiLower();
+
+        for (let word in words) {
+          if (holdsWhole(plain, word)) {
+            Vec.push(mut found, "{shown(page)}:{line.number}: \"{word}\"");
+          }
+        }
+      }
+    }
+  }
+
+  for (let problem in found) {
+    print(problem);
+  }
+
+  // A design page states the design, never when a thing was or will be
+  // built.
+  assert(Vec.len(found) == 0);
+}
+
+test "acceptsEveryPageInTheSiteSummary" {
+  let docs = docsRoot();
+  let text = readText("{docs}/SUMMARY.md");
+  let mut listed: Vec<String> = Vec.new();
+
+  for (let line in text.lines()) {
+    let targets = linkTargets(line);
+
+    for (let target in targets) {
+      Vec.push(mut listed, normalized("{docs}/{target}"));
+    }
+  }
+
+  let mut site: Vec<String> = Vec.new();
+  let pages = allSitePages();
+
+  for (let page in pages) {
+    Vec.push(mut site, normalized(page));
+  }
+
+  let mut missing: Vec<String> = Vec.new();
+  let mut extra: Vec<String> = Vec.new();
+
+  for (let page in site) {
+    if (!hasText(listed, page)) {
+      Vec.push(mut missing, shown(page));
+    }
+  }
+
+  for (let page in listed) {
+    if (!hasText(site, page)) {
+      Vec.push(mut extra, shown(page));
+    }
+  }
+
+  for (let page in missing) {
+    print("missing from docs/SUMMARY.md: {page}");
+  }
+
+  for (let page in extra) {
+    print("in docs/SUMMARY.md, not a site page: {page}");
+  }
+
+  // `docs/SUMMARY.md` lists the site's pages and nothing else (no plan).
+  assert(Vec.len(site) > 50);
+  assert(Vec.len(missing) == 0 && Vec.len(extra) == 0);
+}
+
+// The keywords the lexer spells: the `if (text == "word")` lines of
+// `keywordOf`.
+let lexerKeywords(): Vec<String> {
+  let text = readText("../compiler/src/lexer/helpers.sr");
+  let mut words: Vec<String> = Vec.new();
+
+  for (let line in text.lines()) {
+    let trimmed = line.trim();
+
+    if (trimmed.startsWith("if (text == \"")) {
+      let rest = tail(trimmed, String.len("if (text == \""));
+      let end = rest.find("\"");
+
+      if (Option.isSome(end)) {
+        Vec.push(mut words, String.from(Option.unwrapOr(rest.slice(0, Option.unwrap(move end)), "")));
+      }
+    }
+  }
+
+  return words;
+}
+
+// The words the site's script highlights as keywords: the quoted words of
+// its `var KEYWORDS = …;`.
+let highlightedKeywords(): Vec<String> {
+  let text = readText("../docs/struck-highlight.js");
+  let after = text.find("var KEYWORDS =");
+  let mut words: Vec<String> = Vec.new();
+
+  if (Option.isNone(after)) {
+    panic("docs/struck-highlight.js has `var KEYWORDS = ...;`");
+  }
+
+  let rest = tail(text, Option.unwrap(move after) + String.len("var KEYWORDS ="));
+  let stop = rest.find(";");
+
+  if (Option.isNone(stop)) {
+    panic("docs/struck-highlight.js has `var KEYWORDS = ...;`");
+  }
+
+  let list = String.from(Option.unwrapOr(rest.slice(0, Option.unwrap(move stop)), ""));
+  let mut index: usize = 0;
+
+  for (let part in list.split("\"")) {
+    if (index % 2 == 1) {
+      for (let word in part.split(" ")) {
+        if (String.len(word.trim()) > 0 && !hasText(words, word.trim())) {
+          Vec.push(mut words, String.from(word.trim()));
+        }
+      }
+    }
+
+    index = index + 1;
+  }
+
+  return words;
+}
+
+test "acceptsTheSiteHighlightingKeywords" {
+  let lexed = lexerKeywords();
+  let highlighted = highlightedKeywords();
+  let mut missing: Vec<String> = Vec.new();
+  let mut extra: Vec<String> = Vec.new();
+
+  for (let word in lexed) {
+    if (!hasText(highlighted, word)) {
+      Vec.push(mut missing, word.clone());
+    }
+  }
+
+  for (let word in highlighted) {
+    if (!hasText(lexed, word)) {
+      Vec.push(mut extra, word.clone());
+    }
+  }
+
+  assert(Vec.len(lexed) > 0);
+
+  // docs/struck-highlight.js highlights the lexer's keywords.
+  if (Vec.len(missing) > 0 || Vec.len(extra) > 0) {
+    let absent = joinWith(missing, " ");
+    let unknown = joinWith(extra, " ");
+    print("missing: {absent}");
+    print("not keywords: {unknown}");
+  }
+
+  assert(Vec.len(missing) == 0 && Vec.len(extra) == 0);
+}
