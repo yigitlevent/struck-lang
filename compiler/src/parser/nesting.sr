@@ -3,7 +3,7 @@
 // P0027. Each block of an `if`, an `else`, a loop, an `unsafe`, a `match`
 // arm, a lambda or a nested function is one level; a function's own body, a
 // block with no statements (`{ side * side }`), an `else` block that holds
-// only an `if`, and a `match` are none.
+// only an `if`, a `match`, and what follows a let-else are none.
 
 // Levels past which a block is the warning W0003.
 let nestingWarning(): usize { return 5; }
@@ -70,7 +70,7 @@ let nestingOf(mut found: Vec<Diagnostic>, function: Function, source: SourceFile
 // `visit_block` of the depth walk: a block that holds only a value nests
 // nothing.
 let visitBlock(mut depth: Depth, block: Block): unit {
-  let level: usize = if (block.holdsOnlyValue()) {
+  let level: usize = if (block.holdsOnlyValue() && !endsInLetElse(block)) {
     0
   }
   else {
@@ -90,6 +90,17 @@ let visitBlock(mut depth: Depth, block: Block): unit {
 
   walkBlock(mut depth, block);
   depth.level = depth.level - level;
+}
+
+// Whether the block's value is the `match` of a let-else: the parser puts the
+// statements and the value written after a let-else into that `match`.
+let endsInLetElse(block: Block): bool {
+  if (block.tail is Some { value: tail }) {
+    let kind: View<ExpressionKind> = tail.kind;
+    return kind is Match { scrutinee: _, arms: arms } && Vec.len(arms) > 0 && arms[0].fromLetElse;
+  }
+
+  return false;
 }
 
 // `visit_statement` of the depth walk: an `else` block that holds only an
@@ -251,12 +262,19 @@ let walkExpression(mut depth: Depth, expression: Expression): unit {
     | Match { scrutinee, arms } => {
         walkExpression(mut depth, scrutinee);
 
-        for (let arm in arms) {
-          if (arm.guard is Some { value: guard }) {
+        for (let at in 0..Vec.len(arms)) {
+          if (arms[at].guard is Some { value: guard }) {
             walkExpression(mut depth, guard);
           }
 
-          visitBlock(mut depth, arm.block);
+          // The first arm of a let-else is what is written after it, in the
+          // same block.
+          if (arms[at].fromLetElse && at == 0) {
+            walkBlock(mut depth, arms[at].block);
+          }
+          else {
+            visitBlock(mut depth, arms[at].block);
+          }
         }
       }
     | Variant { name: _, payload } => {
