@@ -1,0 +1,181 @@
+import player(endCopy, fork, isRaw, openPlayer, raised, resize, seen, send, taken, typed, waited);
+import terminal(Cells, Input, Options, Session);
+
+
+let texts(given: Vec<Input>): String {
+  let mut out = String.new();
+
+  for (let input in given) {
+    String.push(mut out, "{input.text()};");
+  }
+
+  return out;
+}
+
+// What a read of up to `millis` milliseconds gives.
+let inputs(mut session: Session, millis: i64): String {
+  let shown: String = match (session.read(Duration.fromMillis(millis))) {
+    | Ok(given) => { texts(given) }
+    | Err(_)    => { String.from("error") }
+  };
+
+  return shown;
+}
+
+let opened(path: str, options: Options): Session {
+  let session: Session = match (Session.openAt(path, options)) {
+    | Ok(made) => { made }
+    | Err(_)   => { panic("the terminal didn't open") }
+  };
+
+  return session;
+}
+
+// Whether the terminal is raw and was sent the options while a session on it
+// is open; the session is dropped at the end.
+let isRawWhileOpen(path: str): bool {
+  let session = opened(path, Options.fullScreen());
+  return isRaw() && seen() == Options.fullScreen().on();
+}
+
+// Whether a second session is refused while one is open, and leaves it.
+let isRefusedWhileOpen(path: str): bool {
+  let first = opened(path, Options.inline());
+  return Session.openAt(path, Options.inline()) is .Err(IoError.AlreadyExists) && isRaw();
+}
+
+test "the terminal is raw while the session is open, and its options are on" {
+  let path = openPlayer();
+  assert(!isRaw());
+  assert(isRawWhileOpen(path));
+  assert(!isRaw() && seen() == Options.fullScreen().off());
+}
+
+test "a session closed gives the terminal back once, then reads and writes nothing" {
+  let path = openPlayer();
+  let mut session = opened(path, Options.inline());
+  let on = seen();
+  session.close();
+  session.close();
+  assert(!isRaw() && seen() == Options.inline().off());
+  assert(Result.isErr(session.write("a")) && inputs(mut session, 0) == String.from("error"));
+}
+
+test "keys are read as they come" {
+  let path = openPlayer();
+  let mut session = opened(path, Options.inline());
+  assert(typed("aé\u{1B}[A\u{3}"));
+  assert(inputs(mut session, 1000) == String.from("a;é;up;ctrl+c;"));
+  assert(typed("\u{1B}"));
+  assert(inputs(mut session, 1000) == String.from("escape;"));
+}
+
+test "a read ends when its time runs out" {
+  let path = openPlayer();
+  let mut session = opened(path, Options.inline());
+  let start = Instant.now();
+  assert(inputs(mut session, 80) == String.new());
+  let took = start.elapsed().asMillis();
+  assert(took >= 79 && took < 1000);
+  assert(inputs(mut session, 0) == String.new());
+}
+
+test "text is written as it is" {
+  let path = openPlayer();
+  let mut session = opened(path, Options.inline());
+  let on = seen();
+  assert(Result.isOk(session.write("one\r\n\u{1B}[2Jé")));
+  assert(seen() == String.from("one\r\n\u{1B}[2Jé"));
+}
+
+test "a new size ends the wait" {
+  let path = openPlayer();
+  let mut session = opened(path, Options.inline());
+  assert(session.size() == Cells.of(80, 24));
+  resize(100, 30);
+  assert(typed("a"));
+  assert(inputs(mut session, 1000) == String.from("resize 100x30;a;"));
+  assert(session.size() == Cells.of(100, 30));
+}
+
+test "one session is open at a time, and a file is no terminal" {
+  let path = openPlayer();
+  assert(isRefusedWhileOpen(path));
+  assert(Session.openAt("struck.json", Options.inline()) is .Err(IoError.NotFound));
+  assert(Session.openAt("/dev/pts/none", Options.inline()) is .Err(IoError.NotFound));
+  let again = opened(path, Options.inline());
+  assert(isRaw());
+}
+
+test "a signal that ends the program gives the terminal back first" {
+  let path = openPlayer();
+  let signals: Array<i32, 4> = [15, 1, 2, 6];
+
+  for (let index in 0..4) {
+    let child = fork();
+
+    if (child == 0) {
+      let session = opened(path, Options.fullScreen());
+      raised(signals[index]);
+      endCopy(3);
+    }
+
+    assert(waited(child) == 1000 + signals[index]);
+    assert(!isRaw());
+    assert(seen() == "{Options.fullScreen().on()}{Options.fullScreen().off()}");
+  }
+}
+
+test "a suspended session gives the terminal back and takes it again" {
+  let path = openPlayer();
+  let child = fork();
+
+  if (child == 0) {
+    let mut session = opened(path, Options.fullScreen());
+    let suspended = session.suspend();
+    // The key may come with the resize or after it.
+    let mut given = inputs(mut session, 1000);
+
+    if (!given.endsWith("q;")) {
+      String.push(mut given, inputs(mut session, 3000));
+    }
+
+    if (Result.isOk(suspended) && given.startsWith("resize ") && given.endsWith(";q;")) {
+      session.close();
+      endCopy(0);
+    }
+
+    endCopy(4);
+  }
+
+  assert(waited(child) == 2020);
+  assert(!isRaw());
+  assert(seen() == "{Options.fullScreen().on()}{Options.fullScreen().off()}");
+  send(child, 18);
+  assert(seen() == Options.fullScreen().on() && isRaw());
+  assert(typed("q"));
+  assert(waited(child) == 0 && !isRaw());
+}
+
+test "a program stopped from outside takes the terminal again when it continues" {
+  let path = openPlayer();
+  let child = fork();
+
+  if (child == 0) {
+    let mut session = opened(path, Options.inline());
+    raised(19);
+
+    if (inputs(mut session, 1000).startsWith("resize ") && isRaw()) {
+      session.close();
+      endCopy(0);
+    }
+
+    endCopy(4);
+  }
+
+  assert(waited(child) == 2019);
+  taken();
+  assert(!isRaw());
+  send(child, 18);
+  assert(waited(child) == 0 && !isRaw());
+}
