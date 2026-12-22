@@ -1,0 +1,186 @@
+import driver(screenOf);
+
+
+// The model is the last message.
+let replace(mut model: String, step: String): Action<String> {
+  model = step.clone();
+  return Action.none();
+}
+
+let said(text: str): String { return String.from(text); }
+
+// The grid rows of a screen, each between its frame's `|`s.
+let rows(screen: String): Vec<String> {
+  let mut out: Vec<String> = Vec.new();
+  let mut inside = false;
+  let all = screen.lines();
+
+  for (let line in all) {
+    if (line.startsWith("+")) {
+      inside = !inside;
+    }
+    else if (inside) {
+      let chars: Vec<char> = String.chars(line) |> Sequence.collect();
+      let mut row = String.new();
+
+      for (let index in 1..Vec.len(chars) - 1) {
+        String.push(mut row, "{chars[index]}");
+      }
+
+      Vec.push(mut out, move row);
+    }
+  }
+
+  return out;
+}
+
+let start(move view: Box<dyn Fn(String) -> Element<String> @effects(alloc)>, width: f32, height: f32): Driver<String, String> {
+  return Driver.new(String.new(), Program.of(Box.new(replace), move view), Size.of(width, height));
+}
+
+let buttons(model: String): Element<String> {
+  return Element.column(Vec.from([button("go", "Go", said("went"))]));
+}
+
+test "a button gives its message for a click, Enter and Space" {
+  let mut driver = start(Box.new(buttons), 8.0, 1.0);
+  assert(rows(driver.screen())[0] == String.from("[ Go ]  "));
+  assert(driver.clickKey("go"));
+  assert(driver.model() == String.from("went"));
+  driver.send(String.new());
+  assert(driver.focusKey("go"));
+  driver.press(Key.Char { value: ' ' });
+  assert(driver.model() == String.from("went"));
+}
+
+let boxes(model: String): Element<String> {
+  let checked = model == String.from("on");
+  let mut next = said("on");
+
+  if (checked) {
+    next = said("off");
+  }
+
+  return Element.column(Vec.from([checkbox("milk", "Milk", checked, move next)]));
+}
+
+test "a checkbox shows its state and gives its message" {
+  let mut driver = start(Box.new(boxes), 8.0, 1.0);
+  assert(rows(driver.screen())[0] == String.from("[ ] Milk"));
+  assert(driver.clickKey("milk"));
+  assert(rows(driver.screen())[0] == String.from("[x] Milk"));
+  driver.press(Key.Char { value: ' ' });
+  assert(rows(driver.screen())[0] == String.from("[x] Milk"));
+  assert(driver.focusKey("milk"));
+  driver.press(Key.Char { value: ' ' });
+  assert(driver.model() == String.from("off"));
+}
+
+let radios(model: String): Element<String> {
+  let a = radio("a", "Tea", model == String.from("a"), said("a"));
+  let b = radio("b", "Coffee", model == String.from("b"), said("b"));
+  return Element.column(Vec.from([a, b]));
+}
+
+test "a radio shows whether it is chosen and gives its message" {
+  let mut driver = start(Box.new(radios), 10.0, 2.0);
+  assert(driver.clickKey("b"));
+  let shown = rows(driver.screen());
+  assert(shown[0] == String.from("( ) Tea   ") && shown[1] == String.from("(•) Coffee"));
+}
+
+test "progress fills its cells by its fraction, kept from 0 to 1" {
+  let half: Element<String> = progress(0.5, 10);
+  assert(rows(screenOf(half, Size.of(14.0, 1.0)))[0] == String.from("█████░░░░░ 50%"));
+  let over: Element<String> = progress(1.5, 4);
+  assert(rows(screenOf(over, Size.of(9.0, 1.0)))[0] == String.from("████ 100%"));
+  let under: Element<String> = progress(-1.0, 4);
+  assert(rows(screenOf(under, Size.of(7.0, 1.0)))[0] == String.from("░░░░ 0%"));
+}
+
+let tabbed(model: String): Element<String> {
+  let names: Array<str, 3> = ["One", "Two", "Three"];
+  let mut selected: usize = 0;
+
+  if (model == String.from("tab 1")) {
+    selected = 1;
+  }
+
+  if (model == String.from("tab 2")) {
+    selected = 2;
+  }
+
+  return Element.column(Vec.from([
+    tabs("tabs", names, selected, Box.new((index: usize) => Option.Some("tab {index}"))),
+  ]));
+}
+
+test "tabs show the selected one and pick another by a click or an arrow" {
+  let mut driver = start(Box.new(tabbed), 17.0, 1.0);
+  assert(rows(driver.screen())[0] == String.from("[One] Two  Three "));
+  assert(driver.clickKey("tabs.2"));
+  assert(driver.model() == String.from("tab 2"));
+  assert(rows(driver.screen())[0] == String.from(" One  Two [Three]"));
+  assert(driver.focusKey("tabs"));
+  driver.press(Key.Right);
+  assert(driver.model() == String.from("tab 2"));
+  driver.press(Key.Left);
+  assert(driver.model() == String.from("tab 1"));
+  driver.press(Key.Home);
+  assert(driver.model() == String.from("tab 0"));
+}
+
+let listed(model: String): Element<String> {
+  let items: Vec<String> = Vec.from([said("apples"), said("bread"), said("milk")]);
+  let mut selected: Option<usize> = Option.None;
+
+  if (model == String.from("pick 0")) {
+    selected = Option.Some(0);
+  }
+
+  if (model == String.from("pick 1")) {
+    selected = Option.Some(1);
+  }
+
+  if (model == String.from("pick 2")) {
+    selected = Option.Some(2);
+  }
+
+  return Element.column(Vec.from([
+    list("shop", items, selected, Box.new((index: usize) => Option.Some("pick {index}"))),
+  ]));
+}
+
+test "a list marks its selection and moves it with a click and the arrows" {
+  let mut driver = start(Box.new(listed), 8.0, 3.0);
+  assert(rows(driver.screen()) == Vec.from([said("  apples"), said("  bread "), said("  milk  ")]));
+  assert(driver.focusKey("shop"));
+  driver.press(Key.Down);
+  assert(driver.model() == String.from("pick 0"));
+  driver.press(Key.Down);
+  driver.press(Key.Down);
+  driver.press(Key.Down);
+  assert(driver.model() == String.from("pick 2"));
+  assert(rows(driver.screen())[2] == String.from("> milk  "));
+  driver.press(Key.Up);
+  assert(driver.model() == String.from("pick 1"));
+  driver.press(Key.End);
+  assert(driver.model() == String.from("pick 2"));
+  assert(driver.clickKey("shop.0"));
+  assert(driver.model() == String.from("pick 0"));
+}
+
+test "a table sizes each column to its longest cell, under a ruled header" {
+  let headers: Array<str, 2> = ["Name", "Qty"];
+
+  let cells: Vec<Vec<String>> = Vec.from([
+    Vec.from([said("milk"), said("2")]),
+    Vec.from([said("bread"), said("10")]),
+  ]);
+
+  let shown: Element<String> = dataTable("stock", headers, cells);
+  let drawn = rows(screenOf(shown, Size.of(9.0, 4.0)));
+
+  assert(drawn
+    == Vec.from([said("Name  Qty"), said("─────────"), said("milk  2  "), said("bread 10 ")]));
+}

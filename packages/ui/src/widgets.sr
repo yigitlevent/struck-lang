@@ -1,0 +1,247 @@
+// The shared widgets (04 plan decision 6): functions that build elements.
+// What changes as the user works is a value in the model the widget is
+// given, and the message its handler gives.
+
+// `[ label ]`, which gives `message` for a click, Enter or Space.
+export let button<Msg: Clone>(key: str, label: str, move message: Msg): Element<Msg> {
+  return Element.text("[ {label} ]").key(key).focusable().foreground(Paint.Tone {
+    tone: Tone.Accent;
+  }).onClick(move message);
+}
+
+// `[x] label` when `checked`, `[ ] label` when not; `toggled` for a click,
+// Enter or Space.
+export let checkbox<Msg: Clone>(key: str, label: str, checked: bool, move toggled: Msg): Element<Msg> {
+  let mut mark = String.from(" ");
+
+  if (checked) {
+    mark = String.from("x");
+  }
+
+  return Element.text("[{mark}] {label}").key(key).focusable().onClick(move toggled);
+}
+
+// `(•) label` when `selected`, `( ) label` when not; `chosen` for a click,
+// Enter or Space.
+export let radio<Msg: Clone>(key: str, label: str, selected: bool, move chosen: Msg): Element<Msg> {
+  let mut mark = String.from(" ");
+
+  if (selected) {
+    mark = String.from("•");
+  }
+
+  return Element.text("({mark}) {label}").key(key).focusable().onClick(move chosen);
+}
+
+// A bar of `cells` cells, as many filled as `fraction` of them, then the
+// percentage. `fraction` is kept from 0 to 1.
+export let progress<Msg>(fraction: f32, cells: usize): Element<Msg> {
+  let mut part = fraction;
+
+  if (part < 0.0) {
+    part = 0.0;
+  }
+
+  if (part > 1.0) {
+    part = 1.0;
+  }
+
+  let filled = usize.fromLossy(Math.floor(part * f32.fromLossy(cells) + 0.5));
+  let mut bar = String.new();
+
+  for (let index in 0..cells) {
+    if (index < filled) {
+      String.push(mut bar, "█");
+    }
+    else {
+      String.push(mut bar, "░");
+    }
+  }
+
+  let percent = i64.fromLossy(Math.floor(part * 100.0 + 0.5));
+  return Element.text("{bar} {percent}%");
+}
+
+// A row of `labels`, the selected one in brackets. A click on a tab, or
+// Left, Right, Home and End while the row has the focus, gives what
+// `picked` returns for the tab's index. Tab `i` is keyed `key.i`.
+export let tabs<Msg: Clone>(key: str, labels: Slice<str>, selected: usize, move picked: Box<dyn Fn(usize) -> Option<Msg> @effects(alloc)>): Element<Msg> {
+  let count = Slice.len(labels);
+  let mut children: Vec<Element<Msg>> = Vec.new();
+  let mut index: usize = 0;
+
+  for (let label in labels) {
+    let mut shown = Element.text(" {label} ").key("{key}.{index}");
+
+    if (index == selected) {
+      shown = Element.text("[{label}]").key("{key}.{index}").bold();
+    }
+
+    if (picked(index) is .Some { value: message }) {
+      shown = shown.onClick(message.clone());
+    }
+
+    Vec.push(mut children, move shown);
+    index = index + 1;
+  }
+
+  let moves = arrows(picked, selected, count, Key.Left, Key.Right);
+  return Element.row(move children).key(key).onKey(move moves);
+}
+
+// A column of `items`, the selected one marked `> `. A click on an item, or
+// Up, Down, Home and End while the list has the focus, gives what `picked`
+// returns for the item's index; with nothing selected, Down picks the
+// first. Item `i` is keyed `key.i`.
+export let list<Msg: Clone>(key: str, items: Slice<String>, selected: Option<usize>, move picked: Box<dyn Fn(usize) -> Option<Msg> @effects(alloc)>): Element<Msg> {
+  let count = Slice.len(items);
+  let mut children: Vec<Element<Msg>> = Vec.new();
+  let mut index: usize = 0;
+
+  for (let item in items) {
+    let mut shown = Element.text("  {item}").key("{key}.{index}");
+
+    if (selected is .Some { value: at } && at == index) {
+      shown = Element.text("> {item}").key("{key}.{index}").foreground(Paint.Tone {
+        tone: Tone.Accent;
+      });
+    }
+
+    if (picked(index) is .Some { value: message }) {
+      shown = shown.onClick(message.clone());
+    }
+
+    Vec.push(mut children, move shown);
+    index = index + 1;
+  }
+
+  let mut moves: Box<dyn Fn(KeyPress) -> Option<Msg> @effects(alloc)> = arrows(picked, 0, count, Key.Up, Key.Down);
+
+  if (selected is .Some { value: at }) {
+    moves = arrows(picked, at, count, Key.Up, Key.Down);
+  }
+  else {
+    let first = picked(0);
+    let last = lastOf(picked, count);
+
+    moves = Box.new(move (press: KeyPress) => {
+      let mut out: Option<Msg> = Option.None;
+
+      if (press.key == Key.Down || press.key == Key.Home) {
+        out = first.clone();
+      }
+      else if (press.key == Key.Up || press.key == Key.End) {
+        out = last.clone();
+      }
+
+      return out;
+    });
+  }
+
+  return Element.column(move children).key(key).onKey(move moves);
+}
+
+// What `picked` gives for the last of `count`, if there is one.
+let lastOf<Msg>(picked: Box<dyn Fn(usize) -> Option<Msg> @effects(alloc)>, count: usize): Option<Msg> {
+  if (count == 0) {
+    return Option.None;
+  }
+
+  return picked(count - 1);
+}
+
+// A key handler that moves a selection at `at` of `count`: `back` to the
+// one before, `on` to the one after, Home to the first, End to the last,
+// none past either end.
+let arrows<Msg: Clone>(picked: Box<dyn Fn(usize) -> Option<Msg> @effects(alloc)>, at: usize, count: usize, back: Key, on: Key): Box<dyn Fn(KeyPress) -> Option<Msg> @effects(alloc)> {
+  let mut before: Option<Msg> = Option.None;
+  let mut after: Option<Msg> = Option.None;
+  let mut first: Option<Msg> = Option.None;
+
+  if (at > 0) {
+    before = picked(at - 1);
+  }
+
+  if (at + 1 < count) {
+    after = picked(at + 1);
+  }
+
+  if (count > 0 && at != 0) {
+    first = picked(0);
+  }
+
+  let mut last: Option<Msg> = Option.None;
+
+  if (count > 0 && at != count - 1) {
+    last = picked(count - 1);
+  }
+
+  return Box.new(move (press: KeyPress) => {
+    let mut out: Option<Msg> = Option.None;
+
+    if (press.key == back) {
+      out = before.clone();
+    }
+    else if (press.key == on) {
+      out = after.clone();
+    }
+    else if (press.key == Key.Home) {
+      out = first.clone();
+    }
+    else if (press.key == Key.End) {
+      out = last.clone();
+    }
+
+    return out;
+  });
+}
+
+// `headers` over `rows`, each column as wide as its longest cell, a unit
+// between columns, and a rule under the headers.
+export let dataTable<Msg>(key: str, headers: Slice<str>, rows: Slice<Vec<String>>): Element<Msg> {
+  let columns = Slice.len(headers);
+  let mut widths: Vec<f32> = Vec.new();
+
+  for (let column in 0..columns) {
+    let mut widest = String.chars(headers[column]) |> Sequence.count();
+
+    for (let row in rows) {
+      if (column < Vec.len(row)) {
+        let length = String.chars(row[column]) |> Sequence.count();
+
+        if (length > widest) {
+          widest = length;
+        }
+      }
+    }
+
+    Vec.push(mut widths, f32.fromLossy(widest));
+  }
+
+  let mut heads: Vec<Element<Msg>> = Vec.new();
+
+  for (let column in 0..columns) {
+    Vec.push(mut heads, Element.text(headers[column]).width(Length.fixed(widths[column])).bold());
+  }
+
+  let line = Border.sides(Line.None, Line.None, Line.Plain, Line.None);
+  let mut lines: Vec<Element<Msg>> = Vec.from([Element.row(move heads).gap(1.0).border(line)]);
+
+  for (let row in rows) {
+    let mut cells: Vec<Element<Msg>> = Vec.new();
+
+    for (let column in 0..columns) {
+      let mut text = String.new();
+
+      if (column < Vec.len(row)) {
+        text = row[column].clone();
+      }
+
+      Vec.push(mut cells, Element.text(text).width(Length.fixed(widths[column])));
+    }
+
+    Vec.push(mut lines, Element.row(move cells).gap(1.0));
+  }
+
+  return Element.column(move lines).key(key);
+}
