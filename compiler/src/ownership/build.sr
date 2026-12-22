@@ -551,90 +551,94 @@ export let collectBindings(pattern: Pattern, path: Option<Vec<String>>, copied: 
   let kind: View<PatternKind> = pattern.kind;
   let value = bindingValue(copied);
 
-  if (kind is .Reference { mutable: mutable, name: name }) {
-    Vec.push(mut out, PatternBinding {
-      node: pattern.id;
-      span: pattern.span;
-      name: name.clone();
-      mode: BindingKind.Ref { mutable: mutable };
-      path: path.clone();
-    });
-  }
-  else if (kind is .Binding { name: name }) {
-    Vec.push(mut out, PatternBinding {
-      node: pattern.id;
-      span: pattern.span;
-      name: name.clone();
-      mode: value;
-      path: path.clone();
-    });
-  }
-  else if (kind is .Variant { path: _, payload: payload }) {
-    // `Circle c` binds the whole payload: the matched place itself.
-    if (payload is .Binding { name: name, id: node, span: span }) {
-      Vec.push(mut out, PatternBinding {
-        node: node;
-        span: span;
-        name: name.clone();
-        mode: value;
-        path: path.clone();
-      });
-    }
-    else if (payload is .Record { fields: record }) {
-      collectFieldBindings(record, path, copied, mut out);
-    }
-  }
-  else if (kind is .Record { fields: record }) {
-    collectFieldBindings(record, path, copied, mut out);
-  }
-  else if (kind is .Tuple { elements: elements }) {
-    for (let element in elements) {
-      collectBindings(element, Option.None, copied, mut out);
-    }
-  }
-  else if (kind is .Move { pattern: inner }) {
-    collectBindings(inner, path, false, mut out);
-  }
-  // Each pattern binds the same names on the same nodes (06 §15.05
-  // "Or-patterns"): the first pattern's, reaching the whole scrutinee where
-  // the patterns reach different parts.
-  else if (kind is .Or { patterns: alternatives }) {
-    let mut first: Vec<PatternBinding> = Vec.new();
-    let mut rest: Vec<PatternBinding> = Vec.new();
-    let mut index: usize = 0;
-
-    for (let alternative in alternatives) {
-      if (index == 0) {
-        collectBindings(alternative, path.clone(), copied, mut first);
+  match (kind) {
+    | .Reference { mutable: mutable, name: name } => {
+        Vec.push(mut out, PatternBinding {
+          node: pattern.id;
+          span: pattern.span;
+          name: name.clone();
+          mode: BindingKind.Ref { mutable: mutable };
+          path: path.clone();
+        });
       }
-      else {
-        collectBindings(alternative, path.clone(), copied, mut rest);
+    | .Binding { name: name } => {
+        Vec.push(mut out, PatternBinding {
+          node: pattern.id;
+          span: pattern.span;
+          name: name.clone();
+          mode: value;
+          path: path.clone();
+        });
       }
-
-      index = index + 1;
-    }
-
-    for (let binding in Vec.drain(mut first)) {
-      let mut differs = false;
-
-      for (let other in rest) {
-        if (other.node == binding.node && other.path != binding.path) {
-          differs = true;
+    | .Variant { path: _, payload: payload } => {
+        // `Circle c` binds the whole payload: the matched place itself.
+        if (payload is .Binding { name: name, id: node, span: span }) {
+          Vec.push(mut out, PatternBinding {
+            node: node;
+            span: span;
+            name: name.clone();
+            mode: value;
+            path: path.clone();
+          });
+        }
+        else if (payload is .Record { fields: record }) {
+          collectFieldBindings(record, path, copied, mut out);
         }
       }
-
-      let mut resolved = binding;
-
-      if (differs) {
-        resolved.path = Option.None;
+    | .Record { fields: record } => {
+        collectFieldBindings(record, path, copied, mut out);
       }
+    | .Tuple { elements: elements } => {
+        for (let element in elements) {
+          collectBindings(element, Option.None, copied, mut out);
+        }
+      }
+    | .Move { pattern: inner } => {
+        collectBindings(inner, path, false, mut out);
+      }
+    // Each pattern binds the same names on the same nodes (06 §15.05
+    // "Or-patterns"): the first pattern's, reaching the whole scrutinee where
+    // the patterns reach different parts.
+    | .Or { patterns: alternatives } => {
+        let mut first: Vec<PatternBinding> = Vec.new();
+        let mut rest: Vec<PatternBinding> = Vec.new();
+        let mut index: usize = 0;
 
-      Vec.push(mut out, move resolved);
-    }
-  }
-  else if (kind is .Copy { pattern: inner }) {
-    collectBindings(inner, path, true, mut out);
-  }
+        for (let alternative in alternatives) {
+          if (index == 0) {
+            collectBindings(alternative, path.clone(), copied, mut first);
+          }
+          else {
+            collectBindings(alternative, path.clone(), copied, mut rest);
+          }
+
+          index = index + 1;
+        }
+
+        for (let binding in Vec.drain(mut first)) {
+          let mut differs = false;
+
+          for (let other in rest) {
+            if (other.node == binding.node && other.path != binding.path) {
+              differs = true;
+            }
+          }
+
+          let mut resolved = binding;
+
+          if (differs) {
+            resolved.path = Option.None;
+          }
+
+          Vec.push(mut out, move resolved);
+        }
+      }
+    | .Copy { pattern: inner } => {
+        collectBindings(inner, path, true, mut out);
+      }
+    | .Literal
+    | .Ignore => {}
+  };
 }
 
 // How a binding binds its value: copied under `copy`, moved otherwise.

@@ -216,67 +216,96 @@ let statementFacts(module: IrModule, function: IrFunction, locator: Locator, inl
   let loc = statement.loc;
   let kind: View<StatementKind> = statement.kind;
 
-  if (kind is .Assign { place: _, value }) {
-    valueFacts(module, function, locator, inlined, value, loc, mut out);
-  }
-  else if (kind is .Resize { buffer: _, old: _, new: _, ok: _ }) {
-    Vec.push(mut out, factOf(function, locator, inlined, "allocation", loc, String.from("a buffer resize: it allocates, grows or frees")));
-  }
-  else if (kind is .TableResize { row: _, columns: _, count: _, old: _, new: _, ok: _ }) {
-    Vec.push(mut out, factOf(function, locator, inlined, "allocation", loc, String.from("a table's columns resized: they allocate, grow or free")));
-  }
+  match (kind) {
+    | .Assign { place: _, value } => {
+        valueFacts(module, function, locator, inlined, value, loc, mut out);
+      }
+    | .Resize { buffer: _, old: _, new: _, ok: _ } => {
+        Vec.push(mut out, factOf(function, locator, inlined, "allocation", loc, String.from("a buffer resize: it allocates, grows or frees")));
+      }
+    | .TableResize { row: _, columns: _, count: _, old: _, new: _, ok: _ } => {
+        Vec.push(mut out, factOf(function, locator, inlined, "allocation", loc, String.from("a table's columns resized: they allocate, grow or free")));
+      }
+    | .Drop
+    | .Free
+    | .MoveSlots
+    | .AtomicStore => {}
+  };
 }
 
 let valueFacts(module: IrModule, function: IrFunction, locator: Locator, inlined: Option<Loc>, value: Rvalue, loc: Option<Loc>, mut out: Vec<Fact>): unit {
-  if (value is .Aggregate { kind, operands }) {
-    if (kind is .Box) {
-      let mut detail = String.from("a box");
+  match (value) {
+    | .Aggregate { kind, operands } => {
+        if (kind is .Box) {
+          let mut detail = String.from("a box");
 
-      if (Vec.len(operands) > 1) {
-        detail = String.from("a box in an arena");
+          if (Vec.len(operands) > 1) {
+            detail = String.from("a box in an arena");
+          }
+
+          Vec.push(mut out, factOf(function, locator, inlined, "allocation", loc, detail));
+        }
+        else {
+          for (let operand in operands) {
+            movedFact(module, function, locator, inlined, operand, loc, mut out);
+          }
+        }
       }
-
-      Vec.push(mut out, factOf(function, locator, inlined, "allocation", loc, detail));
-    }
-    else {
-      for (let operand in operands) {
+    | .Reserve { ty, arena: _ } => {
+        let shown = sourceType(module, ty);
+        Vec.push(mut out, factOf(function, locator, inlined, "allocation", loc, "memory set aside for a `{shown}` (a `try` form)"));
+      }
+    | .Use { operand } => {
         movedFact(module, function, locator, inlined, operand, loc, mut out);
       }
-    }
-  }
-  else if (value is .Reserve { ty, arena: _ }) {
-    let shown = sourceType(module, ty);
-    Vec.push(mut out, factOf(function, locator, inlined, "allocation", loc, "memory set aside for a `{shown}` (a `try` form)"));
-  }
-  else if (value is .Use { operand }) {
-    movedFact(module, function, locator, inlined, operand, loc, mut out);
-  }
+    | .Binary
+    | .Checked
+    | .Unary
+    | .Compare
+    | .Cast
+    | .Ref
+    | .Repeat
+    | .Discriminant
+    | .MakeDyn
+    | .Length
+    | .EmptyBuffer
+    | .MakeSlice
+    | .AtomicLoad
+    | .AtomicRmw
+    | .CompareExchange
+    | .Column => {}
+  };
 }
 
 let terminatorFacts(module: IrModule, function: IrFunction, locator: Locator, catalog: Vec<ProjectKnown>, inlined: Option<Loc>, terminator: IrTerminator, tested: bool, mut out: Vec<Fact>): unit {
   let loc = terminator.loc;
   let kind: View<TerminatorKind> = terminator.kind;
 
-  if (kind is .Call { callee, args, destination: _, next: _ }) {
-    callFacts(module, function, locator, catalog, inlined, callee, args, loc, mut out);
-  }
-  else if (kind is .Return { value }) {
-    movedFact(module, function, locator, inlined, value, loc, mut out);
-  }
-  else if (kind is .Abort { kind: cause }) {
-    if (cause is .Bounds { index, length: _ }) {
-      let mut detail = String.from("kept: the index is only known at run time");
-
-      if (tested) {
-        detail = String.from("tested once before the loop");
+  match (kind) {
+    | .Call { callee, args, destination: _, next: _ } => {
+        callFacts(module, function, locator, catalog, inlined, callee, args, loc, mut out);
       }
-      else if (index is .Const { value: _ }) {
-        detail = String.from("kept: the length is only known at run time");
+    | .Return { value } => {
+        movedFact(module, function, locator, inlined, value, loc, mut out);
       }
+    | .Abort { kind: cause } => {
+        if (cause is .Bounds { index, length: _ }) {
+          let mut detail = String.from("kept: the index is only known at run time");
 
-      Vec.push(mut out, factOf(function, locator, inlined, "bounds check", loc, detail));
-    }
-  }
+          if (tested) {
+            detail = String.from("tested once before the loop");
+          }
+          else if (index is .Const { value: _ }) {
+            detail = String.from("kept: the length is only known at run time");
+          }
+
+          Vec.push(mut out, factOf(function, locator, inlined, "bounds check", loc, detail));
+        }
+      }
+    | .Goto
+    | .Branch
+    | .Switch => {}
+  };
 }
 
 let callFacts(module: IrModule, function: IrFunction, locator: Locator, catalog: Vec<ProjectKnown>, inlined: Option<Loc>, callee: Callee, args: Vec<Operand>, loc: Option<Loc>, mut out: Vec<Fact>): unit {
@@ -284,19 +313,21 @@ let callFacts(module: IrModule, function: IrFunction, locator: Locator, catalog:
     movedFact(module, function, locator, inlined, arg, loc, mut out);
   }
 
-  if (callee is .Direct { symbol }) {
-    if (allocatingPreludeOperation(module, catalog, symbol) is .Some(name)) {
-      Vec.push(mut out, factOf(function, locator, inlined, "allocation", loc, "a call to `{name}`, which allocates"));
-    }
+  match (callee) {
+    | .Direct { symbol } => {
+        if (allocatingPreludeOperation(module, catalog, symbol) is .Some(name)) {
+          Vec.push(mut out, factOf(function, locator, inlined, "allocation", loc, "a call to `{name}`, which allocates"));
+        }
 
-    Vec.push(mut out, factOf(function, locator, inlined, "static call", loc, "`{sourceName(symbol)}`"));
-  }
-  else if (callee is .Indirect { pointer: _ }) {
-    Vec.push(mut out, factOf(function, locator, inlined, "dynamic call", loc, String.from("through a function value")));
-  }
-  else if (callee is .Dynamic { slot }) {
-    Vec.push(mut out, factOf(function, locator, inlined, "dynamic call", loc, "through a `dyn` value's vtable, slot {slot}"));
-  }
+        Vec.push(mut out, factOf(function, locator, inlined, "static call", loc, "`{sourceName(symbol)}`"));
+      }
+    | .Indirect { pointer: _ } => {
+        Vec.push(mut out, factOf(function, locator, inlined, "dynamic call", loc, String.from("through a function value")));
+      }
+    | .Dynamic { slot } => {
+        Vec.push(mut out, factOf(function, locator, inlined, "dynamic call", loc, "through a `dyn` value's vtable, slot {slot}"));
+      }
+  };
 }
 
 // A copy or move of a whole local that lives in memory: a `memcpy` of its

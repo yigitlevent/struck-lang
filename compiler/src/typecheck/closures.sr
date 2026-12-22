@@ -166,27 +166,43 @@ impl MutatedLocals = {
   let mutate(mut this, checker: TypeChecker, project: ResolvedProject, expression: Expression): unit {
     let kind: View<ExpressionKind> = expression.kind;
 
-    if (kind is Field { value: value, name: _ }) {
-      this.mutate(checker, project, value);
-    }
-    else if (kind is Index { value: value, index: _ }) {
-      this.mutate(checker, project, value);
-    }
-    else if (kind is Unary { operator: operator, operand: operand }) {
-      if (operator is .Dereference) {
-        this.mutate(checker, project, operand);
-      }
-    }
-    else if (kind is Name { name: _ }) {
-      let module: View<ResolvedModule> = project.modules[this.moduleIndex];
-      let target = checker.references.get(project.referenceIndex, module.key(expression.id));
-
-      if (target is .Some(reference)) {
-        if (reference is Local { name: _, declaration: _, node: node }) {
-          OrderedSet.insert(mut this.mutated, node);
+    match (kind) {
+      | Field { value: value, name: _ } => {
+          this.mutate(checker, project, value);
         }
-      }
-    }
+      | Index { value: value, index: _ } => {
+          this.mutate(checker, project, value);
+        }
+      | Unary { operator: operator, operand: operand } => {
+          if (operator is .Dereference) {
+            this.mutate(checker, project, operand);
+          }
+        }
+      | Name { name: _ } => {
+          let module: View<ResolvedModule> = project.modules[this.moduleIndex];
+          let target = checker.references.get(project.referenceIndex, module.key(expression.id));
+
+          if (target is .Some(reference)) {
+            if (reference is Local { name: _, declaration: _, node: node }) {
+              OrderedSet.insert(mut this.mutated, node);
+            }
+          }
+        }
+      | Literal
+      | ArrayLiteral
+      | Binary
+      | Call
+      | Range
+      | Tuple
+      | Record
+      | Lambda
+      | If
+      | Match
+      | Placeholder
+      | Turbofish
+      | Variant
+      | Is => {}
+    };
   }
 
   let visitBlock(mut this, checker: TypeChecker, project: ResolvedProject, block: Block): unit {
@@ -287,31 +303,48 @@ impl MutatedLocals = {
   let visitExpression(mut this, checker: TypeChecker, project: ResolvedProject, expression: Expression): unit {
     let kind: View<ExpressionKind> = expression.kind;
 
-    if (kind is Unary { operator: operator, operand: operand }) {
-      if (operator is .BorrowMutable || operator is .Mut) {
-        this.mutate(checker, project, operand);
-      }
-    }
-    else if (kind is Call { callee: callee, arguments: _ }) {
-      let calleeKind: View<ExpressionKind> = callee.kind;
-
-      if (calleeKind is Field { value: value, name: name }) {
-        let module: View<ResolvedModule> = project.modules[this.moduleIndex];
-        let receiver = UnorderedMap.get(checker.output.expressionTypes, module.key(value.id));
-
-        if (receiver is .Some(ty)) {
-          if (checker.mutatesReceiver(project, ty.clone(), name.clone())) {
-            this.mutate(checker, project, value);
+    match (kind) {
+      | Unary { operator: operator, operand: operand } => {
+          if (operator is .BorrowMutable || operator is .Mut) {
+            this.mutate(checker, project, operand);
           }
         }
-      }
-    }
-    else if (kind is Lambda { isMove: isMove, parameters: _, body: _, parameterSpans: _ }) {
-      // A nested `move` lambda mutates its own copy of a capture.
-      if (isMove) {
-        return;
-      }
-    }
+      | Call { callee: callee, arguments: _ } => {
+          let calleeKind: View<ExpressionKind> = callee.kind;
+
+          if (calleeKind is Field { value: value, name: name }) {
+            let module: View<ResolvedModule> = project.modules[this.moduleIndex];
+            let receiver = UnorderedMap.get(checker.output.expressionTypes, module.key(value.id));
+
+            if (receiver is .Some(ty)) {
+              if (checker.mutatesReceiver(project, ty.clone(), name.clone())) {
+                this.mutate(checker, project, value);
+              }
+            }
+          }
+        }
+      | Lambda { isMove: isMove, parameters: _, body: _, parameterSpans: _ } => {
+          // A nested `move` lambda mutates its own copy of a capture.
+          if (isMove) {
+            return;
+          }
+        }
+      | Literal
+      | ArrayLiteral
+      | Name
+      | Binary
+      | Field
+      | Index
+      | Range
+      | Tuple
+      | Record
+      | If
+      | Match
+      | Placeholder
+      | Turbofish
+      | Variant
+      | Is => {}
+    };
 
     this.walkExpression(checker, project, expression);
   }
@@ -421,20 +454,40 @@ impl TypeChecker = {
       let resolved = this.resolveType(project, given.clone());
       let mut candidates: Option<Vec<Type>> = Option.None;
 
-      if (resolved is DynamicFunction { parameters: listed, result: _, effects: _, capabilities: _ }) {
-        candidates = Option.Some(listed.clone());
-      }
-      else if (resolved is Function { parameters: listed, result: _ }) {
-        candidates = Option.Some(listed.clone());
-      }
-      else if (resolved is Variable { id: variable }) {
-        let bound = this.variableFnBound(project, variable);
+      match (resolved) {
+        | DynamicFunction { parameters: listed, result: _, effects: _, capabilities: _ } => {
+            candidates = Option.Some(listed.clone());
+          }
+        | Function { parameters: listed, result: _ } => {
+            candidates = Option.Some(listed.clone());
+          }
+        | Variable { id: variable } => {
+            let bound = this.variableFnBound(project, variable);
 
-        if (bound is .Some(pair)) {
-          let (listed, pairPart1) = pair.clone();
-          candidates = Option.Some(listed.clone());
-        }
-      }
+            if (bound is .Some(pair)) {
+              let (listed, pairPart1) = pair.clone();
+              candidates = Option.Some(listed.clone());
+            }
+          }
+        | Unit
+        | Never
+        | Bool
+        | Char
+        | Str
+        | Integer
+        | Isize
+        | Usize
+        | Float
+        | Named
+        | Parameter
+        | Reference
+        | Tuple
+        | Closure
+        | DynamicTrait
+        | Projection
+        | Length
+        | Error => {}
+      };
 
       if (candidates is .Some(listed)) {
         if (Vec.len(listed) == Vec.len(parameters)) {
@@ -492,20 +545,40 @@ impl TypeChecker = {
     if (expected is .Some(given)) {
       let resolved = this.resolveType(project, given.clone());
 
-      if (resolved is DynamicFunction { parameters: _, result: fixed, effects: _, capabilities: _ }) {
-        expectedResult = Option.Some(fixed.clone());
-      }
-      else if (resolved is Function { parameters: _, result: fixed }) {
-        expectedResult = Option.Some(fixed.clone());
-      }
-      else if (resolved is Variable { id: variable }) {
-        let bound = this.variableFnBound(project, variable);
+      match (resolved) {
+        | DynamicFunction { parameters: _, result: fixed, effects: _, capabilities: _ } => {
+            expectedResult = Option.Some(fixed.clone());
+          }
+        | Function { parameters: _, result: fixed } => {
+            expectedResult = Option.Some(fixed.clone());
+          }
+        | Variable { id: variable } => {
+            let bound = this.variableFnBound(project, variable);
 
-        if (bound is .Some(pair)) {
-          let (pairPart0, fixed) = pair.clone();
-          expectedResult = Option.Some(fixed.clone());
-        }
-      }
+            if (bound is .Some(pair)) {
+              let (pairPart0, fixed) = pair.clone();
+              expectedResult = Option.Some(fixed.clone());
+            }
+          }
+        | Unit
+        | Never
+        | Bool
+        | Char
+        | Str
+        | Integer
+        | Isize
+        | Usize
+        | Float
+        | Named
+        | Parameter
+        | Reference
+        | Tuple
+        | Closure
+        | DynamicTrait
+        | Projection
+        | Length
+        | Error => {}
+      };
     }
 
     if (expectedResult is .Some(fixed)) {

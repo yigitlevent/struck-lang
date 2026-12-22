@@ -143,44 +143,46 @@ impl TypeChecker = {
     let mut ty: Type = Type.Error;
     let mut field: Option<String> = Option.None;
 
-    if (payload is .None) {
-      let fields = this.variantFieldTypes(project, union, index);
+    match (payload) {
+      | .None => {
+          let fields = this.variantFieldTypes(project, union, index);
 
-      if (Vec.len(fields) > 0) {
-        let mut names: Vec<String> = Vec.new();
+          if (Vec.len(fields) > 0) {
+            let mut names: Vec<String> = Vec.new();
 
-        for (let entry in fields) {
-          let (fieldName, _) = entry.clone();
-          Vec.push(mut names, fieldName.clone());
+            for (let entry in fields) {
+              let (fieldName, _) = entry.clone();
+              Vec.push(mut names, fieldName.clone());
+            }
+
+            let listed = joinWith(names, "; ");
+            this.error("T0023", "variant `{union.key.name}.{name}` requires a record payload: `.{name} \{ {listed} }`", move range);
+            return Type.Error;
+          }
+
+          ty = unionType;
         }
+      | .Record { fields: fields } => {
+          ty = this.inferRecordOf(project, moduleIndex, expression, Option.Some {
+            value: variant.clone();
+          }, fields, Option.Some { value: unionType });
+        }
+      | .Positional { arguments: arguments } => {
+          let positional = this.positionalField(project, moduleIndex, expression, union, index, Vec.len(arguments));
 
-        let listed = joinWith(names, "; ");
-        this.error("T0023", "variant `{union.key.name}.{name}` requires a record payload: `.{name} \{ {listed} }`", move range);
-        return Type.Error;
-      }
+          if (positional is .Some { value: fieldName }) {
+            ty = this.inferPositionalRecord(project, moduleIndex, expression, variant.clone(), fieldName.clone(), arguments[0], Option.Some {
+              value: unionType;
+            });
 
-      ty = unionType;
-    }
-    else if (payload is .Record { fields: fields }) {
-      ty = this.inferRecordOf(project, moduleIndex, expression, Option.Some {
-        value: variant.clone();
-      }, fields, Option.Some { value: unionType });
-    }
-    else if (payload is .Positional { arguments: arguments }) {
-      let positional = this.positionalField(project, moduleIndex, expression, union, index, Vec.len(arguments));
-
-      if (positional is .Some { value: fieldName }) {
-        ty = this.inferPositionalRecord(project, moduleIndex, expression, variant.clone(), fieldName.clone(), arguments[0], Option.Some {
-          value: unionType;
-        });
-
-        field = this.singleFieldName(project, union, index);
-      }
-      else {
-        this.checkVariantArguments(project, moduleIndex, payload);
-        return Type.Error;
-      }
-    }
+            field = this.singleFieldName(project, union, index);
+          }
+          else {
+            this.checkVariantArguments(project, moduleIndex, payload);
+            return Type.Error;
+          }
+        }
+    };
 
     NodeMap.insert(mut this.output.writtenVariants, module.key(expression.id), WrittenVariant {
       variant: variant;
