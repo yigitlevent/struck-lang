@@ -68,6 +68,7 @@ A message given to `onClick` is bound to a typed local first: a variant value ty
 - **The pointer** reaches the topmost element under it: the last of `layers`, then the deepest. Hover gives `onPointer` `Enter` and `Leave`, the outer element first in and last out, and `Moved` at a place from the element's top left corner, to the nearest element with a pointer handler.
 - **A click** is a primary press and release on the same element with `onClick`. A second click there within 500 ms and a unit is also a double click. A press focuses the deepest element under it that takes the focus, or none.
 - **A drag** is a press that moves more than a unit before its release: it goes to the nearest element of the press with `onDrag` as one `Start`, its `Move`s and one `End`, and is no click.
+- **A scrollbar** is drawn in a scroll's last column when its content is longer than it, the content laid out in the rest: a track (`░`) and a thumb (`█`) as long as the part shown is of the content, at least a unit. A press on the track scrolls a page toward it; a drag of the thumb scrolls in proportion, and is no click.
 - **The wheel** scrolls the deepest scroll under the pointer, from 0 to as far as its content is longer than it. The offset is kept by the scroll's key, or by its path when it has none. Only the vertical wheel scrolls.
 - **A resize** lays the tree out again at the new size; the root fills the screen.
 

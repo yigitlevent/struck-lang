@@ -85,6 +85,7 @@ impl<Model, Msg: Clone> Driver<Model, Msg> = {
           path: Option.unwrap(move moved);
           at: held.at;
           dragging: held.dragging;
+          thumb: held.thumb;
         });
       }
       else {
@@ -845,6 +846,25 @@ let draw<Msg>(element: Element<Msg>, laid: Laid, clip: Clip, width: usize, mut c
       }
     | Scroll { child } => {
         draw(child, laid.children[0], inner, width, mut cells);
+
+        if (barOf(insets(element), laid) is .Some { value: bar }) {
+          let column = i64.fromLossy(bar.column);
+          let mut row = i64.fromLossy(bar.top);
+          let end = i64.fromLossy(bar.top + bar.visible);
+          let thumbStart = i64.fromLossy(bar.thumbTop);
+          let thumbEnd = i64.fromLossy(bar.thumbTop + bar.thumbLength);
+
+          while (row < end) {
+            let mut c = '░';
+
+            if (row >= thumbStart && row < thumbEnd) {
+              c = '█';
+            }
+
+            put(c, column, row, inner, width, mut cells);
+            row = row + 1;
+          }
+        }
       }
     | Spacer => {}
   };
@@ -1566,6 +1586,21 @@ let pointerMoved<Model, Msg: Clone>(mut app: Driver<Model, Msg>, at: Point, mut 
 
   app.hovered = now;
 
+  if (app.pressed is .Some { value: held } && held.thumb is .Some { value: began }) {
+    let path = held.path.clone();
+    let dy = at.y - held.at.y;
+
+    if (barAt(app.tree, app.laid, path) is .Some { value: bar }) {
+      let track = bar.visible - bar.thumbLength;
+
+      if (track > 0.0) {
+        setScroll(mut app, path, began + dy * bar.room / track);
+      }
+    }
+
+    return;
+  }
+
   if (app.pressed is .Some { value: held }) {
     let start = held.at;
     let path = held.path.clone();
@@ -1585,7 +1620,12 @@ let pointerMoved<Model, Msg: Clone>(mut app: Driver<Model, Msg>, at: Point, mut 
       dragTo(app.tree, path, Drag { phase: DragPhase.Move; start: start; at: at }, mut messages);
     }
 
-    app.pressed = Option.Some(Pressed { path: path; at: start; dragging: dragging });
+    app.pressed = Option.Some(Pressed {
+      path: path;
+      at: start;
+      dragging: dragging;
+      thumb: Option.None;
+    });
   }
 }
 
@@ -1611,8 +1651,116 @@ let pressedAt<Model, Msg: Clone>(mut app: Driver<Model, Msg>, at: Point): unit {
   }
 
   let path = Option.unwrap(move found);
+
+  // A press on a scrollbar: on the thumb it starts a drag of it, on the
+  // track it scrolls a page toward the press.
+  if (barAt(app.tree, app.laid, path) is .Some { value: bar }) {
+    if (Math.floor(at.x) == bar.column && at.y >= bar.top && at.y < bar.top + bar.visible) {
+      if (at.y >= bar.thumbTop && at.y < bar.thumbTop + bar.thumbLength) {
+        app.pressed = Option.Some(Pressed {
+          path: path.clone();
+          at: at;
+          dragging: false;
+          thumb: Option.Some(bar.offset);
+        });
+      }
+      else if (at.y < bar.thumbTop) {
+        setScroll(mut app, path, bar.offset - bar.visible);
+        app.pressed = Option.None;
+      }
+      else {
+        setScroll(mut app, path, bar.offset + bar.visible);
+        app.pressed = Option.None;
+      }
+
+      return;
+    }
+  }
+
   app.focus = nearest(app.tree, path, "focus");
-  app.pressed = Option.Some(Pressed { path: path; at: at; dragging: false });
+  app.pressed = Option.Some(Pressed { path: path; at: at; dragging: false; thumb: Option.None });
+}
+
+// The bar of the scroll element at `path`, when it is one and has a bar.
+let barAt<Msg>(tree: Element<Msg>, laid: Laid, path: Slice<usize>): Option<Bar> {
+  if (elementAt(tree, path, 0) is .Some { value: element } && element.kind is .Scroll { child: _ }) {
+    if (laidAt(laid, path, 0) is .Some { value: placed }) {
+      return barOf(insets(element), placed);
+    }
+  }
+
+  return Option.None;
+}
+
+// The bar of a scroll element laid out as `laid`, with `edges` inside its
+// rectangle: none when its content fits. The thumb is as long as the part
+// shown is of the content, at least a unit, and as far down the track as
+// the offset is down the room.
+let barOf(edges: Edges, laid: Laid): Option<Bar> {
+  let inner = inside(laid.rect, edges);
+  let total = laid.extent.height - edges.top - edges.bottom;
+  let visible = inner.height;
+
+  if (total <= visible || visible < 1.0 || Vec.len(laid.children) == 0) {
+    return Option.None;
+  }
+
+  let room = total - visible;
+  let offset = inner.y - laid.children[0].rect.y;
+  let mut length = Math.floor(visible * visible / total + 0.5);
+
+  if (length < 1.0) {
+    length = 1.0;
+  }
+
+  let place = Math.floor(offset / room * (visible - length) + 0.5);
+
+  return Option.Some(Bar {
+    column: inner.x + inner.width - 1.0;
+    top: inner.y;
+    visible: visible;
+    room: room;
+    offset: offset;
+    thumbTop: inner.y + place;
+    thumbLength: length;
+  });
+}
+
+// The scroll element at `path` scrolled to `wanted`, kept from 0 to its
+// room.
+let setScroll<Model, Msg: Clone>(mut app: Driver<Model, Msg>, path: Slice<usize>, wanted: f32): unit {
+  let mut id = String.new();
+  let mut room: f32 = 0.0;
+
+  if (elementAt(app.tree, path, 0) is .Some { value: element }) {
+    id = scrollId(element, path);
+  }
+
+  if (laidAt(app.laid, path, 0) is .Some { value: laid }) {
+    room = laid.extent.height - laid.rect.height;
+  }
+
+  let mut offset = wanted;
+
+  if (offset > room) {
+    offset = room;
+  }
+
+  if (offset < 0.0) {
+    offset = 0.0;
+  }
+
+  let mut kept: Vec<(String, f32)> = Vec.new();
+
+  for (let entry in app.scrolls) {
+    if (entry is (name, value) && name != id) {
+      Vec.push(mut kept, (name.clone(), value));
+    }
+  }
+
+  Vec.push(mut kept, (id, offset));
+  app.scrolls = kept;
+  app.laid = layOut(app.tree, app.size, app.scrolls);
 }
 
 // A primary release: the end of a drag, or a click on the nearest element
@@ -1626,6 +1774,10 @@ let releasedAt<Model, Msg: Clone>(mut app: Driver<Model, Msg>, at: Point, time: 
   }
 
   let press = Option.unwrap(move held);
+
+  if (Option.isSome(press.thumb)) {
+    return;
+  }
 
   if (press.dragging) {
     dragTo(app.tree, press.path.clone(), Drag {
@@ -1712,38 +1864,13 @@ let wheeled<Model, Msg: Clone>(mut app: Driver<Model, Msg>, at: Point, dy: f32):
   }
 
   let prefix: Slice<usize> = path[0..Option.unwrap(move target)];
-  let mut id = String.new();
-  let mut room: f32 = 0.0;
+  let mut current: f32 = 0.0;
 
   if (elementAt(app.tree, prefix, 0) is .Some { value: element }) {
-    id = scrollId(element, prefix);
+    current = offsetOf(app.scrolls, scrollId(element, prefix));
   }
 
-  if (laidAt(app.laid, prefix, 0) is .Some { value: laid }) {
-    room = laid.extent.height - laid.rect.height;
-  }
-
-  let mut offset = offsetOf(app.scrolls, id.clone()) + dy;
-
-  if (offset > room) {
-    offset = room;
-  }
-
-  if (offset < 0.0) {
-    offset = 0.0;
-  }
-
-  let mut kept: Vec<(String, f32)> = Vec.new();
-
-  for (let entry in app.scrolls) {
-    if (entry is (name, value) && name != id) {
-      Vec.push(mut kept, (name.clone(), value));
-    }
-  }
-
-  Vec.push(mut kept, (id, offset));
-  app.scrolls = kept;
-  app.laid = layOut(app.tree, app.size, app.scrolls);
+  setScroll(mut app, prefix, current + dy);
 }
 
 // What the driver does at once for `action`, at `path` in its actions: a

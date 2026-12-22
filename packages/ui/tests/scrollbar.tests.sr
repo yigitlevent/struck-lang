@@ -1,0 +1,114 @@
+let unchanged(mut model: String, step: String): Action<String> { return Action.none(); }
+
+// The grid rows of a screen, each between its frame's `|`s.
+let rows(screen: String): Vec<String> {
+  let mut out: Vec<String> = Vec.new();
+  let mut inside = false;
+  let all = screen.lines();
+
+  for (let line in all) {
+    if (line.startsWith("+")) {
+      inside = !inside;
+    }
+    else if (inside) {
+      let chars: Vec<char> = String.chars(line) |> Sequence.collect();
+      let mut row = String.new();
+
+      for (let index in 1..Vec.len(chars) - 1) {
+        String.push(mut row, "{chars[index]}");
+      }
+
+      Vec.push(mut out, move row);
+    }
+  }
+
+  return out;
+}
+
+// `count` numbered lines in a scroll keyed `log`, four rows high.
+let numbered(count: i32): Element<String> {
+  let mut lines: Vec<Element<String>> = Vec.new();
+  let mut at: i32 = 1;
+
+  while (at <= count) {
+    Vec.push(mut lines, Element.text("line {at}"));
+    at = at + 1;
+  }
+
+  return Element.scroll(Element.column(move lines)).key("log").height(Length.fixed(4.0));
+}
+
+let short(model: String): Element<String> { return numbered(3); }
+
+let long(model: String): Element<String> { return numbered(8); }
+
+let app(): Driver<String, String> {
+  return Driver.new(String.new(), Program.of(Box.new(unchanged), Box.new(long)), Size.of(8.0, 4.0));
+}
+
+test "no bar when the content fits" {
+  let driver = Driver.new(String.new(), Program.of(Box.new(unchanged), Box.new(short)), Size.of(8.0, 4.0));
+  let shown = rows(driver.screen());
+  assert(shown[0] == String.from("line 1  "));
+  let laid: View<Laid> = driver.laid();
+  assert(laid.children[0].rect.width == 8.0);
+}
+
+test "a bar takes the last column, the content the rest" {
+  let driver = app();
+  let shown = rows(driver.screen());
+
+  assert(shown
+    == Vec.from([
+      String.from("line 1 █"),
+      String.from("line 2 █"),
+      String.from("line 3 ░"),
+      String.from("line 4 ░"),
+    ]));
+
+  let laid: View<Laid> = driver.laid();
+  assert(laid.children[0].rect.width == 7.0);
+}
+
+test "the thumb moves with the offset" {
+  let mut driver = app();
+  driver.wheel(1.0, 1.0, 4.0);
+  let shown = rows(driver.screen());
+
+  assert(shown
+    == Vec.from([
+      String.from("line 5 ░"),
+      String.from("line 6 ░"),
+      String.from("line 7 █"),
+      String.from("line 8 █"),
+    ]));
+
+  driver.wheel(1.0, 1.0, -2.0);
+  let middle = rows(driver.screen());
+
+  assert(middle[0] == String.from("line 3 ░")
+    && middle[1] == String.from("line 4 █")
+    && middle[3] == String.from("line 6 ░"));
+}
+
+test "a click on the track scrolls a page" {
+  let mut driver = app();
+  driver.click(7.0, 3.0);
+  assert(driver.scrollOffset("log") == 4.0);
+  driver.click(7.0, 0.0);
+  assert(driver.scrollOffset("log") == 0.0);
+}
+
+test "a drag of the thumb scrolls in proportion" {
+  let mut driver = app();
+  driver.pointerPress(7.0, 0.0);
+  driver.pointerMove(7.0, 1.0);
+  assert(driver.scrollOffset("log") == 2.0);
+  driver.pointerMove(7.0, 5.0);
+  assert(driver.scrollOffset("log") == 4.0);
+  driver.pointerMove(7.0, -3.0);
+  assert(driver.scrollOffset("log") == 0.0);
+  driver.pointerRelease(7.0, -3.0);
+  driver.pointerMove(7.0, 2.0);
+  assert(driver.scrollOffset("log") == 0.0);
+}
