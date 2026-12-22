@@ -56,16 +56,17 @@ A message given to `onClick` is bound to a typed local first: a variant value ty
 | `laid.snapped()` | Every edge rounded to a whole unit, so elements that meet still meet |
 | `Measure` | The trait a backend gives the layout to measure text; `CellMeasure` measures one cell a `char`, as a terminal does, and `wrap` gives its lines |
 | `Patch.between(old, new)` | The patches from one tree to the next, by path: `Replace`, `SetText`, `SetLayout`, `SetLook`, `Insert`, `Remove` and `Move`. Children with keys are matched by key and moved, others by position; handlers are never compared |
-| `Event`, `Key`, `KeyPress`, `Modifiers`, `PointerInput` | What a backend tells the program: a key, text, a paste, the pointer, the window's focus, a resize, each with the time since the program started. The pointer reaches the topmost element under it; a press focuses the deepest element under it that takes keys or text; the wheel scrolls the deepest scroll under it |
+| `Event`, `Key`, `KeyPress`, `Modifiers`, `PointerInput` | What a backend tells the program: a key, text, a paste, the pointer, the window's focus, a resize, each with the time since the program started. The pointer reaches the topmost element under it; a press focuses the deepest element under it that takes the focus; the wheel scrolls the deepest scroll under it |
 | `Size`, `Point`, `Rect` | Sizes and places in a backend's units: cells on a terminal, logical pixels elsewhere |
 | `rect.contains(point)` | Whether the point is inside; the top and left edges count, the bottom and right don't |
 
 ## Who gets an event
 
 - **Keys, text and pastes** go to the focused element, then to each parent up to the root until a handler gives a message. At each element a paste takes its `onPaste`, else its `onText`. A key with no element focused goes to the root; text and a paste go to none.
+- **The focus** goes to an element with a key, text or paste handler, or `.focusable()`. A key no handler gives a message for has a default: Tab moves the focus to the next such element in tree order, depth first, and Shift+Tab to the one before, both wrapping; Enter and Space click the focused element.
 - **The focus** is a path that follows its element through the patches, so a keyed element keeps it when its list is reordered. It is dropped when the element or a parent of it is removed or replaced. The window's focus (`Event.Focus`) leaves the element's unchanged.
 - **The pointer** reaches the topmost element under it: the last of `layers`, then the deepest. Hover gives `onPointer` `Enter` and `Leave`, the outer element first in and last out, and `Moved` at a place from the element's top left corner, to the nearest element with a pointer handler.
-- **A click** is a primary press and release on the same element with `onClick`. A second click there within 500 ms and a unit is also a double click. A press focuses the deepest element under it that takes keys or text, or none.
+- **A click** is a primary press and release on the same element with `onClick`. A second click there within 500 ms and a unit is also a double click. A press focuses the deepest element under it that takes the focus, or none.
 - **A drag** is a press that moves more than a unit before its release: it goes to the nearest element of the press with `onDrag` as one `Start`, its `Move`s and one `End`, and is no click.
 - **The wheel** scrolls the deepest scroll under the pointer, from 0 to as far as its content is longer than it. The offset is kept by the scroll's key, or by its path when it has none. Only the vertical wheel scrolls.
 - **A resize** lays the tree out again at the new size; the root fills the screen.

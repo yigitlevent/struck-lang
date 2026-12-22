@@ -133,7 +133,11 @@ impl<Model, Msg: Clone> Driver<Model, Msg> = {
             path = focused.clone();
           }
 
-          deliver(mut this, path, Input.Pressed { press: press.clone() });
+          let taken = deliver(mut this, path, Input.Pressed { press: press.clone() });
+
+          if (!taken) {
+            pressDefault(mut this, press);
+          }
         }
       | Text { text, at: _ } => {
           if (this.focus is .Some { value: focused }) {
@@ -640,6 +644,10 @@ let outline<Msg>(element: Element<Msg>, laid: Laid, depth: usize, mut out: Strin
 
   if (Option.isSome(element.handlers.paste)) {
     String.push(mut out, " on-paste");
+  }
+
+  if (element.handlers.focusable) {
+    String.push(mut out, " focusable");
   }
 
   let rect = laid.rect;
@@ -1175,11 +1183,110 @@ let keyIn<Msg>(children: Slice<Element<Msg>>, index: usize, path: Slice<usize>, 
 
 // Sends the message the element at `path`, or else the nearest parent of
 // it, gives for `input`.
-let deliver<Model, Msg: Clone>(mut app: Driver<Model, Msg>, path: Vec<usize>, move input: Input): unit {
+let deliver<Model, Msg: Clone>(mut app: Driver<Model, Msg>, path: Vec<usize>, move input: Input): bool {
   let found = bubble(app.tree, path, 0, input);
 
   if (Option.isSome(found)) {
     app.send(Option.unwrap(move found));
+    return true;
+  }
+
+  return false;
+}
+
+// A key no handler gave a message for: Tab moves the focus to the next
+// element that takes it, Shift+Tab to the one before, both wrapping; Enter
+// and Space click the focused element.
+let pressDefault<Model, Msg: Clone>(mut app: Driver<Model, Msg>, press: KeyPress): unit {
+  if (press.key == Key.Tab) {
+    let mut order: Vec<Vec<usize>> = Vec.new();
+    let mut path: Vec<usize> = Vec.new();
+    focusOrder(app.tree, mut path, mut order);
+    let count = Vec.len(order);
+
+    if (count == 0) {
+      return;
+    }
+
+    let mut at: Option<usize> = Option.None;
+    let mut index: usize = 0;
+
+    for (let each in order) {
+      if (app.focus is .Some { value: focused } && focused == each) {
+        at = Option.Some(index);
+      }
+
+      index = index + 1;
+    }
+
+    let mut next: usize = 0;
+
+    if (press.modifiers.shift) {
+      next = count - 1;
+
+      if (at is .Some { value: current } && current > 0) {
+        next = current - 1;
+      }
+    }
+    else if (at is .Some { value: current }) {
+      next = (current + 1) % count;
+    }
+
+    app.focus = Option.Some(order[next].clone());
+    return;
+  }
+
+  if (press.key == Key.Enter || press.key == Key.Char { value: ' ' }) {
+    if (app.focus is .Some { value: focused }) {
+      let path = focused.clone();
+      let message = clickMessage(app.tree, path, false);
+
+      if (Option.isSome(message)) {
+        app.send(Option.unwrap(move message));
+      }
+    }
+  }
+}
+
+// The paths of the elements below `element` that take the focus, depth
+// first, `element` itself at `path`.
+let focusOrder<Msg>(element: Element<Msg>, mut path: Vec<usize>, mut out: Vec<Vec<usize>>): unit {
+  if (element.takesFocus()) {
+    Vec.push(mut out, path.clone());
+  }
+
+  let kind: View<ElementKind<Msg>> = element.kind;
+
+  match (kind) {
+    | Text { text: _ } => {}
+    | Row { children } => {
+        focusOrderIn(children, mut path, mut out);
+      }
+    | Column { children } => {
+        focusOrderIn(children, mut path, mut out);
+      }
+    | Layers { children } => {
+        focusOrderIn(children, mut path, mut out);
+      }
+    | Scroll { child } => {
+        Vec.push(mut path, 0);
+        focusOrder(child, mut path, mut out);
+        let last = Vec.len(path) - 1;
+        let gone = Vec.remove(mut path, last);
+      }
+    | Spacer => {}
+  };
+}
+
+let focusOrderIn<Msg>(children: Slice<Element<Msg>>, mut path: Vec<usize>, mut out: Vec<Vec<usize>>): unit {
+  let mut index: usize = 0;
+
+  for (let child in children) {
+    Vec.push(mut path, index);
+    focusOrder(child, mut path, mut out);
+    let last = Vec.len(path) - 1;
+    let gone = Vec.remove(mut path, last);
+    index = index + 1;
   }
 }
 
@@ -1269,10 +1376,7 @@ let hasHandler<Msg>(element: Element<Msg>, which: str): bool {
     return Option.isSome(handlers.pointer);
   }
 
-  return
-    Option.isSome(handlers.text)
-    || Option.isSome(handlers.key)
-    || Option.isSome(handlers.paste);
+  return element.takesFocus();
 }
 
 // The longest start of `path` whose element has the handler `which`.
@@ -1497,7 +1601,7 @@ let dragTo<Msg>(tree: Element<Msg>, path: Vec<usize>, move drag: Drag, mut messa
 }
 
 // A primary press: kept until its release, and the focus to the deepest
-// element under it that takes keys or text, or to none.
+// element under it that takes the focus, or to none.
 let pressedAt<Model, Msg: Clone>(mut app: Driver<Model, Msg>, at: Point): unit {
   let found = hit(app.laid, at);
 
