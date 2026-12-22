@@ -1,0 +1,229 @@
+import color(Rgb);
+import system(outputIsTerminal);
+
+
+impl Depth = {
+  let detect() {
+    return Depth.of(outputIsTerminal(), variable("NO_COLOR"), variable("COLORTERM"), variable("TERM"));
+  }
+
+  let of(isTerminal, noColor, colorTerm, term) {
+    if (!isTerminal || String.len(noColor) > 0 || String.len(term) == 0 || term == "dumb") {
+      return Depth.None;
+    }
+
+    if (colorTerm == "truecolor" || colorTerm == "24bit" || term.endsWith("-direct")) {
+      return Depth.Full;
+    }
+
+    if (term.contains("256color")) {
+      return Depth.Indexed;
+    }
+
+    return Depth.Sixteen;
+  }
+
+  when Eq {
+    let eq(this, other) {
+      let same: bool = match (this) {
+        | None    => { other is .None }
+        | Sixteen => { other is .Sixteen }
+        | Indexed => { other is .Indexed }
+        | Full    => { other is .Full }
+      };
+
+      return same;
+    }
+  }
+}
+
+impl Style = {
+  let plain() {
+    return Style {
+      foreground: Option.None;
+      background: Option.None;
+      bold: false;
+      italic: false;
+      underline: false;
+      dim: false;
+      reverse: false;
+    };
+  }
+
+  let codes(this, depth) {
+    if (depth == Depth.None) {
+      return String.new();
+    }
+
+    let mut out = String.from("\u{1B}[0");
+
+    if (this.bold) {
+      String.push(mut out, ";1");
+    }
+
+    if (this.dim) {
+      String.push(mut out, ";2");
+    }
+
+    if (this.italic) {
+      String.push(mut out, ";3");
+    }
+
+    if (this.underline) {
+      String.push(mut out, ";4");
+    }
+
+    if (this.reverse) {
+      String.push(mut out, ";7");
+    }
+
+    if (this.foreground is .Some { value: rgb }) {
+      String.push(mut out, colorCode(rgb, depth, 30));
+    }
+
+    if (this.background is .Some { value: rgb }) {
+      String.push(mut out, colorCode(rgb, depth, 40));
+    }
+
+    String.push(mut out, "m");
+    return out;
+  }
+
+  let paint(this, text, depth) {
+    if (depth == Depth.None || this == Style.plain()) {
+      return String.from(text);
+    }
+
+    return "{this.codes(depth)}{text}\u{1B}[0m";
+  }
+
+  when Eq {
+    let eq(this, other) {
+      return
+        this.foreground == other.foreground
+        && this.background == other.background
+        && this.bold == other.bold
+        && this.italic == other.italic
+        && this.underline == other.underline
+        && this.dim == other.dim
+        && this.reverse == other.reverse;
+    }
+  }
+}
+
+// The variable `name` of the environment, empty when there is none.
+let variable(name: str): String {
+  if (Env.get(name) is .Some { value }) {
+    return value.clone();
+  }
+
+  return String.new();
+}
+
+// `rgb` as the part of a style sequence that sets it: a foreground when
+// `first` is 30, a background when it is 40.
+let colorCode(rgb: Rgb, depth: Depth, first: i64): String {
+  let code: String = match (depth) {
+    | None    => { String.new() }
+    | Sixteen => { named(nearestNamed(rgb), first) }
+    | Indexed => { ";{first + 8};5;{nearestIndexed(rgb)}" }
+    | Full    => { ";{first + 8};2;{rgb.r};{rgb.g};{rgb.b}" }
+  };
+
+  return code;
+}
+
+// Color `index` of the 16: the bright ones, from 8, have codes of their own.
+let named(index: i64, first: i64): String {
+  if (index < 8) {
+    return ";{first + index}";
+  }
+
+  return ";{first + 60 + index - 8}";
+}
+
+// How far two colors are apart: the square of the distance between them.
+let apart(a: Rgb, b: Rgb): i64 {
+  let r = i64.from(a.r) - i64.from(b.r);
+  let g = i64.from(a.g) - i64.from(b.g);
+  let b2 = i64.from(a.b) - i64.from(b.b);
+  return r * r + g * g + b2 * b2;
+}
+
+// The nearest of the 16 colors, by the shades `xterm` gives them.
+let nearestNamed(rgb: Rgb): i64 {
+  let shades: Array<Rgb, 16> = [
+    Rgb.new(0, 0, 0),
+    Rgb.new(205, 0, 0),
+    Rgb.new(0, 205, 0),
+    Rgb.new(205, 205, 0),
+    Rgb.new(0, 0, 238),
+    Rgb.new(205, 0, 205),
+    Rgb.new(0, 205, 205),
+    Rgb.new(229, 229, 229),
+    Rgb.new(127, 127, 127),
+    Rgb.new(255, 0, 0),
+    Rgb.new(0, 255, 0),
+    Rgb.new(255, 255, 0),
+    Rgb.new(92, 92, 255),
+    Rgb.new(255, 0, 255),
+    Rgb.new(0, 255, 255),
+    Rgb.new(255, 255, 255),
+  ];
+
+  let mut best: i64 = 0;
+  let mut distance = apart(rgb, shades[0]);
+
+  for (let index in 1..16) {
+    let far = apart(rgb, shades[index]);
+
+    if (far < distance) {
+      distance = far;
+      best = i64.fromLossy(index);
+    }
+  }
+
+  return best;
+}
+
+// The nearest of the 256 colors past the 16: of the cube, 6 levels a
+// channel, or of the 24 grays. The cube wins a tie.
+let nearestIndexed(rgb: Rgb): i64 {
+  let r = cubeStep(rgb.r);
+  let g = cubeStep(rgb.g);
+  let b = cubeStep(rgb.b);
+  let cube = Rgb.new(cubeLevel(r), cubeLevel(g), cubeLevel(b));
+  let mean = (i64.from(rgb.r) + i64.from(rgb.g) + i64.from(rgb.b)) / 3;
+  let step = Math.clamp((mean - 3) / 10, 0, 23);
+  let shade = u8.fromLossy(8 + 10 * step);
+
+  if (apart(rgb, Rgb.new(shade, shade, shade)) < apart(rgb, cube)) {
+    return 232 + step;
+  }
+
+  return 16 + 36 * r + 6 * g + b;
+}
+
+// The level of the cube nearest `channel`: the levels are 0, 95, then every
+// 40 up to 255.
+let cubeStep(channel: u8): i64 {
+  let value = i64.from(channel);
+
+  if (value < 48) {
+    return 0;
+  }
+
+  if (value < 115) {
+    return 1;
+  }
+
+  return (value - 35) / 40;
+}
+
+let cubeLevel(step: i64): u8 {
+  if (step == 0) {
+    return 0;
+  }
+
+  return u8.fromLossy(55 + 40 * step);
+}
