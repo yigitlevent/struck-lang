@@ -1,0 +1,228 @@
+impl Role = {
+  let name(this) {
+    let named: str = match (this) {
+      | Button      => { "button" }
+      | Checkbox    => { "checkbox" }
+      | Radio       => { "radio" }
+      | TabList     => { "tab-list" }
+      | Tab         => { "tab" }
+      | List        => { "list" }
+      | ListItem    => { "list-item" }
+      | Table       => { "table" }
+      | TableRow    => { "table-row" }
+      | Header      => { "header" }
+      | Cell        => { "cell" }
+      | ProgressBar => { "progress-bar" }
+      | TextInput   => { "text-input" }
+      | TextArea    => { "text-area" }
+      | Select      => { "select" }
+      | Dialog      => { "dialog" }
+      | Group       => { "group" }
+      | Label       => { "label" }
+      | Hidden      => { "hidden" }
+    };
+
+    return named;
+  }
+
+  when Eq {
+    let eq(this, other) { return this.name() == other.name(); }
+  }
+}
+
+impl AccessState = {
+  let none() {
+    return AccessState {
+      checked: Option.None;
+      selected: false;
+      expanded: Option.None;
+      value: Option.None;
+    };
+  }
+
+  when Clone {
+    let clone(this) {
+      return AccessState {
+        checked: this.checked;
+        selected: this.selected;
+        expanded: this.expanded;
+        value: this.value.clone();
+      };
+    }
+  }
+
+  when Eq {
+    let eq(this, other) {
+      return
+        this.checked == other.checked
+        && this.selected == other.selected
+        && this.expanded == other.expanded
+        && this.value == other.value;
+    }
+  }
+}
+
+impl Semantics = {
+  let of(role, name) {
+    return Semantics { role: role; name: String.from(name); state: AccessState.none() };
+  }
+
+  when Clone {
+    let clone(this) {
+      return Semantics { role: this.role; name: this.name.clone(); state: this.state.clone() };
+    }
+  }
+
+  when Eq {
+    let eq(this, other) {
+      return this.role == other.role && this.name == other.name && this.state == other.state;
+    }
+  }
+}
+
+// The accessibility tree of `tree`, the element at `focus` marked focused:
+// an element with semantics is a node of the nodes below it, a text with
+// none a label, any other element with none gives its nodes to its parent,
+// and a hidden one gives none.
+export let accessibility<Msg>(tree: Element<Msg>, focus: Option<Slice<usize>>): Vec<AccessNode> {
+  let mut out: Vec<AccessNode> = Vec.new();
+  let mut path: Vec<usize> = Vec.new();
+  walk(tree, mut path, focus, mut out);
+  return out;
+}
+
+let walk<Msg>(element: Element<Msg>, mut path: Vec<usize>, focus: Option<Slice<usize>>, mut out: Vec<AccessNode>): unit {
+  let mut below: Vec<AccessNode> = Vec.new();
+  let kind: View<ElementKind<Msg>> = element.kind;
+  let mut shown: Option<Semantics> = element.semantics.clone();
+
+  if (shown is .Some { value: own } && own.role == Role.Hidden) {
+    return;
+  }
+
+  match (kind) {
+    | Text { text } => {
+        if (Option.isNone(shown)) {
+          shown = Option.Some(Semantics.of(Role.Label, text));
+        }
+      }
+    | Row { children } => {
+        nodesIn(children, mut path, focus, mut below);
+      }
+    | Column { children } => {
+        nodesIn(children, mut path, focus, mut below);
+      }
+    | Layers { children } => {
+        nodesIn(children, mut path, focus, mut below);
+      }
+    | Scroll { child } => {
+        Vec.push(mut path, 0);
+        walk(child, mut path, focus, mut below);
+        let last = Vec.len(path) - 1;
+        let gone = Vec.remove(mut path, last);
+      }
+    | Canvas { width: _, height: _, figures: _ } => {}
+    | Spacer => {}
+  };
+
+  if (shown is .Some { value: semantics }) {
+    let mut focused = false;
+
+    if (focus is .Some { value: at }) {
+      focused = samePath(at, path);
+    }
+
+    Vec.push(mut out, AccessNode {
+      role: semantics.role;
+      name: semantics.name.clone();
+      state: semantics.state.clone();
+      focused: focused;
+      children: below;
+    });
+  }
+  else {
+    for (let node in Vec.drain(mut below)) {
+      Vec.push(mut out, move node);
+    }
+  }
+}
+
+let nodesIn<Msg>(children: Slice<Element<Msg>>, mut path: Vec<usize>, focus: Option<Slice<usize>>, mut out: Vec<AccessNode>): unit {
+  let mut index: usize = 0;
+
+  for (let child in children) {
+    Vec.push(mut path, index);
+    walk(child, mut path, focus, mut out);
+    let last = Vec.len(path) - 1;
+    let gone = Vec.remove(mut path, last);
+    index = index + 1;
+  }
+}
+
+// `nodes` as text, a node a line, each child indented two spaces below its
+// parent: its role and name, then `checked` or `unchecked`, `selected`,
+// `expanded` or `collapsed`, `value="…"` and `focused`, as they are true.
+export let accessText(shown: Slice<AccessNode>): String {
+  let mut out = String.new();
+  nodesText(shown, 0, mut out);
+  return out;
+}
+
+let nodesText(shown: Slice<AccessNode>, depth: usize, mut out: String): unit {
+  for (let node in shown) {
+    for (let step in 0..depth) {
+      String.push(mut out, "  ");
+    }
+
+    String.push(mut out, "{node.role.name()} \"{node.name}\"");
+    let state = node.state.clone();
+
+    if (state.checked is .Some { value: checked }) {
+      if (checked) {
+        String.push(mut out, " checked");
+      }
+      else {
+        String.push(mut out, " unchecked");
+      }
+    }
+
+    if (state.selected) {
+      String.push(mut out, " selected");
+    }
+
+    if (state.expanded is .Some { value: expanded }) {
+      if (expanded) {
+        String.push(mut out, " expanded");
+      }
+      else {
+        String.push(mut out, " collapsed");
+      }
+    }
+
+    if (state.value is .Some { value: text }) {
+      String.push(mut out, " value=\"{text}\"");
+    }
+
+    if (node.focused) {
+      String.push(mut out, " focused");
+    }
+
+    String.push(mut out, "\n");
+    nodesText(node.children, depth + 1, mut out);
+  }
+}
+
+// Whether `a` and `b` are the same steps.
+let samePath(a: Slice<usize>, b: Slice<usize>): bool {
+  if (Slice.len(a) != Slice.len(b)) {
+    return false;
+  }
+
+  for (let index in 0..Slice.len(a)) {
+    if (a[index] != b[index]) {
+      return false;
+    }
+  }
+
+  return true;
+}

@@ -9,9 +9,9 @@ name: Release
 #   (started from the pinned release, scripts/bootstrap.json) writes for that
 #   target, linked statically;
 # - Windows x86-64: stage 2 of the fixed point on that machine, started from
-#   the LLVM text the Linux stage 2 writes. Off for now (row 353): the
+#   the LLVM text the Linux stage 2 writes. Off for now (#176): the
 #   `other` job is skipped, its matrix kept, and `attach` goes on without it.
-# No macOS archive is built (row 352).
+# No macOS archive is built (#175).
 # The binary holds the standard library and the C runtime; `struck build` and
 # `struck run` still need `clang` on the machine.
 
@@ -44,26 +44,18 @@ jobs:
       - name: Build the three stages
         run: scripts/fixed-point.sh
       # Stage 2 writes the LLVM text of compiler/ for each target. The Linux
-      # ones are linked statically with the runtime, as
-      # `fixed-point.sh --from-ll` links, so they run on any Linux of their
-      # architecture, whatever its C library's version.
-      - name: Write the LLVM text, and link the Linux binaries statically
+      # ones are linked statically with the runtime, so they run on any Linux
+      # of their architecture, whatever its C library's version. CI runs the
+      # same script on every pull request.
+      - name: Link the Linux binaries statically
         run: |
           set -euo pipefail
-          mkdir -p out llvm
-          for triple in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-msvc; do
-            target/fixed/stage2 build --mode release --root compiler --target "$triple" --emit ll --out "llvm/$triple.ll"
-          done
-          clang -O2 -w -static -DSTRUCK_STANDALONE llvm/x86_64-unknown-linux-gnu.ll compiler/assets/runtime/struck_rt.c \
-            -o out/struck-x86_64-unknown-linux-gnu -pthread -lm
-          clang -O2 -w -static -DSTRUCK_STANDALONE --target=aarch64-unknown-linux-gnu --sysroot=/usr/aarch64-linux-gnu -fuse-ld=lld \
-            llvm/aarch64-unknown-linux-gnu.ll compiler/assets/runtime/struck_rt.c \
-            -o out/struck-aarch64-unknown-linux-gnu -pthread -lm
-          version="struck ${TAG#struck-v}"
-          [ "$(out/struck-x86_64-unknown-linux-gnu --version)" = "$version" ]
-          [ "$(qemu-aarch64 out/struck-aarch64-unknown-linux-gnu --version)" = "$version" ]
+          scripts/link-linux.sh out
+          [ "$(out/struck-x86_64-unknown-linux-gnu --version)" = "struck ${TAG#struck-v}" ]
         env:
           TAG: ${{ inputs.tag }}
+      - name: Write the LLVM text for Windows
+        run: target/fixed/stage2 build --mode release --root compiler --target x86_64-pc-windows-msvc --emit ll --out llvm/x86_64-pc-windows-msvc.ll
       # The x86-64 binary is the next pin (04 §11.01.01): it must build
       # compiler/ itself.
       - name: Check that the x86-64 binary starts the fixed point

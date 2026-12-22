@@ -1,0 +1,113 @@
+let record(mut log: String, step: String): Action<String> {
+  String.push(mut log, step);
+  String.push(mut log, ";");
+  return Action.none();
+}
+
+let said(text: str): String { return String.from(text); }
+
+let typed(): Box<dyn Fn(String) -> Option<String> @effects(alloc)> {
+  return Box.new((text: String) => Option.Some("typed {text}"));
+}
+
+// Tab is taken by `keeps`; any other key passes on.
+let tabs(): Box<dyn Fn(KeyPress) -> Option<String> @effects(alloc)> {
+  return Box.new((press: KeyPress) => {
+    let mut out: Option<String> = Option.None;
+
+    if (press.key == Key.Tab) {
+      out = Option.Some(said("kept tab"));
+    }
+
+    return out;
+  });
+}
+
+let passes(): Box<dyn Fn(KeyPress) -> Option<String> @effects(alloc)> {
+  return Box.new((press: KeyPress) => Option.None);
+}
+
+// A field, a plain label, a clickable label that takes no focus, a button
+// that does, and a field that only hears keys.
+let screen(log: String): Element<String> {
+  return Element.column(Vec.from([
+    Element.text("a").key("a").onText(typed()),
+    Element.text("label").key("label"),
+    Element.text("link").key("link").onClick(said("link")),
+    Element.text("b").key("b").focusable().onClick(said("pressed b")),
+    Element.row(Vec.from([Element.text("c").key("c").onKey(passes())])),
+  ]));
+}
+
+let app(): Driver<String, String> {
+  return Driver.new(String.new(), Program.of(Box.new(record), Box.new(screen)), Size.of(10.0, 5.0));
+}
+
+let shift(): Modifiers {
+  return Modifiers { shift: true; control: false; alt: false; meta: false };
+}
+
+test "Tab walks the elements that take the focus, in tree order, and wraps" {
+  let mut driver = app();
+  driver.press(Key.Tab);
+  assert(driver.focusedKey() == Option.Some(said("a")));
+  driver.press(Key.Tab);
+  assert(driver.focusedKey() == Option.Some(said("b")));
+  driver.press(Key.Tab);
+  assert(driver.focusedKey() == Option.Some(said("c")));
+  driver.press(Key.Tab);
+  assert(driver.focusedKey() == Option.Some(said("a")));
+  assert(driver.model() == String.new());
+}
+
+test "Shift+Tab walks back, and from no focus starts at the last" {
+  let mut driver = app();
+  driver.pressWith(Key.Tab, shift());
+  assert(driver.focusedKey() == Option.Some(said("c")));
+  driver.pressWith(Key.Tab, shift());
+  assert(driver.focusedKey() == Option.Some(said("b")));
+  assert(driver.focusKey("a"));
+  driver.pressWith(Key.Tab, shift());
+  assert(driver.focusedKey() == Option.Some(said("c")));
+}
+
+test "Enter and Space click the focused element" {
+  let mut driver = app();
+  assert(driver.focusKey("b"));
+  driver.press(Key.Enter);
+  driver.press(Key.Char { value: ' ' });
+  assert(driver.model() == String.from("pressed b;pressed b;"));
+  assert(driver.focusKey("a"));
+  driver.press(Key.Enter);
+  assert(driver.model() == String.from("pressed b;pressed b;"));
+}
+
+let keeping(log: String): Element<String> {
+  return Element.column(Vec.from([
+    Element.text("x").key("x").onKey(tabs()),
+    Element.text("y").key("y").focusable(),
+  ]));
+}
+
+test "a handler that takes Tab keeps the focus where it is" {
+  let mut driver = Driver.new(String.new(), Program.of(Box.new(record), Box.new(keeping)), Size.of(4.0, 2.0));
+  assert(driver.focusKey("x"));
+  driver.press(Key.Tab);
+  assert(driver.focusedKey() == Option.Some(said("x")));
+  assert(driver.model() == String.from("kept tab;"));
+}
+
+let none(log: String): Element<String> { return Element.text("nothing").onClick(said("x")); }
+
+test "Tab with nothing to focus does nothing" {
+  let mut driver = Driver.new(String.new(), Program.of(Box.new(record), Box.new(none)), Size.of(8.0, 1.0));
+  driver.press(Key.Tab);
+  assert(Option.isNone(driver.focusPath()));
+}
+
+test "a press focuses a focusable element" {
+  let mut driver = app();
+  driver.click(0.0, 3.0);
+  assert(driver.focusedKey() == Option.Some(said("b")));
+  assert(driver.model() == String.from("pressed b;"));
+}

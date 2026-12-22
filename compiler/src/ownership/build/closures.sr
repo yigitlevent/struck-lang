@@ -302,7 +302,7 @@ impl CfgBuilder = {
     if (Vec.len(borrowed) > 0) {
       let kept = joinNames(borrowed);
       let range = this.range(project, value);
-      this.report("O0005", "a returned closure cannot keep {kept}; capture by `move` instead", move range);
+      this.report("O0005", "a returned closure cannot keep {kept}{moveAdvice(borrowed)}", move range);
     }
   }
 
@@ -339,7 +339,7 @@ impl CfgBuilder = {
     }
     else if (Vec.len(borrowed) > 0) {
       let kept = joinNames(borrowed);
-      this.report("O0005", "a closure that runs on another thread cannot keep {kept}; capture by `move` instead", move range);
+      this.report("O0005", "a closure that runs on another thread cannot keep {kept}{moveAdvice(borrowed)}", move range);
     }
   }
 
@@ -371,6 +371,9 @@ impl CfgBuilder = {
       if (borrows) {
         Vec.push(mut borrowed, "`{capture.name}`");
       }
+      else if (this.movedInBorrows(context, project, types, used)) {
+        Vec.push(mut borrowed, "`{capture.name}`, which keeps a borrow");
+      }
     }
 
     if (partialArguments(value) is .Some(arguments)) {
@@ -394,6 +397,29 @@ impl CfgBuilder = {
     }
 
     return borrowed;
+  }
+
+  // Whether a closure or a boxed callable moved into another closure keeps a
+  // borrow, which the other one then keeps too (03 §10.01.04): a box's
+  // borrows, or a closure local's loans.
+  let movedInBorrows(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, used: Expression): bool {
+    if (this.isBorrowingBox(context, used)) {
+      let (found, parameters) = this.boxBorrows(context, project, types, this.currentModule(project), used);
+
+      if (Vec.len(found) > 0) {
+        return true;
+      }
+
+      for (let parameter in OrderedSet.items(parameters)) {
+        if (OrderedMap.contains(this.borrowedParameters, parameter)) {
+          return true;
+        }
+      }
+
+      return false;
+    }
+
+    return this.holdsLoans(context, project, types, used);
   }
 
   // Whether the closure local `value` holds a loan.
@@ -603,4 +629,16 @@ let copyCapture(capture: Capture): Capture {
     declaration: capture.declaration;
     owned: capture.owned;
   };
+}
+
+// What an O0005 for a closure's borrows advises: a closure or box moved in
+// keeps the borrows of where it was made, so that one captures by `move`.
+let moveAdvice(borrowed: Vec<String>): String {
+  for (let entry in borrowed) {
+    if (!entry.endsWith(", which keeps a borrow")) {
+      return String.from("; capture by `move` instead");
+    }
+  }
+
+  return String.from("; make what it moves in capture by `move`");
 }

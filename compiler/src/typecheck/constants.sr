@@ -1,5 +1,6 @@
 import typecheck(displayType, half, isNumeric, isPreludeType, unresolvedVariables);
 import typecheck:conversions(isInteger, widens);
+import typecheck:dyn_reads(anyRead, settledReads);
 import typecheck:generics(isUnsizedViewTarget);
 import typecheck:operators(takesOperatorTraits);
 import typecheck:threads(callableParameters);
@@ -15,7 +16,8 @@ let shorter(a: usize, b: usize): usize {
 }
 
 // Whether resolving `ty` could change it: it holds a variable that is
-// bound, or a projection (04 §11.01).
+// bound, a projection (04 §11.01), or a `dyn Fn`'s read, which settles by
+// value for a `Copy` type.
 let needsResolve(substitutions: UnorderedMap<u32, Type>, ty: Type): bool {
   if (ty is .Variable { id: id }) {
     return UnorderedMap.contains(substitutions, id);
@@ -45,7 +47,10 @@ let needsResolve(substitutions: UnorderedMap<u32, Type>, ty: Type): bool {
   }
 
   if (ty is .DynamicFunction { parameters: parameters, result: result, effects: _, capabilities: _ }) {
-    return anyNeedsResolve(substitutions, parameters) || needsResolve(substitutions, result);
+    return
+      anyRead(parameters)
+      || anyNeedsResolve(substitutions, parameters)
+      || needsResolve(substitutions, result);
   }
 
   if (ty is .DynamicTrait { traitKey: _, arguments: arguments, associated: associated, effects: _, capabilities: _ }) {
@@ -695,8 +700,8 @@ impl TypeChecker = {
     if (a is .DynamicFunction { parameters: leftParameters, result: leftResult, effects: leftEffects, capabilities: leftCapabilities }) {
       if (b is .DynamicFunction { parameters: rightParameters, result: rightResult, effects: rightEffects, capabilities: rightCapabilities }) {
         if (Vec.len(leftParameters) == Vec.len(rightParameters) && leftEffects == rightEffects && rightCapabilities.covers(leftCapabilities)) {
-          let parameters = this.unifyArguments(project, leftParameters.clone(), rightParameters.clone(), range, context);
-          let result = this.unify(project, leftResult.clone(), rightResult.clone(), move range, context);
+          let result = this.unify(project, leftResult.clone(), rightResult.clone(), range.clone(), context);
+          let parameters = this.unifyDynReads(project, leftParameters, rightParameters, result, false, range, context);
 
           return Type.DynamicFunction {
             parameters: parameters;
@@ -718,13 +723,7 @@ impl TypeChecker = {
           this.checkDynCapabilities(callable.clone(), capabilities, range);
           let parameters = callableParameters(callable);
           let result = callableResult(callable);
-          let mut index: usize = 0;
-
-          while (index < Vec.len(dynamicParameters)) {
-            this.unify(project, dynamicParameters[index].clone(), parameters[index].clone(), range.clone(), context);
-            index = index + 1;
-          }
-
+          this.unifyDynReads(project, dynamicParameters, parameters, dynamicResult, true, range, context);
           this.unify(project, dynamicResult.clone(), move result, move range, context);
 
           return Type.DynamicFunction {
@@ -1031,9 +1030,11 @@ impl TypeChecker = {
     }
 
     if (ty is .DynamicFunction { parameters: parameters, result: result, effects: effects, capabilities: capabilities }) {
+      let resolved = this.resolveType(project, result);
+
       return Type.DynamicFunction {
-        parameters: this.resolveAll(project, parameters);
-        result: Box.new(this.resolveType(project, result));
+        parameters: settledReads(this.resolveAll(project, parameters), resolved, this.declarations.copyTypes);
+        result: Box.new(resolved.clone());
         effects: effects;
         capabilities: capabilities;
       };

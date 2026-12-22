@@ -1,5 +1,5 @@
-import command_line:test_helpers(cliProject, ensureRun, exitedWith, struck, struckFed, struckWith, struckWithClosedOutput);
-import driver:test_helpers(freshRoot);
+import command_line:test_helpers(cliProject, ensureRun, exitedWith, struck, struckFed, struckIn, struckWith, struckWithClosedOutput, testProject);
+import driver:test_helpers(freshRoot, writeFile);
 import lsp:test_helpers(ensure);
 import project:packages(compilerVersion);
 import sai:test_helpers(jsonAt, parsed);
@@ -100,4 +100,34 @@ test "acceptsAnLspInitializeShutdownAndExitOverStdio" {
     && run.stdout.contains("\"name\":\"struck\""), "answers initialize with its capabilities", run);
 
   ensureRun(run.stdout.contains("\"id\":2"), "answers shutdown", run);
+}
+
+// `--shard` is a share of the run, `1/4` up to `4/4` (05 §14.01.03).
+test "rejectsAShardThatIsNoShareOfTheRun" {
+  let values: Array<str, 7> = ["0/4", "5/4", "1/0", "2", "a/b", "1/4/2", "/4"];
+
+  for (let value in values) {
+    let run = struck("test --shard {value}");
+    ensureRun(exitedWith(run, 2), "`{value}` is a usage error", run);
+    ensureRun(run.stderr.contains("invalid value '{value}' for '--shard <I/N>'"), "it names the value", run);
+  }
+
+  let both = struck("test --shard 1/2 --json");
+  ensureRun(exitedWith(both, 2), "`--shard` is not with `--json`", both);
+}
+
+test "acceptsSharesOfTheTestsThatAddUpToTheRun" {
+  let root = testProject("cli-test-shard", "let one(): i32 \{ return 1; }", "test \"first\" \{\n  assert(one() == 1);\n}\n");
+  writeFile(root, "tests/other.tests.sr", "test \"second\" \{\n  assert(1 + 1 == 2);\n}\n\ntest \"third\" \{\n  assert(1 + 2 == 3);\n}\n");
+  let first = struckIn(root, "test --shard 1/2");
+
+  ensureRun(exitedWith(first, 0)
+    && first.stdout.endsWith("ran 1 · failed 0 · not run 0\n"), "the first file", first);
+
+  let second = struckIn(root, "test --shard 2/2");
+
+  ensureRun(exitedWith(second, 0)
+    && second.stdout.endsWith("ran 2 · failed 0 · not run 0\n"), "the second", second);
+
+  let _ = Directory.remove(root);
 }

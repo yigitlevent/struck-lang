@@ -388,44 +388,51 @@ let fieldBindings(fields: Vec<FieldPattern>, mut out: Vec<(String, NodeId, bool)
 let orBindings(pattern: Pattern, mut out: Vec<(String, NodeId, bool)>): unit {
   let kind: View<PatternKind> = pattern.kind;
 
-  if (kind is .Binding { name: name }) {
-    Vec.push(mut out, (name.clone(), pattern.id, false));
-  }
-  else if (kind is .Reference { mutable: mutable, name: name }) {
-    Vec.push(mut out, (name.clone(), pattern.id, mutable));
-  }
-  else if (kind is .Variant { path: _, payload: payload }) {
-    if (payload is .Binding { name: name, id: node, span: _ }) {
-      Vec.push(mut out, (name.clone(), node, false));
-    }
-    else if (payload is .Record { fields: record }) {
-      fieldBindings(record, mut out);
-    }
-    else if (payload is .Positional { patterns: elements }) {
-      for (let element in elements) {
-        orBindings(element, mut out);
+  match (kind) {
+    | .Binding { name: name } => {
+        Vec.push(mut out, (name.clone(), pattern.id, false));
       }
-    }
-  }
-  else if (kind is .Record { fields: record }) {
-    fieldBindings(record, mut out);
-  }
-  else if (kind is .Tuple { elements: elements }) {
-    for (let element in elements) {
-      orBindings(element, mut out);
-    }
-  }
-  else if (kind is .Or { patterns: elements }) {
-    for (let element in elements) {
-      orBindings(element, mut out);
-    }
-  }
-  else if (kind is .Move { pattern: inner }) {
-    orBindings(inner, mut out);
-  }
-  else if (kind is .Copy { pattern: inner }) {
-    orBindings(inner, mut out);
-  }
+    | .Reference { mutable: mutable, name: name } => {
+        Vec.push(mut out, (name.clone(), pattern.id, mutable));
+      }
+    | .Variant { path: _, payload: payload } => {
+        match (payload) {
+          | .Binding { name: name, id: node, span: _ } => {
+              Vec.push(mut out, (name.clone(), node, false));
+            }
+          | .Record { fields: record } => {
+              fieldBindings(record, mut out);
+            }
+          | .Positional { patterns: elements } => {
+              for (let element in elements) {
+                orBindings(element, mut out);
+              }
+            }
+          | .None => {}
+        };
+      }
+    | .Record { fields: record } => {
+        fieldBindings(record, mut out);
+      }
+    | .Tuple { elements: elements } => {
+        for (let element in elements) {
+          orBindings(element, mut out);
+        }
+      }
+    | .Or { patterns: elements } => {
+        for (let element in elements) {
+          orBindings(element, mut out);
+        }
+      }
+    | .Move { pattern: inner } => {
+        orBindings(inner, mut out);
+      }
+    | .Copy { pattern: inner } => {
+        orBindings(inner, mut out);
+      }
+    | .Literal
+    | .Ignore => {}
+  };
 }
 
 // The type of a binding when it is known: not an error or a variable.
@@ -1459,31 +1466,40 @@ impl TypeChecker = {
     let kind: View<PatternKind> = pattern.kind;
     let resolved = this.resolveType(project, ty);
 
-    if (kind is .Tuple { elements: elements }) {
-      if (resolved is .Tuple { elements: types }) {
-        if (Vec.len(elements) == Vec.len(types)) {
-          for (let index in 0..Vec.len(elements)) {
-            this.bindLetPattern(project, moduleIndex, elements[index], types[index].clone());
+    match (kind) {
+      | .Tuple { elements: elements } => {
+          if (resolved is .Tuple { elements: types }) {
+            if (Vec.len(elements) == Vec.len(types)) {
+              for (let index in 0..Vec.len(elements)) {
+                this.bindLetPattern(project, moduleIndex, elements[index], types[index].clone());
+              }
+            }
           }
         }
-      }
-    }
-    else if (kind is .Binding { name: _ }) {
-      let key = module.key(pattern.id);
-      OrderedMap.insert(mut this.state.localTypes, key, ty.clone());
-      OrderedMap.insert(mut this.state.localMutability, key, false);
-    }
-    else if (kind is .Reference { mutable: mutable, name: _ }) {
-      // `mut name` (02 §06.01.06): a `&mut T` part is bound as it is; an
-      // owned part is a writable binding.
-      if (mutable) {
-        let key = module.key(pattern.id);
-        OrderedMap.insert(mut this.state.localTypes, key, ty.clone());
-        let owned = !(resolved is .Reference { mutable: _, target: _ });
-        OrderedMap.insert(mut this.state.localMutability, key, owned);
-        NodeMap.insert(mut this.output.elaborations, key, Elaboration.BindAsIs);
-      }
-    }
+      | .Binding { name: _ } => {
+          let key = module.key(pattern.id);
+          OrderedMap.insert(mut this.state.localTypes, key, ty.clone());
+          OrderedMap.insert(mut this.state.localMutability, key, false);
+        }
+      | .Reference { mutable: mutable, name: _ } => {
+          // `mut name` (02 §06.01.06): a `&mut T` part is bound as it is; an
+          // owned part is a writable binding.
+          if (mutable) {
+            let key = module.key(pattern.id);
+            OrderedMap.insert(mut this.state.localTypes, key, ty.clone());
+            let owned = !(resolved is .Reference { mutable: _, target: _ });
+            OrderedMap.insert(mut this.state.localMutability, key, owned);
+            NodeMap.insert(mut this.output.elaborations, key, Elaboration.BindAsIs);
+          }
+        }
+      | .Variant
+      | .Literal
+      | .Record
+      | .Ignore
+      | .Move
+      | .Copy
+      | .Or => {}
+    };
   }
 
   let bind(mut this, module: ResolvedModule, node: NodeId, move ty: Type): unit {

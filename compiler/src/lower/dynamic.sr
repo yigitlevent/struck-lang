@@ -57,19 +57,39 @@ let dynTargetOf(start: Option<Type>): Option<Type> {
     more = false;
 
     if (current is .Some(held)) {
-      if (held is .Reference { mutable: _, target }) {
-        current = Option.Some { value: target.clone() };
-        more = true;
-      }
-      else if (held is .Named { key, arguments }) {
-        if (isBox(key)) {
-          current = boxedType(arguments);
-          more = true;
-        }
-      }
-      else if (held is .DynamicTrait { traitKey: _, arguments: _, associated: _, effects: _, capabilities: _ }) {
-        found = Option.Some { value: held.clone() };
-      }
+      match (held) {
+        | .Reference { mutable: _, target } => {
+            current = Option.Some { value: target.clone() };
+            more = true;
+          }
+        | .Named { key, arguments } => {
+            if (isBox(key)) {
+              current = boxedType(arguments);
+              more = true;
+            }
+          }
+        | .DynamicTrait { traitKey: _, arguments: _, associated: _, effects: _, capabilities: _ } => {
+            found = Option.Some { value: held.clone() };
+          }
+        | .Unit
+        | .Never
+        | .Bool
+        | .Char
+        | .Str
+        | .Integer
+        | .Isize
+        | .Usize
+        | .Float
+        | .Parameter
+        | .Function
+        | .Tuple
+        | .Closure
+        | .DynamicFunction
+        | .Projection
+        | .Length
+        | .Variable
+        | .Error => {}
+      };
     }
   }
 
@@ -264,7 +284,19 @@ impl Lowerer = {
             };
           }
 
-          Vec.push(mut methods, info.symbol.clone());
+          let symbol = info.symbol.clone();
+          let env = IrType.pointer(info.mutable, info.env.clone());
+          let slot = this.module.dyns[usize.fromLossy(dynType)].methods[0].clone();
+          let takes = this.callableParams(checked, source) |> try;
+
+          if (takes == slot.params) {
+            Vec.push(mut methods, move symbol);
+          }
+          else {
+            let callee = Callee.Direct { symbol: symbol };
+            Vec.push(mut methods, this.slotThunk("call<{label}>", move callee, move env, takes, slot));
+          }
+
           made = true;
         }
         else if (source is .Function { parameters: _, result: _ }) {
@@ -275,7 +307,21 @@ impl Lowerer = {
           };
 
           let signatureValue: IrSignature = signature.clone();
-          Vec.push(mut methods, this.functionThunk(label, move signatureValue));
+          let slot = this.module.dyns[usize.fromLossy(dynType)].methods[0].clone();
+
+          if (signatureValue.params == slot.params) {
+            Vec.push(mut methods, this.functionThunk(label, move signatureValue));
+          }
+          else {
+            // The pointer to the function, read through and called.
+            let mut held = IrPlace.ofLocal(0u32);
+            Vec.push(mut held.projections, IrProjection.Deref);
+            let callee = Callee.Indirect { pointer: Operand.Copy { place: held } };
+            let takes = signatureValue.params.clone();
+            let pointer = IrType.pointer(false, ty.clone());
+            Vec.push(mut methods, this.slotThunk("call<{label}>", move callee, move pointer, takes, slot));
+          }
+
           made = true;
         }
       }
@@ -337,6 +383,130 @@ impl Lowerer = {
       locals: Vec.from([Local { ty: IrType.pointer(true, ty.clone()); name: Option.None }]);
       result: IrType.Unit;
       blocks: blocks;
+      loc: Option.None;
+      instance: Option.None;
+    });
+
+    return symbol;
+  }
+
+  // The types a closure's function takes after its environment.
+  let callableParams(mut this, checked: CheckedProject, source: Type): Result<Vec<IrType>, String> {
+    let mut params: Vec<IrType> = Vec.new();
+
+    if (source is .Closure { lambda: _, parameters, result: _, generics: _ }) {
+      for (let parameter in parameters) {
+        let lowered = this.irType(checked, parameter) |> try;
+        Vec.push(mut params, move lowered);
+      }
+    }
+
+    return Result.Ok { value: params };
+  }
+
+  // The function in the slot of a `dyn Fn` whose callable reads a `Copy`
+  // argument the other way (03 §09.01 "Dynamic callables: `dyn Fn`"): it
+  // takes the slot's parameters after `receiver`, lends each value `callee`
+  // views and loads each view `callee` takes by value. A direct callee is a
+  // closure's function, which takes the receiver too.
+  let slotThunk(mut this, label: str, move callee: Callee, move receiver: IrType, takes: Vec<IrType>, slot: IrSignature): String {
+    let symbol = mangle(Vec.from([String.from("core")]), label);
+
+    if (!UnorderedSet.insert(mut this.queued, symbol.clone())) {
+      return symbol;
+    }
+
+    let mut locals: Vec<Local> = Vec.from([Local { ty: receiver; name: Option.None }]);
+
+    for (let parameter in slot.params) {
+      Vec.push(mut locals, Local { ty: parameter.clone(); name: Option.None });
+    }
+
+    let params = u32.fromLossy(Vec.len(locals));
+    let mut statements: Vec<IrStatement> = Vec.new();
+    let mut args: Vec<Operand> = Vec.new();
+
+    if (callee is .Direct { symbol: _ }) {
+      Vec.push(mut args, Operand.Copy { place: IrPlace.ofLocal(0u32) });
+    }
+
+    for (let at in 0..Vec.len(slot.params)) {
+      let given: View<IrType> = slot.params[at];
+      let wanted: View<IrType> = takes[at];
+      let mut place = IrPlace.ofLocal(u32.fromLossy(at) + 1u32);
+
+      if (given == wanted) {
+        if (this.module.needsDrop(given.clone()) || !this.isCopy(given.clone())) {
+          Vec.push(mut args, Operand.Move { place: place });
+        }
+        else {
+          Vec.push(mut args, Operand.Copy { place: place });
+        }
+      }
+      else if (wanted is .Ptr { mutable: _, target: _ }) {
+        let lent = u32.fromLossy(Vec.len(locals));
+        Vec.push(mut locals, Local { ty: wanted.clone(); name: Option.None });
+
+        Vec.push(mut statements, IrStatement {
+          kind: StatementKind.Assign {
+            place: IrPlace.ofLocal(lent);
+            value: Rvalue.Ref { mutable: false; place: place };
+          };
+          loc: Option.None;
+        });
+
+        Vec.push(mut args, Operand.Copy { place: IrPlace.ofLocal(lent) });
+      }
+      else {
+        Vec.push(mut place.projections, IrProjection.Deref);
+        Vec.push(mut args, Operand.Copy { place: place });
+      }
+    }
+
+    let mut value: Operand = Operand.Const { value: Constant.Unit };
+    let mut destination: Option<IrPlace> = Option.None;
+
+    if (!(slot.result is .Unit) && !(slot.result is .Never)) {
+      let result = IrPlace.ofLocal(u32.fromLossy(Vec.len(locals)));
+      Vec.push(mut locals, Local { ty: slot.result.clone(); name: Option.None });
+      destination = Option.Some { value: result.clone() };
+
+      if (this.isCopy(slot.result.clone())) {
+        value = Operand.Copy { place: result };
+      }
+      else {
+        value = Operand.Move { place: result };
+      }
+    }
+
+    let first = IrBlock {
+      statements: statements;
+      terminator: IrTerminator {
+        kind: TerminatorKind.Call {
+          callee: callee;
+          args: args;
+          destination: destination;
+          next: Option.Some { value: 1u32 };
+        };
+        loc: Option.None;
+      };
+      inlinedAt: Option.None;
+    };
+
+    let second = IrBlock {
+      statements: Vec.new();
+      terminator: IrTerminator { kind: TerminatorKind.Return { value: value }; loc: Option.None };
+      inlinedAt: Option.None;
+    };
+
+    Vec.push(mut this.module.functions, IrFunction {
+      symbol: symbol.clone();
+      linkage: Linkage.Internal;
+      abi: Abi.Struck;
+      params: params;
+      locals: locals;
+      result: slot.result.clone();
+      blocks: Vec.from([first, second]);
       loc: Option.None;
       instance: Option.None;
     });
@@ -486,20 +656,36 @@ impl FnLowerer = {
     // A box becomes a box of the `dyn` value, a reference a `&dyn`.
     let mut shaped: IrType = IrType.Unit;
 
-    if (ty is .Ptr { mutable, target: _ }) {
-      shaped = IrType.pointer(mutable, move dynType);
-    }
-    else if (ty is .Box { value: _ }) {
-      shaped = IrType.Box { value: Box.new(move dynType) };
-    }
-    else if (ty is .ArenaBox { value: _ }) {
-      shaped = IrType.ArenaBox { value: Box.new(move dynType) };
-    }
-    else {
-      return Result.Err {
-        error: this.unsupported(checked, cx, expression.span, "a `dyn` value by value");
-      };
-    }
+    match (ty) {
+      | .Ptr { mutable, target: _ } => {
+          shaped = IrType.pointer(mutable, move dynType);
+        }
+      | .Box { value: _ } => {
+          shaped = IrType.Box { value: Box.new(move dynType) };
+        }
+      | .ArenaBox { value: _ } => {
+          shaped = IrType.ArenaBox { value: Box.new(move dynType) };
+        }
+      | .Unit
+      | .Never
+      | .Bool
+      | .Char
+      | .Int
+      | .Float
+      | .Array
+      | .Slice
+      | .Str
+      | .Tuple
+      | .Fn
+      | .Named
+      | .Dyn
+      | .Buffer
+      | .ArenaBuffer => {
+          return Result.Err {
+            error: this.unsupported(checked, cx, expression.span, "a `dyn` value by value");
+          };
+        }
+    };
 
     let loc = this.loc(checked, mut cx, expression.span);
 

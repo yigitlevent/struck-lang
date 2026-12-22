@@ -111,19 +111,25 @@ export let decide(project: ResolvedProject, mut types: TypeCheckOutput): unit {
       for (let declaration in module.ast.declarations) {
         let kind: View<DeclarationKind> = declaration.kind;
 
-        if (kind is .Function { function: function }) {
-          walker.function(project, types, known, candidates, roots, mut uses, function);
-        }
-        else if (kind is .Impl { declaration: implementation }) {
-          for (let method in implementation.methods) {
-            walker.function(project, types, known, candidates, roots, mut uses, method);
-          }
-        }
-        else if (kind is .Trait { declaration: traitDeclaration }) {
-          for (let method in traitDeclaration.methods) {
-            walker.function(project, types, known, candidates, roots, mut uses, method);
-          }
-        }
+        match (kind) {
+          | .Function { function: function } => {
+              walker.function(project, types, known, candidates, roots, mut uses, function);
+            }
+          | .Impl { declaration: implementation } => {
+              for (let method in implementation.methods) {
+                walker.function(project, types, known, candidates, roots, mut uses, method);
+              }
+            }
+          | .Trait { declaration: traitDeclaration } => {
+              for (let method in traitDeclaration.methods) {
+                walker.function(project, types, known, candidates, roots, mut uses, method);
+              }
+            }
+          | .Type
+          | .Binding
+          | .Import
+          | .Extern => {}
+        };
       }
     }
   }
@@ -396,90 +402,92 @@ impl UseWalker = {
   }
 
   let statement(mut this, project: ResolvedProject, types: TypeCheckOutput, known: UnorderedMap<NodeKey, (Type, SourceRange)>, candidates: OrderedMap<NodeKey, NodeKey>, roots: OrderedSet<NodeKey>, mut uses: LetViewsUses, statement: Statement): unit {
-    if (statement is .Binding { binding: binding }) {
-      let key = this.key(binding.id);
+    match (statement) {
+      | .Binding { binding: binding } => {
+          let key = this.key(binding.id);
 
-      if (OrderedMap.contains(candidates, key)) {
-        if (this.inLambda) {
-          OrderedSet.insert(mut uses.spoiled, key);
+          if (OrderedMap.contains(candidates, key)) {
+            if (this.inLambda) {
+              OrderedSet.insert(mut uses.spoiled, key);
+            }
+
+            OrderedMap.insert(mut uses.lets, key, binding.span);
+            let outer = this.via;
+            this.via = Option.Some { value: key };
+            this.expression(project, types, known, candidates, roots, mut uses, binding.value, LetViewsContext.Read);
+            this.via = outer;
+          }
+          else {
+            this.expression(project, types, known, candidates, roots, mut uses, binding.value, LetViewsContext.Read);
+          }
         }
+      | .Destructure { value: value } => {
+          this.expression(project, types, known, candidates, roots, mut uses, value, LetViewsContext.Read);
+        }
+      | .Function { function: function } => {
+          let outer = this.inLambda;
+          this.inLambda = true;
+          this.function(project, types, known, candidates, roots, mut uses, function);
+          this.inLambda = outer;
+        }
+      | .Return { value: value } => {
+          if (value is .Some { value: returned }) {
+            this.expression(project, types, known, candidates, roots, mut uses, returned, LetViewsContext.Read);
+          }
+        }
+      | .Assignment { target: target, value: value } => {
+          this.expression(project, types, known, candidates, roots, mut uses, target, LetViewsContext.Write);
+          this.expression(project, types, known, candidates, roots, mut uses, value, LetViewsContext.Read);
+        }
+      | .CompoundAssignment { target: target, value: value } => {
+          this.expression(project, types, known, candidates, roots, mut uses, target, LetViewsContext.Write);
+          this.expression(project, types, known, candidates, roots, mut uses, value, LetViewsContext.Read);
+        }
+      | .Expression { expression: expression } => {
+          this.expression(project, types, known, candidates, roots, mut uses, expression, LetViewsContext.Read);
+        }
+      | .Unsafe { block: block } => {
+          this.block(project, types, known, candidates, roots, mut uses, block);
+        }
+      | .If { condition: condition, thenBlock: thenBlock, elseBlock: elseBlock } => {
+          this.expression(project, types, known, candidates, roots, mut uses, condition, LetViewsContext.Read);
+          this.block(project, types, known, candidates, roots, mut uses, thenBlock);
 
-        OrderedMap.insert(mut uses.lets, key, binding.span);
-        let outer = this.via;
-        this.via = Option.Some { value: key };
-        this.expression(project, types, known, candidates, roots, mut uses, binding.value, LetViewsContext.Read);
-        this.via = outer;
-      }
-      else {
-        this.expression(project, types, known, candidates, roots, mut uses, binding.value, LetViewsContext.Read);
-      }
-    }
-    else if (statement is .Destructure { value: value }) {
-      this.expression(project, types, known, candidates, roots, mut uses, value, LetViewsContext.Read);
-    }
-    else if (statement is .Function { function: function }) {
-      let outer = this.inLambda;
-      this.inLambda = true;
-      this.function(project, types, known, candidates, roots, mut uses, function);
-      this.inLambda = outer;
-    }
-    else if (statement is .Return { value: value }) {
-      if (value is .Some { value: returned }) {
-        this.expression(project, types, known, candidates, roots, mut uses, returned, LetViewsContext.Read);
-      }
-    }
-    else if (statement is .Assignment { target: target, value: value }) {
-      this.expression(project, types, known, candidates, roots, mut uses, target, LetViewsContext.Write);
-      this.expression(project, types, known, candidates, roots, mut uses, value, LetViewsContext.Read);
-    }
-    else if (statement is .CompoundAssignment { target: target, value: value }) {
-      this.expression(project, types, known, candidates, roots, mut uses, target, LetViewsContext.Write);
-      this.expression(project, types, known, candidates, roots, mut uses, value, LetViewsContext.Read);
-    }
-    else if (statement is .Expression { expression: expression }) {
-      this.expression(project, types, known, candidates, roots, mut uses, expression, LetViewsContext.Read);
-    }
-    else if (statement is .Unsafe { block: block }) {
-      this.block(project, types, known, candidates, roots, mut uses, block);
-    }
-    else if (statement is .If { condition: condition, thenBlock: thenBlock, elseBlock: elseBlock }) {
-      this.expression(project, types, known, candidates, roots, mut uses, condition, LetViewsContext.Read);
-      this.block(project, types, known, candidates, roots, mut uses, thenBlock);
-
-      if (elseBlock is .Some { value: other }) {
-        this.block(project, types, known, candidates, roots, mut uses, other);
-      }
-    }
-    else if (statement is .ForEach { iterable: iterable, body: body }) {
-      this.expression(project, types, known, candidates, roots, mut uses, iterable, LetViewsContext.Read);
-      let outer = this.loopStart;
-      this.loopStart = Option.Some { value: body.span.start };
-      this.block(project, types, known, candidates, roots, mut uses, body);
-      this.loopStart = outer;
-    }
-    else if (statement is .ForC { statement: forLoop }) {
-      this.expression(project, types, known, candidates, roots, mut uses, forLoop.binding.value, LetViewsContext.Read);
-      let outer = this.loopStart;
-      this.loopStart = Option.Some { value: forLoop.condition.span.start };
-      this.expression(project, types, known, candidates, roots, mut uses, forLoop.condition, LetViewsContext.Read);
-      this.expression(project, types, known, candidates, roots, mut uses, forLoop.updateTarget, LetViewsContext.Write);
-      this.expression(project, types, known, candidates, roots, mut uses, forLoop.updateValue, LetViewsContext.Read);
-      this.block(project, types, known, candidates, roots, mut uses, forLoop.body);
-      this.loopStart = outer;
-    }
-    else if (statement is .While { condition: condition, body: body }) {
-      let outer = this.loopStart;
-      this.loopStart = Option.Some { value: condition.span.start };
-      this.expression(project, types, known, candidates, roots, mut uses, condition, LetViewsContext.Read);
-      this.block(project, types, known, candidates, roots, mut uses, body);
-      this.loopStart = outer;
-    }
-    else if (statement is .FieldLoop { body: body }) {
-      let outer = this.loopStart;
-      this.loopStart = Option.Some { value: body.span.start };
-      this.block(project, types, known, candidates, roots, mut uses, body);
-      this.loopStart = outer;
-    }
+          if (elseBlock is .Some { value: other }) {
+            this.block(project, types, known, candidates, roots, mut uses, other);
+          }
+        }
+      | .ForEach { iterable: iterable, body: body } => {
+          this.expression(project, types, known, candidates, roots, mut uses, iterable, LetViewsContext.Read);
+          let outer = this.loopStart;
+          this.loopStart = Option.Some { value: body.span.start };
+          this.block(project, types, known, candidates, roots, mut uses, body);
+          this.loopStart = outer;
+        }
+      | .ForC { statement: forLoop } => {
+          this.expression(project, types, known, candidates, roots, mut uses, forLoop.binding.value, LetViewsContext.Read);
+          let outer = this.loopStart;
+          this.loopStart = Option.Some { value: forLoop.condition.span.start };
+          this.expression(project, types, known, candidates, roots, mut uses, forLoop.condition, LetViewsContext.Read);
+          this.expression(project, types, known, candidates, roots, mut uses, forLoop.updateTarget, LetViewsContext.Write);
+          this.expression(project, types, known, candidates, roots, mut uses, forLoop.updateValue, LetViewsContext.Read);
+          this.block(project, types, known, candidates, roots, mut uses, forLoop.body);
+          this.loopStart = outer;
+        }
+      | .While { condition: condition, body: body } => {
+          let outer = this.loopStart;
+          this.loopStart = Option.Some { value: condition.span.start };
+          this.expression(project, types, known, candidates, roots, mut uses, condition, LetViewsContext.Read);
+          this.block(project, types, known, candidates, roots, mut uses, body);
+          this.loopStart = outer;
+        }
+      | .FieldLoop { body: body } => {
+          let outer = this.loopStart;
+          this.loopStart = Option.Some { value: body.span.start };
+          this.block(project, types, known, candidates, roots, mut uses, body);
+          this.loopStart = outer;
+        }
+    };
   }
 
   let expression(mut this, project: ResolvedProject, types: TypeCheckOutput, known: UnorderedMap<NodeKey, (Type, SourceRange)>, candidates: OrderedMap<NodeKey, NodeKey>, roots: OrderedSet<NodeKey>, mut uses: LetViewsUses, expression: Expression, given: LetViewsContext): unit {
@@ -493,129 +501,133 @@ impl UseWalker = {
     let context = contextOf(elaboration, given);
     let kind: View<ExpressionKind> = expression.kind;
 
-    if (kind is .Name) {
-      this.name(project, types, known, candidates, roots, mut uses, key, expression, context, elaboration);
-    }
-    else if (kind is .Call { callee: callee, arguments: arguments }) {
-      // A method's receiver counts as read: its mode belongs to the
-      // receiver's type.
-      let calleeKind: View<ExpressionKind> = callee.kind;
-
-      if (calleeKind is .Field { value: receiver }) {
-        this.expression(project, types, known, candidates, roots, mut uses, receiver, LetViewsContext.Read);
-      }
-      else {
-        this.expression(project, types, known, candidates, roots, mut uses, callee, LetViewsContext.Read);
-      }
-
-      for (let argument in arguments) {
-        this.expression(project, types, known, candidates, roots, mut uses, argument, LetViewsContext.Read);
-      }
-    }
-    else if (kind is .Unary { operator: operator, operand: operand }) {
-      let mut inner: LetViewsContext = LetViewsContext.Read;
-
-      if (operator is .BorrowShared) {
-        inner = LetViewsContext.Shared;
-      }
-      else if (operator is .BorrowMutable || operator is .Mut) {
-        inner = LetViewsContext.Write;
-      }
-
-      this.expression(project, types, known, candidates, roots, mut uses, operand, inner);
-    }
-    else if (kind is .Field { value: value }) {
-      let mut base: LetViewsContext = LetViewsContext.Read;
-
-      if (context is .Write) {
-        base = LetViewsContext.Write;
-      }
-      else if (context is .Shared || context is .Base) {
-        base = LetViewsContext.Base;
-      }
-      else if (this.copies(types, known, key)) {
-        base = LetViewsContext.Base;
-      }
-
-      this.expression(project, types, known, candidates, roots, mut uses, value, base);
-    }
-    else if (kind is .Index { value: value, index: index }) {
-      let mut base: LetViewsContext = LetViewsContext.Read;
-
-      if (context is .Write) {
-        base = LetViewsContext.Write;
-      }
-      else if (context is .Shared || context is .Base) {
-        base = LetViewsContext.Shared;
-      }
-      else if (this.copies(types, known, key)) {
-        base = LetViewsContext.Shared;
-      }
-
-      this.expression(project, types, known, candidates, roots, mut uses, value, base);
-      this.expression(project, types, known, candidates, roots, mut uses, index, LetViewsContext.Read);
-    }
-    else if (kind is .Turbofish { value: value }) {
-      this.expression(project, types, known, candidates, roots, mut uses, value, LetViewsContext.Read);
-    }
-    else if (kind is .Range { start: start, end: end }) {
-      this.expression(project, types, known, candidates, roots, mut uses, start, LetViewsContext.Read);
-      this.expression(project, types, known, candidates, roots, mut uses, end, LetViewsContext.Read);
-    }
-    else if (kind is .Binary { left: left, right: right }) {
-      this.expression(project, types, known, candidates, roots, mut uses, left, LetViewsContext.Read);
-      this.expression(project, types, known, candidates, roots, mut uses, right, LetViewsContext.Read);
-    }
-    else if (kind is .Tuple { elements: elements }) {
-      for (let element in elements) {
-        this.expression(project, types, known, candidates, roots, mut uses, element, LetViewsContext.Read);
-      }
-    }
-    else if (kind is .ArrayLiteral { elements: elements }) {
-      for (let element in elements) {
-        this.expression(project, types, known, candidates, roots, mut uses, element, LetViewsContext.Read);
-      }
-    }
-    else if (kind is .Record { fields: fields }) {
-      this.initializers(project, types, known, candidates, roots, mut uses, fields);
-    }
-    else if (kind is .If { condition: condition, thenBlock: thenBlock, elseBlock: elseBlock }) {
-      this.expression(project, types, known, candidates, roots, mut uses, condition, LetViewsContext.Read);
-      this.block(project, types, known, candidates, roots, mut uses, thenBlock);
-      this.block(project, types, known, candidates, roots, mut uses, elseBlock);
-    }
-    else if (kind is .Match { scrutinee: scrutinee, arms: arms }) {
-      this.expression(project, types, known, candidates, roots, mut uses, scrutinee, LetViewsContext.Read);
-
-      for (let arm in arms) {
-        let guard: View<Option<Expression>> = arm.guard;
-
-        if (guard is .Some { value: held }) {
-          this.expression(project, types, known, candidates, roots, mut uses, held, LetViewsContext.Read);
+    match (kind) {
+      | .Name => {
+          this.name(project, types, known, candidates, roots, mut uses, key, expression, context, elaboration);
         }
+      | .Call { callee: callee, arguments: arguments } => {
+          // A method's receiver counts as read: its mode belongs to the
+          // receiver's type.
+          let calleeKind: View<ExpressionKind> = callee.kind;
 
-        this.block(project, types, known, candidates, roots, mut uses, arm.block);
-      }
-    }
-    else if (kind is .Is { value: value }) {
-      this.expression(project, types, known, candidates, roots, mut uses, value, LetViewsContext.Read);
-    }
-    else if (kind is .Variant { payload: payload }) {
-      if (payload is .Positional { arguments: values }) {
-        for (let value in values) {
+          if (calleeKind is .Field { value: receiver }) {
+            this.expression(project, types, known, candidates, roots, mut uses, receiver, LetViewsContext.Read);
+          }
+          else {
+            this.expression(project, types, known, candidates, roots, mut uses, callee, LetViewsContext.Read);
+          }
+
+          for (let argument in arguments) {
+            this.expression(project, types, known, candidates, roots, mut uses, argument, LetViewsContext.Read);
+          }
+        }
+      | .Unary { operator: operator, operand: operand } => {
+          let mut inner: LetViewsContext = LetViewsContext.Read;
+
+          if (operator is .BorrowShared) {
+            inner = LetViewsContext.Shared;
+          }
+          else if (operator is .BorrowMutable || operator is .Mut) {
+            inner = LetViewsContext.Write;
+          }
+
+          this.expression(project, types, known, candidates, roots, mut uses, operand, inner);
+        }
+      | .Field { value: value } => {
+          let mut base: LetViewsContext = LetViewsContext.Read;
+
+          if (context is .Write) {
+            base = LetViewsContext.Write;
+          }
+          else if (context is .Shared || context is .Base) {
+            base = LetViewsContext.Base;
+          }
+          else if (this.copies(types, known, key)) {
+            base = LetViewsContext.Base;
+          }
+
+          this.expression(project, types, known, candidates, roots, mut uses, value, base);
+        }
+      | .Index { value: value, index: index } => {
+          let mut base: LetViewsContext = LetViewsContext.Read;
+
+          if (context is .Write) {
+            base = LetViewsContext.Write;
+          }
+          else if (context is .Shared || context is .Base) {
+            base = LetViewsContext.Shared;
+          }
+          else if (this.copies(types, known, key)) {
+            base = LetViewsContext.Shared;
+          }
+
+          this.expression(project, types, known, candidates, roots, mut uses, value, base);
+          this.expression(project, types, known, candidates, roots, mut uses, index, LetViewsContext.Read);
+        }
+      | .Turbofish { value: value } => {
           this.expression(project, types, known, candidates, roots, mut uses, value, LetViewsContext.Read);
         }
-      }
-      else if (payload is .Record { fields: fields }) {
-        this.initializers(project, types, known, candidates, roots, mut uses, fields);
-      }
-    }
-    else if (kind is .Lambda { body: body }) {
-      let outer = this.inLambda;
-      this.inLambda = true;
-      this.block(project, types, known, candidates, roots, mut uses, body);
-      this.inLambda = outer;
-    }
+      | .Range { start: start, end: end } => {
+          this.expression(project, types, known, candidates, roots, mut uses, start, LetViewsContext.Read);
+          this.expression(project, types, known, candidates, roots, mut uses, end, LetViewsContext.Read);
+        }
+      | .Binary { left: left, right: right } => {
+          this.expression(project, types, known, candidates, roots, mut uses, left, LetViewsContext.Read);
+          this.expression(project, types, known, candidates, roots, mut uses, right, LetViewsContext.Read);
+        }
+      | .Tuple { elements: elements } => {
+          for (let element in elements) {
+            this.expression(project, types, known, candidates, roots, mut uses, element, LetViewsContext.Read);
+          }
+        }
+      | .ArrayLiteral { elements: elements } => {
+          for (let element in elements) {
+            this.expression(project, types, known, candidates, roots, mut uses, element, LetViewsContext.Read);
+          }
+        }
+      | .Record { fields: fields } => {
+          this.initializers(project, types, known, candidates, roots, mut uses, fields);
+        }
+      | .If { condition: condition, thenBlock: thenBlock, elseBlock: elseBlock } => {
+          this.expression(project, types, known, candidates, roots, mut uses, condition, LetViewsContext.Read);
+          this.block(project, types, known, candidates, roots, mut uses, thenBlock);
+          this.block(project, types, known, candidates, roots, mut uses, elseBlock);
+        }
+      | .Match { scrutinee: scrutinee, arms: arms } => {
+          this.expression(project, types, known, candidates, roots, mut uses, scrutinee, LetViewsContext.Read);
+
+          for (let arm in arms) {
+            let guard: View<Option<Expression>> = arm.guard;
+
+            if (guard is .Some { value: held }) {
+              this.expression(project, types, known, candidates, roots, mut uses, held, LetViewsContext.Read);
+            }
+
+            this.block(project, types, known, candidates, roots, mut uses, arm.block);
+          }
+        }
+      | .Is { value: value } => {
+          this.expression(project, types, known, candidates, roots, mut uses, value, LetViewsContext.Read);
+        }
+      | .Variant { payload: payload } => {
+          if (payload is .Positional { arguments: values }) {
+            for (let value in values) {
+              this.expression(project, types, known, candidates, roots, mut uses, value, LetViewsContext.Read);
+            }
+          }
+          else if (payload is .Record { fields: fields }) {
+            this.initializers(project, types, known, candidates, roots, mut uses, fields);
+          }
+        }
+      | .Lambda { body: body } => {
+          let outer = this.inLambda;
+          this.inLambda = true;
+          this.block(project, types, known, candidates, roots, mut uses, body);
+          this.inLambda = outer;
+        }
+      | .Literal
+      | .Placeholder => {}
+    };
   }
 
   // The values of a record's fields, and of its `..update`.

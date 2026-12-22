@@ -1,0 +1,234 @@
+import system(closeTerminal, openTerminal, readTerminal, suspendTerminal, terminalSize, writeTerminal);
+
+
+// How long after an Escape byte the rest of a sequence may come.
+let ESCAPE_MILLIS: i64 = 50;
+
+// What a read gives when the terminal's size may have changed.
+let RESIZED: i32 = -2147483648;
+
+impl MouseMode = {
+  when Eq {
+    let eq(this, other) {
+      let same: bool = match (this) {
+        | Off     => { other is .Off }
+        | Buttons => { other is .Buttons }
+        | Drag    => { other is .Drag }
+        | Motion  => { other is .Motion }
+      };
+
+      return same;
+    }
+  }
+}
+
+impl Options = {
+  let fullScreen() {
+    return Options {
+      alternateScreen: true;
+      hiddenCursor: true;
+      pastes: true;
+      focusChanges: true;
+      mouse: MouseMode.Drag;
+    };
+  }
+
+  let inline() {
+    return Options {
+      alternateScreen: false;
+      hiddenCursor: false;
+      pastes: true;
+      focusChanges: false;
+      mouse: MouseMode.Off;
+    };
+  }
+
+  let on(this) {
+    let mut out = String.new();
+    let all = modes(this);
+
+    for (let mode in all) {
+      String.push(mut out, switched(mode.number, mode.set));
+    }
+
+    return out;
+  }
+
+  let off(this) {
+    // Whatever style the program left on goes too.
+    let mut out = String.from("\u{1B}[0m");
+    let mut all = modes(this);
+    Vec.reverse(mut all);
+
+    for (let mode in all) {
+      String.push(mut out, switched(mode.number, !mode.set));
+    }
+
+    return out;
+  }
+}
+
+// The terminal's modes that `options` change, in the order they are changed.
+let modes(options: Options): Vec<Mode> {
+  let mut out: Vec<Mode> = Vec.new();
+
+  if (options.alternateScreen) {
+    Vec.push(mut out, Mode { number: 1049; set: true });
+  }
+
+  if (options.hiddenCursor) {
+    Vec.push(mut out, Mode { number: 25; set: false });
+  }
+
+  if (options.pastes) {
+    Vec.push(mut out, Mode { number: 2004; set: true });
+  }
+
+  if (options.focusChanges) {
+    Vec.push(mut out, Mode { number: 1004; set: true });
+  }
+
+  let reported: i64 = match (options.mouse) {
+    | Off     => { 0 }
+    | Buttons => { 1000 }
+    | Drag    => { 1002 }
+    | Motion  => { 1003 }
+  };
+
+  if (reported > 0) {
+    Vec.push(mut out, Mode { number: reported; set: true });
+    // Places as numbers, so they reach past column 223.
+    Vec.push(mut out, Mode { number: 1006; set: true });
+  }
+
+  return out;
+}
+
+let switched(number: i64, set: bool): String {
+  if (set) {
+    return "\u{1B}[?{number}h";
+  }
+
+  return "\u{1B}[?{number}l";
+}
+
+impl Session = {
+  let open(options) { return Session.openAt("/dev/tty", options); }
+
+  let openAt(path, options) {
+    let failed = openTerminal(path, options.on(), options.off());
+
+    if (failed != 0) {
+      return Result.Err(errorOf(failed));
+    }
+
+    return Result.Ok(Session { decoder: Decoder.new(); open: true });
+  }
+
+  let read(mut this, limit) {
+    let started = Instant.now();
+    let mut inputs: Vec<Input> = Vec.new();
+    let mut bytes: Array<u8, 4096> = Array.filled(0);
+    let mut going = true;
+
+    while (going) {
+      let mut wait: i64 = 0;
+
+      if (this.decoder.isWaiting()) {
+        wait = ESCAPE_MILLIS;
+      }
+      else if (Vec.len(inputs) == 0) {
+        wait = Math.max(limit.asMillis() - started.elapsed().asMillis(), 0);
+      }
+
+      let count = readTerminal(mut bytes, wait);
+
+      if (count == RESIZED) {
+        Vec.push(mut inputs, Input.Resize { size: this.size() });
+      }
+      else if (count < 0) {
+        return Result.Err(errorOf(count));
+      }
+      else if (count == 0) {
+        let settled = this.decoder.settle();
+        Vec.extend(mut inputs, move settled);
+        going = false;
+      }
+      else {
+        let mut part: Vec<u8> = Vec.new();
+
+        for (let index in 0..usize.fromLossy(count)) {
+          Vec.push(mut part, bytes[index]);
+        }
+
+        let given = this.decoder.feed(part);
+        Vec.extend(mut inputs, move given);
+
+        // Less than was asked for is all there is, so a flood of input still
+        // ends the read.
+        if (count < 4096 && Vec.len(inputs) > 0 && !this.decoder.isWaiting()) {
+          going = false;
+        }
+      }
+    }
+
+    return Result.Ok(inputs);
+  }
+
+  let size(this) {
+    let packed = terminalSize();
+
+    if (packed / 65536 == 0 || packed % 65536 == 0) {
+      return Cells.of(80, 24);
+    }
+
+    return Cells.of(usize.fromLossy(packed / 65536), usize.fromLossy(packed % 65536));
+  }
+
+  let write(mut this, text) { return resultOf(writeTerminal(text)); }
+  let suspend(mut this) { return resultOf(suspendTerminal()); }
+
+  let close(mut this) {
+    if (this.open) {
+      this.open = false;
+      closeTerminal();
+    }
+  }
+
+  let drop(mut this) {
+    this.close();
+  }
+}
+
+let resultOf(failed: i32): Result<unit, IoError> {
+  if (failed != 0) {
+    return Result.Err(errorOf(failed));
+  }
+
+  return Result.Ok(());
+}
+
+// The error of a system call that gave `failed`, the error number negated.
+let errorOf(failed: i32): IoError {
+  let code = -failed;
+
+  // ENOENT, ENXIO and ENOTTY: no such device, or one that is no terminal.
+  if (code == 2 || code == 6 || code == 25) {
+    return IoError.NotFound;
+  }
+
+  if (code == 13) {
+    return IoError.PermissionDenied;
+  }
+
+  if (code == 17) {
+    return IoError.AlreadyExists;
+  }
+
+  // EIO: the terminal's window is gone.
+  if (code == 5) {
+    return IoError.EndOfInput;
+  }
+
+  return IoError.Other { code: code };
+}

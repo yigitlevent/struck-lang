@@ -249,6 +249,48 @@ test "acceptsCallingABoxDynFnThroughAView" {
   assert(checkCodes(types, source) == "");
 }
 
+// 03 §09.01: a `dyn Fn` is one type wherever it is written. A read
+// parameter of a `Copy` type, a record with `when Copy` or a nominal type
+// over a `Copy` base, is by value in a `.srd` field too.
+test "acceptsABoxDynFnOfACopyParameterInAFieldAndALocal" {
+  let types = "type Press = \{ pub code: i32; } impl Press = \{ when Copy; } type Level = nominal i32; type Holder = \{ pub call: Box<dyn Fn(Press) -> i32>; pub level: Box<dyn Fn(Level) -> i32>; }";
+  let source = "let named(p: Press): i32 \{ return p.code; } let make(): Holder \{ let f: Box<dyn Fn(Press) -> i32> = Box.new((p: Press) => p.code); let g: Box<dyn Fn(Level) -> i32> = Box.new((l: Level) => 1); return Holder \{ call: f; level: g }; } let other(): Holder \{ return Holder \{ call: Box.new(named); level: Box.new((l: Level) => 2) }; }";
+  assert(checkCodes(types, source) == "");
+}
+
+// 03 §09.01: `dyn Fn(T)` at a `Copy` type is the `dyn Fn` written with that
+// type: through a type parameter, an alias, a record and a nominal type.
+test "acceptsABoxDynFnOfATypeParameterThatIsCopy" {
+  let types = "type Press = \{ pub code: i32; } impl Press = \{ when Copy; } type Level = nominal i32; type Handler<A, M> = Box<dyn Fn(A) -> Option<M>>; type Holder<A> = \{ pub call: Box<dyn Fn(A) -> i32>; }";
+  let apply = "let apply<T>(f: Box<dyn Fn(T) -> i32>, x: T): i32 \{ return f(x); }";
+
+  assert(checkCodes(types, "{apply} let main(): i32 \{ let f: Box<dyn Fn(i32) -> i32> = Box.new((x: i32) => x + 1); let g: Box<dyn Fn(Press) -> i32> = Box.new((p: Press) => p.code); let h: Box<dyn Fn(Level) -> i32> = Box.new((l: Level) => 1); return apply(f, 1) + apply(g, Press \{ code: 2 }) + apply(h, Level.from(3)); }")
+    == "");
+
+  assert(checkCodes(types, "{apply} let main(): i32 \{ return apply(Box.new((x: i32) => x + 1), 1); }")
+    == "");
+
+  assert(checkCodes(types, "let keep<A, M>(move h: Handler<A, M>): Handler<A, M> \{ return h; } let main(): bool \{ let f: Box<dyn Fn(Press) -> Option<i32>> = Box.new((p: Press) => Option.Some(p.code)); let h: Handler<Press, i32> = keep(move f); return Option.isSome(h(Press \{ code: 1 })); }")
+    == "");
+
+  assert(checkCodes(types, "let main(): i32 \{ let f: Box<dyn Fn(i32) -> i32> = Box.new((x: i32) => x); let holder = Holder \{ call: f }; let g: Holder<Press> = Holder \{ call: Box.new((p: Press) => p.code) }; return holder.call(1) + g.call(Press \{ code: 1 }); }")
+    == "");
+}
+
+// A type that isn't `Copy` is still read through a view, and a value taken
+// by `move` is no read.
+test "rejectsABoxDynFnThatTakesWhatTheTypeParameterReads" {
+  let source = "let apply<T>(f: Box<dyn Fn(T) -> i32>, x: T): i32 \{ return f(x); } let main(): i32 \{ let f: Box<dyn Fn(move String) -> i32> = Box.new((move s: String) => 1); let s = String.from(\"a\"); return apply(f, s); }";
+  assert(checkCodes("", source) == "T0002");
+}
+
+// 02 §06.01.06 "Modes" rule 8: a read the result may view is by address, so
+// a function that returns a view of its `i32` fits the type.
+test "acceptsABoxDynFnWhoseResultViewsItsCopyParameter" {
+  let source = "let pick(x: i32): View<i32> \{ return x; } let make<T>(): Box<dyn Fn(T) -> View<T>> \{ return Box.new((x: T) => x); } let main(): i32 \{ let f: Box<dyn Fn(i32) -> View<i32>> = Box.new(pick); let g: Box<dyn Fn(i32) -> View<i32>> = make::<i32>(); let a = 5; let r = f(a); let s = g(a); return r + s; }";
+  assert(checkCodes("", source) == "");
+}
+
 // 03 §09.01: a lambda passed where a `dyn Fn` is expected takes its
 // unannotated parameter types from it, inside `Box.new` too.
 test "acceptsAnUnannotatedLambdaTypedByTheExpectedBoxDynFn" {

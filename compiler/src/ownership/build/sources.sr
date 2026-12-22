@@ -1054,12 +1054,17 @@ impl CfgBuilder = {
     let (receiver, mode, sources) = this.callSources(context, project, types, module, callee);
 
     let .Some { value: indices } = sources else {
-      // A callee with no body to read (a function value) views every argument
-      // that can be viewed (02 §06.01.01 rule 2).
+      // A callee with no body to read (a function value, a trait's method)
+      // views its receiver and every argument that can be viewed (02
+      // §06.01.01 rule 2).
+      if (receiver is .Some(found) && (mode == Option.Some(ReceiverMode.Shared) || mode == Option.Some(ReceiverMode.Mutable))) {
+        this.borrowFromReceiver(context, project, types, module, owner, found, mode);
+      }
+
       let mut cursor816: usize = 0;
 
       while (cursor816 < Vec.len(arguments)) {
-        if (this.isReference(context, arguments[cursor816])) {
+        if (this.lendsToCallable(context, arguments[cursor816])) {
           this.borrowFromArgument(context, project, types, module, owner, arguments[cursor816]);
         }
 
@@ -1105,6 +1110,35 @@ impl CfgBuilder = {
         cursor848 = cursor848 + 1;
       }
     }
+  }
+
+  // Whether the result of a callee with no body to read may view `argument`
+  // (02 §06.01.01 rule 2).
+  let lendsToCallable(mut this, context: OwnershipContext, argument: Expression): bool {
+    if (!this.isReference(context, argument)) {
+      return false;
+    }
+
+    if (this.viewing is Off) {
+      return true;
+    }
+
+    let mut scalar: Option<Type> = Option.None;
+
+    if (this.ty(context, argument) is .Some(ty)) {
+      let viewed = unwrapReferenceType(ty.clone());
+
+      if (isScalar(viewed)) {
+        scalar = Option.Some(viewed);
+      }
+    }
+
+    if (scalar is .Some(viewed)) {
+      Vec.push(mut this.lentScalars, viewed.clone());
+      return this.viewing is WithScalars;
+    }
+
+    return true;
   }
 
   // A returned sequence keeps its steps' functions, so each is checked as a
@@ -1156,7 +1190,7 @@ impl CfgBuilder = {
       receiver = Option.Some(value);
       mode = this.receiverMode(context, project, types, value, name);
 
-      if (this.methodOwnerOf(context, project, types, value) is .Some(key)) {
+      if (this.methodOwnerOf(context, types, value, name) is .Some(key)) {
         if (OrderedMap.get(context.methodSources, (key.clone(), name.clone())) is .Some(found)) {
           declared = Option.Some(found.clone());
         }

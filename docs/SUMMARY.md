@@ -36,19 +36,6 @@
   - [Compiler](changelog/compiler.md)
   - [VS Code extension](changelog/vscode.md)
 
-- [Roadmap](roadmap/00-index.md)
-  - [Language](roadmap/01-language.md)
-  - [Standard library](roadmap/02-standard-library.md)
-  - [Official packages](roadmap/03-official-packages.md)
-  - [Concurrency](roadmap/04-concurrency.md)
-  - [Performance](roadmap/05-performance.md)
-  - [Targets](roadmap/06-targets.md)
-  - [Tooling](roadmap/07-tooling.md)
-  - [Maybe](roadmap/09-maybe.md)
-  - [Not planned](roadmap/10-not-planned.md)
-  - [Drafts](roadmap/11-drafts.md)
-  - [Self-hosting](roadmap/12-self-hosting.md)
-
 ---
 
 - [Design](design/00-intro.md)

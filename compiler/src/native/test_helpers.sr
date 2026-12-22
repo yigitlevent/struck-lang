@@ -1,5 +1,5 @@
 import driver(checkProject, onLargeStack);
-import driver:test_helpers(mainRoot);
+import driver:test_helpers(eachInParallel, mainRoot);
 import interp(runWithInputs);
 import interp:test_helpers(guardSchema, guardSource, outcomeText);
 import layout(typeTable);
@@ -555,9 +555,9 @@ let compareOn(root: str, budget: Option<usize>, inputs: RunInputs, target: Optio
   }
 
   let path = String.from(root);
-  let given = inputs.clone();
+  let given = Box.new(inputs.clone());
   let aimed = target.clone();
-  let result = onLargeStack(move () => comparedAt(path.clone(), budget, given.clone(), aimed.clone()));
+  let result = onLargeStack(move () => comparedAt(path, budget, given, aimed));
 
   if (result is .Err(error)) {
     failed(error);
@@ -875,20 +875,19 @@ export let comparePinnedRuns(concern: Option<String>, target: Option<TargetEntry
     panic("the {wanted} fixtures: {Vec.len(fixtures)}");
   }
 
+  let mut found = eachInParallel(Vec.len(fixtures), (index: usize) => {
+    let (id, folder, budget, pinned) = fixtures[index].clone();
+    let dir = "{root}/{folder}";
+    let inputs = fixtureInputs(dir);
+    let result = comparedAt(dir, budget, inputs, target);
+    return pinnedFailure(id, pinned, result);
+  });
+
   let mut failures: Vec<String> = Vec.new();
 
-  for (let fixture in fixtures) {
-    if (fixture is (id, folder, budget, pinned)) {
-      let dir = "{root}/{folder}";
-      let inputs = fixtureInputs(dir);
-      let path = String.from(dir);
-      let aimed = target.clone();
-      let result = onLargeStack(move () => comparedAt(path.clone(), budget, inputs.clone(), aimed.clone()));
-      let failure = pinnedFailure(id, pinned, result);
-
-      if (Option.isSome(failure)) {
-        Vec.push(mut failures, Option.unwrap(move failure));
-      }
+  for (let failure in Vec.drain(mut found)) {
+    if (Option.isSome(failure)) {
+      Vec.push(mut failures, Option.unwrap(move failure));
     }
   }
 
@@ -970,8 +969,8 @@ export let eachPassAloneGiven(root: str, budget: Option<usize>, inputs: RunInput
   }
 
   let path = String.from(root);
-  let given = inputs.clone();
-  let result = onLargeStack(move () => eachPassAloneAt(path.clone(), budget, given.clone()));
+  let given = Box.new(inputs.clone());
+  let result = onLargeStack(move () => eachPassAloneAt(path, budget, given));
 
   if (result is .Err(error)) {
     failed(error);

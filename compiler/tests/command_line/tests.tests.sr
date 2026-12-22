@@ -57,7 +57,15 @@ test "acceptsATestReachingFfiThroughHelpersAsNeedingANativeRun" {
   writeFile(root, "c/add.c", "int add(int a, int b) \{ return a + b; }\n");
   let mut link: Vec<String> = Vec.new();
   Vec.push(mut link, Path.of(root).join("c/add.c").text.clone());
-  let options = TestOptions { native: false; link: link; libraries: Vec.new(); skip: Vec.new() };
+
+  let options = TestOptions {
+    native: false;
+    link: link;
+    libraries: Vec.new();
+    skip: Vec.new();
+    shard: Option.None;
+  };
+
   let report = Result.expect(collect(root, Option.None, options), "the project checks");
   assert(human(report).endsWith("ran 1 · failed 0 · not run 0\n"));
 }
@@ -106,9 +114,75 @@ test "acceptsTheSameStruckTestJsonWithNative" {
     link: Vec.new();
     libraries: Vec.new();
     skip: Vec.new();
+    shard: Option.None;
   }), "the project checks");
 
   let first: Result<String, JsonError> = reportJson(interpreted).write();
   let second: Result<String, JsonError> = reportJson(native).write();
   assert(Result.expect(move first, "no float") == Result.expect(move second, "no float"));
+}
+
+// Every test file is in exactly one shard, by its place in path order, so
+// the shards of a run cover the suite once (05 §14.01.03 rule 8).
+test "acceptsEachTestFileInExactlyOneShard" {
+  let mut files: Vec<String> = Vec.new();
+
+  for (let number in 0..7) {
+    Vec.push(mut files, "tests/f{number}.tests.sr");
+  }
+
+  for (let count in 1..9) {
+    let mut seen: Vec<String> = Vec.new();
+
+    for (let index in 1..(count + 1)) {
+      let mine = shardFiles(files, Shard { index: index; count: count });
+      assert(OrderedSet.len(mine) <= 7 / count + 1);
+
+      for (let file in OrderedSet.items(mine)) {
+        Vec.push(mut seen, file.clone());
+      }
+    }
+
+    Vec.sortBy(mut seen, (file: String) => file.clone());
+    assert(seen == files);
+  }
+}
+
+// The order the files are found in, or one named twice, changes no shard.
+test "acceptsTheSameShardWhateverOrderTheFilesComeIn" {
+  let sorted: Vec<String> = Vec.from([String.from("a"), String.from("b"), String.from("c")]);
+
+  let mixed: Vec<String> = Vec.from([
+    String.from("c"),
+    String.from("a"),
+    String.from("b"),
+    String.from("a"),
+  ]);
+
+  let shard = Shard { index: 1; count: 2 };
+  let mine = shardFiles(mixed, shard);
+  assert(mine == shardFiles(sorted, shard));
+
+  assert(OrderedSet.contains(mine, String.from("a"))
+    && OrderedSet.contains(mine, String.from("c")));
+
+  assert(!OrderedSet.contains(mine, String.from("b")));
+}
+
+// `--shard` runs its share of the files `--skip` leaves, whole.
+test "acceptsAShardOfAProjectsTestFiles" {
+  let root = testProject("command-line-test-shard", squareSource(), "test \"one\" \{\n    assert(square(1) == 1);\n}\n\ntest \"two\" \{\n    assert(square(2) == 4);\n}\n");
+  writeFile(root, "tests/other.tests.sr", "test \"three\" \{\n    assert(1 + 2 == 3);\n}\n");
+  writeFile(root, "tests/slow.tests.sr", "test \"four\" \{\n    assert(2 + 2 == 4);\n}\n");
+  let expected: Array<usize, 2> = [2, 1];
+
+  for (let at in 0..2) {
+    let mut options = defaultOptions();
+    options.skip = Vec.from([String.from("slow")]);
+    options.shard = Option.Some { value: Shard { index: at + 1; count: 2 } };
+    let report = Result.expect(collect(root, Option.None, options), "the project checks");
+    assert(report.ran == expected[at] && report.failed == 0);
+  }
+
+  let _ = Directory.remove(root);
 }

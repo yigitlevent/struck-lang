@@ -3,7 +3,7 @@ import ownership(fact, receiverNode, spanRange);
 import ownership:borrow_ops(borrowOperand);
 import ownership:build(bothSides, branchValues, callParts);
 import ownership:build:sources(temporaryMessage);
-import ownership:setup(isBorrowedParameter, resultSources, writtenType);
+import ownership:setup(borrowedParameters, isBorrowedParameter, resultSources, writtenType);
 
 
 // O0005 for a returned view of something other than a parameter.
@@ -112,7 +112,13 @@ impl CfgBuilder = {
       at = at + 1;
     }
 
-    let sources = resultSources(function, module, types.aliasExpansions);
+    // A result of a type parameter read as a view may view what any does.
+    let sources = if (this.viewing is Off) {
+      resultSources(function, module, types.aliasExpansions)
+    }
+    else {
+      borrowedParameters(function)
+    };
 
     for (let index in sources) {
       let parameter: View<Parameter> = function.parameters[index];
@@ -356,21 +362,20 @@ impl CfgBuilder = {
       }
     }
     else {
-      let mut borrowsReceiver = false;
-
+      // No body to read: the receiver and every argument that can be viewed
+      // (02 §06.01.01 rule 2).
       if (receiver is .Some(owner)) {
         if (mode is .Some(declared)) {
           if (declared == ReceiverMode.Shared || declared == ReceiverMode.Mutable) {
             Vec.push(mut lenders, owner);
-            borrowsReceiver = true;
           }
         }
       }
 
       let mut at: usize = 0;
 
-      while (!borrowsReceiver && at < Vec.len(arguments)) {
-        if (this.isReference(context, arguments[at])) {
+      while (at < Vec.len(arguments)) {
+        if (this.lendsToCallable(context, arguments[at])) {
           Vec.push(mut lenders, arguments[at]);
         }
 
@@ -378,7 +383,7 @@ impl CfgBuilder = {
       }
     }
 
-    if (Vec.len(lenders) == 0) {
+    if (Vec.len(lenders) == 0 && this.viewing is Off) {
       let range = this.range(project, value);
       this.report("O0005", returnedView(), move range);
     }
@@ -607,7 +612,18 @@ impl CfgBuilder = {
 
     let range = this.range(project, value);
 
+    // A local read as a view may be no view at all, so having no known loan
+    // is no error.
+    let mut opaque = false;
+
+    if (!(this.viewing is Off)) {
+      if (NodeMap.get(types.localTypes, local) is .Some(ty)) {
+        opaque = ty is Reference { mutable: _, target: _ };
+      }
+    }
+
     Vec.push(mut this.returnedLocals, ReturnedLocal {
+      opaque: opaque;
       local: local;
       range: range;
       returnable: returnable;
@@ -680,7 +696,11 @@ impl CfgBuilder = {
         OrderedSet.insert(mut this.usedSources, returned.local);
       }
 
-      let unknown = returned.reference && Vec.len(loans) == 0 && OrderedSet.len(captured) == 0;
+      let unknown =
+        !returned.opaque
+        && returned.reference
+        && Vec.len(loans) == 0
+        && OrderedSet.len(captured) == 0;
 
       if (parameter || foreignLoan || undeclared || unknown) {
         let mut message = String.from("a returned container may hold only views of the function's parameters");

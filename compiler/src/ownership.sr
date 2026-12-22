@@ -4,6 +4,7 @@
 // reference that holds it is still used.
 import ownership:borrow_ops(normalizeFacts, placeInfo);
 import ownership:build(buildFunction, nestedFunction);
+import ownership:generic_views(checkOwnedParameters, ownedParameters);
 import ownership:method_fields(methodFields);
 import ownership:parallels(checkParallelLoops);
 import ownership:setup(declaredReceiverModes, declaredResultSources, genericSignatures, hasReceiverParameter, inferredSourceCandidates, recordFieldMap, writtenType);
@@ -11,7 +12,6 @@ import progress(phaseOwnership);
 import project:known(knownTable);
 import project:prelude(preludeModule);
 import resolver:destructors(destructorMap);
-import typecheck(methodOwner);
 import workers(checkThreads, inParallel);
 
 
@@ -155,6 +155,7 @@ impl OwnershipContext = {
       functionSources: functionSources;
       methodSources: methodSources;
       methodFields: OrderedMap.new();
+      ownedParameters: OrderedMap.new();
       lookups: lookups;
       catalog: knownTable();
     };
@@ -265,21 +266,6 @@ let namedKeyOf(ty: Type): Option<SymbolKey> {
   return Option.None;
 }
 
-// The type whose impl holds a method called on a value of `ty`, through one
-// reference: a record type, or a primitive such as `str`, whose methods the
-// prelude declares (02 §07.06.15).
-export let methodTypeKey(ty: Option<View<Type>>): Option<SymbolKey> {
-  let .Some { value: found } = ty else { return Option.None; };
-
-  let owned: Type = found.clone();
-
-  if (owned is .Reference { mutable: _, target: target }) {
-    return methodOwner(target);
-  }
-
-  return methodOwner(owned);
-}
-
 // The function a candidate names.
 let candidateFunction(project: ResolvedProject, candidate: SourceCandidate): View<Function> {
   let module: View<ResolvedModule> = project.modules[candidate.moduleIndex];
@@ -304,7 +290,7 @@ let candidateFunction(project: ResolvedProject, candidate: SourceCandidate): Vie
 let candidateSources(project: ResolvedProject, types: TypeCheckOutput, context: OwnershipContext, candidate: SourceCandidate): Vec<usize> {
   let module: View<ResolvedModule> = project.modules[candidate.moduleIndex];
   let function = candidateFunction(project, candidate);
-  let built = buildFunction(project, types, context, module, function, candidate.hasReceiver);
+  let built = buildFunction(project, types, context, module, function, candidate.hasReceiver, Viewing.Off);
   let mut sources: Vec<usize> = Vec.new();
   let mut index: usize = 0;
 
@@ -428,7 +414,7 @@ let checkFunction(project: ResolvedProject, types: TypeCheckOutput, context: Own
     Vec.extend(mut run.parallelLoops, move accepted);
   }
 
-  let mut lowered = buildFunction(project, types, context, module, function, hasReceiver);
+  let mut lowered = buildFunction(project, types, context, module, function, hasReceiver, Viewing.Off);
   Vec.extend(mut run.diagnostics, Mem.replace(mut lowered.diagnostics, Vec.new()));
 
   for (let key in OrderedSet.items(lowered.calledOnce)) {
@@ -512,36 +498,42 @@ let checkModule(project: ResolvedProject, types: TypeCheckOutput, context: Owner
     let declaration: View<Declaration> = declarations[at];
     let kind: View<DeclarationKind> = declaration.kind;
 
-    if (kind is .Function { function: function }) {
-      checkTopLevel(project, types, context, mut run, module, function, false);
-    }
-    // Only a method declared with `this` has a receiver;
-    // `Option.isSome(option)` is called qualified.
-    else if (kind is .Impl { declaration: implementation }) {
-      let mut index = Vec.len(implementation.methods);
-
-      while (index > 0) {
-        index = index - 1;
-
-        let method: View<Function> = implementation.methods[index];
-        checkTopLevel(project, types, context, mut run, module, method, hasReceiverParameter(method));
-      }
-    }
-    // A trait's default bodies, checked once with `Self` as a type
-    // parameter.
-    else if (kind is .Trait { declaration: traitDeclaration }) {
-      let mut index = Vec.len(traitDeclaration.methods);
-
-      while (index > 0) {
-        index = index - 1;
-
-        let method: View<Function> = traitDeclaration.methods[index];
-
-        if (Option.isSome(method.body)) {
-          checkTopLevel(project, types, context, mut run, module, method, hasReceiverParameter(method));
+    match (kind) {
+      | .Function { function: function } => {
+          checkTopLevel(project, types, context, mut run, module, function, false);
         }
-      }
-    }
+      // Only a method declared with `this` has a receiver;
+      // `Option.isSome(option)` is called qualified.
+      | .Impl { declaration: implementation } => {
+          let mut index = Vec.len(implementation.methods);
+
+          while (index > 0) {
+            index = index - 1;
+
+            let method: View<Function> = implementation.methods[index];
+            checkTopLevel(project, types, context, mut run, module, method, hasReceiverParameter(method));
+          }
+        }
+      // A trait's default bodies, checked once with `Self` as a type
+      // parameter.
+      | .Trait { declaration: traitDeclaration } => {
+          let mut index = Vec.len(traitDeclaration.methods);
+
+          while (index > 0) {
+            index = index - 1;
+
+            let method: View<Function> = traitDeclaration.methods[index];
+
+            if (Option.isSome(method.body)) {
+              checkTopLevel(project, types, context, mut run, module, method, hasReceiverParameter(method));
+            }
+          }
+        }
+      | .Type
+      | .Binding
+      | .Import
+      | .Extern => {}
+    };
   }
 }
 
@@ -682,6 +674,32 @@ let sameSources(before: OrderedMap<SymbolKey, Vec<usize>>, now: OrderedMap<Symbo
   return true;
 }
 
+// Whether the marked type parameters are the kept ones, their ranges moved
+// by `shifts`.
+let sameOwned(before: OrderedMap<NodeKey, Vec<OwnedParameter>>, now: OrderedMap<NodeKey, Vec<OwnedParameter>>, shifts: EditShifts): bool {
+  if (OrderedMap.len(before) != OrderedMap.len(now)) {
+    return false;
+  }
+
+  for (let entry in OrderedMap.entries(before)) {
+    let .Some(found) = OrderedMap.get(now, entry.key) else { return false; };
+
+    if (Vec.len(entry.value) != Vec.len(found)) {
+      return false;
+    }
+
+    for (let at in 0..Vec.len(found)) {
+      let kept: View<OwnedParameter> = entry.value[at];
+
+      if (kept.ty != found[at].ty || kept.scalars != found[at].scalars || shifts.range(kept.range) != found[at].range) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
 // Whether `before`, its ranges moved by `shifts`, is `now`: entry by entry.
 let sameUse(before: FieldUse, now: FieldUse, shifts: EditShifts): bool {
   return
@@ -779,7 +797,7 @@ let shiftedSafetyRun(run: Arc<SafetyRun>, shifts: EditShifts): Arc<SafetyRun> {
 
 // Adds what `one` found after what `run` found.
 let joinRun(mut run: SafetyRun, move one: SafetyRun): unit {
-  let mut part = move one;
+  let mut part = one;
   Vec.extend(mut run.diagnostics, Mem.replace(mut part.diagnostics, Vec.new()));
   Vec.extend(mut run.facts, Mem.replace(mut part.facts, Vec.new()));
   Vec.extend(mut run.localDrops, Mem.replace(mut part.localDrops, Vec.new()));
@@ -829,6 +847,8 @@ export let analyzeSafetyReusing(project: ResolvedProject, types: TypeCheckOutput
 
   let fields = methodFields(context, project, types);
   context.methodFields = fields;
+  let owned = ownedParameters(project, types, mut context);
+  context.ownedParameters = owned;
 
   // 04 §11.01.03 "Parallel checking": each module is checked on its own, and
   // what it found joins in the modules' order.
@@ -845,7 +865,7 @@ export let analyzeSafetyReusing(project: ResolvedProject, types: TypeCheckOutput
   if (reuse is .Some(given)) {
     let held: View<SafetyRuns> = given.runs;
 
-    if (Vec.len(held.runs) == count && sameSources(held.sources, sources)) {
+    if (Vec.len(held.runs) == count && sameSources(held.sources, sources) && sameOwned(held.owned, context.ownedParameters, given.shifts)) {
       // A method whose field uses changed, ranges too, is checked again in
       // every module that names it.
       let changed = changedMethods(held.fields, context.methodFields, given.shifts);
@@ -874,6 +894,7 @@ export let analyzeSafetyReusing(project: ResolvedProject, types: TypeCheckOutput
 
     if (!types.broken.file(module.sourcePath)) {
       checkModule(project, types, context, mut one, module);
+      checkOwnedParameters(project, types, context, module, mut one.diagnostics);
     }
 
     normalizeFacts(mut one.facts, 1);
@@ -899,7 +920,7 @@ export let analyzeSafetyReusing(project: ResolvedProject, types: TypeCheckOutput
   let mut all = found;
 
   for (let one in Vec.drain(mut all)) {
-    let mut part = move one;
+    let mut part = one;
     Vec.push(mut moduleFacts, Mem.replace(mut part.facts, Vec.new()));
     joinRun(mut run, move part);
   }
@@ -916,6 +937,7 @@ export let analyzeSafetyReusing(project: ResolvedProject, types: TypeCheckOutput
     Option.Some(Arc.new(SafetyRuns {
       sources: sources.clone();
       fields: context.methodFields.clone();
+      owned: context.ownedParameters.clone();
       runs: runs;
     }))
   }

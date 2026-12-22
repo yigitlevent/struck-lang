@@ -1,5 +1,8 @@
+import access(accessText, accessibility);
+import canvas(inked);
 import cells(wrap);
 import focus(followPatches);
+import layout(insets, inside);
 
 
 impl<Model, Msg: Clone> Driver<Model, Msg> = {
@@ -84,6 +87,7 @@ impl<Model, Msg: Clone> Driver<Model, Msg> = {
           path: Option.unwrap(move moved);
           at: held.at;
           dragging: held.dragging;
+          thumb: held.thumb;
         });
       }
       else {
@@ -132,7 +136,11 @@ impl<Model, Msg: Clone> Driver<Model, Msg> = {
             path = focused.clone();
           }
 
-          deliver(mut this, path, Input.Pressed { press: press.clone() });
+          let taken = deliver(mut this, path, Input.Pressed { press: press });
+
+          if (!taken) {
+            pressDefault(mut this, press);
+          }
         }
       | Text { text, at: _ } => {
           if (this.focus is .Some { value: focused }) {
@@ -394,14 +402,31 @@ impl<Model, Msg: Clone> Driver<Model, Msg> = {
   let laid(this): View<Laid> { return this.laid; }
   let actions(this): Slice<Action<Msg>> { return this.actions; }
   let patches(this): Slice<Patch> { return this.patches; }
+  let screen(this) { return screenText(this.tree, this.laid, this.size); }
 
-  let screen(this) {
-    let mut out = String.from("size {units(this.size.width)}x{units(this.size.height)}\n\n");
-    String.push(mut out, drawn(this.tree, this.laid, this.size));
-    String.push(mut out, "\n");
-    outline(this.tree, this.laid, 0, mut out);
-    return out;
+  let accessible(this) {
+    if (this.focus is .Some { value: path }) {
+      let at: Slice<usize> = path;
+      return accessText(accessibility(this.tree, Option.Some(at)));
+    }
+
+    return accessText(accessibility(this.tree, Option.None));
   }
+}
+
+// The screen `tree` alone shows on a screen of `size`, nothing scrolled, in
+// the format of `Driver.screen`.
+export let screenOf<Msg>(tree: Element<Msg>, size: Size): String {
+  let laid = layOut(tree, size, Vec.new());
+  return screenText(tree, laid, size);
+}
+
+let screenText<Msg>(tree: Element<Msg>, laid: Laid, size: Size): String {
+  let mut out = String.from("size {units(size.width)}x{units(size.height)}\n\n");
+  String.push(mut out, drawn(tree, laid, size));
+  String.push(mut out, "\n");
+  outline(tree, laid, 0, mut out);
+  return out;
 }
 
 // Whether `element` has `key`.
@@ -422,12 +447,13 @@ let clickOf<Msg: Clone>(element: Element<Msg>, key: str): Option<Msg> {
   let kind: View<ElementKind<Msg>> = element.kind;
 
   return match (kind) {
-    | Text { text: _ }    => { Option.None }
-    | Row { children }    => { clickIn(children, key) }
-    | Column { children } => { clickIn(children, key) }
-    | Layers { children } => { clickIn(children, key) }
-    | Scroll { child }    => { clickOf(child, key) }
-    | Spacer              => { Option.None }
+    | Text { text: _ }                           => { Option.None }
+    | Row { children }                           => { clickIn(children, key) }
+    | Column { children }                        => { clickIn(children, key) }
+    | Layers { children }                        => { clickIn(children, key) }
+    | Scroll { child }                           => { clickOf(child, key) }
+    | Canvas { width: _, height: _, figures: _ } => { Option.None }
+    | Spacer                                     => { Option.None }
   };
 }
 
@@ -456,12 +482,13 @@ let textOf<Msg>(element: Element<Msg>, key: str, text: String): Option<Msg> {
   let kind: View<ElementKind<Msg>> = element.kind;
 
   return match (kind) {
-    | Text { text: _ }    => { Option.None }
-    | Row { children }    => { textIn(children, key, text) }
-    | Column { children } => { textIn(children, key, text) }
-    | Layers { children } => { textIn(children, key, text) }
-    | Scroll { child }    => { textOf(child, key, text.clone()) }
-    | Spacer              => { Option.None }
+    | Text { text: _ }                           => { Option.None }
+    | Row { children }                           => { textIn(children, key, text) }
+    | Column { children }                        => { textIn(children, key, text) }
+    | Layers { children }                        => { textIn(children, key, text) }
+    | Scroll { child }                           => { textOf(child, key, text.clone()) }
+    | Canvas { width: _, height: _, figures: _ } => { Option.None }
+    | Spacer                                     => { Option.None }
   };
 }
 
@@ -589,12 +616,27 @@ let outline<Msg>(element: Element<Msg>, laid: Laid, depth: usize, mut out: Strin
   let kind: View<ElementKind<Msg>> = element.kind;
 
   let name: String = match (kind) {
-    | Text { text }          => { "text \"{text}\"" }
-    | Row { children: _ }    => { String.from("row") }
-    | Column { children: _ } => { String.from("column") }
-    | Layers { children: _ } => { String.from("layers") }
-    | Scroll { child: _ }    => { String.from("scroll") }
-    | Spacer                 => { String.from("spacer") }
+    | Text { text } => {
+        "text \"{text}\""
+      }
+    | Row { children: _ } => {
+        String.from("row")
+      }
+    | Column { children: _ } => {
+        String.from("column")
+      }
+    | Layers { children: _ } => {
+        String.from("layers")
+      }
+    | Scroll { child: _ } => {
+        String.from("scroll")
+      }
+    | Canvas { width, height, figures } => {
+        "canvas {units(width)}x{units(height)} figures={Vec.len(figures)}"
+      }
+    | Spacer => {
+        String.from("spacer")
+      }
   };
 
   String.push(mut out, name);
@@ -633,6 +675,10 @@ let outline<Msg>(element: Element<Msg>, laid: Laid, depth: usize, mut out: Strin
     String.push(mut out, " on-paste");
   }
 
+  if (element.handlers.focusable) {
+    String.push(mut out, " focusable");
+  }
+
   let rect = laid.rect;
   String.push(mut out, " @{units(rect.x)},{units(rect.y)} {units(rect.width)}x{units(rect.height)}");
 
@@ -640,15 +686,35 @@ let outline<Msg>(element: Element<Msg>, laid: Laid, depth: usize, mut out: Strin
     String.push(mut out, " extent={units(laid.extent.width)}x{units(laid.extent.height)}");
   }
 
+  String.push(mut out, element.look.style.text());
+  String.push(mut out, element.look.border.text());
+
+  for (let title in element.look.titles) {
+    String.push(mut out, title.text());
+  }
+
+  if (element.look.caret is .Some { value: caret }) {
+    String.push(mut out, " caret={caret}");
+  }
+
   String.push(mut out, "\n");
 
   match (kind) {
-    | Text { text: _ }    => {}
-    | Row { children }    => { outlineAll(children, laid.children, depth + 1, mut out); }
-    | Column { children } => { outlineAll(children, laid.children, depth + 1, mut out); }
-    | Layers { children } => { outlineAll(children, laid.children, depth + 1, mut out); }
-    | Scroll { child }    => { outline(child, laid.children[0], depth + 1, mut out); }
-    | Spacer              => {}
+    | Text { text: _ } => {}
+    | Row { children } => {
+        outlineAll(children, laid.children, depth + 1, mut out);
+      }
+    | Column { children } => {
+        outlineAll(children, laid.children, depth + 1, mut out);
+      }
+    | Layers { children } => {
+        outlineAll(children, laid.children, depth + 1, mut out);
+      }
+    | Scroll { child } => {
+        outline(child, laid.children[0], depth + 1, mut out);
+      }
+    | Canvas { width: _, height: _, figures: _ } => {}
+    | Spacer => {}
   };
 }
 
@@ -728,6 +794,7 @@ let scrollAll<Msg>(element: Element<Msg>, mut laid: Laid, mut path: Vec<usize>, 
         let last = Vec.len(path) - 1;
         let gone = Vec.remove(mut path, last);
       }
+    | Canvas { width: _, height: _, figures: _ } => {}
     | Spacer => {}
   };
 }
@@ -805,14 +872,234 @@ let draw<Msg>(element: Element<Msg>, laid: Laid, clip: Clip, width: usize, mut c
   let inner = clip.within(laid.rect);
   let kind: View<ElementKind<Msg>> = element.kind;
 
+  // An element with a background of its own covers what is under it.
+  if (!(element.look.style.background is .Default)) {
+    let mut row = inner.top;
+
+    while (row < inner.bottom) {
+      let mut column = inner.left;
+
+      while (column < inner.right) {
+        put(' ', column, row, inner, width, mut cells);
+        column = column + 1;
+      }
+
+      row = row + 1;
+    }
+  }
+
+  drawBorder(element.look, laid.rect, inner, width, mut cells);
+
   match (kind) {
-    | Text { text }       => { drawText(text, laid.rect, inner, width, mut cells); }
-    | Row { children }    => { drawAll(children, laid.children, inner, width, mut cells); }
-    | Column { children } => { drawAll(children, laid.children, inner, width, mut cells); }
-    | Layers { children } => { drawAll(children, laid.children, inner, width, mut cells); }
-    | Scroll { child }    => { draw(child, laid.children[0], inner, width, mut cells); }
-    | Spacer              => {}
+    | Text { text } => {
+        drawText(text, inside(laid.rect, insets(element)), inner, width, mut cells);
+      }
+    | Row { children } => {
+        drawAll(children, laid.children, inner, width, mut cells);
+      }
+    | Column { children } => {
+        drawAll(children, laid.children, inner, width, mut cells);
+      }
+    | Layers { children } => {
+        drawAll(children, laid.children, inner, width, mut cells);
+      }
+    | Scroll { child } => {
+        draw(child, laid.children[0], inner, width, mut cells);
+
+        if (barOf(insets(element), laid) is .Some { value: bar }) {
+          let column = i64.fromLossy(bar.column);
+          let mut row = i64.fromLossy(bar.top);
+          let end = i64.fromLossy(bar.top + bar.visible);
+          let thumbStart = i64.fromLossy(bar.thumbTop);
+          let thumbEnd = i64.fromLossy(bar.thumbTop + bar.thumbLength);
+
+          while (row < end) {
+            let mut c = '░';
+
+            if (row >= thumbStart && row < thumbEnd) {
+              c = '█';
+            }
+
+            put(c, column, row, inner, width, mut cells);
+            row = row + 1;
+          }
+        }
+      }
+    | Canvas { width: across, height: down, figures } => {
+        drawCanvas(figures, across, down, inside(laid.rect, insets(element)), inner, width, mut cells);
+      }
+    | Spacer => {}
   };
+}
+
+// The characters a side of `line` is drawn with: across, down, and the
+// corners top left, top right, bottom left, bottom right.
+let glyphs(line: Line): Array<char, 6> {
+  let chars: Array<char, 6> = match (line) {
+    | None    => { [' ', ' ', ' ', ' ', ' ', ' '] }
+    | Plain   => { ['─', '│', '┌', '┐', '└', '┘'] }
+    | Rounded => { ['─', '│', '╭', '╮', '╰', '╯'] }
+    | Double  => { ['═', '║', '╔', '╗', '╚', '╝'] }
+    | Thick   => { ['━', '┃', '┏', '┓', '┗', '┛'] }
+  };
+
+  return chars;
+}
+
+// `c` at `column`, `row` when `clip` holds it.
+let put(c: char, column: i64, row: i64, clip: Clip, width: usize, mut cells: Vec<char>): unit {
+  if (clip.holds(column, row)) {
+    cells[usize.fromLossy(row) * width + usize.fromLossy(column)] = c;
+  }
+}
+
+// The border of `look` on the edges of `rect`, then its titles. A corner
+// takes the line of its top or bottom side; with that side not drawn, the
+// left or right side runs through it.
+let drawBorder(look: Look, rect: Rect, clip: Clip, width: usize, mut cells: Vec<char>): unit {
+  let border = look.border;
+
+  if (border == Border.none() || rect.width < 1.0 || rect.height < 1.0) {
+    return;
+  }
+
+  let left = i64.fromLossy(rect.x);
+  let top = i64.fromLossy(rect.y);
+  let right = left + i64.fromLossy(rect.width) - 1;
+  let bottom = top + i64.fromLossy(rect.height) - 1;
+  let topLine = glyphs(border.top);
+  let bottomLine = glyphs(border.bottom);
+  let leftLine = glyphs(border.left);
+  let rightLine = glyphs(border.right);
+  let hasTop = border.top != Line.None;
+  let hasBottom = border.bottom != Line.None;
+  let hasLeft = border.left != Line.None;
+  let hasRight = border.right != Line.None;
+
+  let mut column = left;
+
+  while (column <= right) {
+    if (hasTop) {
+      put(topLine[0], column, top, clip, width, mut cells);
+    }
+
+    if (hasBottom) {
+      put(bottomLine[0], column, bottom, clip, width, mut cells);
+    }
+
+    column = column + 1;
+  }
+
+  let mut row = top;
+
+  while (row <= bottom) {
+    if (hasLeft) {
+      put(leftLine[1], left, row, clip, width, mut cells);
+    }
+
+    if (hasRight) {
+      put(rightLine[1], right, row, clip, width, mut cells);
+    }
+
+    row = row + 1;
+  }
+
+  if (hasTop && hasLeft) {
+    put(topLine[2], left, top, clip, width, mut cells);
+  }
+
+  if (hasTop && hasRight) {
+    put(topLine[3], right, top, clip, width, mut cells);
+  }
+
+  if (hasBottom && hasLeft) {
+    put(bottomLine[4], left, bottom, clip, width, mut cells);
+  }
+
+  if (hasBottom && hasRight) {
+    put(bottomLine[5], right, bottom, clip, width, mut cells);
+  }
+
+  let mut start = left;
+  let mut end = right + 1;
+
+  if (hasLeft) {
+    start = start + 1;
+  }
+
+  if (hasRight) {
+    end = end - 1;
+  }
+
+  let room = end - start;
+
+  for (let title in look.titles) {
+    let mut line = bottom;
+    let mut shown = hasBottom;
+
+    if (title.side == Side.Top) {
+      line = top;
+      shown = hasTop;
+    }
+
+    if (shown && room > 0) {
+      let chars: Vec<char> = String.chars(title.text) |> Sequence.collect();
+      let mut length = i64.fromLossy(Vec.len(chars));
+
+      if (length > room) {
+        length = room;
+      }
+
+      let offset: i64 = match (title.align) {
+        | Start  => { 0 }
+        | Center => { (room - length) / 2 }
+        | End    => { room - length }
+      };
+
+      let mut index: i64 = 0;
+
+      while (index < length) {
+        put(chars[usize.fromLossy(index)], start + offset + index, line, clip, width, mut cells);
+        index = index + 1;
+      }
+    }
+  }
+}
+
+// `figures` on a canvas of `across` by `down` units from `rect`'s top left
+// cell, inside `clip`: a cell shows its two units, the upper and the lower,
+// as `▀`, `▄`, `█` or a space.
+let drawCanvas(figures: Slice<Figure>, across: f32, down: f32, rect: Rect, clip: Clip, width: usize, mut cells: Vec<char>): unit {
+  let columns = cellsOf(across);
+  let tall = cellsOf(down);
+  let covered = inked(figures, columns, tall);
+  let rows = (tall + 1) / 2;
+
+  for (let row in 0..rows) {
+    for (let column in 0..columns) {
+      let upper = covered[row * 2 * columns + column];
+      let mut lower = false;
+
+      if (row * 2 + 1 < tall) {
+        lower = covered[(row * 2 + 1) * columns + column];
+      }
+
+      let mut c = ' ';
+
+      if (upper && lower) {
+        c = '█';
+      }
+      else if (upper) {
+        c = '▀';
+      }
+      else if (lower) {
+        c = '▄';
+      }
+
+      put(c, i64.fromLossy(rect.x) + i64.fromLossy(column), i64.fromLossy(rect.y)
+        + i64.fromLossy(row), clip, width, mut cells);
+    }
+  }
 }
 
 // `text` wrapped to `rect`'s width, from its top left cell, inside `clip`.
@@ -872,12 +1159,27 @@ let bubble<Msg>(element: Element<Msg>, path: Slice<usize>, depth: usize, input: 
     let kind: View<ElementKind<Msg>> = element.kind;
 
     let deeper: Option<Msg> = match (kind) {
-      | Text { text: _ }    => { Option.None }
-      | Row { children }    => { bubbleIn(children, index, path, depth, input) }
-      | Column { children } => { bubbleIn(children, index, path, depth, input) }
-      | Layers { children } => { bubbleIn(children, index, path, depth, input) }
-      | Scroll { child }    => { bubble(child, path, depth + 1, input) }
-      | Spacer              => { Option.None }
+      | Text { text: _ } => {
+          Option.None
+        }
+      | Row { children } => {
+          bubbleIn(children, index, path, depth, input)
+        }
+      | Column { children } => {
+          bubbleIn(children, index, path, depth, input)
+        }
+      | Layers { children } => {
+          bubbleIn(children, index, path, depth, input)
+        }
+      | Scroll { child } => {
+          bubble(child, path, depth + 1, input)
+        }
+      | Canvas { width: _, height: _, figures: _ } => {
+          Option.None
+        }
+      | Spacer => {
+          Option.None
+        }
     };
 
     if (Option.isSome(deeper)) {
@@ -892,7 +1194,7 @@ let bubble<Msg>(element: Element<Msg>, path: Slice<usize>, depth: usize, input: 
         let mut out: Option<Msg> = Option.None;
 
         if (handlers.key is .Some { value: handler }) {
-          out = handler(press.clone());
+          out = handler(press);
         }
 
         out
@@ -940,12 +1242,13 @@ let pathOfKey<Msg>(element: Element<Msg>, key: str): Option<Vec<usize>> {
   let kind: View<ElementKind<Msg>> = element.kind;
 
   let found: Option<Vec<usize>> = match (kind) {
-    | Text { text: _ }    => { Option.None }
-    | Row { children }    => { pathIn(children, key) }
-    | Column { children } => { pathIn(children, key) }
-    | Layers { children } => { pathIn(children, key) }
-    | Scroll { child }    => { prefixed(0, pathOfKey(child, key)) }
-    | Spacer              => { Option.None }
+    | Text { text: _ }                           => { Option.None }
+    | Row { children }                           => { pathIn(children, key) }
+    | Column { children }                        => { pathIn(children, key) }
+    | Layers { children }                        => { pathIn(children, key) }
+    | Scroll { child }                           => { prefixed(0, pathOfKey(child, key)) }
+    | Canvas { width: _, height: _, figures: _ } => { Option.None }
+    | Spacer                                     => { Option.None }
   };
 
   return found;
@@ -993,12 +1296,13 @@ let keyAt<Msg>(element: Element<Msg>, path: Slice<usize>, depth: usize): Option<
   let kind: View<ElementKind<Msg>> = element.kind;
 
   let found: Option<String> = match (kind) {
-    | Text { text: _ }    => { Option.None }
-    | Row { children }    => { keyIn(children, index, path, depth) }
-    | Column { children } => { keyIn(children, index, path, depth) }
-    | Layers { children } => { keyIn(children, index, path, depth) }
-    | Scroll { child }    => { keyAt(child, path, depth + 1) }
-    | Spacer              => { Option.None }
+    | Text { text: _ }                           => { Option.None }
+    | Row { children }                           => { keyIn(children, index, path, depth) }
+    | Column { children }                        => { keyIn(children, index, path, depth) }
+    | Layers { children }                        => { keyIn(children, index, path, depth) }
+    | Scroll { child }                           => { keyAt(child, path, depth + 1) }
+    | Canvas { width: _, height: _, figures: _ } => { Option.None }
+    | Spacer                                     => { Option.None }
   };
 
   return found;
@@ -1014,11 +1318,111 @@ let keyIn<Msg>(children: Slice<Element<Msg>>, index: usize, path: Slice<usize>, 
 
 // Sends the message the element at `path`, or else the nearest parent of
 // it, gives for `input`.
-let deliver<Model, Msg: Clone>(mut app: Driver<Model, Msg>, path: Vec<usize>, move input: Input): unit {
+let deliver<Model, Msg: Clone>(mut app: Driver<Model, Msg>, path: Vec<usize>, move input: Input): bool {
   let found = bubble(app.tree, path, 0, input);
 
   if (Option.isSome(found)) {
     app.send(Option.unwrap(move found));
+    return true;
+  }
+
+  return false;
+}
+
+// A key no handler gave a message for: Tab moves the focus to the next
+// element that takes it, Shift+Tab to the one before, both wrapping; Enter
+// and Space click the focused element.
+let pressDefault<Model, Msg: Clone>(mut app: Driver<Model, Msg>, press: KeyPress): unit {
+  if (press.key == Key.Tab) {
+    let mut order: Vec<Vec<usize>> = Vec.new();
+    let mut path: Vec<usize> = Vec.new();
+    focusOrder(app.tree, mut path, mut order);
+    let count = Vec.len(order);
+
+    if (count == 0) {
+      return;
+    }
+
+    let mut at: Option<usize> = Option.None;
+    let mut index: usize = 0;
+
+    for (let each in order) {
+      if (app.focus is .Some { value: focused } && focused == each) {
+        at = Option.Some(index);
+      }
+
+      index = index + 1;
+    }
+
+    let mut next: usize = 0;
+
+    if (press.modifiers.shift) {
+      next = count - 1;
+
+      if (at is .Some { value: current } && current > 0) {
+        next = current - 1;
+      }
+    }
+    else if (at is .Some { value: current }) {
+      next = (current + 1) % count;
+    }
+
+    app.focus = Option.Some(order[next].clone());
+    return;
+  }
+
+  if (press.key == Key.Enter || press.key == Key.Char { value: ' ' }) {
+    if (app.focus is .Some { value: focused }) {
+      let path = focused.clone();
+      let message = clickMessage(app.tree, path, false);
+
+      if (Option.isSome(message)) {
+        app.send(Option.unwrap(move message));
+      }
+    }
+  }
+}
+
+// The paths of the elements below `element` that take the focus, depth
+// first, `element` itself at `path`.
+let focusOrder<Msg>(element: Element<Msg>, mut path: Vec<usize>, mut out: Vec<Vec<usize>>): unit {
+  if (element.takesFocus()) {
+    Vec.push(mut out, path.clone());
+  }
+
+  let kind: View<ElementKind<Msg>> = element.kind;
+
+  match (kind) {
+    | Text { text: _ } => {}
+    | Row { children } => {
+        focusOrderIn(children, mut path, mut out);
+      }
+    | Column { children } => {
+        focusOrderIn(children, mut path, mut out);
+      }
+    | Layers { children } => {
+        focusOrderIn(children, mut path, mut out);
+      }
+    | Scroll { child } => {
+        Vec.push(mut path, 0);
+        focusOrder(child, mut path, mut out);
+        let last = Vec.len(path) - 1;
+        let gone = Vec.remove(mut path, last);
+      }
+    | Canvas { width: _, height: _, figures: _ } => {}
+    | Spacer => {}
+  };
+}
+
+let focusOrderIn<Msg>(children: Slice<Element<Msg>>, mut path: Vec<usize>, mut out: Vec<Vec<usize>>): unit {
+  let mut index: usize = 0;
+
+  for (let child in children) {
+    Vec.push(mut path, index);
+    focusOrder(child, mut path, mut out);
+    let last = Vec.len(path) - 1;
+    let gone = Vec.remove(mut path, last);
+    index = index + 1;
   }
 }
 
@@ -1032,12 +1436,13 @@ let elementAt<Msg>(element: Element<Msg>, path: Slice<usize>, depth: usize): Opt
   let kind: View<ElementKind<Msg>> = element.kind;
 
   let found: Option<View<Element<Msg>>> = match (kind) {
-    | Text { text: _ }    => { Option.None }
-    | Row { children }    => { elementIn(children, index, path, depth) }
-    | Column { children } => { elementIn(children, index, path, depth) }
-    | Layers { children } => { elementIn(children, index, path, depth) }
-    | Scroll { child }    => { elementAt(child, path, depth + 1) }
-    | Spacer              => { Option.None }
+    | Text { text: _ }                           => { Option.None }
+    | Row { children }                           => { elementIn(children, index, path, depth) }
+    | Column { children }                        => { elementIn(children, index, path, depth) }
+    | Layers { children }                        => { elementIn(children, index, path, depth) }
+    | Scroll { child }                           => { elementAt(child, path, depth + 1) }
+    | Canvas { width: _, height: _, figures: _ } => { Option.None }
+    | Spacer                                     => { Option.None }
   };
 
   return found;
@@ -1108,10 +1513,7 @@ let hasHandler<Msg>(element: Element<Msg>, which: str): bool {
     return Option.isSome(handlers.pointer);
   }
 
-  return
-    Option.isSome(handlers.text)
-    || Option.isSome(handlers.key)
-    || Option.isSome(handlers.paste);
+  return element.takesFocus();
 }
 
 // The longest start of `path` whose element has the handler `which`.
@@ -1301,6 +1703,21 @@ let pointerMoved<Model, Msg: Clone>(mut app: Driver<Model, Msg>, at: Point, mut 
 
   app.hovered = now;
 
+  if (app.pressed is .Some { value: held } && held.thumb is .Some { value: began }) {
+    let path = held.path.clone();
+    let dy = at.y - held.at.y;
+
+    if (barAt(app.tree, app.laid, path) is .Some { value: bar }) {
+      let track = bar.visible - bar.thumbLength;
+
+      if (track > 0.0) {
+        setScroll(mut app, path, began + dy * bar.room / track);
+      }
+    }
+
+    return;
+  }
+
   if (app.pressed is .Some { value: held }) {
     let start = held.at;
     let path = held.path.clone();
@@ -1320,7 +1737,12 @@ let pointerMoved<Model, Msg: Clone>(mut app: Driver<Model, Msg>, at: Point, mut 
       dragTo(app.tree, path, Drag { phase: DragPhase.Move; start: start; at: at }, mut messages);
     }
 
-    app.pressed = Option.Some(Pressed { path: path; at: start; dragging: dragging });
+    app.pressed = Option.Some(Pressed {
+      path: path;
+      at: start;
+      dragging: dragging;
+      thumb: Option.None;
+    });
   }
 }
 
@@ -1336,7 +1758,7 @@ let dragTo<Msg>(tree: Element<Msg>, path: Vec<usize>, move drag: Drag, mut messa
 }
 
 // A primary press: kept until its release, and the focus to the deepest
-// element under it that takes keys or text, or to none.
+// element under it that takes the focus, or to none.
 let pressedAt<Model, Msg: Clone>(mut app: Driver<Model, Msg>, at: Point): unit {
   let found = hit(app.laid, at);
 
@@ -1346,8 +1768,116 @@ let pressedAt<Model, Msg: Clone>(mut app: Driver<Model, Msg>, at: Point): unit {
   }
 
   let path = Option.unwrap(move found);
+
+  // A press on a scrollbar: on the thumb it starts a drag of it, on the
+  // track it scrolls a page toward the press.
+  if (barAt(app.tree, app.laid, path) is .Some { value: bar }) {
+    if (Math.floor(at.x) == bar.column && at.y >= bar.top && at.y < bar.top + bar.visible) {
+      if (at.y >= bar.thumbTop && at.y < bar.thumbTop + bar.thumbLength) {
+        app.pressed = Option.Some(Pressed {
+          path: path.clone();
+          at: at;
+          dragging: false;
+          thumb: Option.Some(bar.offset);
+        });
+      }
+      else if (at.y < bar.thumbTop) {
+        setScroll(mut app, path, bar.offset - bar.visible);
+        app.pressed = Option.None;
+      }
+      else {
+        setScroll(mut app, path, bar.offset + bar.visible);
+        app.pressed = Option.None;
+      }
+
+      return;
+    }
+  }
+
   app.focus = nearest(app.tree, path, "focus");
-  app.pressed = Option.Some(Pressed { path: path; at: at; dragging: false });
+  app.pressed = Option.Some(Pressed { path: path; at: at; dragging: false; thumb: Option.None });
+}
+
+// The bar of the scroll element at `path`, when it is one and has a bar.
+let barAt<Msg>(tree: Element<Msg>, laid: Laid, path: Slice<usize>): Option<Bar> {
+  if (elementAt(tree, path, 0) is .Some { value: element } && element.kind is .Scroll { child: _ }) {
+    if (laidAt(laid, path, 0) is .Some { value: placed }) {
+      return barOf(insets(element), placed);
+    }
+  }
+
+  return Option.None;
+}
+
+// The bar of a scroll element laid out as `laid`, with `edges` inside its
+// rectangle: none when its content fits. The thumb is as long as the part
+// shown is of the content, at least a unit, and as far down the track as
+// the offset is down the room.
+let barOf(edges: Edges, laid: Laid): Option<Bar> {
+  let inner = inside(laid.rect, edges);
+  let total = laid.extent.height - edges.top - edges.bottom;
+  let visible = inner.height;
+
+  if (total <= visible || visible < 1.0 || Vec.len(laid.children) == 0) {
+    return Option.None;
+  }
+
+  let room = total - visible;
+  let offset = inner.y - laid.children[0].rect.y;
+  let mut length = Math.floor(visible * visible / total + 0.5);
+
+  if (length < 1.0) {
+    length = 1.0;
+  }
+
+  let place = Math.floor(offset / room * (visible - length) + 0.5);
+
+  return Option.Some(Bar {
+    column: inner.x + inner.width - 1.0;
+    top: inner.y;
+    visible: visible;
+    room: room;
+    offset: offset;
+    thumbTop: inner.y + place;
+    thumbLength: length;
+  });
+}
+
+// The scroll element at `path` scrolled to `wanted`, kept from 0 to its
+// room.
+let setScroll<Model, Msg: Clone>(mut app: Driver<Model, Msg>, path: Slice<usize>, wanted: f32): unit {
+  let mut id = String.new();
+  let mut room: f32 = 0.0;
+
+  if (elementAt(app.tree, path, 0) is .Some { value: element }) {
+    id = scrollId(element, path);
+  }
+
+  if (laidAt(app.laid, path, 0) is .Some { value: laid }) {
+    room = laid.extent.height - laid.rect.height;
+  }
+
+  let mut offset = wanted;
+
+  if (offset > room) {
+    offset = room;
+  }
+
+  if (offset < 0.0) {
+    offset = 0.0;
+  }
+
+  let mut kept: Vec<(String, f32)> = Vec.new();
+
+  for (let entry in app.scrolls) {
+    if (entry is (name, value) && name != id) {
+      Vec.push(mut kept, (name.clone(), value));
+    }
+  }
+
+  Vec.push(mut kept, (id, offset));
+  app.scrolls = kept;
+  app.laid = layOut(app.tree, app.size, app.scrolls);
 }
 
 // A primary release: the end of a drag, or a click on the nearest element
@@ -1361,6 +1891,10 @@ let releasedAt<Model, Msg: Clone>(mut app: Driver<Model, Msg>, at: Point, time: 
   }
 
   let press = Option.unwrap(move held);
+
+  if (Option.isSome(press.thumb)) {
+    return;
+  }
 
   if (press.dragging) {
     dragTo(app.tree, press.path.clone(), Drag {
@@ -1447,38 +1981,13 @@ let wheeled<Model, Msg: Clone>(mut app: Driver<Model, Msg>, at: Point, dy: f32):
   }
 
   let prefix: Slice<usize> = path[0..Option.unwrap(move target)];
-  let mut id = String.new();
-  let mut room: f32 = 0.0;
+  let mut current: f32 = 0.0;
 
   if (elementAt(app.tree, prefix, 0) is .Some { value: element }) {
-    id = scrollId(element, prefix);
+    current = offsetOf(app.scrolls, scrollId(element, prefix));
   }
 
-  if (laidAt(app.laid, prefix, 0) is .Some { value: laid }) {
-    room = laid.extent.height - laid.rect.height;
-  }
-
-  let mut offset = offsetOf(app.scrolls, id.clone()) + dy;
-
-  if (offset > room) {
-    offset = room;
-  }
-
-  if (offset < 0.0) {
-    offset = 0.0;
-  }
-
-  let mut kept: Vec<(String, f32)> = Vec.new();
-
-  for (let entry in app.scrolls) {
-    if (entry is (name, value) && name != id) {
-      Vec.push(mut kept, (name.clone(), value));
-    }
-  }
-
-  Vec.push(mut kept, (id, offset));
-  app.scrolls = kept;
-  app.laid = layOut(app.tree, app.size, app.scrolls);
+  setScroll(mut app, prefix, current + dy);
 }
 
 // What the driver does at once for `action`, at `path` in its actions: a
@@ -1716,7 +2225,7 @@ let tickOf<Msg>(subscriptions: Subscription<Msg>, id: String, at: Duration): Opt
         let mut message: Option<Msg> = Option.None;
 
         if (own == id) {
-          message = tick(Tick { at: at });
+          message = tick(at);
         }
 
         message
@@ -1740,7 +2249,7 @@ let resized<Msg>(subscriptions: Subscription<Msg>, size: Size, mut out: Vec<Msg>
       }
     | Every { id: _, interval: _, tick: _ } => {}
     | Resizes { resized: handler } => {
-        let message = handler(Resized { size: size });
+        let message = handler(size);
 
         if (Option.isSome(message)) {
           Vec.push(mut out, Option.unwrap(move message));

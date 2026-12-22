@@ -1,0 +1,704 @@
+// The shared widgets: functions that build elements.
+// What changes as the user works is a value in the model the widget is
+// given, and the message its handler gives.
+
+// `[ label ]`, which gives `message` for a click, Enter or Space.
+export let button<Msg: Clone>(key: str, label: str, move message: Msg): Element<Msg> {
+  return Element.text("[ {label} ]").key(key).focusable().foreground(Paint.Tone {
+    tone: Tone.Accent;
+  }).role(Role.Button, label).onClick(move message);
+}
+
+// `[x] label` when `checked`, `[ ] label` when not; `toggled` for a click,
+// Enter or Space.
+export let checkbox<Msg: Clone>(key: str, label: str, checked: bool, move toggled: Msg): Element<Msg> {
+  let mut mark = String.from(" ");
+
+  if (checked) {
+    mark = String.from("x");
+  }
+
+  let mut state = AccessState.none();
+  state.checked = Option.Some(checked);
+
+  return Element.text("[{mark}] {label}").key(key).focusable().semantics(Semantics {
+    role: Role.Checkbox;
+    name: String.from(label);
+    state: state;
+  }).onClick(move toggled);
+}
+
+// `(•) label` when `selected`, `( ) label` when not; `chosen` for a click,
+// Enter or Space.
+export let radio<Msg: Clone>(key: str, label: str, selected: bool, move chosen: Msg): Element<Msg> {
+  let mut mark = String.from(" ");
+
+  if (selected) {
+    mark = String.from("•");
+  }
+
+  let mut state = AccessState.none();
+  state.checked = Option.Some(selected);
+
+  return Element.text("({mark}) {label}").key(key).focusable().semantics(Semantics {
+    role: Role.Radio;
+    name: String.from(label);
+    state: state;
+  }).onClick(move chosen);
+}
+
+// A bar of `cells` cells, as many filled as `fraction` of them, then the
+// percentage. `fraction` is kept from 0 to 1.
+export let progress<Msg>(fraction: f32, cells: usize): Element<Msg> {
+  let mut part = fraction;
+
+  if (part < 0.0) {
+    part = 0.0;
+  }
+
+  if (part > 1.0) {
+    part = 1.0;
+  }
+
+  let filled = usize.fromLossy(Math.floor(part * f32.fromLossy(cells) + 0.5));
+  let mut bar = String.new();
+
+  for (let index in 0..cells) {
+    if (index < filled) {
+      String.push(mut bar, "█");
+    }
+    else {
+      String.push(mut bar, "░");
+    }
+  }
+
+  let percent = i64.fromLossy(Math.floor(part * 100.0 + 0.5));
+  let mut state = AccessState.none();
+  state.value = Option.Some("{percent}%");
+
+  return Element.text("{bar} {percent}%").semantics(Semantics {
+    role: Role.ProgressBar;
+    name: String.new();
+    state: state;
+  });
+}
+
+// A row of `labels`, the selected one in brackets. A click on a tab, or
+// Left, Right, Home and End while the row has the focus, gives what
+// `picked` returns for the tab's index. Tab `i` is keyed `key.i`.
+export let tabs<Msg: Clone>(key: str, labels: Slice<str>, selected: usize, move picked: Box<dyn Fn(usize) -> Option<Msg> @effects(alloc)>): Element<Msg> {
+  let count = Slice.len(labels);
+  let mut children: Vec<Element<Msg>> = Vec.new();
+  let mut index: usize = 0;
+
+  for (let label in labels) {
+    let mut state = AccessState.none();
+    state.selected = index == selected;
+    let mut shown = Element.text(" {label} ").key("{key}.{index}");
+
+    if (index == selected) {
+      shown = Element.text("[{label}]").key("{key}.{index}").bold();
+    }
+
+    shown = shown.semantics(Semantics { role: Role.Tab; name: String.from(label); state: state });
+
+    if (picked(index) is .Some { value: message }) {
+      shown = shown.onClick(message.clone());
+    }
+
+    Vec.push(mut children, move shown);
+    index = index + 1;
+  }
+
+  let moves = arrows(picked, selected, count, Key.Left, Key.Right);
+  return Element.row(move children).key(key).role(Role.TabList, key).onKey(move moves);
+}
+
+// A column of `items`, the selected one marked `> `. A click on an item, or
+// Up, Down, Home and End while the list has the focus, gives what `picked`
+// returns for the item's index; with nothing selected, Down picks the
+// first. Item `i` is keyed `key.i`.
+export let list<Msg: Clone>(key: str, items: Slice<String>, selected: Option<usize>, move picked: Box<dyn Fn(usize) -> Option<Msg> @effects(alloc)>): Element<Msg> {
+  let count = Slice.len(items);
+  let mut children: Vec<Element<Msg>> = Vec.new();
+  let mut index: usize = 0;
+
+  for (let item in items) {
+    let mut state = AccessState.none();
+    let mut shown = Element.text("  {item}").key("{key}.{index}");
+
+    if (selected is .Some { value: at } && at == index) {
+      shown = Element.text("> {item}").key("{key}.{index}").foreground(Paint.Tone {
+        tone: Tone.Accent;
+      });
+
+      state.selected = true;
+    }
+
+    shown = shown.semantics(Semantics { role: Role.ListItem; name: item.clone(); state: state });
+
+    if (picked(index) is .Some { value: message }) {
+      shown = shown.onClick(message.clone());
+    }
+
+    Vec.push(mut children, move shown);
+    index = index + 1;
+  }
+
+  let mut moves: Box<dyn Fn(KeyPress) -> Option<Msg> @effects(alloc)> = arrows(picked, 0, count, Key.Up, Key.Down);
+
+  if (selected is .Some { value: at }) {
+    moves = arrows(picked, at, count, Key.Up, Key.Down);
+  }
+  else {
+    let first = picked(0);
+    let last = lastOf(picked, count);
+
+    moves = Box.new(move (press: KeyPress) => {
+      let mut out: Option<Msg> = Option.None;
+
+      if (press.key == Key.Down || press.key == Key.Home) {
+        out = first.clone();
+      }
+      else if (press.key == Key.Up || press.key == Key.End) {
+        out = last.clone();
+      }
+
+      return out;
+    });
+  }
+
+  return Element.column(move children).key(key).role(Role.List, key).onKey(move moves);
+}
+
+// What `picked` gives for the last of `count`, if there is one.
+let lastOf<Msg>(picked: Box<dyn Fn(usize) -> Option<Msg> @effects(alloc)>, count: usize): Option<Msg> {
+  if (count == 0) {
+    return Option.None;
+  }
+
+  return picked(count - 1);
+}
+
+// A key handler that moves a selection at `at` of `count`: `back` to the
+// one before, `on` to the one after, Home to the first, End to the last,
+// none past either end.
+let arrows<Msg: Clone>(picked: Box<dyn Fn(usize) -> Option<Msg> @effects(alloc)>, at: usize, count: usize, back: Key, on: Key): Box<dyn Fn(KeyPress) -> Option<Msg> @effects(alloc)> {
+  let mut before: Option<Msg> = Option.None;
+  let mut after: Option<Msg> = Option.None;
+  let mut first: Option<Msg> = Option.None;
+
+  if (at > 0) {
+    before = picked(at - 1);
+  }
+
+  if (at + 1 < count) {
+    after = picked(at + 1);
+  }
+
+  if (count > 0 && at != 0) {
+    first = picked(0);
+  }
+
+  let mut last: Option<Msg> = Option.None;
+
+  if (count > 0 && at != count - 1) {
+    last = picked(count - 1);
+  }
+
+  return Box.new(move (press: KeyPress) => {
+    let mut out: Option<Msg> = Option.None;
+
+    if (press.key == back) {
+      out = before.clone();
+    }
+    else if (press.key == on) {
+      out = after.clone();
+    }
+    else if (press.key == Key.Home) {
+      out = first.clone();
+    }
+    else if (press.key == Key.End) {
+      out = last.clone();
+    }
+
+    return out;
+  });
+}
+
+// `headers` over `rows`, each column as wide as its longest cell, a unit
+// between columns, and a rule under the headers.
+export let dataTable<Msg>(key: str, headers: Slice<str>, rows: Slice<Vec<String>>): Element<Msg> {
+  let columns = Slice.len(headers);
+  let mut widths: Vec<f32> = Vec.new();
+
+  for (let column in 0..columns) {
+    let mut widest = String.chars(headers[column]) |> Sequence.count();
+
+    for (let row in rows) {
+      if (column < Vec.len(row)) {
+        let length = String.chars(row[column]) |> Sequence.count();
+
+        if (length > widest) {
+          widest = length;
+        }
+      }
+    }
+
+    Vec.push(mut widths, f32.fromLossy(widest));
+  }
+
+  let mut heads: Vec<Element<Msg>> = Vec.new();
+
+  for (let column in 0..columns) {
+    Vec.push(mut heads, Element.text(headers[column]).width(Length.fixed(widths[column])).bold().role(Role.Header, headers[column]));
+  }
+
+  let line = Border.sides(Line.None, Line.None, Line.Plain, Line.None);
+
+  let mut lines: Vec<Element<Msg>> = Vec.from([
+    Element.row(move heads).gap(1.0).border(line).role(Role.TableRow, ""),
+  ]);
+
+  for (let row in rows) {
+    let mut cells: Vec<Element<Msg>> = Vec.new();
+
+    for (let column in 0..columns) {
+      let mut text = String.new();
+
+      if (column < Vec.len(row)) {
+        text = row[column].clone();
+      }
+
+      let named = text.clone();
+      Vec.push(mut cells, Element.text(text).width(Length.fixed(widths[column])).role(Role.Cell, named));
+    }
+
+    Vec.push(mut lines, Element.row(move cells).gap(1.0).role(Role.TableRow, ""));
+  }
+
+  return Element.column(move lines).key(key).role(Role.Table, key);
+}
+
+impl TextField = {
+  let of(text) {
+    return TextField { text: String.from(text); cursor: String.chars(text) |> Sequence.count() };
+  }
+
+  let insert(this, text) {
+    let chars = charsOf(this.text);
+    let added = String.chars(text) |> Sequence.count();
+    let mut out = String.new();
+
+    for (let index in 0..Vec.len(chars)) {
+      if (index == this.cursor) {
+        String.push(mut out, text);
+      }
+
+      String.push(mut out, "{chars[index]}");
+    }
+
+    if (this.cursor >= Vec.len(chars)) {
+      String.push(mut out, text);
+    }
+
+    return TextField { text: out; cursor: this.cursor + added };
+  }
+
+  let backspace(this) {
+    if (this.cursor == 0) {
+      return this.clone();
+    }
+
+    return TextField { text: without(this.text, this.cursor - 1); cursor: this.cursor - 1 };
+  }
+
+  let delete(this) {
+    let length = String.chars(this.text) |> Sequence.count();
+
+    if (this.cursor >= length) {
+      return this.clone();
+    }
+
+    return TextField { text: without(this.text, this.cursor); cursor: this.cursor };
+  }
+
+  let left(this) {
+    if (this.cursor == 0) {
+      return this.clone();
+    }
+
+    return TextField { text: this.text.clone(); cursor: this.cursor - 1 };
+  }
+
+  let right(this) {
+    let length = String.chars(this.text) |> Sequence.count();
+
+    if (this.cursor >= length) {
+      return this.clone();
+    }
+
+    return TextField { text: this.text.clone(); cursor: this.cursor + 1 };
+  }
+
+  let home(this) {
+    let line = lineAt(this.text, this.cursor);
+    return TextField { text: this.text.clone(); cursor: line.start };
+  }
+
+  let end(this) {
+    let line = lineAt(this.text, this.cursor);
+    return TextField { text: this.text.clone(); cursor: line.start + line.length };
+  }
+
+  let up(this) {
+    let line = lineAt(this.text, this.cursor);
+
+    if (line.start == 0) {
+      return TextField { text: this.text.clone(); cursor: 0 };
+    }
+
+    let above = lineAt(this.text, line.start - 1);
+    let column = this.cursor - line.start;
+
+    return TextField {
+      text: this.text.clone();
+      cursor: above.start + Math.min(column, above.length);
+    };
+  }
+
+  let down(this) {
+    let line = lineAt(this.text, this.cursor);
+    let length = String.chars(this.text) |> Sequence.count();
+    let next = line.start + line.length + 1;
+
+    if (next > length) {
+      return TextField { text: this.text.clone(); cursor: length };
+    }
+
+    let below = lineAt(this.text, next);
+    let column = this.cursor - line.start;
+
+    return TextField {
+      text: this.text.clone();
+      cursor: below.start + Math.min(column, below.length);
+    };
+  }
+
+  when Clone {
+    let clone(this) { return TextField { text: this.text.clone(); cursor: this.cursor }; }
+  }
+
+  when Eq {
+    let eq(this, other) { return this.text == other.text && this.cursor == other.cursor; }
+  }
+}
+
+impl Choice = {
+  let of(move options, chosen) {
+    return Choice { options: options; chosen: chosen; open: false; marked: chosen };
+  }
+
+  when Clone {
+    let clone(this) {
+      return Choice {
+        options: this.options.clone();
+        chosen: this.chosen;
+        open: this.open;
+        marked: this.marked;
+      };
+    }
+  }
+
+  when Eq {
+    let eq(this, other) {
+      return
+        this.options == other.options
+        && this.chosen == other.chosen
+        && this.open == other.open
+        && this.marked == other.marked;
+    }
+  }
+}
+
+// The `char`s of `text`.
+let charsOf(text: str): Vec<char> { return String.chars(text) |> Sequence.collect(); }
+
+// `text` with the `char` at `index` taken out.
+let without(text: str, index: usize): String {
+  let mut out = String.new();
+  let mut at: usize = 0;
+
+  for (let c in String.chars(text)) {
+    if (at != index) {
+      String.push(mut out, "{c}");
+    }
+
+    at = at + 1;
+  }
+
+  return out;
+}
+
+// The line of `text` that holds the `char` place `at`: where it starts and
+// how many `char`s it has, its `\n` not counted.
+let lineAt(text: str, at: usize): LineSpan {
+  let chars = charsOf(text);
+  let mut start: usize = 0;
+  let mut index: usize = 0;
+
+  while (index < at && index < Vec.len(chars)) {
+    if (chars[index] == '\n') {
+      start = index + 1;
+    }
+
+    index = index + 1;
+  }
+
+  let mut end = start;
+
+  while (end < Vec.len(chars) && chars[end] != '\n') {
+    end = end + 1;
+  }
+
+  return LineSpan { start: start; length: end - start };
+}
+
+// A line of text: `text` as a field, edited by typing, pasting (its lines
+// joined by spaces), Backspace, Delete, Left, Right, Home and End while it
+// has the focus. Each edit gives what `edited` returns for the field after
+// it; Enter passes on, so a form takes it.
+export let textInput<Msg: Clone>(key: str, field: TextField, move edited: Box<dyn Fn(TextField) -> Option<Msg> @effects(alloc)>): Element<Msg> {
+  return fieldOf(key, field, move edited, false);
+}
+
+// Lines of text, edited as `textInput` is, with Enter giving a new line, a
+// paste keeping its lines, and Up and Down moving between lines.
+export let textArea<Msg: Clone>(key: str, field: TextField, move edited: Box<dyn Fn(TextField) -> Option<Msg> @effects(alloc)>): Element<Msg> {
+  return fieldOf(key, field, move edited, true);
+}
+
+let fieldOf<Msg: Clone>(key: str, field: TextField, move edited: Box<dyn Fn(TextField) -> Option<Msg> @effects(alloc)>, lines: bool): Element<Msg> {
+  let backspace = edited(field.backspace());
+  let delete = edited(field.delete());
+  let left = edited(field.left());
+  let right = edited(field.right());
+  let home = edited(field.home());
+  let end = edited(field.end());
+  let mut newline: Option<Msg> = Option.None;
+  let mut up: Option<Msg> = Option.None;
+  let mut down: Option<Msg> = Option.None;
+
+  if (lines) {
+    newline = edited(field.insert("\n"));
+    up = edited(field.up());
+    down = edited(field.down());
+  }
+
+  let keys: Box<dyn Fn(KeyPress) -> Option<Msg> @effects(alloc)> = Box.new(move (press: KeyPress) => {
+    let found: Option<Msg> = match (press.key) {
+      | Backspace              => { backspace.clone() }
+      | Delete                 => { delete.clone() }
+      | Left                   => { left.clone() }
+      | Right                  => { right.clone() }
+      | Home                   => { home.clone() }
+      | End                    => { end.clone() }
+      | Enter                  => { newline.clone() }
+      | Up                     => { up.clone() }
+      | Down                   => { down.clone() }
+      | Char { value: _ }      => { Option.None }
+      | Escape                 => { Option.None }
+      | Tab                    => { Option.None }
+      | PageUp                 => { Option.None }
+      | PageDown               => { Option.None }
+      | Function { number: _ } => { Option.None }
+    };
+
+    return found;
+  });
+
+  let shared = Rc.new(Edited { call: edited });
+  let forPaste = shared.clone();
+  let typedField = field.clone();
+  let pastedField = field.clone();
+  let typed: Box<dyn Fn(String) -> Option<Msg> @effects(alloc)> = Box.new(move (text: String) => shared.call(typedField.insert(text)));
+
+  let pasted: Box<dyn Fn(String) -> Option<Msg> @effects(alloc)> = Box.new(move (text: String) => {
+    let mut kept = text.clone();
+
+    if (!lines) {
+      kept = text.replace("\n", " ");
+    }
+
+    return forPaste.call(pastedField.insert(kept));
+  });
+
+  let mut role: Role = Role.TextInput;
+
+  if (lines) {
+    role = Role.TextArea;
+  }
+
+  let mut state = AccessState.none();
+  state.value = Option.Some(field.text.clone());
+
+  return Element.text(field.text).key(key).caret(field.cursor).semantics(Semantics {
+    role: role;
+    name: String.from(key);
+    state: state;
+  }).onKey(move keys).onText(move typed).onPaste(move pasted);
+}
+
+// The chosen option and `▾`; open, `▴` and the options under it, the
+// marked one marked `> `. Closed, a click, Enter or Space opens it; open,
+// Up and Down move the mark, Enter or Space chooses the marked option, a
+// click chooses the option clicked, and Escape or a click on the select
+// closes it unchanged. Each gives what `changed` returns for the choice
+// after it. Option `i` is keyed `key.i`.
+export let select<Msg: Clone>(key: str, choice: Choice, move changed: Box<dyn Fn(Choice) -> Option<Msg> @effects(alloc)>): Element<Msg> {
+  let count = Vec.len(choice.options);
+  let mut current = String.new();
+
+  if (choice.chosen < count) {
+    current = choice.options[choice.chosen].clone();
+  }
+
+  let mut closed = choice.clone();
+  closed.open = false;
+  closed.marked = choice.chosen;
+  let mut opened = choice.clone();
+  opened.open = true;
+  opened.marked = choice.chosen;
+
+  if (!choice.open) {
+    let opening = changed(opened.clone());
+    let enter = opening.clone();
+
+    let keys: Box<dyn Fn(KeyPress) -> Option<Msg> @effects(alloc)> = Box.new(move (press: KeyPress) => {
+      let mut out: Option<Msg> = Option.None;
+
+      if (press.key == Key.Enter || press.key == Key.Char { value: ' ' }) {
+        out = enter.clone();
+      }
+
+      return out;
+    });
+
+    let mut shown = Element.column(Vec.from([
+      Element.text("{current} ▾").role(Role.Hidden, ""),
+    ])).key(key).semantics(selectSemantics(key, current.clone(), false)).onKey(move keys);
+
+    if (opening is .Some { value: message }) {
+      shown = shown.onClick(message.clone());
+    }
+
+    return shown;
+  }
+
+  let mut children: Vec<Element<Msg>> = Vec.from([
+    Element.text("{current} ▴").role(Role.Hidden, ""),
+  ]);
+
+  let mut index: usize = 0;
+
+  for (let option in choice.options) {
+    let mut state = AccessState.none();
+    state.selected = index == choice.marked;
+    let mut line = Element.text("  {option}").key("{key}.{index}");
+
+    if (index == choice.marked) {
+      line = Element.text("> {option}").key("{key}.{index}").foreground(Paint.Tone {
+        tone: Tone.Accent;
+      });
+    }
+
+    line = line.semantics(Semantics { role: Role.ListItem; name: option.clone(); state: state });
+
+    let mut picked = closed.clone();
+    picked.chosen = index;
+    picked.marked = index;
+
+    if (changed(picked) is .Some { value: message }) {
+      line = line.onClick(message.clone());
+    }
+
+    Vec.push(mut children, move line);
+    index = index + 1;
+  }
+
+  let mut above = choice.clone();
+
+  if (above.marked > 0) {
+    above.marked = above.marked - 1;
+  }
+
+  let mut below = choice.clone();
+
+  if (below.marked + 1 < count) {
+    below.marked = below.marked + 1;
+  }
+
+  let mut chosen = closed.clone();
+  chosen.chosen = choice.marked;
+  chosen.marked = choice.marked;
+  let up = changed(above);
+  let down = changed(below);
+  let pick = changed(chosen);
+  let escape = changed(closed.clone());
+
+  let keys: Box<dyn Fn(KeyPress) -> Option<Msg> @effects(alloc)> = Box.new(move (press: KeyPress) => {
+    let mut out: Option<Msg> = Option.None;
+
+    if (press.key == Key.Up) {
+      out = up.clone();
+    }
+    else if (press.key == Key.Down) {
+      out = down.clone();
+    }
+    else if (press.key == Key.Enter || press.key == Key.Char { value: ' ' }) {
+      out = pick.clone();
+    }
+    else if (press.key == Key.Escape) {
+      out = escape.clone();
+    }
+
+    return out;
+  });
+
+  let mut shown = Element.column(move children).key(key).semantics(selectSemantics(key, current.clone(), true)).onKey(move keys);
+
+  if (changed(closed) is .Some { value: message }) {
+    shown = shown.onClick(message.clone());
+  }
+
+  return shown;
+}
+
+// `body` in a rounded frame titled `title`, a unit of padding at its sides,
+// on the surface tone, so it covers what is under it. Escape anywhere inside
+// gives `closed`, as does Escape on the dialog.
+export let dialog<Msg: Clone>(key: str, title: str, move body: Element<Msg>, move closed: Msg): Element<Msg> {
+  let keys: Box<dyn Fn(KeyPress) -> Option<Msg> @effects(alloc)> = Box.new(move (press: KeyPress) => {
+    let mut out: Option<Msg> = Option.None;
+
+    if (press.key == Key.Escape) {
+      out = Option.Some(closed.clone());
+    }
+
+    return out;
+  });
+
+  return Element.column(Vec.from([
+    body,
+  ])).key(key).border(Border.rounded()).title(title).paddingEdges(Edges.symmetric(0.0, 1.0)).background(Paint.Tone {
+    tone: Tone.Surface;
+  }).role(Role.Dialog, title).onKey(move keys);
+}
+
+// A select's semantics: named by its key, its value the chosen option.
+let selectSemantics(key: str, move current: String, open: bool): Semantics {
+  let mut state = AccessState.none();
+  state.expanded = Option.Some(open);
+  state.value = Option.Some(current);
+  return Semantics { role: Role.Select; name: String.from(key); state: state };
+}

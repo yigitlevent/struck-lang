@@ -734,66 +734,68 @@ impl Machine = {
     let mut variant: Option<u32> = Option.None;
 
     for (let projection in place.projections) {
-      if (projection is .Field { index }) {
-        let buffer = arenaMemory(ty, index);
+      match (projection) {
+        | .Field { index } => {
+            let buffer = arenaMemory(ty, index);
 
-        if (Option.isSome(buffer)) {
-          ty = Option.unwrap(move buffer);
-        }
-        else {
-          let taken = variant;
+            if (Option.isSome(buffer)) {
+              ty = Option.unwrap(move buffer);
+            }
+            else {
+              let taken = variant;
 
-          variant = Option.None;
+              variant = Option.None;
 
-          let fields = this.fields(module, ty, taken) |> try;
-          let found = Vec.get(fields, usize.fromLossy(index));
+              let fields = this.fields(module, ty, taken) |> try;
+              let found = Vec.get(fields, usize.fromLossy(index));
 
-          if (Option.isNone(found)) {
-            return fault("no field {index} of `{typeDebug(ty)}`");
+              if (Option.isNone(found)) {
+                return fault("no field {index} of `{typeDebug(ty)}`");
+              }
+
+              let entry: View<(IrType, u64)> = fields[usize.fromLossy(index)];
+
+              if (entry is (field, offset)) {
+                address = address.wrappingAdd(offset);
+                ty = field.clone();
+              }
+            }
           }
-
-          let entry: View<(IrType, u64)> = fields[usize.fromLossy(index)];
-
-          if (entry is (field, offset)) {
-            address = address.wrappingAdd(offset);
-            ty = field.clone();
+        | .Variant { index } => {
+            variant = Option.Some { value: index };
           }
-        }
-      }
-      else if (projection is .Variant { index }) {
-        variant = Option.Some { value: index };
-      }
-      else if (projection is .Deref) {
-        let target = pointee(ty);
+        | .Deref => {
+            let target = pointee(ty);
 
-        if (Option.isNone(target)) {
-          return fault("a dereference of `{typeDebug(ty)}`");
-        }
+            if (Option.isNone(target)) {
+              return fault("a dereference of `{typeDebug(ty)}`");
+            }
 
-        address = mem(this.memory.word(address)) |> try;
-        ty = Option.unwrap(move target);
-      }
-      else if (projection is .Index { local }) {
-        let reached = indexed(ty);
+            address = mem(this.memory.word(address)) |> try;
+            ty = Option.unwrap(move target);
+          }
+        | .Index { local } => {
+            let reached = indexed(ty);
 
-        if (Option.isNone(reached)) {
-          return fault("an index into `{typeDebug(ty)}`");
-        }
+            if (Option.isNone(reached)) {
+              return fault("an index into `{typeDebug(ty)}`");
+            }
 
-        let (element, buffer) = Option.unwrap(move reached);
+            let (element, buffer) = Option.unwrap(move reached);
 
-        if (buffer) {
-          address = mem(this.memory.word(address)) |> try;
-        }
+            if (buffer) {
+              address = mem(this.memory.word(address)) |> try;
+            }
 
-        let layout = this.layout(module, element) |> try;
-        let size = layout.size;
-        let at = frame.base + frame.info.offsets[usize.fromLossy(local)];
-        let index = mem(this.memory.word(at)) |> try;
+            let layout = this.layout(module, element) |> try;
+            let size = layout.size;
+            let at = frame.base + frame.info.offsets[usize.fromLossy(local)];
+            let index = mem(this.memory.word(at)) |> try;
 
-        address = address.wrappingAdd(index.wrappingMul(size));
-        ty = element;
-      }
+            address = address.wrappingAdd(index.wrappingMul(size));
+            ty = element;
+          }
+      };
     }
 
     return Result.Ok { value: (address, ty) };
@@ -1645,46 +1647,49 @@ impl Machine = {
     let mut index: u64 = 0;
     let mut length: u64 = 0;
 
-    if (abort is .DivideByZero) {
-      code = abortDivideByZero();
-    }
-    else if (abort is .Bounds { index: at, length: limit }) {
-      code = abortBounds();
-
-      let atBytes = this.operand(module, frame, at) |> try;
-
-      index = word(atBytes);
-
-      let limitBytes = this.operand(module, frame, limit) |> try;
-
-      length = word(limitBytes);
-    }
-    else if (abort is .Panic { message: said }) {
-      let fat = this.operand(module, frame, said) |> try;
-
-      code = abortPanic();
-      message = this.text(fat) |> try;
-    }
-    else if (abort is .Boundary { offset }) {
-      code = abortBoundary();
-
-      let offsetBytes = this.operand(module, frame, offset) |> try;
-
-      index = word(offsetBytes);
-    }
-    else if (abort is .Unreachable) {
-      code = abortUnreachable();
-    }
-    else if (abort is .Assert { sides }) {
-      if (sides is .Some(pair)) {
-        if (pair is (left, right)) {
-          this.assertSide(module, frame, entryAssertLeft(), left) |> try;
-          this.assertSide(module, frame, entryAssertRight(), right) |> try;
+    match (abort) {
+      | .DivideByZero => {
+          code = abortDivideByZero();
         }
-      }
+      | .Bounds { index: at, length: limit } => {
+          code = abortBounds();
 
-      code = abortAssert();
-    }
+          let atBytes = this.operand(module, frame, at) |> try;
+
+          index = word(atBytes);
+
+          let limitBytes = this.operand(module, frame, limit) |> try;
+
+          length = word(limitBytes);
+        }
+      | .Panic { message: said } => {
+          let fat = this.operand(module, frame, said) |> try;
+
+          code = abortPanic();
+          message = this.text(fat) |> try;
+        }
+      | .Boundary { offset } => {
+          code = abortBoundary();
+
+          let offsetBytes = this.operand(module, frame, offset) |> try;
+
+          index = word(offsetBytes);
+        }
+      | .Unreachable => {
+          code = abortUnreachable();
+        }
+      | .Assert { sides } => {
+          if (sides is .Some(pair)) {
+            if (pair is (left, right)) {
+              this.assertSide(module, frame, entryAssertLeft(), left) |> try;
+              this.assertSide(module, frame, entryAssertRight(), right) |> try;
+            }
+          }
+
+          code = abortAssert();
+        }
+      | .Overflow => {}
+    };
 
     return Result.Err {
       error: Stop.Abort { kind: code; site: site; message: message; index: index; length: length };
@@ -1709,68 +1714,70 @@ impl Machine = {
     let mut target: u64 = 0;
     let mut never = false;
 
-    if (callee is .Direct { symbol }) {
-      target = this.functionAddress(symbol) |> try;
+    match (callee) {
+      | .Direct { symbol } => {
+          target = this.functionAddress(symbol) |> try;
 
-      // A prelude function reads the place of this call on entry.
-      let mut known: Option<usize> = Option.None;
+          // A prelude function reads the place of this call on entry.
+          let mut known: Option<usize> = Option.None;
 
-      if (UnorderedMap.get(this.functions, symbol) is .Some(index)) {
-        known = Option.Some { value: index };
-      }
+          if (UnorderedMap.get(this.functions, symbol) is .Some(index)) {
+            known = Option.Some { value: index };
+          }
 
-      if (known is .Some(index)) {
-        let info = this.info(module, index) |> try;
+          if (known is .Some(index)) {
+            let info = this.info(module, index) |> try;
 
-        if (info.library) {
-          this.allocSite = this.allocationSite(module, frame, loc);
+            if (info.library) {
+              this.allocSite = this.allocationSite(module, frame, loc);
+            }
+          }
+          else if (this.sealed) {
+            // An extern a sealed run may refuse names this call's place in
+            // the program (01 §04.01 "Globals").
+            this.allocSite = this.allocationSite(module, frame, loc);
+          }
+
+          let signature = this.signature(module, symbol) |> try;
+
+          never = signature.result == IrType.Never;
         }
-      }
-      else if (this.sealed) {
-        // An extern a sealed run may refuse names this call's place in
-        // the program (01 §04.01 "Globals").
-        this.allocSite = this.allocationSite(module, frame, loc);
-      }
+      | .Indirect { pointer } => {
+          // A function pointer; it may be `panic`, whose abort names this
+          // call's place.
+          let ty = this.operandType(module, frame, pointer) |> try;
+          let mut isFunction = false;
 
-      let signature = this.signature(module, symbol) |> try;
+          if (ty is .Fn { signature }) {
+            isFunction = true;
+            never = signature.result == IrType.Never;
+          }
 
-      never = signature.result == IrType.Never;
-    }
-    else if (callee is .Indirect { pointer }) {
-      // A function pointer; it may be `panic`, whose abort names this
-      // call's place.
-      let ty = this.operandType(module, frame, pointer) |> try;
-      let mut isFunction = false;
+          if (!isFunction) {
+            return fault(String.from("an indirect call of no function"));
+          }
 
-      if (ty is .Fn { signature }) {
-        isFunction = true;
-        never = signature.result == IrType.Never;
-      }
+          if (this.panicValue) {
+            this.callSite = this.location(module, frame, loc);
+          }
 
-      if (!isFunction) {
-        return fault(String.from("an indirect call of no function"));
-      }
+          let bytes = this.operand(module, frame, pointer) |> try;
 
-      if (this.panicValue) {
-        this.callSite = this.location(module, frame, loc);
-      }
+          target = word(bytes);
+        }
+      | .Dynamic { slot } => {
+          // The slot's function, from the vtable next to the address.
+          if (Vec.len(args) == 0) {
+            return fault(String.from("a dynamic call without a receiver"));
+          }
 
-      let bytes = this.operand(module, frame, pointer) |> try;
+          let fat = this.operand(module, frame, args[0]) |> try;
+          let vtableAddress = wordFrom(fat, 8);
 
-      target = word(bytes);
-    }
-    else if (callee is .Dynamic { slot }) {
-      // The slot's function, from the vtable next to the address.
-      if (Vec.len(args) == 0) {
-        return fault(String.from("a dynamic call without a receiver"));
-      }
-
-      let fat = this.operand(module, frame, args[0]) |> try;
-      let vtableAddress = wordFrom(fat, 8);
-
-      receiver = Option.Some { value: word(fat) };
-      target = mem(this.memory.word(vtableAddress + u64.from(slot) * 8)) |> try;
-    }
+          receiver = Option.Some { value: word(fat) };
+          target = mem(this.memory.word(vtableAddress + u64.from(slot) * 8)) |> try;
+        }
+    };
 
     let mut values: Vec<Vec<u8>> = Vec.new();
     let mut index: usize = 0;

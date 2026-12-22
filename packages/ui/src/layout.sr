@@ -197,7 +197,7 @@ let ruleAlong(layout: Layout, horizontal: bool): SizeRule {
 // fill counts as its content here: the parent decides it.
 let intrinsic<Msg, T: Measure>(element: Element<Msg>, maxWidth: f32, measure: T): Size {
   let layout = element.layout;
-  let padding = layout.padding;
+  let padding = insets(element);
   let across = padding.left + padding.right;
   let down = padding.top + padding.bottom;
   let mut outerMax = maxWidth;
@@ -210,12 +210,27 @@ let intrinsic<Msg, T: Measure>(element: Element<Msg>, maxWidth: f32, measure: T)
   let kind: View<ElementKind<Msg>> = element.kind;
 
   let content: Size = match (kind) {
-    | Text { text }       => { measure.measure(text, innerMax) }
-    | Row { children }    => { lineContent(children, innerMax, true, layout.gap, measure) }
-    | Column { children } => { lineContent(children, innerMax, false, layout.gap, measure) }
-    | Layers { children } => { layersContent(children, innerMax, measure) }
-    | Scroll { child }    => { intrinsic(child, innerMax, measure) }
-    | Spacer              => { Size.of(0.0, 0.0) }
+    | Text { text } => {
+        measure.measure(text, innerMax)
+      }
+    | Row { children } => {
+        lineContent(children, innerMax, true, layout.gap, measure)
+      }
+    | Column { children } => {
+        lineContent(children, innerMax, false, layout.gap, measure)
+      }
+    | Layers { children } => {
+        layersContent(children, innerMax, measure)
+      }
+    | Scroll { child } => {
+        intrinsic(child, innerMax, measure)
+      }
+    | Canvas { width, height, figures: _ } => {
+        Size.of(width, Math.ceil(height / 2.0))
+      }
+    | Spacer => {
+        Size.of(0.0, 0.0)
+      }
   };
 
   let mut width = content.width + across;
@@ -278,8 +293,22 @@ let layersContent<Msg, T: Measure>(children: Slice<Element<Msg>>, innerMax: f32,
   return Size.of(width, height);
 }
 
+// The units inside `element`'s edges before its content: its border, then
+// its padding.
+export let insets<Msg>(element: Element<Msg>): Edges {
+  let border = element.look.border.edges();
+  let padding = element.layout.padding;
+
+  return Edges {
+    top: border.top + padding.top;
+    right: border.right + padding.right;
+    bottom: border.bottom + padding.bottom;
+    left: border.left + padding.left;
+  };
+}
+
 // `rect` less `padding`, never less than nothing.
-let inside(rect: Rect, padding: Edges): Rect {
+export let inside(rect: Rect, padding: Edges): Rect {
   let width = most(rect.width - padding.left - padding.right, 0.0);
   let height = most(rect.height - padding.top - padding.bottom, 0.0);
   return Rect.of(rect.x + padding.left, rect.y + padding.top, width, height);
@@ -288,7 +317,8 @@ let inside(rect: Rect, padding: Edges): Rect {
 // `element` laid out in `rect`, which it fills.
 let place<Msg, T: Measure>(element: Element<Msg>, rect: Rect, measure: T): Laid {
   let layout = element.layout;
-  let inner = inside(rect, layout.padding);
+  let edges = insets(element);
+  let inner = inside(rect, edges);
   let kind: View<ElementKind<Msg>> = element.kind;
   let mut extent = Size.of(rect.width, rect.height);
 
@@ -306,8 +336,16 @@ let place<Msg, T: Measure>(element: Element<Msg>, rect: Rect, measure: T): Laid 
         placeLayers(children, inner, layout, measure)
       }
     | Scroll { child } => {
-        let size = intrinsic(child, inner.width, measure);
-        let mut width = inner.width;
+        let mut size = intrinsic(child, inner.width, measure);
+        let mut bar: f32 = 0.0;
+
+        // Content longer than the element leaves the last column for a bar.
+        if (size.height > inner.height && inner.width >= 1.0) {
+          bar = 1.0;
+          size = intrinsic(child, inner.width - 1.0, measure);
+        }
+
+        let mut width = inner.width - bar;
 
         if (child.layout.width.length is .Fixed { value }) {
           width = bounded(value, child.layout.width);
@@ -315,11 +353,12 @@ let place<Msg, T: Measure>(element: Element<Msg>, rect: Rect, measure: T): Laid 
 
         let height = most(size.height, inner.height);
 
-        extent = Size.of(width + layout.padding.left + layout.padding.right, height
-          + layout.padding.top
-          + layout.padding.bottom);
+        extent = Size.of(width + bar + edges.left + edges.right, height + edges.top + edges.bottom);
 
         Vec.from([place(child, Rect.of(inner.x, inner.y, width, height), measure)])
+      }
+    | Canvas { width: _, height: _, figures: _ } => {
+        Vec.new()
       }
     | Spacer => {
         Vec.new()

@@ -103,35 +103,51 @@ let termOf(project: ResolvedProject, module: ResolvedModule, expression: Express
   let kind: View<ExpressionKind> = expression.kind;
   let mut termKind: IndexTermKind = IndexTermKind.Other;
 
-  if (kind is Literal { literal: literal }) {
-    if (literal is Integer { text: digits }) {
-      termKind = IndexTermKind.Integer { text: digits.clone() };
-    }
-  }
-  else if (kind is Name { name: name }) {
-    let mut declaration: Option<NodeKey> = Option.None;
-
-    if (NodeMap.get(project.referenceIndex, module.key(expression.id)) is Some { value: target }) {
-      if (target is Local { name: _, declaration: _, node: node }) {
-        declaration = Option.Some(node.clone());
+  match (kind) {
+    | Literal { literal: literal } => {
+        if (literal is Integer { text: digits }) {
+          termKind = IndexTermKind.Integer { text: digits.clone() };
+        }
       }
-    }
+    | Name { name: name } => {
+        let mut declaration: Option<NodeKey> = Option.None;
 
-    termKind = IndexTermKind.Local { declaration: declaration; name: name.clone() };
-  }
-  else if (kind is Binary { operator: operator, left: left, right: right }) {
-    termKind = IndexTermKind.Binary {
-      operator: operator.clone();
-      left: Box.new(termOf(project, module, left));
-      right: Box.new(termOf(project, module, right));
-    };
-  }
-  else if (kind is Range { start: start, end: end }) {
-    termKind = IndexTermKind.Range {
-      start: Box.new(termOf(project, module, start));
-      end: Box.new(termOf(project, module, end));
-    };
-  }
+        if (NodeMap.get(project.referenceIndex, module.key(expression.id)) is Some { value: target }) {
+          if (target is Local { name: _, declaration: _, node: node }) {
+            declaration = Option.Some(node.clone());
+          }
+        }
+
+        termKind = IndexTermKind.Local { declaration: declaration; name: name.clone() };
+      }
+    | Binary { operator: operator, left: left, right: right } => {
+        termKind = IndexTermKind.Binary {
+          operator: operator.clone();
+          left: Box.new(termOf(project, module, left));
+          right: Box.new(termOf(project, module, right));
+        };
+      }
+    | Range { start: start, end: end } => {
+        termKind = IndexTermKind.Range {
+          start: Box.new(termOf(project, module, start));
+          end: Box.new(termOf(project, module, end));
+        };
+      }
+    | ArrayLiteral
+    | Unary
+    | Call
+    | Field
+    | Index
+    | Tuple
+    | Record
+    | Lambda
+    | If
+    | Match
+    | Placeholder
+    | Turbofish
+    | Variant
+    | Is => {}
+  };
 
   return IndexTerm {
     text: textOf(module, expression);
@@ -224,34 +240,50 @@ let placeOf(lookups: Lookups, project: ResolvedProject, module: ResolvedModule, 
     let kind: View<ExpressionKind> = current.kind;
     more = false;
 
-    if (kind is Field { value: value, name: name }) {
-      Vec.push(mut steps, IndexesStep.Field { name: name.clone() });
-      current = value;
-      more = true;
-    }
-    else if (kind is Index { value: value, index: index }) {
-      Vec.push(mut steps, IndexesStep.Index {
-        builtin: isBuiltinCollection(lookups, module, value);
-        index: termOf(project, module, index);
-      });
-
-      current = value;
-      more = true;
-    }
-    else if (kind is Unary { operator: operator, operand: operand }) {
-      if (operator == UnaryOperator.Dereference) {
-        Vec.push(mut steps, IndexesStep.Deref);
-        current = operand;
-        more = true;
-      }
-    }
-    else if (kind is Name { name: _ }) {
-      if (NodeMap.get(project.referenceIndex, module.key(current.id)) is Some { value: target }) {
-        if (target is Local { name: _, declaration: _, node: node }) {
-          root = Option.Some(node.clone());
+    match (kind) {
+      | Field { value: value, name: name } => {
+          Vec.push(mut steps, IndexesStep.Field { name: name.clone() });
+          current = value;
+          more = true;
         }
-      }
-    }
+      | Index { value: value, index: index } => {
+          Vec.push(mut steps, IndexesStep.Index {
+            builtin: isBuiltinCollection(lookups, module, value);
+            index: termOf(project, module, index);
+          });
+
+          current = value;
+          more = true;
+        }
+      | Unary { operator: operator, operand: operand } => {
+          if (operator == UnaryOperator.Dereference) {
+            Vec.push(mut steps, IndexesStep.Deref);
+            current = operand;
+            more = true;
+          }
+        }
+      | Name { name: _ } => {
+          if (NodeMap.get(project.referenceIndex, module.key(current.id)) is Some { value: target }) {
+            if (target is Local { name: _, declaration: _, node: node }) {
+              root = Option.Some(node.clone());
+            }
+          }
+        }
+      | Literal
+      | ArrayLiteral
+      | Binary
+      | Call
+      | Range
+      | Tuple
+      | Record
+      | Lambda
+      | If
+      | Match
+      | Placeholder
+      | Turbofish
+      | Variant
+      | Is => {}
+    };
   }
 
   let mut hasIndex = false;
@@ -293,20 +325,37 @@ impl Scan = {
       let kind: View<ExpressionKind> = root.kind;
       more = false;
 
-      if (kind is Field { value: value, name: _ }) {
-        root = value;
-        more = true;
-      }
-      else if (kind is Index { value: value, index: _ }) {
-        root = value;
-        more = true;
-      }
-      else if (kind is Unary { operator: operator, operand: operand }) {
-        if (operator == UnaryOperator.Dereference) {
-          root = operand;
-          more = true;
-        }
-      }
+      match (kind) {
+        | Field { value: value, name: _ } => {
+            root = value;
+            more = true;
+          }
+        | Index { value: value, index: _ } => {
+            root = value;
+            more = true;
+          }
+        | Unary { operator: operator, operand: operand } => {
+            if (operator == UnaryOperator.Dereference) {
+              root = operand;
+              more = true;
+            }
+          }
+        | Literal
+        | ArrayLiteral
+        | Name
+        | Binary
+        | Call
+        | Range
+        | Tuple
+        | Record
+        | Lambda
+        | If
+        | Match
+        | Placeholder
+        | Turbofish
+        | Variant
+        | Is => {}
+      };
     }
 
     let rootKind: View<ExpressionKind> = root.kind;
@@ -931,23 +980,25 @@ let proveStep(references: NodeMap<ReferenceTarget>, stable: OrderedMap<NodeKey, 
 
 // How two steps of two places match.
 let matchSteps(left: IndexesStep, right: IndexesStep): StepMatch {
-  if (left is Field { name: a }) {
-    if (right is Field { name: b }) {
-      if (a == b) {
-        return StepMatch.Same;
+  match (left) {
+    | Field { name: a } => {
+        if (right is Field { name: b }) {
+          if (a == b) {
+            return StepMatch.Same;
+          }
+        }
       }
-    }
-  }
-  else if (left is Deref) {
-    if (right is Deref) {
-      return StepMatch.Same;
-    }
-  }
-  else if (left is Index { builtin: _, index: _ }) {
-    if (right is Index { builtin: _, index: _ }) {
-      return StepMatch.Indexes;
-    }
-  }
+    | Deref => {
+        if (right is Deref) {
+          return StepMatch.Same;
+        }
+      }
+    | Index { builtin: _, index: _ } => {
+        if (right is Index { builtin: _, index: _ }) {
+          return StepMatch.Indexes;
+        }
+      }
+  };
 
   return StepMatch.Different;
 }

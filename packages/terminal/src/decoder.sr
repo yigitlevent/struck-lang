@@ -1,0 +1,558 @@
+// The byte that starts every sequence.
+let ESCAPE: u8 = 27;
+
+impl Decoder = {
+  let new() { return Decoder { pending: Vec.new(); pasting: false; pasted: Vec.new() }; }
+
+  let feed(mut this, bytes) {
+    let mut out: Vec<Input> = Vec.new();
+
+    for (let index in 0..Slice.len(bytes)) {
+      if (this.pasting) {
+        this.paste(bytes[index], mut out);
+      }
+      else {
+        Vec.push(mut this.pending, bytes[index]);
+        this.take(mut out);
+      }
+    }
+
+    return out;
+  }
+
+  let isWaiting(this) { return Vec.len(this.pending) > 0; }
+
+  let settle(mut this) {
+    let mut out: Vec<Input> = Vec.new();
+    let count = Vec.len(this.pending);
+
+    if (count == 1 && this.pending[0] == ESCAPE) {
+      Vec.push(mut out, pressed(Key.Escape, Modifiers.none()));
+    }
+    else if (count == 2 && this.pending[0] == ESCAPE && this.pending[1] < 128) {
+      let mut alt = Modifiers.none();
+      alt.alt = true;
+      Vec.push(mut out, pressed(Key.Char { value: asciiChar(this.pending[1]) }, alt));
+    }
+
+    Vec.clear(mut this.pending);
+    return out;
+  }
+
+  // Takes what the waiting bytes hold, up to the first thing unfinished.
+  let take(mut this, mut out) {
+    let mut going = Vec.len(this.pending) > 0;
+
+    while (going) {
+      let taken = taking(this.pending);
+
+      match (taken) {
+        | Unfinished => {
+            going = false;
+          }
+        | Dropped { used } => {
+            this.use(used);
+          }
+        | Given { used, input } => {
+            this.use(used);
+            Vec.push(mut out, input.clone());
+          }
+        | PasteStart { used } => {
+            this.use(used);
+            this.pasting = true;
+          }
+      };
+
+      going = going && Vec.len(this.pending) > 0;
+    }
+  }
+
+  // The first `count` waiting bytes taken away.
+  let use(mut this, count) {
+    let mut rest: Vec<u8> = Vec.new();
+
+    for (let index in count..Vec.len(this.pending)) {
+      Vec.push(mut rest, this.pending[index]);
+    }
+
+    this.pending = rest;
+  }
+
+  // A byte of the open paste, which `ESC [ 201 ~` ends.
+  let paste(mut this, byte, mut out) {
+    Vec.push(mut this.pasted, byte);
+
+    if (byte == b'~' && endsPaste(this.pasted)) {
+      let mut text: Vec<u8> = Vec.new();
+      let count = Vec.len(this.pasted) - 6;
+
+      for (let index in 0..count) {
+        Vec.push(mut text, this.pasted[index]);
+      }
+
+      // A terminal sends the end of a pasted line as Enter's `\r`.
+      let shown = String.fromUtf8Lossy(text);
+      let lines = shown.replace("\r\n", "\n");
+      Vec.push(mut out, Input.Paste { text: lines.replace("\r", "\n") });
+      Vec.clear(mut this.pasted);
+      this.pasting = false;
+    }
+  }
+}
+
+let endsPaste(bytes: Slice<u8>): bool {
+  let end: Array<u8, 6> = [27, 91, 50, 48, 49, 126];
+  let count = Slice.len(bytes);
+
+  if (count < 6) {
+    return false;
+  }
+
+  for (let index in 0..6) {
+    if (bytes[count - 6 + index] != end[index]) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+let asciiChar(byte: u8): char {
+  let mut found = ' ';
+
+  for (let c in String.chars(String.fromUtf8Lossy(Vec.from([byte])))) {
+    found = c;
+  }
+
+  return found;
+}
+
+let pressed(key: Key, modifiers: Modifiers): Input {
+  return Input.Press { press: KeyPress.with(key, modifiers) };
+}
+
+// What `bytes`, one at least, start with.
+let taking(bytes: Slice<u8>): Taken {
+  if (bytes[0] != ESCAPE) {
+    return typed(bytes, 0, Modifiers.none());
+  }
+
+  if (Slice.len(bytes) == 1) {
+    return Taken.Unfinished;
+  }
+
+  let next = bytes[1];
+
+  // Two Escapes: the first is the key, and the second may start anything.
+  if (next == ESCAPE) {
+    return Taken.Given { used: 1; input: pressed(Key.Escape, Modifiers.none()) };
+  }
+
+  if (next == b'[' || next == b'O') {
+    return sequence(bytes);
+  }
+
+  // A string the terminal answers with: `]`, `P`, `X`, `^` and `_` start one.
+  if (next == b']' || next == b'P' || next == b'X' || next == b'^' || next == b'_') {
+    return reply(bytes);
+  }
+
+  let mut alt = Modifiers.none();
+  alt.alt = true;
+  return typed(bytes, 1, alt);
+}
+
+// The `char` typed at `at`, with `held` and, for a control byte, Control.
+let typed(bytes: Slice<u8>, at: usize, held: Modifiers): Taken {
+  let byte = bytes[at];
+  let mut modifiers = held;
+
+  if (byte == 13) {
+    return Taken.Given { used: at + 1; input: pressed(Key.Enter, held) };
+  }
+
+  if (byte == 9) {
+    return Taken.Given { used: at + 1; input: pressed(Key.Tab, held) };
+  }
+
+  if (byte == 127) {
+    return Taken.Given { used: at + 1; input: pressed(Key.Backspace, held) };
+  }
+
+  if (byte < 32) {
+    modifiers.control = true;
+    let mut code = byte + 64;
+
+    if (byte == 0) {
+      code = 32;
+    }
+    else if (byte <= 26) {
+      code = byte + 96;
+    }
+
+    return Taken.Given {
+      used: at + 1;
+      input: pressed(Key.Char { value: asciiChar(code) }, modifiers);
+    };
+  }
+
+  return character(bytes, at, held);
+}
+
+// The `char` whose UTF-8 starts at `at`: a byte that starts none is dropped,
+// with the bytes before it.
+let character(bytes: Slice<u8>, at: usize, held: Modifiers): Taken {
+  let lead = bytes[at];
+  let mut length: usize = 1;
+
+  if (lead >= 240 && lead < 248) {
+    length = 4;
+  }
+  else if (lead >= 224) {
+    length = 3;
+  }
+  else if (lead >= 192) {
+    length = 2;
+  }
+
+  if ((lead >= 128 && lead < 192) || lead >= 248) {
+    return Taken.Dropped { used: at + 1 };
+  }
+
+  let mut whole: Vec<u8> = Vec.from([lead]);
+
+  for (let index in 1..length) {
+    if (at + index >= Slice.len(bytes)) {
+      return Taken.Unfinished;
+    }
+
+    let byte = bytes[at + index];
+
+    if (byte < 128 || byte >= 192) {
+      return Taken.Dropped { used: at + index };
+    }
+
+    Vec.push(mut whole, byte);
+  }
+
+  if (String.fromUtf8(move whole) is .Ok { value: text }) {
+    for (let c in String.chars(text)) {
+      return Taken.Given { used: at + length; input: pressed(Key.Char { value: c }, held) };
+    }
+  }
+
+  return Taken.Dropped { used: at + length };
+}
+
+// The sequence that starts with Escape and `[` or `O`: numbers and marks,
+// then the byte that names it.
+let sequence(bytes: Slice<u8>): Taken {
+  let count = Slice.len(bytes);
+  let mut at: usize = 2;
+
+  while (at < count && bytes[at] >= 32 && bytes[at] < 64) {
+    at = at + 1;
+  }
+
+  if (at >= count) {
+    return Taken.Unfinished;
+  }
+
+  // A control byte or another Escape cuts the sequence short.
+  if (bytes[at] < 32 || bytes[at] > 126) {
+    return Taken.Dropped { used: at };
+  }
+
+  // The Linux console sends F1 to F5 as `ESC [ [ A` to `E`.
+  if (bytes[1] == b'[' && at == 2 && bytes[2] == b'[') {
+    if (count == 3) {
+      return Taken.Unfinished;
+    }
+
+    if (bytes[3] >= b'A' && bytes[3] <= b'E') {
+      return Taken.Given {
+        used: 4;
+        input: pressed(Key.Function { number: bytes[3] - b'A' + 1 }, Modifiers.none());
+      };
+    }
+
+    return Taken.Dropped { used: 3 };
+  }
+
+  let used = at + 1;
+  let name = bytes[at];
+
+  if (at > 2 && bytes[2] == b'<' && (name == b'M' || name == b'm')) {
+    if (numbers(bytes, 3, at) is .Some { value: given } && mouse(given, name == b'm') is .Some { value: input }) {
+      return Taken.Given { used: used; input: input.clone() };
+    }
+
+    return Taken.Dropped { used: used };
+  }
+
+  if (numbers(bytes, 2, at) is .Some { value: given }) {
+    if (name == b'~' && first(given) == 200) {
+      return Taken.PasteStart { used: used };
+    }
+
+    if (at == 2 && bytes[1] == b'[' && (name == b'I' || name == b'O')) {
+      return Taken.Given { used: used; input: Input.Focus { gained: name == b'I' } };
+    }
+
+    if (named(name, given) is .Some { value: press }) {
+      return Taken.Given { used: used; input: Input.Press { press: press } };
+    }
+  }
+
+  return Taken.Dropped { used: used };
+}
+
+// A string the terminal answers with, which a bell or `ESC \\` ends. The
+// bytes come one at a time, so only the last can end it.
+let reply(bytes: Slice<u8>): Taken {
+  let count = Slice.len(bytes);
+
+  if (count > 2 && bytes[count - 1] == 7) {
+    return Taken.Dropped { used: count };
+  }
+
+  if (count > 3 && bytes[count - 2] == ESCAPE) {
+    if (bytes[count - 1] == b'\\') {
+      return Taken.Dropped { used: count };
+    }
+
+    return Taken.Dropped { used: count - 2 };
+  }
+
+  return Taken.Unfinished;
+}
+
+// The numbers between `start` and `end`, with `;` between them, a missing one
+// 0; `None` when anything else is there.
+let numbers(bytes: Slice<u8>, start: usize, end: usize): Option<Vec<i64>> {
+  let mut out: Vec<i64> = Vec.new();
+  let mut value: i64 = 0;
+
+  for (let index in start..end) {
+    let byte = bytes[index];
+
+    if (byte == b';') {
+      Vec.push(mut out, value);
+      value = 0;
+    }
+    else if (byte >= b'0' && byte <= b'9') {
+      // Past any number a terminal sends, so it can't overflow.
+      value = Math.min(value * 10 + i64.from(byte - b'0'), 1000000);
+    }
+    else {
+      return Option.None;
+    }
+  }
+
+  Vec.push(mut out, value);
+  return Option.Some(out);
+}
+
+let first(given: Slice<i64>): i64 { return given[0]; }
+
+// The key a sequence names, with the modifiers its second number gives.
+let named(name: u8, given: Slice<i64>): Option<KeyPress> {
+  let count = Slice.len(given);
+
+  if (count > 2) {
+    return Option.None;
+  }
+
+  let mut modifiers = Modifiers.none();
+
+  if (count == 2) {
+    if (given[1] < 1 || given[1] > 16) {
+      return Option.None;
+    }
+
+    let held = given[1] - 1;
+    modifiers.shift = held % 2 == 1;
+    modifiers.alt = held / 2 % 2 == 1;
+    modifiers.control = held / 4 % 2 == 1;
+    modifiers.meta = held / 8 % 2 == 1;
+  }
+
+  let mut key: Option<Key> = Option.None;
+
+  if (name == b'~') {
+    key = numbered(given[0]);
+  }
+  // A letter's first number is 1 or missing; another is a terminal's reply.
+  else if (given[0] <= 1) {
+    key = lettered(name);
+
+    if (name == b'Z') {
+      key = Option.Some(Key.Tab);
+      modifiers.shift = true;
+    }
+  }
+
+  if (key is .Some { value }) {
+    return Option.Some(KeyPress.with(value, modifiers));
+  }
+
+  return Option.None;
+}
+
+let lettered(name: u8): Option<Key> {
+  let mut key: Option<Key> = Option.None;
+
+  if (name == b'A') {
+    key = Option.Some(Key.Up);
+  }
+  else if (name == b'B') {
+    key = Option.Some(Key.Down);
+  }
+  else if (name == b'C') {
+    key = Option.Some(Key.Right);
+  }
+  else if (name == b'D') {
+    key = Option.Some(Key.Left);
+  }
+  else if (name == b'H') {
+    key = Option.Some(Key.Home);
+  }
+  else if (name == b'F') {
+    key = Option.Some(Key.End);
+  }
+  else if (name >= b'P' && name <= b'S') {
+    key = Option.Some(Key.Function { number: name - b'P' + 1 });
+  }
+
+  return key;
+}
+
+let numbered(number: i64): Option<Key> {
+  let mut key: Option<Key> = Option.None;
+
+  if (number == 1 || number == 7) {
+    key = Option.Some(Key.Home);
+  }
+  else if (number == 3) {
+    key = Option.Some(Key.Delete);
+  }
+  else if (number == 4 || number == 8) {
+    key = Option.Some(Key.End);
+  }
+  else if (number == 5) {
+    key = Option.Some(Key.PageUp);
+  }
+  else if (number == 6) {
+    key = Option.Some(Key.PageDown);
+  }
+  else {
+    // F1 to F20 leave out 16, 22, 27 and 30.
+    let codes: Array<i64, 20> = [
+      11,
+      12,
+      13,
+      14,
+      15,
+      17,
+      18,
+      19,
+      20,
+      21,
+      23,
+      24,
+      25,
+      26,
+      28,
+      29,
+      31,
+      32,
+      33,
+      34,
+    ];
+
+    for (let index in 0..20) {
+      if (codes[index] == number) {
+        key = Option.Some(Key.Function { number: u8.fromLossy(index + 1) });
+      }
+    }
+  }
+
+  return key;
+}
+
+// The mouse input of an SGR report: what happened, the column and the row,
+// both from 1.
+let mouse(given: Slice<i64>, released: bool): Option<Input> {
+  if (Slice.len(given) != 3 || given[0] >= 128 || given[1] < 1 || given[2] < 1) {
+    return Option.None;
+  }
+
+  let code = given[0];
+  let mut modifiers = Modifiers.none();
+  modifiers.shift = code / 4 % 2 == 1;
+  modifiers.alt = code / 8 % 2 == 1;
+  modifiers.control = code / 16 % 2 == 1;
+  let button = buttonOf(code % 4);
+  let mut action: Option<MouseAction> = Option.None;
+
+  if (code >= 64) {
+    if (!released) {
+      action = Option.Some(wheel(code % 4));
+    }
+  }
+  else if (code / 32 % 2 == 1) {
+    action = Option.Some(MouseAction.Move { held: button });
+  }
+  else if (button is .Some { value: which }) {
+    action = Option.Some(MouseAction.Press { button: which });
+
+    if (released) {
+      action = Option.Some(MouseAction.Release { button: which });
+    }
+  }
+
+  if (action is .Some { value: did }) {
+    return Option.Some(Input.Mouse {
+      mouse: Mouse {
+        action: did;
+        column: usize.fromLossy(given[1] - 1);
+        row: usize.fromLossy(given[2] - 1);
+        modifiers: modifiers;
+      };
+    });
+  }
+
+  return Option.None;
+}
+
+let buttonOf(code: i64): Option<MouseButton> {
+  if (code == 0) {
+    return Option.Some(MouseButton.Primary);
+  }
+
+  if (code == 1) {
+    return Option.Some(MouseButton.Middle);
+  }
+
+  if (code == 2) {
+    return Option.Some(MouseButton.Secondary);
+  }
+
+  return Option.None;
+}
+
+let wheel(code: i64): MouseAction {
+  if (code == 0) {
+    return MouseAction.Wheel { dx: 0; dy: -1 };
+  }
+
+  if (code == 1) {
+    return MouseAction.Wheel { dx: 0; dy: 1 };
+  }
+
+  if (code == 2) {
+    return MouseAction.Wheel { dx: -1; dy: 0 };
+  }
+
+  return MouseAction.Wheel { dx: 1; dy: 0 };
+}

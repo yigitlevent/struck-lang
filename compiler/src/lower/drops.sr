@@ -140,45 +140,50 @@ export let elaborate(module: IrModule, mut function: IrFunction): Result<Vec<(u3
     for (let statement in block.statements) {
       let kind: View<StatementKind> = statement.kind;
 
-      if (kind is .Drop { place }) {
-        if (paths.find(place) is .Some { value: path }) {
-          if (reachable) {
-            let mut unused: OrderedSet<usize> = OrderedSet.new();
-            let planned = paths.plan(module, path, state.clone(), mut unused) |> try;
+      match (kind) {
+        | .Drop { place } => {
+            if (paths.find(place) is .Some { value: path }) {
+              if (reachable) {
+                let mut unused: OrderedSet<usize> = OrderedSet.new();
+                let planned = paths.plan(module, path, state.clone(), mut unused) |> try;
 
-            rewrite.emit(planned, statement.loc);
+                rewrite.emit(planned, statement.loc);
+              }
+
+              let clears = rewrite.setFlags(paths, place, false, statement.loc);
+              Vec.extend(mut rewrite.statements, move clears);
+            }
+            else {
+              Vec.push(mut rewrite.statements, statement.clone());
+            }
           }
+        | .Free { place } => {
+            // A box whose value was moved out: only its memory is left.
+            Vec.push(mut rewrite.statements, statement.clone());
 
-          let clears = rewrite.setFlags(paths, place, false, statement.loc);
-          Vec.extend(mut rewrite.statements, move clears);
-        }
-        else {
-          Vec.push(mut rewrite.statements, statement.clone());
-        }
-      }
-      else if (kind is .Free { place }) {
-        // A box whose value was moved out: only its memory is left.
-        Vec.push(mut rewrite.statements, statement.clone());
+            let clears = rewrite.setFlags(paths, place, false, statement.loc);
+            Vec.extend(mut rewrite.statements, move clears);
+          }
+        | .Assign { place, value } => {
+            let moves = rvalueMoves(value);
 
-        let clears = rewrite.setFlags(paths, place, false, statement.loc);
-        Vec.extend(mut rewrite.statements, move clears);
-      }
-      else if (kind is .Assign { place, value }) {
-        let moves = rvalueMoves(value);
+            for (let moved in moves) {
+              let clears = rewrite.setFlags(paths, moved, false, statement.loc);
+              Vec.extend(mut rewrite.statements, move clears);
+            }
 
-        for (let moved in moves) {
-          let clears = rewrite.setFlags(paths, moved, false, statement.loc);
-          Vec.extend(mut rewrite.statements, move clears);
-        }
-
-        let sets = rewrite.setFlags(paths, place, true, statement.loc);
-        Vec.push(mut rewrite.statements, statement.clone());
-        Vec.extend(mut rewrite.statements, move sets);
-      }
-      else {
-        // Buffer operations touch no move path.
-        Vec.push(mut rewrite.statements, statement.clone());
-      }
+            let sets = rewrite.setFlags(paths, place, true, statement.loc);
+            Vec.push(mut rewrite.statements, statement.clone());
+            Vec.extend(mut rewrite.statements, move sets);
+          }
+        | .Resize
+        | .MoveSlots
+        | .AtomicStore
+        | .TableResize => {
+            // Buffer operations touch no move path.
+            Vec.push(mut rewrite.statements, statement.clone());
+          }
+      };
 
       paths.statement(mut state, statement.kind);
     }
@@ -230,48 +235,57 @@ let flagEntries(flags: OrderedMap<usize, u32>): Vec<(usize, u32)> {
 let rvalueMoves(rvalue: Rvalue): Vec<IrPlace> {
   let mut operands: Vec<Operand> = Vec.new();
 
-  if (rvalue is .Use { operand }) {
-    Vec.push(mut operands, operand.clone());
-  }
-  else if (rvalue is .Unary { op: _, operand }) {
-    Vec.push(mut operands, operand.clone());
-  }
-  else if (rvalue is .Cast { kind: _, operand, target: _ }) {
-    Vec.push(mut operands, operand.clone());
-  }
-  else if (rvalue is .Length { operand }) {
-    Vec.push(mut operands, operand.clone());
-  }
-  else if (rvalue is .Repeat { operand, count: _ }) {
-    Vec.push(mut operands, operand.clone());
-  }
-  else if (rvalue is .MakeDyn { pointer, vtable: _ }) {
-    Vec.push(mut operands, pointer.clone());
-  }
-  else if (rvalue is .AtomicRmw { op: _, place: _, operand }) {
-    Vec.push(mut operands, operand.clone());
-  }
-  else if (rvalue is .CompareExchange { place: _, expected, new }) {
-    Vec.push(mut operands, expected.clone());
-    Vec.push(mut operands, new.clone());
-  }
-  else if (rvalue is .Binary { op: _, left, right }) {
-    Vec.push(mut operands, left.clone());
-    Vec.push(mut operands, right.clone());
-  }
-  else if (rvalue is .Checked { op: _, left, right }) {
-    Vec.push(mut operands, left.clone());
-    Vec.push(mut operands, right.clone());
-  }
-  else if (rvalue is .Compare { op: _, left, right }) {
-    Vec.push(mut operands, left.clone());
-    Vec.push(mut operands, right.clone());
-  }
-  else if (rvalue is .Aggregate { kind: _, operands: parts }) {
-    for (let part in parts) {
-      Vec.push(mut operands, part.clone());
-    }
-  }
+  match (rvalue) {
+    | .Use { operand } => {
+        Vec.push(mut operands, operand.clone());
+      }
+    | .Unary { op: _, operand } => {
+        Vec.push(mut operands, operand.clone());
+      }
+    | .Cast { kind: _, operand, target: _ } => {
+        Vec.push(mut operands, operand.clone());
+      }
+    | .Length { operand } => {
+        Vec.push(mut operands, operand.clone());
+      }
+    | .Repeat { operand, count: _ } => {
+        Vec.push(mut operands, operand.clone());
+      }
+    | .MakeDyn { pointer, vtable: _ } => {
+        Vec.push(mut operands, pointer.clone());
+      }
+    | .AtomicRmw { op: _, place: _, operand } => {
+        Vec.push(mut operands, operand.clone());
+      }
+    | .CompareExchange { place: _, expected, new } => {
+        Vec.push(mut operands, expected.clone());
+        Vec.push(mut operands, new.clone());
+      }
+    | .Binary { op: _, left, right } => {
+        Vec.push(mut operands, left.clone());
+        Vec.push(mut operands, right.clone());
+      }
+    | .Checked { op: _, left, right } => {
+        Vec.push(mut operands, left.clone());
+        Vec.push(mut operands, right.clone());
+      }
+    | .Compare { op: _, left, right } => {
+        Vec.push(mut operands, left.clone());
+        Vec.push(mut operands, right.clone());
+      }
+    | .Aggregate { kind: _, operands: parts } => {
+        for (let part in parts) {
+          Vec.push(mut operands, part.clone());
+        }
+      }
+    | .Ref
+    | .Discriminant
+    | .EmptyBuffer
+    | .Reserve
+    | .MakeSlice
+    | .AtomicLoad
+    | .Column => {}
+  };
 
   let mut places: Vec<IrPlace> = Vec.new();
 
@@ -292,18 +306,12 @@ let placeKey(place: IrPlace): Option<Key> {
   let mut projections: Vec<DropsStep> = Vec.new();
 
   for (let projection in place.projections) {
-    if (projection is .Field { index }) {
-      Vec.push(mut projections, DropsStep.Field { index: index });
-    }
-    else if (projection is .Variant { index }) {
-      Vec.push(mut projections, DropsStep.Variant { index: index });
-    }
-    else if (projection is .Deref) {
-      Vec.push(mut projections, DropsStep.Unbox);
-    }
-    else {
-      return Option.None;
-    }
+    match (projection) {
+      | .Field { index }   => { Vec.push(mut projections, DropsStep.Field { index: index }); }
+      | .Variant { index } => { Vec.push(mut projections, DropsStep.Variant { index: index }); }
+      | .Deref             => { Vec.push(mut projections, DropsStep.Unbox); }
+      | .Index             => { return Option.None; }
+    };
   }
 
   return Option.Some { value: (local, projections) };
@@ -429,27 +437,31 @@ let typeNeeds(module: IrModule, current: (IrType, Option<u32>)): bool {
 let dropsSuccessors(kind: TerminatorKind): Vec<u32> {
   let mut targets: Vec<u32> = Vec.new();
 
-  if (kind is .Goto { target }) {
-    Vec.push(mut targets, target);
-  }
-  else if (kind is .Branch { condition: _, then: thenBlock, otherwise }) {
-    Vec.push(mut targets, thenBlock);
-    Vec.push(mut targets, otherwise);
-  }
-  else if (kind is .Switch { value: _, cases, default: fallback }) {
-    for (let entry in cases) {
-      if (entry is (_, caseTarget)) {
-        Vec.push(mut targets, caseTarget);
+  match (kind) {
+    | .Goto { target } => {
+        Vec.push(mut targets, target);
       }
-    }
+    | .Branch { condition: _, then: thenBlock, otherwise } => {
+        Vec.push(mut targets, thenBlock);
+        Vec.push(mut targets, otherwise);
+      }
+    | .Switch { value: _, cases, default: fallback } => {
+        for (let entry in cases) {
+          if (entry is (_, caseTarget)) {
+            Vec.push(mut targets, caseTarget);
+          }
+        }
 
-    Vec.push(mut targets, fallback);
-  }
-  else if (kind is .Call { callee: _, args: _, destination: _, next }) {
-    if (next is .Some { value: block }) {
-      Vec.push(mut targets, block);
-    }
-  }
+        Vec.push(mut targets, fallback);
+      }
+    | .Call { callee: _, args: _, destination: _, next } => {
+        if (next is .Some { value: block }) {
+          Vec.push(mut targets, block);
+        }
+      }
+    | .Return
+    | .Abort => {}
+  };
 
   return targets;
 }
@@ -518,16 +530,22 @@ impl Paths = {
       for (let statement in block.statements) {
         let kind: View<StatementKind> = statement.kind;
 
-        if (kind is .Assign { place, value }) {
-          Vec.push(mut places, place.clone());
-          Vec.extend(mut places, rvalueMoves(value));
-        }
-        else if (kind is .Drop { place }) {
-          Vec.push(mut places, place.clone());
-        }
-        else if (kind is .Free { place }) {
-          Vec.push(mut places, place.clone());
-        }
+        match (kind) {
+          | .Assign { place, value } => {
+              Vec.push(mut places, place.clone());
+              Vec.extend(mut places, rvalueMoves(value));
+            }
+          | .Drop { place } => {
+              Vec.push(mut places, place.clone());
+            }
+          | .Free { place } => {
+              Vec.push(mut places, place.clone());
+            }
+          | .Resize
+          | .MoveSlots
+          | .AtomicStore
+          | .TableResize => {}
+        };
       }
 
       let terminator: View<TerminatorKind> = block.terminator.kind;
@@ -664,21 +682,27 @@ impl Paths = {
   }
 
   let statement(this, mut state: DropsState, kind: StatementKind): unit {
-    if (kind is .Assign { place, value }) {
-      let moves = rvalueMoves(value);
+    match (kind) {
+      | .Assign { place, value } => {
+          let moves = rvalueMoves(value);
 
-      for (let moved in moves) {
-        this.set(mut state, moved, false);
-      }
+          for (let moved in moves) {
+            this.set(mut state, moved, false);
+          }
 
-      this.set(mut state, place, true);
-    }
-    else if (kind is .Drop { place }) {
-      this.set(mut state, place, false);
-    }
-    else if (kind is .Free { place }) {
-      this.set(mut state, place, false);
-    }
+          this.set(mut state, place, true);
+        }
+      | .Drop { place } => {
+          this.set(mut state, place, false);
+        }
+      | .Free { place } => {
+          this.set(mut state, place, false);
+        }
+      | .Resize
+      | .MoveSlots
+      | .AtomicStore
+      | .TableResize => {}
+    };
   }
 
   let terminator(this, mut state: DropsState, kind: TerminatorKind): unit {
@@ -947,85 +971,91 @@ impl Rewrite = {
   }
 
   let emit(mut this, plan: DropsPlan, loc: Option<Loc>): unit {
-    if (plan is .Drop { place }) {
-      Vec.push(mut this.statements, IrStatement {
-        kind: StatementKind.Drop { place: place.clone() };
-        loc: loc;
-      });
-    }
-    else if (plan is .Free { place }) {
-      Vec.push(mut this.statements, IrStatement {
-        kind: StatementKind.Free { place: place.clone() };
-        loc: loc;
-      });
-    }
-    else if (plan is .Each { plans }) {
-      for (let part in plans) {
-        this.emit(part, loc);
-      }
-    }
-    else if (plan is .Guard { path, plan: inner }) {
-      let then = this.newBlock();
-      let next = this.newBlock();
-      let flag = Option.expect(OrderedMap.get(this.flags, path), "a guarded path has a flag");
+    match (plan) {
+      | .Drop { place } => {
+          Vec.push(mut this.statements, IrStatement {
+            kind: StatementKind.Drop { place: place.clone() };
+            loc: loc;
+          });
+        }
+      | .Free { place } => {
+          Vec.push(mut this.statements, IrStatement {
+            kind: StatementKind.Free { place: place.clone() };
+            loc: loc;
+          });
+        }
+      | .Each { plans } => {
+          for (let part in plans) {
+            this.emit(part, loc);
+          }
+        }
+      | .Guard { path, plan: inner } => {
+          let then = this.newBlock();
+          let next = this.newBlock();
+          let flag = Option.expect(OrderedMap.get(this.flags, path), "a guarded path has a flag");
 
-      this.end(TerminatorKind.Branch {
-        condition: Operand.Copy { place: IrPlace.ofLocal(flag) };
-        then: then;
-        otherwise: next;
-      }, loc, then);
+          this.end(TerminatorKind.Branch {
+            condition: Operand.Copy { place: IrPlace.ofLocal(flag) };
+            then: then;
+            otherwise: next;
+          }, loc, then);
 
-      this.emit(inner, loc);
-      this.end(TerminatorKind.Goto { target: next }, loc, next);
-    }
-    else if (plan is .Switch { place, arms }) {
-      Vec.push(mut this.locals, Local { ty: IrType.Int { kind: IntKind.U32 }; name: Option.None });
+          this.emit(inner, loc);
+          this.end(TerminatorKind.Goto { target: next }, loc, next);
+        }
+      | .Switch { place, arms } => {
+          Vec.push(mut this.locals, Local {
+            ty: IrType.Int { kind: IntKind.U32 };
+            name: Option.None;
+          });
 
-      let held = u32.fromLossy(Vec.len(this.locals)) - 1u32;
+          let held = u32.fromLossy(Vec.len(this.locals)) - 1u32;
 
-      Vec.push(mut this.statements, IrStatement {
-        kind: StatementKind.Assign {
-          place: IrPlace.ofLocal(held);
-          value: Rvalue.Discriminant { place: place.clone() };
-        };
-        loc: loc;
-      });
+          Vec.push(mut this.statements, IrStatement {
+            kind: StatementKind.Assign {
+              place: IrPlace.ofLocal(held);
+              value: Rvalue.Discriminant { place: place.clone() };
+            };
+            loc: loc;
+          });
 
-      let join = this.newBlock();
-      let rest = this.newBlock();
-      let mut cases: Vec<(i128, u32)> = Vec.new();
-      let mut blocks: Vec<u32> = Vec.new();
+          let join = this.newBlock();
+          let rest = this.newBlock();
+          let mut cases: Vec<(i128, u32)> = Vec.new();
+          let mut blocks: Vec<u32> = Vec.new();
 
-      for (let arm in arms) {
-        let (armIndex, _) = arm.clone();
-        let block = this.newBlock();
+          for (let arm in arms) {
+            let (armIndex, _) = arm.clone();
+            let block = this.newBlock();
 
-        Vec.push(mut cases, (i128.from(armIndex), block));
-        Vec.push(mut blocks, block);
-      }
+            Vec.push(mut cases, (i128.from(armIndex), block));
+            Vec.push(mut blocks, block);
+          }
 
-      this.end(TerminatorKind.Switch {
-        value: Operand.Copy { place: IrPlace.ofLocal(held) };
-        cases: cases;
-        default: rest;
-      }, loc, rest);
+          this.end(TerminatorKind.Switch {
+            value: Operand.Copy { place: IrPlace.ofLocal(held) };
+            cases: cases;
+            default: rest;
+          }, loc, rest);
 
-      Vec.push(mut this.statements, IrStatement {
-        kind: StatementKind.Drop { place: place.clone() };
-        loc: loc;
-      });
+          Vec.push(mut this.statements, IrStatement {
+            kind: StatementKind.Drop { place: place.clone() };
+            loc: loc;
+          });
 
-      this.end(TerminatorKind.Goto { target: join }, loc, join);
+          this.end(TerminatorKind.Goto { target: join }, loc, join);
 
-      for (let at in 0..Vec.len(arms)) {
-        let (_, armPlan) = arms[at].clone();
+          for (let at in 0..Vec.len(arms)) {
+            let (_, armPlan) = arms[at].clone();
 
-        this.current = usize.fromLossy(blocks[at]);
-        this.emit(armPlan, loc);
-        this.end(TerminatorKind.Goto { target: join }, loc, join);
-      }
+            this.current = usize.fromLossy(blocks[at]);
+            this.emit(armPlan, loc);
+            this.end(TerminatorKind.Goto { target: join }, loc, join);
+          }
 
-      this.current = usize.fromLossy(join);
-    }
+          this.current = usize.fromLossy(join);
+        }
+      | .Nothing => {}
+    };
   }
 }

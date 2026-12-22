@@ -554,6 +554,24 @@ let parseRun(words: Vec<String>): Result<CliCommand, CliLine> {
   return Result.Ok { value: CliCommand.Run { script: script; arguments: tail(words, 2) } };
 }
 
+// `text`, such as `2/6`, as a share of a run's test files; `None` when it
+// is no share.
+let shardOf(text: str): Option<Shard> {
+  let slash = text.find("/") |> try;
+  let first = text.slice(0, slash) |> try;
+  let second = text.slice(slash + 1, String.len(text)) |> try;
+  let index = Result.ok(u32.parse(first)) |> try;
+  let count = Result.ok(u32.parse(second)) |> try;
+
+  if (index == 0 || index > count) {
+    return Option.None;
+  }
+
+  return Option.Some {
+    value: Shard { index: usize.fromLossy(index); count: usize.fromLossy(count) };
+  };
+}
+
 let parseTest(words: Vec<String>): Result<CliCommand, CliLine> {
   let specs = Vec.from([
     helpSpec(),
@@ -563,10 +581,22 @@ let parseTest(words: Vec<String>): Result<CliCommand, CliLine> {
     ArgSpec.value("--link", ""),
     ArgSpec.value("-l", "-l"),
     ArgSpec.value("--skip", ""),
+    ArgSpec.value("--shard", ""),
   ]);
 
   let args = readArgs("test", words, specs) |> try;
   atMost(args, 1, "test") |> try;
+  let mut shard: Option<Shard> = Option.None;
+
+  if (args.value("--shard") is .Some(text)) {
+    shard = shardOf(text);
+
+    if (Option.isNone(shard)) {
+      return Result.Err {
+        error: failure("invalid value '{text}' for '--shard <I/N>': a share such as 2/6, from 1/6 to 6/6", "test");
+      };
+    }
+  }
 
   let path = if (Vec.len(args.positional) > 0) {
     Option.Some { value: args.positional[0].clone() }
@@ -584,6 +614,7 @@ let parseTest(words: Vec<String>): Result<CliCommand, CliLine> {
       link: args.valuesOf("--link");
       libraries: args.valuesOf("-l");
       skip: args.valuesOf("--skip");
+      shard: shard;
     };
   };
 }

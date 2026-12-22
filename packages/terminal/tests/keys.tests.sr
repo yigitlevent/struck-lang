@@ -1,0 +1,76 @@
+import test_helpers(after, inputsOf, written);
+
+
+test "letters, with a char of more than one byte cut between two reads" {
+  assert(inputsOf("aZ é漢") == String.from("a Z space é 漢"));
+  let mut decoder = Decoder.new();
+  let first: Array<u8, 2> = [230, 188];
+  let second: Array<u8, 2> = [162, 97];
+  assert(Vec.len(decoder.feed(first)) == 0 && decoder.isWaiting());
+  assert(written(decoder.feed(second)) == String.from("漢 a") && !decoder.isWaiting());
+}
+
+test "bytes that are no char are dropped" {
+  let mut decoder = Decoder.new();
+  let bad: Array<u8, 6> = [255, 97, 195, 98, 128, 99];
+  assert(written(decoder.feed(bad)) == String.from("a b c"));
+}
+
+test "control keys" {
+  assert(inputsOf("\u{1}\u{3}\u{1A}\u{0}") == String.from("ctrl+a ctrl+c ctrl+z ctrl+space"));
+  assert(inputsOf("\r\t\u{7F}\u{8}\n") == String.from("enter tab backspace ctrl+h ctrl+j"));
+  assert(inputsOf("\u{1C}\u{1D}\u{1E}\u{1F}") == String.from("ctrl+\\ ctrl+] ctrl+^ ctrl+_"));
+}
+
+test "arrows, Home to PageDown and Shift+Tab, with modifiers" {
+  assert(inputsOf("\u{1B}[A\u{1B}[B\u{1B}[C\u{1B}[D") == String.from("up down right left"));
+  assert(inputsOf("\u{1B}OA\u{1B}OH\u{1B}OF") == String.from("up home end"));
+
+  assert(inputsOf("\u{1B}[1;5C\u{1B}[1;2A\u{1B}[1;8D")
+    == String.from("ctrl+right shift+up ctrl+alt+shift+left"));
+
+  assert(inputsOf("\u{1B}[H\u{1B}[F\u{1B}[1~\u{1B}[4~\u{1B}[7~\u{1B}[8~")
+    == String.from("home end home end home end"));
+
+  assert(inputsOf("\u{1B}[3~\u{1B}[5~\u{1B}[6~\u{1B}[3;5~")
+    == String.from("delete page-up page-down ctrl+delete"));
+
+  assert(inputsOf("\u{1B}[Z") == String.from("shift+tab"));
+}
+
+test "function keys, as each kind of terminal sends them" {
+  assert(inputsOf("\u{1B}OP\u{1B}OQ\u{1B}OR\u{1B}OS") == String.from("f1 f2 f3 f4"));
+
+  assert(inputsOf("\u{1B}[11~\u{1B}[15~\u{1B}[17~\u{1B}[21~\u{1B}[23~\u{1B}[24~")
+    == String.from("f1 f5 f6 f10 f11 f12"));
+
+  assert(inputsOf("\u{1B}[[A\u{1B}[[E") == String.from("f1 f5"));
+  assert(inputsOf("\u{1B}[1;2P\u{1B}[15;5~\u{1B}[34~") == String.from("shift+f1 ctrl+f5 f20"));
+}
+
+test "Escape and a char together are Alt and that key" {
+  assert(inputsOf("\u{1B}a\u{1B}é\u{1B}\r\u{1B}\u{1}")
+    == String.from("alt+a alt+é alt+enter ctrl+alt+a"));
+}
+
+test "a lone Escape is a key once nothing follows it" {
+  let mut decoder = Decoder.new();
+  assert(after(mut decoder, "\u{1B}") == String.new() && decoder.isWaiting());
+  assert(written(decoder.settle()) == String.from("escape") && !decoder.isWaiting());
+  assert(after(mut decoder, "\u{1B}\u{1B}[A") == String.from("escape up"));
+  assert(after(mut decoder, "\u{1B}[") == String.new());
+  assert(written(decoder.settle()) == String.from("alt+["));
+  assert(after(mut decoder, "\u{1B}[1;") == String.new());
+  assert(written(decoder.settle()) == String.new());
+  assert(after(mut decoder, "a") == String.from("a"));
+}
+
+test "a sequence that means nothing here is dropped whole" {
+  assert(inputsOf("\u{1B}[?1;2ca\u{1B}[24;80Rb\u{1B}[99~c\u{1B}[2~d") == String.from("a b c d"));
+
+  assert(inputsOf("\u{1B}]11;rgb:0/0/0\u{7}a\u{1B}]11;x\u{1B}\\b\u{1B}P1$r0m\u{1B}\\c")
+    == String.from("a b c"));
+
+  assert(inputsOf("\u{1B}[99999999999999999999Aa") == String.from("a"));
+  assert(inputsOf("\u{1B}[1\u{1B}[Ba") == String.from("down a"));
+}
