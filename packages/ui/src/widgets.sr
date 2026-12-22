@@ -6,7 +6,7 @@
 export let button<Msg: Clone>(key: str, label: str, move message: Msg): Element<Msg> {
   return Element.text("[ {label} ]").key(key).focusable().foreground(Paint.Tone {
     tone: Tone.Accent;
-  }).onClick(move message);
+  }).role(Role.Button, label).onClick(move message);
 }
 
 // `[x] label` when `checked`, `[ ] label` when not; `toggled` for a click,
@@ -18,7 +18,14 @@ export let checkbox<Msg: Clone>(key: str, label: str, checked: bool, move toggle
     mark = String.from("x");
   }
 
-  return Element.text("[{mark}] {label}").key(key).focusable().onClick(move toggled);
+  let mut state = AccessState.none();
+  state.checked = Option.Some(checked);
+
+  return Element.text("[{mark}] {label}").key(key).focusable().semantics(Semantics {
+    role: Role.Checkbox;
+    name: String.from(label);
+    state: state;
+  }).onClick(move toggled);
 }
 
 // `(•) label` when `selected`, `( ) label` when not; `chosen` for a click,
@@ -30,7 +37,14 @@ export let radio<Msg: Clone>(key: str, label: str, selected: bool, move chosen: 
     mark = String.from("•");
   }
 
-  return Element.text("({mark}) {label}").key(key).focusable().onClick(move chosen);
+  let mut state = AccessState.none();
+  state.checked = Option.Some(selected);
+
+  return Element.text("({mark}) {label}").key(key).focusable().semantics(Semantics {
+    role: Role.Radio;
+    name: String.from(label);
+    state: state;
+  }).onClick(move chosen);
 }
 
 // A bar of `cells` cells, as many filled as `fraction` of them, then the
@@ -59,7 +73,14 @@ export let progress<Msg>(fraction: f32, cells: usize): Element<Msg> {
   }
 
   let percent = i64.fromLossy(Math.floor(part * 100.0 + 0.5));
-  return Element.text("{bar} {percent}%");
+  let mut state = AccessState.none();
+  state.value = Option.Some("{percent}%");
+
+  return Element.text("{bar} {percent}%").semantics(Semantics {
+    role: Role.ProgressBar;
+    name: String.new();
+    state: state;
+  });
 }
 
 // A row of `labels`, the selected one in brackets. A click on a tab, or
@@ -71,11 +92,15 @@ export let tabs<Msg: Clone>(key: str, labels: Slice<str>, selected: usize, move 
   let mut index: usize = 0;
 
   for (let label in labels) {
+    let mut state = AccessState.none();
+    state.selected = index == selected;
     let mut shown = Element.text(" {label} ").key("{key}.{index}");
 
     if (index == selected) {
       shown = Element.text("[{label}]").key("{key}.{index}").bold();
     }
+
+    shown = shown.semantics(Semantics { role: Role.Tab; name: String.from(label); state: state });
 
     if (picked(index) is .Some { value: message }) {
       shown = shown.onClick(message.clone());
@@ -86,7 +111,7 @@ export let tabs<Msg: Clone>(key: str, labels: Slice<str>, selected: usize, move 
   }
 
   let moves = arrows(picked, selected, count, Key.Left, Key.Right);
-  return Element.row(move children).key(key).onKey(move moves);
+  return Element.row(move children).key(key).role(Role.TabList, key).onKey(move moves);
 }
 
 // A column of `items`, the selected one marked `> `. A click on an item, or
@@ -99,13 +124,18 @@ export let list<Msg: Clone>(key: str, items: Slice<String>, selected: Option<usi
   let mut index: usize = 0;
 
   for (let item in items) {
+    let mut state = AccessState.none();
     let mut shown = Element.text("  {item}").key("{key}.{index}");
 
     if (selected is .Some { value: at } && at == index) {
       shown = Element.text("> {item}").key("{key}.{index}").foreground(Paint.Tone {
         tone: Tone.Accent;
       });
+
+      state.selected = true;
     }
+
+    shown = shown.semantics(Semantics { role: Role.ListItem; name: item.clone(); state: state });
 
     if (picked(index) is .Some { value: message }) {
       shown = shown.onClick(message.clone());
@@ -138,7 +168,7 @@ export let list<Msg: Clone>(key: str, items: Slice<String>, selected: Option<usi
     });
   }
 
-  return Element.column(move children).key(key).onKey(move moves);
+  return Element.column(move children).key(key).role(Role.List, key).onKey(move moves);
 }
 
 // What `picked` gives for the last of `count`, if there is one.
@@ -221,11 +251,14 @@ export let dataTable<Msg>(key: str, headers: Slice<str>, rows: Slice<Vec<String>
   let mut heads: Vec<Element<Msg>> = Vec.new();
 
   for (let column in 0..columns) {
-    Vec.push(mut heads, Element.text(headers[column]).width(Length.fixed(widths[column])).bold());
+    Vec.push(mut heads, Element.text(headers[column]).width(Length.fixed(widths[column])).bold().role(Role.Header, headers[column]));
   }
 
   let line = Border.sides(Line.None, Line.None, Line.Plain, Line.None);
-  let mut lines: Vec<Element<Msg>> = Vec.from([Element.row(move heads).gap(1.0).border(line)]);
+
+  let mut lines: Vec<Element<Msg>> = Vec.from([
+    Element.row(move heads).gap(1.0).border(line).role(Role.TableRow, ""),
+  ]);
 
   for (let row in rows) {
     let mut cells: Vec<Element<Msg>> = Vec.new();
@@ -237,13 +270,14 @@ export let dataTable<Msg>(key: str, headers: Slice<str>, rows: Slice<Vec<String>
         text = row[column].clone();
       }
 
-      Vec.push(mut cells, Element.text(text).width(Length.fixed(widths[column])));
+      let named = text.clone();
+      Vec.push(mut cells, Element.text(text).width(Length.fixed(widths[column])).role(Role.Cell, named));
     }
 
-    Vec.push(mut lines, Element.row(move cells).gap(1.0));
+    Vec.push(mut lines, Element.row(move cells).gap(1.0).role(Role.TableRow, ""));
   }
 
-  return Element.column(move lines).key(key);
+  return Element.column(move lines).key(key).role(Role.Table, key);
 }
 
 impl TextField = {
@@ -499,7 +533,20 @@ let fieldOf<Msg: Clone>(key: str, field: TextField, move edited: Box<dyn Fn(Text
     return forPaste.call(pastedField.insert(kept));
   });
 
-  return Element.text(field.text).key(key).caret(field.cursor).onKey(move keys).onText(move typed).onPaste(move pasted);
+  let mut role: Role = Role.TextInput;
+
+  if (lines) {
+    role = Role.TextArea;
+  }
+
+  let mut state = AccessState.none();
+  state.value = Option.Some(field.text.clone());
+
+  return Element.text(field.text).key(key).caret(field.cursor).semantics(Semantics {
+    role: role;
+    name: String.from(key);
+    state: state;
+  }).onKey(move keys).onText(move typed).onPaste(move pasted);
 }
 
 // The chosen option and `▾`; open, `▴` and the options under it, the
@@ -538,8 +585,8 @@ export let select<Msg: Clone>(key: str, choice: Choice, move changed: Box<dyn Fn
     });
 
     let mut shown = Element.column(Vec.from([
-      Element.text("{current} ▾"),
-    ])).key(key).onKey(move keys);
+      Element.text("{current} ▾").role(Role.Hidden, ""),
+    ])).key(key).semantics(selectSemantics(key, current.clone(), false)).onKey(move keys);
 
     if (opening is .Some { value: message }) {
       shown = shown.onClick(message.clone());
@@ -548,10 +595,15 @@ export let select<Msg: Clone>(key: str, choice: Choice, move changed: Box<dyn Fn
     return shown;
   }
 
-  let mut children: Vec<Element<Msg>> = Vec.from([Element.text("{current} ▴")]);
+  let mut children: Vec<Element<Msg>> = Vec.from([
+    Element.text("{current} ▴").role(Role.Hidden, ""),
+  ]);
+
   let mut index: usize = 0;
 
   for (let option in choice.options) {
+    let mut state = AccessState.none();
+    state.selected = index == choice.marked;
     let mut line = Element.text("  {option}").key("{key}.{index}");
 
     if (index == choice.marked) {
@@ -559,6 +611,8 @@ export let select<Msg: Clone>(key: str, choice: Choice, move changed: Box<dyn Fn
         tone: Tone.Accent;
       });
     }
+
+    line = line.semantics(Semantics { role: Role.ListItem; name: option.clone(); state: state });
 
     let mut picked = closed.clone();
     picked.chosen = index;
@@ -611,7 +665,7 @@ export let select<Msg: Clone>(key: str, choice: Choice, move changed: Box<dyn Fn
     return out;
   });
 
-  let mut shown = Element.column(move children).key(key).onKey(move keys);
+  let mut shown = Element.column(move children).key(key).semantics(selectSemantics(key, current.clone(), true)).onKey(move keys);
 
   if (changed(closed) is .Some { value: message }) {
     shown = shown.onClick(message.clone());
@@ -638,5 +692,13 @@ export let dialog<Msg: Clone>(key: str, title: str, move body: Element<Msg>, mov
     body,
   ])).key(key).border(Border.rounded()).title(title).paddingEdges(Edges.symmetric(0.0, 1.0)).background(Paint.Tone {
     tone: Tone.Surface;
-  }).onKey(move keys);
+  }).role(Role.Dialog, title).onKey(move keys);
+}
+
+// A select's semantics: named by its key, its value the chosen option.
+let selectSemantics(key: str, move current: String, open: bool): Semantics {
+  let mut state = AccessState.none();
+  state.expanded = Option.Some(open);
+  state.value = Option.Some(current);
+  return Semantics { role: Role.Select; name: String.from(key); state: state };
 }
