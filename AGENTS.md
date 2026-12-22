@@ -1,13 +1,13 @@
 # Struck Lang — Agent Guide
 
-[docs/roadmap/00-index.md](docs/roadmap/00-index.md) lists the work still to do, in order. Writing Struck code (`compiler/`, `packages/`, `examples/`): read [compiler/AGENTS.md](compiler/AGENTS.md) "Writing Struck" first.
+The work still to do is in [GitHub issues](https://github.com/yigitlevent/struck-lang/issues). Writing Struck code (`compiler/`, `packages/`, `examples/`): read [compiler/AGENTS.md](compiler/AGENTS.md) "Writing Struck" first.
 
 ## Commands
 
 | When | Command |
 | --- | --- |
 | Between steps (~5 min) | `scripts/quick.sh [<conformance id prefix>,…]`: every test of `compiler/` but the sweeps, plus the conformance fixtures named |
-| Once per finished item, before a commit | `quick.sh` with the touched fixtures, plus the touched area's sweep files in one run (`struck test --native --root compiler tests/native` or a file; lowering: `scripts/bless.sh --verify`); `scripts/fuzz.sh 60` after a change to the parser, resolver, type checker, ownership or SAI. The PR's CI runs the rest: the fixed point, format, every test (split over seven jobs by `scripts/ci-tests.sh`), the packages, the extension (the Windows job is off, roadmap row 353) |
+| Once per finished item, before a commit | `quick.sh` with the touched fixtures, plus the touched area's sweep files in one run (`struck test --native --root compiler tests/native` or a file; lowering: `scripts/bless.sh --verify`); `scripts/fuzz.sh 60` after a change to the parser, resolver, type checker, ownership or SAI. The PR's CI runs the rest: the fixed point, format, every test (split over seven jobs by `scripts/ci-tests.sh`), the packages, the extension (the Windows job is off, [#176](https://github.com/yigitlevent/struck-lang/issues/176)) |
 | A change that reaches every test (stl, runtime, `lower/`, `llvm/`, `native/`) | `scripts/full.sh [--staged]` in the background: builds the snapshot's compiler, then suite + 60 s fuzz, in `target/full-run/`; `--status` prints its progress |
 | Before `dev` merges into `main` | `scripts/fuzz.sh 600` and `scripts/heavy.sh timeout 1800 scripts/test-all.sh --slow`: CI runs no fuzz cases and no 20 s check |
 | Whole suite | `scripts/heavy.sh timeout 1800 scripts/test-all.sh [--slow]`; `--slow` also fails a test outside a sweep over 20 s |
@@ -40,14 +40,14 @@ Add `STRUCK_CONFORMANCE_ONLY=<id prefix>,…` to check or bless only some fixtur
 - `compiler/src/project/known.sr`: the one table of what the compiler knows about prelude operations by name. Never a name list in a stage.
 - `compiler/assets/stl/{types,src}/core/<layer>.{srd,sr}`: the stl, one file per layer (`core`, `alloc`, `collections`, `io`, `concurrent`), joined into the one module `core`. Every stl name is ambient: no `import`.
 - `docs/design/`: the language reference and the source of truth; code follows it. `docs/learn/` is the book; `docs/SUMMARY.md` must list every page.
-- `docs/roadmap/`: rows of work still to do (`09-maybe.md`, `10-not-planned.md`, `11-drafts.md` for row designs). `docs/plan/NN-name.md`: the plan for some rows, deleted when they're done, not on the docs site.
+- `docs/plan/NN-name.md`: the plan for some issues, deleted when they're done; not in git and not on the docs site.
 - Fixtures: `tests/fixtures/conformance/<concern>/{valid,invalid}/` + `manifest.json`; `tests/fixtures/ir/` (IR goldens, `source/` for lowering); `tests/fixtures/format/<name>/`; `tests/fixtures/benchmarks/<workload>/`.
 - `packages/<name>/`: library packages; one names another by `url` and `version`, never by path. `editors/vscode/`: the extension. `branding/`: the icon's only copy in git.
 
 ## Rules
 
-- **Roadmap rows:** start one only when its prerequisites are done. Write its plan first as `docs/plan/NN-name.md`; per step: Do → Tests first → Docs → Acceptance. When done, move the decisions into `docs/design/` and delete the plan and the row. A roadmap page never mentions a plan. Work tracked as a GitHub issue, not a row, is cited in a plan or outline as a link to the issue (`[#60](https://github.com/yigitlevent/struck-lang/issues/60)`).
-- **Open items:** nothing deferred lives only in a plan: add it as a roadmap row, with prerequisites and estimate.
+- **Issues:** each states its prerequisites, estimate and why it matters. Start one only when its prerequisites are done. Write its plan first as `docs/plan/NN-name.md`; per step: Do → Tests first → Docs → Acceptance. When done, move the decisions into `docs/design/` and delete the plan; the commit says `Closes #N`. An issue never mentions a plan; a plan or outline cites an issue as a link (`[#60](https://github.com/yigitlevent/struck-lang/issues/60)`). Don't start one labeled `maybe`: it is an idea, neither planned nor turned down. The closed ones labeled `undecided` are what Struck leaves out, each with its reason: look there before proposing a feature.
+- **Open items:** nothing deferred lives only in a plan: open a GitHub issue, with prerequisites and estimate.
 - **Bugs found along the way:** fix one then if it's about an hour (one cause, one place, failing test first) and say so. Otherwise open a GitHub issue (`gh issue create`) with the smallest program, the code it gives and the section it breaks, labeled `bug`, its `area: …` labels, and any of `diagnostics`, `formatter`, `vscode`, `self-hosting`, `breaking`, `needs repro` that apply.
 - **Test-first:** every new rule starts as a failing test. No conformance golden may break unless the change intends it.
 - **New syntax:** the plan says first whether the parser can desugar it into existing tree forms. If yes: desugar in the parser, keep the written span, and pin a diagnostic inside the form. If no: one plan step per stage (typecheck, ownership, lowering, LLVM, SAI).
@@ -56,13 +56,13 @@ Add `STRUCK_CONFORMANCE_ONLY=<id prefix>,…` to check or bless only some fixtur
 - **Names as values:** an effect is an `effect::Effect`, never a string. Build and split member keys with `SymbolKey::member` / `split_member`, never `format!` or `split`.
 - **Comments:** cite a design section (`04 §11.02`) or nothing, never a plan or phase (`compiler/tests/comments.tests.sr`).
 - **Keywords:** only in `compiler/src/lexer/helpers.sr`. **SAI:** every feature exposes its model; an entry point that checks outside source runs on `driver:onLargeStack`.
-- **Releases:** Conventional Commits; the type sets the bump (`fix:` patch, `feat:` minor, `feat!:` major) for the component whose folder the commit changes (`struck`: the root, `compiler/` and the rest; `editors/vscode/`, `packages/color/`, `packages/cli/`). The `struck` version is also the version of `compiler/` (its `struck.json` and `compilerVersion()`, between `x-release-please` markers). Every archive is built from `compiler/`: Linux x86-64 and ARM64 are the LLVM text `scripts/fixed-point.sh`'s stage 2 (stage 1 from the pinned release) writes for them, linked statically; Windows is the fixed point on that machine, started from the LLVM text stage 2 writes (04 §11.01.01), and is off for now in CI and releases (roadmap row 353). No macOS archive is built (roadmap row 352). A compiler release pins itself as the first compiler: the release workflow commits `scripts/bootstrap.json` to `dev`; a bootstrap pre-release is cut and pinned by running the `Bootstrap pre-release` workflow by hand (04 §11.01.01). Never bump a version or edit a `CHANGELOG.md` by hand.
+- **Releases:** Conventional Commits; the type sets the bump (`fix:` patch, `feat:` minor, `feat!:` major) for the component whose folder the commit changes (`struck`: the root, `compiler/` and the rest; `editors/vscode/`, `packages/color/`, `packages/cli/`). The `struck` version is also the version of `compiler/` (its `struck.json` and `compilerVersion()`, between `x-release-please` markers). Every archive is built from `compiler/`: Linux x86-64 and ARM64 are the LLVM text `scripts/fixed-point.sh`'s stage 2 (stage 1 from the pinned release) writes for them, linked statically; Windows is the fixed point on that machine, started from the LLVM text stage 2 writes (04 §11.01.01), and is off for now in CI and releases ([#176](https://github.com/yigitlevent/struck-lang/issues/176)). No macOS archive is built ([#175](https://github.com/yigitlevent/struck-lang/issues/175)). A compiler release pins itself as the first compiler: the release workflow commits `scripts/bootstrap.json` to `dev`; a bootstrap pre-release is cut and pinned by running the `Bootstrap pre-release` workflow by hand (04 §11.01.01). Never bump a version or edit a `CHANGELOG.md` by hand.
 
 ## Design pages
 
 `compiler/tests/docs.tests.sr` checks names, form and length; its failures say what to fix. What it can't tell you:
 
-- A page states the design: no time words (`today`, `yet`, `planned`), no links to a plan or roadmap page. One home per concept; link to it from the others.
+- A page states the design: no time words (`today`, `yet`, `planned`), no links to a plan. One home per concept; link to it from the others.
 - Code blocks `struck`, `struck-types`, `struck-tests` are checked (`STRUCK_DOCS_ONLY=<path text>,…` for some pages). A line comment starting with a code (`// T0040: …`) is a pin: the block must give exactly its pins. Blocks share the page's pin-free type and impl blocks; after the language, `id=<name>`, `uses=<name>`, `alone` and `file=<path>` change that.
 - An illustration no check can run is a `struck-sketch` block.
 - Code cites sections as `02 §06.01`, optionally with a quoted heading; renaming a cited heading fails the test.
