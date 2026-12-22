@@ -7,16 +7,13 @@
 ## Contents
 
 - [Index](#index): each section and its row
-- [Functional programming](#functional-programming): FP §5
 - [Testing](#testing): Testing §5 to §9
 - [Future extensions](#future-extensions)
-- [From the codebase review](#from-the-codebase-review-rows-20-72-231-341)
 
 ## Index
 
 | Section | Row |
 | --- | --- |
-| [FP §5](#fp-5-variant-typed-errors-row-194) variants given to a generic parameter | 194 |
 | [Testing §5](#testing-5-trait-laws-for-free-row-45) | 45 |
 | [Testing §6](#testing-6-the-report-row-46) | 46 |
 | [Testing §9](#testing-9-token-cost-for-agents-row-70) | 70 |
@@ -25,20 +22,6 @@
 | [Bundled cross-compilation](#bundled-cross-compilation-row-232) | 232 |
 | [Allocation-failure sweeps in tests](#allocation-failure-sweeps-in-tests-row-234) | 234 |
 | [Abort cleanup](#abort-cleanup-row-236) | 236 |
-| [UI components for `wasm32-browser`](#ui-components-for-wasm32-browser-row-237) | 237 |
-| [From the codebase review](#from-the-codebase-review-rows-20-72-231-341) | 20, 72, 231, 341 |
-
-## Functional programming
-
-Struck promises F#-inspired functional programming ([01](../design/01-foundation/index.md)). The pieces are there: unions, exhaustive `match` as a value, `|>` with `$`, `Option`/`Result` combinators, immutable `let`. But a program written in that style still reads like C, because function bodies, lambdas and pattern matching are verbose and some callbacks can't do their job.
-
-The aim is that the functional version of a program is also its shortest version, with nothing hidden: no implicit conversions, no whitespace-sensitive syntax and no loss of exhaustiveness.
-
-`examples/calculator/` is a calculator written in a functional style: the parser is a recursion that passes the position by value and returns `(value, next)`, and one syntax tree evaluates as `i64` and as an exact fraction through a user trait. It checks with no diagnostics. The gap in FP §5 was hit while writing it, and its "today" claim was checked against the parser and checker.
-
-### FP §5. Variant-typed errors (row 194)
-
-**Today.** A written variant takes its union's type where a union is expected (01 §05.03), but `okOr`'s error is a type parameter, so `okOr($, CalcError.Overflow { at: at })` infers `E` as the variant `CalcError.Overflow`, and `|> try` fails with T0057; `.Overflow { at: at }` there is T0092. The calculator writes a `let e: CalcError = …;` line before each such `okOr` only to fix that. The fix is in inference: the `try`'s expected `Result<_, CalcError>`, or the function's error type, should reach the variant.
 
 ## Testing
 
@@ -191,7 +174,7 @@ Rough estimates, not measurements. Compared with writing tests without these fea
 | Trait laws | Checked for standard traits only, with no code from the programmer ([§5](#testing-5-trait-laws-for-free-row-45)) |
 | Reporting | Parameterized tests state how many inputs they checked; untested exported functions are listed ([§6](#testing-6-the-report-row-46)) |
 | Coverage | `struck test --coverage` counts functions, `match` arms, branches, short-circuit sides and comparison boundaries; `--uncovered` prints only gaps; reported as "reached", never "tested" ([§6.1](#testing-61-coverage)) |
-| Dropped from earlier drafts | Contracts (`@requires`/`@ensures`), refinements in this draft, user-written laws, `const` rules, prover settings, runtime checks, mutation checks, snapshots. Nominal types are [01 §05.07](../design/01-foundation/05.07-nominal-types.md); invariants are row 79 |
+| Dropped from earlier drafts | Contracts (`@requires`/`@ensures`), refinements in this draft, user-written laws, `const` rules, prover settings, runtime checks, mutation checks, snapshots. Nominal types are [01 §05.07](../design/01-foundation/05.07-nominal-types.md); invariants are [#140](https://github.com/yigitlevent/struck-lang/issues/140) |
 | Placement | Roadmap rows 45 (§5), 46 (§6) and 70 (§9). Tests with parameters, their fixtures and test selection are row 44, which these sections build on |
 
 ## Future extensions
@@ -228,30 +211,6 @@ seen.insert(Color.Red);
 **Extension.** An opt-in `@abort_cleanup` on a type registers a non-allocating, non-blocking cleanup routine that the panic report hook runs before aborting.
 
 **Constraints.** It is a separate mechanism with its own restricted context. It must never be a build flag that changes what ordinary destructors do, and it adds no unwinding.
-
-### UI components for `wasm32-browser` (row 237)
-
-**Gap.** The `wasm32-browser` target ([§12.02](../design/04-compiler/12.02-browser-webassembly.md)) and the standard library's `wasm` layer ([§08.02](../design/02-memory/08.02-standard-library-layers/index.md)) give Struck access to browser host objects, but no model for building a UI. Every program would write its own DOM glue.
-
-**Extension.** A standard `ui` module with components, reactive state and a DOM patch queue, plus an optional markup literal in the parser.
-
-- **Components** are ordinary functions that return a view tree. Rendering must be pure: a component whose render path has `io` is an error, so the compiler checks the split between rendering and side effects that React leaves to convention.
-- **State** lives in a runtime-owned arena. A component holds `Copy` handles (signals) to it, not references, because 1.0 user types can't hold references ([§06.01](../design/02-memory/06.01-ownership-and-borrowing/index.md) rule 5). This is the model Leptos and Solid use, and it needs no lifetimes in component types.
-- **Event handlers** outlive the render call that creates them, so each one is a `Box<dyn Fn(Event) @effects(io)>` ([§09.01](../design/03-functional/09.01-first-class-functions.md)). Each `Box.new` is an `allocate` fact and each dispatch a `dynamic_call` fact, so the cost stays visible.
-- **DOM updates** go through the `wasm` layer's JS glue. The runtime batches patches per frame so a page update crosses from WASM to JS once, not once per node.
-- **Markup literal.** `<A x={1}><B/></A>` lowers to ordinary calls, `A({ x: 1 }, [B()])`, before resolution. Everything after the parser sees only calls, so the type checker, borrow checker and SAI need no new rules for it.
-
-**Why additive.** The `ui` module is a library. The markup literal starts with `<` in expression position, which 1.0 never accepts there, so no existing program changes meaning.
-
-**Depends on.** The WebAssembly backend and the `wasm` layer (roadmap rows 20–22).
-
-**Open questions.**
-
-1. **Markup literal or not.** Is a builder API (`div([class("x")], [text("hi")])`) enough, keeping the parser unchanged? Or is the literal worth a parser rule and a new token context?
-2. **Handler capture.** A handler must be a `move` closure over signal handles. Should capturing anything other than `Copy` handles be a diagnostic with a repair, or only a lint?
-3. **Diffing.** Fine-grained signals that patch the DOM directly (no virtual DOM), or a virtual-DOM diff? Signals fit the arena model and avoid per-render allocation.
-4. **Server rendering.** Should the same components render to a string on native and `wasm32-wasi` targets, with the browser runtime hydrating the result?
-5. **SAI.** What does `symbol.inspect` report for a component: its props as a signature, the signals it reads and writes, and its handlers' effects?
 
 ### Allocation-failure sweeps in tests (row 234)
 
@@ -299,14 +258,3 @@ C strings need a type that knows where they end. As Zig's `[:0]u8` does, a null-
 
 1. **Size.** Headers for every target make the install larger. Are targets downloaded on first use instead?
 2. **Which libc.** musl for static Linux builds, glibc when linking with system libraries, or both?
-
-## From the codebase review (rows 20, 72, 231, 341)
-
-A review of the compiler on 2026-12-08 judged `src/` against the goals in [01 §02.01](../design/01-foundation/02.01-design-goals.md). These of its findings are roadmap rows, and each row holds the finding's detail.
-
-| Finding | Row |
-| --- | --- |
-| Any change re-checks the whole project, so check time becomes typing latency in an editor | 341 |
-| `SymbolKey` holds strings and is cloned about 1,600 times outside tests | 72 |
-| WebAssembly is called a first-class target and nothing builds for it | 20 |
-| A function nothing reaches is checked but never lowered, so a library's backend errors and IR-based facts depend on what it exports | 231 |

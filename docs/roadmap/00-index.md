@@ -6,19 +6,19 @@ The work still to do, in order. The design documents in [`docs/design/`](../desi
 
 ## Contents
 
-[Columns and rules](#columns-and-rules) explains the columns and how rows are ordered; [Validation and future work](#validation-and-future-work) links the work that has no row. Each area below is a page with one or more tables; [Maybe](09-maybe.md) lists ideas that are neither rows nor turned down; [Not planned](10-not-planned.md) lists what Struck leaves out on purpose. Bugs are [GitHub issues](https://github.com/yigitlevent/struck-lang/issues?q=is%3Aissue+label%3Abug) labeled `bug`.
+[Columns and rules](#columns-and-rules) explains the columns and how rows are ordered; [Validation and future work](#validation-and-future-work) links the work that has no row. Each area below is a page with one or more tables; [Maybe](09-maybe.md) lists ideas that are neither rows nor turned down; [Not planned](10-not-planned.md) lists what Struck leaves out on purpose. Bugs are [GitHub issues](https://github.com/yigitlevent/struck-lang/issues?q=is%3Aissue+label%3Abug) labeled `bug`. Other work can be a GitHub issue too, and then it has no row: a row that needs one links the issue in *Preq.*
 
 | Area | What it holds | Rows |
 | --- | --- | --- |
-| [Language](01-language.md) | Type rules and new kinds of type, table columns, the bytes of a record, types keyed by a union, and cleanup when a program fails. | 7 |
-| [Standard library](02-standard-library.md) | Matrices, quaternions and shapes, Unicode, regular expressions, cryptography, OS signals and timers, and non-blocking sockets. | 7 |
-| [Official packages](03-official-packages.md) | Data formats, network and web, databases, and graphics and interface packages. | 16 |
-| [Concurrency](04-concurrency.md) | Threads that wait in the interpreter, broadcast channels, waiting on several sources, thread tools and portable closures. | 5 |
-| [Performance](05-performance.md) | Optimizations the compiler guarantees or reports. | 4 |
+| [Language](01-language.md) | The bytes of a record, types keyed by a union, a test of what a dependency's method lends, and cleanup when a program fails. | 4 |
+| [Standard library](02-standard-library.md) | Matrices, quaternions and shapes, Unicode, regular expressions, cryptography, and non-blocking sockets. | 6 |
+| [Official packages](03-official-packages.md) | Data formats, network and web, databases, and graphics and interface packages. | 14 |
+| [Concurrency](04-concurrency.md) | Threads that wait in the interpreter, and waiting on several sources. | 2 |
+| [Performance](05-performance.md) | Vector types, deterministic reductions, and vectorization with its reports. | 3 |
 | [Targets](06-targets.md) | More native targets, WebAssembly, JavaScript interop, the platform layer and shaders. | 10 |
-| [Tooling](07-tooling.md) | The semantic model and agents, testing, commands and distribution, interop, compiler internals, and the editor. | 34 |
+| [Tooling](07-tooling.md) | The semantic model and agents, testing, commands and distribution, interop, and compiler internals. | 33 |
 | [Self-hosting](12-self-hosting.md) | How long the compiler takes to build itself. | 1 |
-| **Total** | | **84** |
+| **Total** | | **73** |
 
 ## Columns and rules
 
