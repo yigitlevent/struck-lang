@@ -38,6 +38,7 @@ A message given to `onClick` is bound to a typed local first: a variant value ty
 | --- | --- |
 | `Element<Msg>` | A node of the tree `view` builds: its kind, an optional key, its layout and its handlers |
 | `Element.text`, `row`, `column`, `layers`, `scroll`, `spacer` | The kinds of element; children are a `Vec`, written `Vec.from([…])` |
+| `Element.canvas(width, height, figures)` | `Figure`s, a `Dot`, a `Segment` or a `Block` filled or outlined, each with a paint, in canvas units: a unit wide and half a cell high on a terminal, drawn with `▀`, `▄` and `█`. A figure past the canvas is cut at its edge |
 | `.key`, `.width`, `.height`, `.minWidth`, `.maxWidth`, `.minHeight`, `.maxHeight`, `.padding`, `.paddingEdges`, `.gap`, `.align` | The key and the layout |
 | `.onClick(message)`, `.onDoubleClick(message)` | The message of a click, a primary press and release on the element, and of a second click within 500 ms and a unit |
 | `.onText(call)`, `.onKey(call)`, `.onPaste(call)`, `.onPointer(call)`, `.onDrag(call)` | The functions that give a message for typed text, a key, a paste, the pointer coming over, leaving or moving over the element, and each phase of a drag that started on it; one that returns `None` passes the event on to the parent |

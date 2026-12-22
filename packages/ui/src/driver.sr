@@ -1,3 +1,4 @@
+import canvas(inked);
 import cells(wrap);
 import focus(followPatches);
 import layout(insets, inside);
@@ -436,12 +437,13 @@ let clickOf<Msg: Clone>(element: Element<Msg>, key: str): Option<Msg> {
   let kind: View<ElementKind<Msg>> = element.kind;
 
   return match (kind) {
-    | Text { text: _ }    => { Option.None }
-    | Row { children }    => { clickIn(children, key) }
-    | Column { children } => { clickIn(children, key) }
-    | Layers { children } => { clickIn(children, key) }
-    | Scroll { child }    => { clickOf(child, key) }
-    | Spacer              => { Option.None }
+    | Text { text: _ }                           => { Option.None }
+    | Row { children }                           => { clickIn(children, key) }
+    | Column { children }                        => { clickIn(children, key) }
+    | Layers { children }                        => { clickIn(children, key) }
+    | Scroll { child }                           => { clickOf(child, key) }
+    | Canvas { width: _, height: _, figures: _ } => { Option.None }
+    | Spacer                                     => { Option.None }
   };
 }
 
@@ -470,12 +472,13 @@ let textOf<Msg>(element: Element<Msg>, key: str, text: String): Option<Msg> {
   let kind: View<ElementKind<Msg>> = element.kind;
 
   return match (kind) {
-    | Text { text: _ }    => { Option.None }
-    | Row { children }    => { textIn(children, key, text) }
-    | Column { children } => { textIn(children, key, text) }
-    | Layers { children } => { textIn(children, key, text) }
-    | Scroll { child }    => { textOf(child, key, text.clone()) }
-    | Spacer              => { Option.None }
+    | Text { text: _ }                           => { Option.None }
+    | Row { children }                           => { textIn(children, key, text) }
+    | Column { children }                        => { textIn(children, key, text) }
+    | Layers { children }                        => { textIn(children, key, text) }
+    | Scroll { child }                           => { textOf(child, key, text.clone()) }
+    | Canvas { width: _, height: _, figures: _ } => { Option.None }
+    | Spacer                                     => { Option.None }
   };
 }
 
@@ -603,12 +606,27 @@ let outline<Msg>(element: Element<Msg>, laid: Laid, depth: usize, mut out: Strin
   let kind: View<ElementKind<Msg>> = element.kind;
 
   let name: String = match (kind) {
-    | Text { text }          => { "text \"{text}\"" }
-    | Row { children: _ }    => { String.from("row") }
-    | Column { children: _ } => { String.from("column") }
-    | Layers { children: _ } => { String.from("layers") }
-    | Scroll { child: _ }    => { String.from("scroll") }
-    | Spacer                 => { String.from("spacer") }
+    | Text { text } => {
+        "text \"{text}\""
+      }
+    | Row { children: _ } => {
+        String.from("row")
+      }
+    | Column { children: _ } => {
+        String.from("column")
+      }
+    | Layers { children: _ } => {
+        String.from("layers")
+      }
+    | Scroll { child: _ } => {
+        String.from("scroll")
+      }
+    | Canvas { width, height, figures } => {
+        "canvas {units(width)}x{units(height)} figures={Vec.len(figures)}"
+      }
+    | Spacer => {
+        String.from("spacer")
+      }
   };
 
   String.push(mut out, name);
@@ -672,12 +690,21 @@ let outline<Msg>(element: Element<Msg>, laid: Laid, depth: usize, mut out: Strin
   String.push(mut out, "\n");
 
   match (kind) {
-    | Text { text: _ }    => {}
-    | Row { children }    => { outlineAll(children, laid.children, depth + 1, mut out); }
-    | Column { children } => { outlineAll(children, laid.children, depth + 1, mut out); }
-    | Layers { children } => { outlineAll(children, laid.children, depth + 1, mut out); }
-    | Scroll { child }    => { outline(child, laid.children[0], depth + 1, mut out); }
-    | Spacer              => {}
+    | Text { text: _ } => {}
+    | Row { children } => {
+        outlineAll(children, laid.children, depth + 1, mut out);
+      }
+    | Column { children } => {
+        outlineAll(children, laid.children, depth + 1, mut out);
+      }
+    | Layers { children } => {
+        outlineAll(children, laid.children, depth + 1, mut out);
+      }
+    | Scroll { child } => {
+        outline(child, laid.children[0], depth + 1, mut out);
+      }
+    | Canvas { width: _, height: _, figures: _ } => {}
+    | Spacer => {}
   };
 }
 
@@ -757,6 +784,7 @@ let scrollAll<Msg>(element: Element<Msg>, mut laid: Laid, mut path: Vec<usize>, 
         let last = Vec.len(path) - 1;
         let gone = Vec.remove(mut path, last);
       }
+    | Canvas { width: _, height: _, figures: _ } => {}
     | Spacer => {}
   };
 }
@@ -886,6 +914,9 @@ let draw<Msg>(element: Element<Msg>, laid: Laid, clip: Clip, width: usize, mut c
             row = row + 1;
           }
         }
+      }
+    | Canvas { width: across, height: down, figures } => {
+        drawCanvas(figures, across, down, inside(laid.rect, insets(element)), inner, width, mut cells);
       }
     | Spacer => {}
   };
@@ -1025,6 +1056,42 @@ let drawBorder(look: Look, rect: Rect, clip: Clip, width: usize, mut cells: Vec<
   }
 }
 
+// `figures` on a canvas of `across` by `down` units from `rect`'s top left
+// cell, inside `clip`: a cell shows its two units, the upper and the lower,
+// as `▀`, `▄`, `█` or a space.
+let drawCanvas(figures: Slice<Figure>, across: f32, down: f32, rect: Rect, clip: Clip, width: usize, mut cells: Vec<char>): unit {
+  let columns = cellsOf(across);
+  let tall = cellsOf(down);
+  let covered = inked(figures, columns, tall);
+  let rows = (tall + 1) / 2;
+
+  for (let row in 0..rows) {
+    for (let column in 0..columns) {
+      let upper = covered[row * 2 * columns + column];
+      let mut lower = false;
+
+      if (row * 2 + 1 < tall) {
+        lower = covered[(row * 2 + 1) * columns + column];
+      }
+
+      let mut c = ' ';
+
+      if (upper && lower) {
+        c = '█';
+      }
+      else if (upper) {
+        c = '▀';
+      }
+      else if (lower) {
+        c = '▄';
+      }
+
+      put(c, i64.fromLossy(rect.x) + i64.fromLossy(column), i64.fromLossy(rect.y)
+        + i64.fromLossy(row), clip, width, mut cells);
+    }
+  }
+}
+
 // `text` wrapped to `rect`'s width, from its top left cell, inside `clip`.
 let drawText(text: str, rect: Rect, clip: Clip, width: usize, mut cells: Vec<char>): unit {
   let lines = wrap(text, rect.width);
@@ -1082,12 +1149,27 @@ let bubble<Msg>(element: Element<Msg>, path: Slice<usize>, depth: usize, input: 
     let kind: View<ElementKind<Msg>> = element.kind;
 
     let deeper: Option<Msg> = match (kind) {
-      | Text { text: _ }    => { Option.None }
-      | Row { children }    => { bubbleIn(children, index, path, depth, input) }
-      | Column { children } => { bubbleIn(children, index, path, depth, input) }
-      | Layers { children } => { bubbleIn(children, index, path, depth, input) }
-      | Scroll { child }    => { bubble(child, path, depth + 1, input) }
-      | Spacer              => { Option.None }
+      | Text { text: _ } => {
+          Option.None
+        }
+      | Row { children } => {
+          bubbleIn(children, index, path, depth, input)
+        }
+      | Column { children } => {
+          bubbleIn(children, index, path, depth, input)
+        }
+      | Layers { children } => {
+          bubbleIn(children, index, path, depth, input)
+        }
+      | Scroll { child } => {
+          bubble(child, path, depth + 1, input)
+        }
+      | Canvas { width: _, height: _, figures: _ } => {
+          Option.None
+        }
+      | Spacer => {
+          Option.None
+        }
     };
 
     if (Option.isSome(deeper)) {
@@ -1150,12 +1232,13 @@ let pathOfKey<Msg>(element: Element<Msg>, key: str): Option<Vec<usize>> {
   let kind: View<ElementKind<Msg>> = element.kind;
 
   let found: Option<Vec<usize>> = match (kind) {
-    | Text { text: _ }    => { Option.None }
-    | Row { children }    => { pathIn(children, key) }
-    | Column { children } => { pathIn(children, key) }
-    | Layers { children } => { pathIn(children, key) }
-    | Scroll { child }    => { prefixed(0, pathOfKey(child, key)) }
-    | Spacer              => { Option.None }
+    | Text { text: _ }                           => { Option.None }
+    | Row { children }                           => { pathIn(children, key) }
+    | Column { children }                        => { pathIn(children, key) }
+    | Layers { children }                        => { pathIn(children, key) }
+    | Scroll { child }                           => { prefixed(0, pathOfKey(child, key)) }
+    | Canvas { width: _, height: _, figures: _ } => { Option.None }
+    | Spacer                                     => { Option.None }
   };
 
   return found;
@@ -1203,12 +1286,13 @@ let keyAt<Msg>(element: Element<Msg>, path: Slice<usize>, depth: usize): Option<
   let kind: View<ElementKind<Msg>> = element.kind;
 
   let found: Option<String> = match (kind) {
-    | Text { text: _ }    => { Option.None }
-    | Row { children }    => { keyIn(children, index, path, depth) }
-    | Column { children } => { keyIn(children, index, path, depth) }
-    | Layers { children } => { keyIn(children, index, path, depth) }
-    | Scroll { child }    => { keyAt(child, path, depth + 1) }
-    | Spacer              => { Option.None }
+    | Text { text: _ }                           => { Option.None }
+    | Row { children }                           => { keyIn(children, index, path, depth) }
+    | Column { children }                        => { keyIn(children, index, path, depth) }
+    | Layers { children }                        => { keyIn(children, index, path, depth) }
+    | Scroll { child }                           => { keyAt(child, path, depth + 1) }
+    | Canvas { width: _, height: _, figures: _ } => { Option.None }
+    | Spacer                                     => { Option.None }
   };
 
   return found;
@@ -1315,6 +1399,7 @@ let focusOrder<Msg>(element: Element<Msg>, mut path: Vec<usize>, mut out: Vec<Ve
         let last = Vec.len(path) - 1;
         let gone = Vec.remove(mut path, last);
       }
+    | Canvas { width: _, height: _, figures: _ } => {}
     | Spacer => {}
   };
 }
@@ -1341,12 +1426,13 @@ let elementAt<Msg>(element: Element<Msg>, path: Slice<usize>, depth: usize): Opt
   let kind: View<ElementKind<Msg>> = element.kind;
 
   let found: Option<View<Element<Msg>>> = match (kind) {
-    | Text { text: _ }    => { Option.None }
-    | Row { children }    => { elementIn(children, index, path, depth) }
-    | Column { children } => { elementIn(children, index, path, depth) }
-    | Layers { children } => { elementIn(children, index, path, depth) }
-    | Scroll { child }    => { elementAt(child, path, depth + 1) }
-    | Spacer              => { Option.None }
+    | Text { text: _ }                           => { Option.None }
+    | Row { children }                           => { elementIn(children, index, path, depth) }
+    | Column { children }                        => { elementIn(children, index, path, depth) }
+    | Layers { children }                        => { elementIn(children, index, path, depth) }
+    | Scroll { child }                           => { elementAt(child, path, depth + 1) }
+    | Canvas { width: _, height: _, figures: _ } => { Option.None }
+    | Spacer                                     => { Option.None }
   };
 
   return found;
