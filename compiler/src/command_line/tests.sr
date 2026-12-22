@@ -6,6 +6,7 @@ import command_line(projectRoot, usageError, writeLine, writeStdout);
 import command_line:check(render, summary);
 import project:scan(loadProject);
 import sai(jsonWithout, saiError);
+import verify(projectTests);
 import verify:globals(checkProgram);
 
 
@@ -17,6 +18,11 @@ export let runTest(root: Option<String>, only: Option<String>, json: bool, optio
 
   if (json && Vec.len(options.skip) > 0) {
     Console.error("struck test: `--skip` is not with `--json`");
+    return usageError();
+  }
+
+  if (json && Option.isSome(options.shard)) {
+    Console.error("struck test: `--shard` is not with `--json`");
     return usageError();
   }
 
@@ -178,6 +184,45 @@ let trimmed(only: String): String {
 // Whether the test at `path` is the file or folder `only`, or under it.
 let isUnder(path: str, only: str): bool { return path == only || path.startsWith("{only}/"); }
 
+// The files of `files` that `shard` runs: each is in one shard, by its place
+// in path order (05 §14.01.03 rule 8).
+let shardFiles(files: Vec<String>, shard: Shard): OrderedSet<String> {
+  let mut sorted: OrderedSet<String> = OrderedSet.new();
+
+  for (let file in files) {
+    OrderedSet.insert(mut sorted, file.clone());
+  }
+
+  let mut mine: OrderedSet<String> = OrderedSet.new();
+  let mut place: usize = 0;
+
+  for (let file in OrderedSet.items(sorted)) {
+    if (place % shard.count == shard.index - 1) {
+      OrderedSet.insert(mut mine, file.clone());
+    }
+
+    place = place + 1;
+  }
+
+  return mine;
+}
+
+// Whether the tests of the file at `path` are asked for: under `prefix`,
+// with none of `skip` in the path.
+let isWanted(path: str, prefix: Option<String>, skip: Vec<String>): bool {
+  for (let text in skip) {
+    if (path.contains(text)) {
+      return false;
+    }
+  }
+
+  if (prefix is .Some(under)) {
+    return isUnder(path, under);
+  }
+
+  return true;
+}
+
 // Checks the project at `root` and runs its tests, or those under the file
 // or folder `only`.
 export let collect(root: str, only: Option<String>, options: TestOptions): Result<TestReport, String> {
@@ -206,19 +251,27 @@ export let collect(root: str, only: Option<String>, options: TestOptions): Resul
   };
 
   let skip = options.skip.clone();
+  let mut mine: Option<OrderedSet<String>> = Option.None;
 
-  let wanted = (candidate: Test) => {
-    for (let text in skip) {
-      if (candidate.range.path.contains(text)) {
-        return false;
+  if (options.shard is .Some(shard)) {
+    let mut files: Vec<String> = Vec.new();
+    let found = projectTests(checked);
+
+    for (let candidate in found) {
+      if (isWanted(candidate.range.path, prefix, skip)) {
+        Vec.push(mut files, candidate.range.path.clone());
       }
     }
 
-    if (prefix is .Some(under)) {
-      return isUnder(candidate.range.path, under);
+    mine = Option.Some { value: shardFiles(files, shard) };
+  }
+
+  let wanted = (candidate: Test) => {
+    if (mine is .Some(files) && !OrderedSet.contains(files, candidate.range.path)) {
+      return false;
     }
 
-    return true;
+    return isWanted(candidate.range.path, prefix, skip);
   };
 
   return Result.Ok { value: TestReport.ofOwned(move checked, wanted, run) };

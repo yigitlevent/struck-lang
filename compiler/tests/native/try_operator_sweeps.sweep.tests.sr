@@ -1,4 +1,5 @@
-import driver(checkProject, onLargeStack);
+import driver(checkProject);
+import driver:test_helpers(eachInParallel);
 import native(clangAvailable, llvmIr);
 import native:test_helpers(compareChecked, eachPassAloneChecked);
 import project:packages:strings(stripPrefix, stripSuffix);
@@ -81,8 +82,7 @@ test "acceptsEveryLowerableConformanceRunNatively" {
   let text = Result.expect(File.readText("../tests/fixtures/conformance/manifest.json"), "the manifest reads");
   let manifest = Result.expect(Json.parse(text), "the manifest is JSON");
   let projects = Option.unwrap(manifest.get("projects"));
-  let mut ran: Vec<String> = Vec.new();
-  let mut later: Vec<String> = Vec.new();
+  let mut programs: Vec<(String, String, Option<usize>)> = Vec.new();
   let mut index: usize = 0;
 
   while (Option.isSome(projects.at(index))) {
@@ -103,21 +103,22 @@ test "acceptsEveryLowerableConformanceRunNatively" {
       let source = Option.unwrap(textField(fixture, "source"));
       let stripped = String.from(Option.unwrap(stripPrefix(source, "tests/fixtures/conformance/")));
       let inner = String.from(Option.unwrap(stripSuffix(stripped, "/src/main.sr")));
-      let dir = "../tests/fixtures/conformance/{inner}";
-      let id2 = id.clone();
-      let work = dir.clone();
-
-      // Each program is checked on a large stack, as the checks recurse.
-      let outcome = onLargeStack(move () => { return runFixture(id2, work, budget); });
-
-      if (outcome.startsWith("ok:")) {
-        Vec.push(mut ran, move outcome);
-      }
-      else {
-        Vec.push(mut later, move outcome);
-      }
+      Vec.push(mut programs, (id, "../tests/fixtures/conformance/{inner}", budget));
     }
   }
 
-  assert(Vec.len(ran) >= 39);
+  let outcomes = eachInParallel(Vec.len(programs), (at: usize) => {
+    let (id, dir, budget) = programs[at].clone();
+    return runFixture(id, dir, budget);
+  });
+
+  let mut ran: usize = 0;
+
+  for (let outcome in outcomes) {
+    if (outcome.startsWith("ok:")) {
+      ran = ran + 1;
+    }
+  }
+
+  assert(ran >= 39);
 }

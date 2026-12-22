@@ -47,6 +47,8 @@ target/fixed/stage2 fmt --check --root compiler
 target/fixed/stage2 test --native --root compiler
 ```
 
+CI splits the tests over seven jobs with `scripts/ci-tests.sh`. To run one job's part here, take its number from the job's name: `Test compiler/ (2)` is `scripts/ci-tests.sh 2/7`.
+
 For the VS Code extension, run `npm run typecheck` and `npm run build` in `editors/vscode/`.
 
 A change to markdown alone needs no test run, except the design pages and the site's table of contents (`docs/design/`, `docs/learn/`, `docs/SUMMARY.md`), which `struck test --native --root compiler tests/docs.tests.sr` checks.

@@ -12,15 +12,15 @@ permissions:
   contents: read
 
 jobs:
-  quality:
+  build:
     # The compiler builds itself (04 §11.01.01): the pinned release
     # (scripts/bootstrap.json) builds stage 1 from compiler/, stage 1 builds
     # stage 2, stage 2 builds stage 3, and stages 2 and 3 must be the same
-    # bytes. Stage 2 then checks the format and runs every test of compiler/
-    # natively. The target table (04 §12.01) has a row per target: Linux
-    # here, Windows in `other-targets`, which is off for now (row 353). No
-    # macOS compiler is built (row 352).
-    name: Build, format, test (x86_64-unknown-linux-gnu)
+    # bytes. Stage 2 then checks the format, and the jobs below run with it.
+    # The target table (04 §12.01) has a row per target: Linux here, Windows
+    # in `other-targets`, which is off for now (row 353). No macOS compiler
+    # is built (row 352).
+    name: Build and format (x86_64-unknown-linux-gnu)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -38,8 +38,59 @@ jobs:
         run: scripts/fixed-point.sh
       - name: Check formatting
         run: target/fixed/stage2 fmt --check --root compiler
-      - name: Test compiler/ with stage 2
-        run: target/fixed/stage2 test --native --root compiler
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stage2
+          path: target/fixed/stage2
+
+  test:
+    # Every test of compiler/, natively, split over these jobs by
+    # scripts/ci-tests.sh, so a pull request waits for the longest one and
+    # not for their sum. JOBS is how many are listed.
+    name: Test compiler/ (${{ matrix.job }})
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        job: [1, 2, 3, 4, 5, 6, 7]
+    env:
+      JOBS: 7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install clang
+        run: |
+          wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+          sudo bash /tmp/llvm.sh 23
+          echo "/usr/lib/llvm-23/bin" >> "$GITHUB_PATH"
+          /usr/lib/llvm-23/bin/clang --version
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: stage2
+          path: target/fixed
+      # An artifact keeps no execute permission.
+      - run: chmod +x target/fixed/stage2
+      - name: Test this job's part of compiler/ with stage 2
+        run: scripts/ci-tests.sh "${{ matrix.job }}/$JOBS"
+
+  packages:
+    name: The CLI and the packages
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install clang
+        run: |
+          wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+          sudo bash /tmp/llvm.sh 23
+          echo "/usr/lib/llvm-23/bin" >> "$GITHUB_PATH"
+          /usr/lib/llvm-23/bin/clang --version
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: stage2
+          path: target/fixed
+      # An artifact keeps no execute permission.
+      - run: chmod +x target/fixed/stage2
       - name: Smoke-test the CLI and SAI
         run: |
           set -euo pipefail
@@ -93,6 +144,23 @@ jobs:
           name: compiler-llvm-text
           path: llvm/
 
+  passed:
+    # The one check the rulesets on `main` and `dev` require: it passes when
+    # every job above does, however many shares the tests run in.
+    name: Format, lint, build and test (x86_64-unknown-linux-gnu)
+    if: always()
+    needs: [build, test, packages]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check that every job passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          for result in $RESULTS; do
+            [ "$result" = success ]
+          done
+
   other-targets:
     # The fixed point on Windows (04 §11.01.01): stage 1 from the
     # LLVM text, then stages 2 and 3, then every test of compiler/ with
@@ -100,7 +168,7 @@ jobs:
     # the job is skipped; the matrix and steps stay for when it comes back.
     name: The compiler builds itself (${{ matrix.target }})
     if: false
-    needs: quality
+    needs: packages
     runs-on: ${{ matrix.host }}
     strategy:
       fail-fast: false
