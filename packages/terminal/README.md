@@ -34,10 +34,13 @@ let main() {
 | `session.write(text)`, `session.size()` | Sends `text` as it is; the size in cells, 80 by 24 when the terminal doesn't say |
 | `session.suspend()` | Stops the program as Ctrl+Z does outside a session. When it continues, everything is on again and the next read gives a `Resize` |
 | `session.close()` | Gives the terminal back, as dropping the session does |
+| `terminal:progress` `progressLine(fraction, width)`, `spinner(step)`, `redrawn(line)` | A bar with its percentage, a spinner's shape at a step, and a line put over the last one. The program writes them to `Console.output()` with no newline, and flushes |
 | `Decoder.new()`, `decoder.feed(bytes)` | The bytes a terminal sends as `Input`s. How the bytes are cut between reads never changes the inputs, and a sequence it doesn't know is dropped whole |
 | `decoder.isWaiting()`, `decoder.settle()` | Whether something unfinished waits, and what it is when nothing follows: a lone Escape byte is the Escape key only then |
 | `Input` | `Press { press }`, `Mouse { mouse }`, `Paste { text }`, `Focus { gained }` or `Resize { size }`; `input.text()` writes it on one line (`ctrl+c`, `press primary 3,4`) |
 | `KeyPress`, `Key`, `Modifiers` | A key and the modifiers held. With a key that types something, a terminal tells Control and Alt but not Shift, and sends the same bytes for Ctrl+I and Tab, and for Ctrl+M and Enter |
+
+[`examples/keys`](../../examples/keys/README.md) prints each input as it comes.
 
 In raw mode the terminal passes Ctrl+C and Ctrl+Z on as keys: the program ends or calls `suspend` itself.
 

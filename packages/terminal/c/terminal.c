@@ -104,12 +104,12 @@ static void close_files(void)
   terminal = wake[0] = wake[1] = -1;
 }
 
-bool struck_terminal_is_output(void)
+bool terminal_is_output(void)
 {
   return isatty(STDOUT_FILENO) == 1;
 }
 
-int32_t struck_terminal_open(const char *path, size_t path_length, const char *on, size_t on_size, const char *off, size_t off_size)
+int32_t terminal_open(const char *path, size_t path_length, const char *on, size_t on_size, const char *off, size_t off_size)
 {
   char name[4096];
   if (terminal >= 0)
@@ -159,7 +159,7 @@ int32_t struck_terminal_open(const char *path, size_t path_length, const char *o
   return failed;
 }
 
-void struck_terminal_close(void)
+void terminal_close(void)
 {
   if (terminal < 0)
     return;
@@ -178,7 +178,7 @@ static int64_t now_millis(void)
 
 /* Waits up to `limit` milliseconds: the count of bytes read, 0 when the time
  * ran out, or INT32_MIN when the terminal's size may have changed. */
-int32_t struck_terminal_read(uint8_t *into, size_t room, int64_t limit)
+int32_t terminal_read(uint8_t *into, size_t room, int64_t limit)
 {
   if (terminal < 0)
     return -EBADF;
@@ -218,7 +218,7 @@ int32_t struck_terminal_read(uint8_t *into, size_t room, int64_t limit)
 }
 
 /* Columns in the high half and rows in the low, 0 when not known. */
-uint32_t struck_terminal_size(void)
+uint32_t terminal_size(void)
 {
   struct winsize size;
   if (terminal < 0 || ioctl(terminal, TIOCGWINSZ, &size) != 0)
@@ -226,14 +226,14 @@ uint32_t struck_terminal_size(void)
   return (uint32_t)size.ws_col << 16 | size.ws_row;
 }
 
-int32_t struck_terminal_write(const char *text, size_t length)
+int32_t terminal_write(const char *text, size_t length)
 {
   return terminal < 0 ? -EBADF : write_all(text, length);
 }
 
 /* Stops the process as Ctrl+Z does, with its whole job, the terminal given
  * back while it is stopped. */
-int32_t struck_terminal_suspend(void)
+int32_t terminal_suspend(void)
 {
   if (terminal < 0)
     return -EBADF;
