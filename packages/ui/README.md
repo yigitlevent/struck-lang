@@ -56,7 +56,7 @@ A message given to `onClick` is bound to a typed local first: a variant value ty
 | `screenOf(tree, size)` | The screen a tree alone shows, in the format of `Driver.screen` |
 | `Program.of(update, view)` | A program's two functions, each boxed: one with an effect other than `alloc` is O0017 |
 | `.subscribe(subscriptions)` | A third function: what the program listens to for a model, read again after each `update` |
-| `Subscription.none()`, `batch`, `every(id, interval, tick)`, `resizes(resized)` | A tick each interval, with the time in a `Tick`, and the screen's size each time it changes, in a `Resized`. An interval whose id and length stay the same keeps its times; a changed one starts again; one no longer given stops |
+| `Subscription.none()`, `batch`, `every(id, interval, tick)`, `resizes(resized)` | A tick each interval, with the time since the program started, and the screen's size each time it changes. An interval whose id and length stay the same keeps its times; a changed one starts again; one no longer given stops |
 | `Action<Msg>` | The work `update` asks for, which the backend does: `Action.none()`, `batch`, `after(delay, message)`, `readFile`, `writeFile`, `request`, `copyText`, `readClipboard`, `store`, `load` and `quit`. A result comes back through a function that gives a message; a failure is the error's text |
 | `HttpRequest.get(url)`, `post(url, body)`, `.header(name, value)`, `HttpResponse` | An HTTP request and what came back, bodies as text |
 | `Driver.new(model, program, size)` | A backend with no screen, for tests. It fires timers and intervals as `advance` moves the time, keeps a clipboard and a store, and holds file and HTTP actions until a test replies: `send`, `event`, `press`, `typeText`, `paste`, `resize`, `advance`, `pointerMove`, `pointerPress`, `pointerRelease`, `click`, `wheel`, `focusKey`, `clickKey`, `typeInto`, `replyText`, `replyDone`, `replyResponse`, `replyFailure`, then `focusedKey()`, `accessible()`, `pending()`, `clipboard()`, `stored(key)`, `quitted()`, `hoveredKey()`, `scrollOffset(key)`, `model()`, `tree()`, `laid()`, `patches()`, `actions()` and `screen()` |
@@ -79,8 +79,6 @@ A message given to `onClick` is bound to a typed local first: a variant value ty
 - **A scrollbar** is drawn in a scroll's last column when its content is longer than it, the content laid out in the rest: a track (`░`) and a thumb (`█`) as long as the part shown is of the content, at least a unit. A press on the track scrolls a page toward it; a drag of the thumb scrolls in proportion, and is no click.
 - **The wheel** scrolls the deepest scroll under the pointer, from 0 to as far as its content is longer than it. The offset is kept by the scroll's key, or by its path when it has none. Only the vertical wheel scrolls.
 - **A resize** lays the tree out again at the new size; the root fills the screen.
-
-`KeyPress` is not `Copy`, and a tick and a resize reach their handler in `Tick` and `Resized` rather than as a `Duration` and a `Size`: a `Copy` type as a handler's parameter doesn't match ([#116](https://github.com/yigitlevent/struck-lang/issues/116)).
 
 `snapshots/` is a test project beside the package: the texts it pins are what every backend is checked against.
 

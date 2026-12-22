@@ -1413,9 +1413,10 @@ impl FnLowerer = {
     return Option.Some { value: Operand.Const { value: Constant.Unit } };
   }
 
-  // The arguments of an indirect call matched to its signature: a
-  // pointer to the value a parameter takes is read through, and a value
-  // where a parameter views it is lent (03 §09.01 rule 2). The places of
+  // The arguments of an indirect call or a call through a `dyn` slot
+  // matched to its signature: a pointer to the value a parameter takes is
+  // read through, and a value where a parameter views it is lent
+  // (03 §09.01 rule 2). The places of
   // moved values that were lent come second, to drop after the call.
   let loadedCopyReads(mut this, cx: Lowerer, callee: Callee, move args: Vec<Operand>, loc: Loc): (Vec<Operand>, Vec<IrPlace>) {
     let mut pointer: Option<IrPlace> = Option.None;
@@ -1430,10 +1431,19 @@ impl FnLowerer = {
       }
     }
 
-    let .Some { value: at } = pointer else { return (args, Vec.new()); };
-    let pointerType = this.placeType(cx, at);
-    let .Fn { signature } = pointerType else { return (args, Vec.new()); };
-    let params: Vec<IrType> = signature.params.clone();
+    let mut taken: Option<Vec<IrType>> = Option.None;
+
+    if (callee is .Dynamic { slot }) {
+      taken = this.slotParameters(cx, slot, args);
+    }
+
+    if (pointer is .Some { value: at }) {
+      if (this.placeType(cx, at.clone()) is .Fn { signature }) {
+        taken = Option.Some { value: signature.params.clone() };
+      }
+    }
+
+    let .Some { value: params } = taken else { return (args, Vec.new()); };
     let mut lent: Vec<IrPlace> = Vec.new();
     let mut loaded: Vec<Operand> = Vec.new();
     let mut remaining: Vec<Operand> = args;
@@ -1460,6 +1470,36 @@ impl FnLowerer = {
     }
 
     return (loaded, lent);
+  }
+
+  // What a call through the slot `slot` takes, the `dyn` value `args` start
+  // with first.
+  let slotParameters(this, cx: Lowerer, slot: u32, args: Vec<Operand>): Option<Vec<IrType>> {
+    let first = Vec.get(args, 0usize) |> try;
+    let mut held: Option<IrPlace> = Option.None;
+
+    if (first is .Copy { place }) {
+      held = Option.Some { value: place.clone() };
+    }
+
+    if (first is .Move { place }) {
+      held = Option.Some { value: place.clone() };
+    }
+
+    let place = held |> try;
+    let pointer = this.placeType(cx, place);
+    let .Ptr { mutable: _, target } = pointer.clone() else { return Option.None; };
+    let value: View<IrType> = target;
+    let .Dyn { index } = value.clone() else { return Option.None; };
+    let methods: View<Vec<IrSignature>> = cx.module.dyns[usize.fromLossy(index)].methods;
+    let signature = Vec.get(methods, usize.fromLossy(slot)) |> try;
+    let mut params: Vec<IrType> = Vec.from([pointer]);
+
+    for (let parameter in signature.params) {
+      Vec.push(mut params, parameter.clone());
+    }
+
+    return Option.Some { value: params };
   }
 
   // A scalar constant where a parameter views one, lent from a temporary.

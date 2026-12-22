@@ -1,0 +1,295 @@
+import typecheck:closures(isCopyType);
+import typecheck:generics(isUnsizedViewTarget);
+
+
+// The reads of a `dyn Fn` (03 §09.01 "Dynamic callables: `dyn Fn`"). A read
+// parameter of a type parameter `T` is a view of `T`; when `T` becomes a
+// `Copy` type it is the by-value read that type is written with, so
+// `dyn Fn(T)` at `i32` is `dyn Fn(i32)`. No parameter's type is written as a
+// view (T0084), so a view of a `Copy` type comes from no other place.
+
+// Whether a value of `ty`, a `dyn Fn`'s result, may view a `Copy` argument.
+// A `str` never does: no `Copy` type holds a `String`.
+export let mayViewCopy(ty: Type): bool {
+  if (ty is Reference { mutable: _, target: target }) {
+    let viewed: View<Type> = target;
+    return !(viewed is Str);
+  }
+
+  if (ty is Closure { lambda: _, parameters: _, result: _, generics: _ }) {
+    return true;
+  }
+
+  if (ty is Named { key: _, arguments: arguments }) {
+    return anyMayViewCopy(arguments);
+  }
+
+  if (ty is Tuple { elements: elements }) {
+    return anyMayViewCopy(elements);
+  }
+
+  return false;
+}
+
+let anyMayViewCopy(types: Vec<Type>): bool {
+  for (let ty in types) {
+    if (mayViewCopy(ty)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// The type a read parameter `ty` views, when that type is sized: a view of
+// a view, or of a `str` or a slice, is the view itself.
+export let readTarget(ty: Type): Option<Type> {
+  if (ty is Reference { mutable: false, target: target }) {
+    let viewed: View<Type> = target;
+
+    if (!(viewed is Reference { mutable: _, target: _ }) && !isUnsizedViewTarget(viewed)) {
+      return Option.Some(viewed.clone());
+    }
+  }
+
+  return Option.None;
+}
+
+// The parameters of a `dyn Fn` with `result`, each view of a `Copy` type
+// the by-value read, unless the result may view it (02 §06.01.06 "Modes").
+export let settledReads(parameters: Vec<Type>, result: Type, copyTypes: CopyTypes): Vec<Type> {
+  let lends = mayViewCopy(result);
+  let mut settled: Vec<Type> = Vec.new();
+
+  for (let parameter in parameters) {
+    let mut ty: Type = parameter.clone();
+
+    if (!lends) {
+      if (readTarget(parameter) is .Some(viewed)) {
+        if (isCopyType(viewed, copyTypes)) {
+          ty = viewed.clone();
+        }
+      }
+    }
+
+    Vec.push(mut settled, move ty);
+  }
+
+  return settled;
+}
+
+// Whether `ty` holds a `dyn Fn` with a read `settledReads` could change.
+export let holdsDynRead(ty: Type): bool {
+  if (ty is DynamicFunction { parameters: parameters, result: result, effects: _, capabilities: _ }) {
+    return anyRead(parameters) || anyHoldsDynRead(parameters) || holdsDynRead(result);
+  }
+
+  if (ty is Named { key: _, arguments: arguments }) {
+    return anyHoldsDynRead(arguments);
+  }
+
+  if (ty is Reference { mutable: _, target: target }) {
+    return holdsDynRead(target);
+  }
+
+  if (ty is Tuple { elements: elements }) {
+    return anyHoldsDynRead(elements);
+  }
+
+  if (ty is Function { parameters: parameters, result: result }) {
+    return anyHoldsDynRead(parameters) || holdsDynRead(result);
+  }
+
+  if (ty is Closure { lambda: _, parameters: parameters, result: result, generics: generics }) {
+    return anyHoldsDynRead(parameters) || holdsDynRead(result) || anyHoldsDynRead(generics);
+  }
+
+  if (ty is DynamicTrait { traitKey: _, arguments: arguments, associated: associated, effects: _, capabilities: _ }) {
+    for (let pair in associated) {
+      if (pair is (_, bound)) {
+        if (holdsDynRead(bound)) {
+          return true;
+        }
+      }
+    }
+
+    return anyHoldsDynRead(arguments);
+  }
+
+  return false;
+}
+
+let anyHoldsDynRead(types: Vec<Type>): bool {
+  for (let ty in types) {
+    if (holdsDynRead(ty)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export let anyRead(parameters: Vec<Type>): bool {
+  for (let parameter in parameters) {
+    if (Option.isSome(readTarget(parameter))) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+let settleAll(types: Vec<Type>, copyTypes: CopyTypes): Vec<Type> {
+  let mut all: Vec<Type> = Vec.new();
+
+  for (let ty in types) {
+    Vec.push(mut all, settleDynReads(ty.clone(), copyTypes));
+  }
+
+  return all;
+}
+
+// `ty` with the reads of each `dyn Fn` in it settled, for a type whose type
+// parameters were just replaced.
+export let settleDynReads(move ty: Type, copyTypes: CopyTypes): Type {
+  if (!holdsDynRead(ty)) {
+    return ty;
+  }
+
+  if (ty is DynamicFunction { parameters: parameters, result: result, effects: effects, capabilities: capabilities }) {
+    let inner = settleDynReads(result.clone(), copyTypes);
+
+    return Type.DynamicFunction {
+      parameters: settledReads(settleAll(parameters, copyTypes), inner, copyTypes);
+      result: Box.new(inner.clone());
+      effects: effects;
+      capabilities: capabilities;
+    };
+  }
+
+  if (ty is Named { key: key, arguments: arguments }) {
+    return Type.Named { key: key.clone(); arguments: settleAll(arguments, copyTypes) };
+  }
+
+  if (ty is Reference { mutable: mutable, target: target }) {
+    return Type.Reference {
+      mutable: mutable;
+      target: Box.new(settleDynReads(target.clone(), copyTypes));
+    };
+  }
+
+  if (ty is Tuple { elements: elements }) {
+    return Type.Tuple { elements: settleAll(elements, copyTypes) };
+  }
+
+  if (ty is Function { parameters: parameters, result: result }) {
+    return Type.Function {
+      parameters: settleAll(parameters, copyTypes);
+      result: Box.new(settleDynReads(result.clone(), copyTypes));
+    };
+  }
+
+  if (ty is Closure { lambda: lambda, parameters: parameters, result: result, generics: generics }) {
+    return Type.Closure {
+      lambda: lambda;
+      parameters: settleAll(parameters, copyTypes);
+      result: Box.new(settleDynReads(result.clone(), copyTypes));
+      generics: settleAll(generics, copyTypes);
+    };
+  }
+
+  if (ty is DynamicTrait { traitKey: traitKey, arguments: arguments, associated: associated, effects: effects, capabilities: capabilities }) {
+    let mut bound: Vec<(String, Type)> = Vec.new();
+
+    for (let pair in associated) {
+      let (name, given) = pair.clone();
+      Vec.push(mut bound, (name, settleDynReads(move given, copyTypes)));
+    }
+
+    return Type.DynamicTrait {
+      traitKey: traitKey.clone();
+      arguments: settleAll(arguments, copyTypes);
+      associated: bound;
+      effects: effects;
+      capabilities: capabilities;
+    };
+  }
+
+  return ty;
+}
+
+impl TypeChecker = {
+  // The parameters a `dyn Fn` is written with, each `Copy` read its result
+  // may view read by address (02 §06.01.06 "Modes").
+  let lentReads(this, callable: CallableType, written: Vec<Type>, result: Type): Vec<Type> {
+    if (!mayViewCopy(result)) {
+      return written.clone();
+    }
+
+    let mut lent: Vec<Type> = Vec.new();
+    let mut index: usize = 0;
+
+    while (index < Vec.len(written)) {
+      let ty: View<Type> = written[index];
+      let reads = index < Vec.len(callable.modes) && callable.modes[index] == ParameterMode.Read;
+      index = index + 1;
+
+      if (reads && !(ty is Reference { mutable: _, target: _ }) && isCopyType(ty, this.declarations.copyTypes)) {
+        Vec.push(mut lent, Type.Reference { mutable: false; target: Box.new(ty.clone()) });
+      }
+      else {
+        Vec.push(mut lent, ty.clone());
+      }
+    }
+
+    return lent;
+  }
+
+  // Unifies the parameters of a `dyn Fn` whose result is `result` with those
+  // of another `dyn Fn`, or of the callable coerced to it (`callable`). A
+  // view of a type that turns out `Copy` meets that type by value: a call
+  // or the vtable's function loads or lends it. Where the result may view
+  // the argument, only a callable that takes the value meets a view.
+  let unifyDynReads(mut this, project: ResolvedProject, dynamic: Vec<Type>, given: Vec<Type>, result: Type, callable: bool, range: SourceRange, context: str): Vec<Type> {
+    let mut united: Vec<Type> = Vec.new();
+    let mut index: usize = 0;
+
+    while (index < Vec.len(dynamic) && index < Vec.len(given)) {
+      let left = this.resolveType(project, dynamic[index]);
+      let right = this.resolveType(project, given[index]);
+      index = index + 1;
+      let mut value: Option<Type> = Option.None;
+      let mut viewed: Option<Type> = Option.None;
+
+      if (readTarget(left) is .Some(target) && isCopyType(right, this.declarations.copyTypes) && !(right is Reference { mutable: _, target: _ })) {
+        viewed = Option.Some(target.clone());
+        value = Option.Some(right.clone());
+      }
+      else if (readTarget(right) is .Some(target) && isCopyType(left, this.declarations.copyTypes) && !(left is Reference { mutable: _, target: _ })) {
+        viewed = Option.Some(target.clone());
+        value = Option.Some(left.clone());
+      }
+
+      let lends =
+        mayViewCopy(this.resolveType(project, result))
+        && !(callable && Option.isSome(readTarget(left)));
+
+      let mut meets = false;
+
+      if (viewed is .Some(target) && value is .Some(taken)) {
+        meets = !lends && (target is Variable { id: _ } || target.clone() == taken.clone());
+
+        if (meets) {
+          this.unify(project, target.clone(), taken.clone(), range.clone(), context);
+          Vec.push(mut united, left.clone());
+        }
+      }
+
+      if (!meets) {
+        Vec.push(mut united, this.unify(project, left.clone(), right.clone(), range.clone(), context));
+      }
+    }
+
+    return united;
+  }
+}
