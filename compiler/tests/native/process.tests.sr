@@ -251,3 +251,14 @@ test "acceptsAChildKilledAndWaitedForAsSignalNine" {
     assert(started.elapsed().asMillis() < 9000);
   }
 }
+
+// Starting a child passes on what `print` holds, and leaves a file's own
+// buffer to the thread writing it (02 §07.06.24): the child reads none of the
+// bytes still held, which another thread may be writing at that moment.
+test "acceptsAChildStartedWithoutPassingOnAFilesHeldBytes" {
+  let found = runStandalone("let run(): Result<i32, IoError> \{\n  let mut random = Random.fromEntropy();\n  let bits = random.next();\n  let path = Path.of(Directory.temporary().text).join(\"struck-held-\{bits}\").text;\n  let mut file = File.open(path, FileMode.Write) |> try;\n  file.writeAll([104u8, 101u8, 108u8, 100u8]) |> try;\n  let seen = Command.new(\"cat\").arg(path).output() |> try;\n  file.close() |> try;\n  let whole = File.readText(path) |> try;\n  File.remove(path) |> try;\n\n  if (Vec.len(seen.stdout) != 0) \{\n    return Result.Ok \{ value: 1 };\n  }\n\n  if (whole != \"held\") \{\n    return Result.Ok \{ value: 2 };\n  }\n\n  return Result.Ok \{ value: 0 };\n}\n\nlet main(): i32 \{\n  return match (run()) \{\n    | Result.Ok ok => \{ ok.value }\n    | Result.Err err => \{ 3 }\n  };\n}\n");
+
+  if (found is .Some((code, _))) {
+    assert(code == 0);
+  }
+}

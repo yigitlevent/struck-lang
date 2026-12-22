@@ -2243,6 +2243,16 @@ uint8_t struck_arg_byte(uint64_t index, uint64_t at)
   return (uint8_t)process_argv[index][at];
 }
 
+/* Before a child starts, what `print` and standard error hold is passed
+ * on, so it shows before the child's output (02 §07.06.24). Only those:
+ * `fflush(NULL)` would also write a `File`'s buffer, which another thread
+ * may be filling without the stream's lock. */
+static void child_flush(void)
+{
+  fflush(stdout);
+  fflush(stderr);
+}
+
 /* The variable whose name is `length` bytes at `name`, or NULL. The test
  * harness's own variables (`STRUCK_BUDGET` and the others) are hidden
  * outside a standalone program. */
@@ -3169,7 +3179,7 @@ static int64_t real_start(_Bool piped)
   memset(&started, 0, sizeof started);
   if (code == 0)
   {
-    fflush(NULL);
+    child_flush();
     DWORD flags = CREATE_UNICODE_ENVIRONMENT | (attributes != NULL ? EXTENDED_STARTUPINFO_PRESENT : 0);
     if (!CreateProcessW(NULL, line.text, NULL, NULL, count != 0, flags, environment, folder,
                         &start.StartupInfo, &started))
@@ -3347,7 +3357,7 @@ static int64_t real_start(_Bool piped)
   int status = failure ? errno : 0;
   if (!failure)
   {
-    fflush(NULL);
+    child_flush();
     status = posix_spawnp(&pid, command.program.text, &actions, &attributes, argv, envp);
   }
   posix_spawn_file_actions_destroy(&actions);
