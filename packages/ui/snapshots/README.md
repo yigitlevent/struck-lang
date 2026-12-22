@@ -22,4 +22,4 @@ column @0,0 20x3
     text "reset" key=reset on-click @4,1 5x1
 ```
 
-The first line is the size. Then come the screen's cells in a frame, each element's text drawn inside its rectangle and its parents'. Last is the tree, one element a line: its kind, the text of a text element, its key, each layout attribute that isn't the default, its handlers, its rectangle as `@x,y widthxheight`, and a scroll's `extent` when its content is longer. A child is indented two spaces below its parent.
+The first line is the size. Then come the screen's cells in a frame, each element's text drawn inside its rectangle and its parents'. Last is the tree, one element a line: its kind, the text of a text element, its key, each layout attribute that isn't the default, its handlers, its rectangle as `@x,y widthxheight`, a scroll's `extent` when its content is longer, and its style as written: `fg=` and `bg=` with a tone or `#rrggbb`, then `bold`, `italic`, `underline` and `dim`. A child is indented two spaces below its parent.
