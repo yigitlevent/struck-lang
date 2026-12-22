@@ -7,7 +7,7 @@
 
 import llvm:types(cParams, cResult, quote);
 import native(sourceObjects, windowsTarget);
-import native:runtime_object(clangVersion, hexSixteen, processId);
+import native:runtime_object(clangVersion, compileFolder, hexSixteen);
 import project:packages(userCache);
 import project:packages:strings(ioMessage, joinPath, textBytes);
 
@@ -328,24 +328,22 @@ export let buildBridge(module: IrModule, plan: BridgePlan, options: BuildOptions
     return Result.Ok { value: program };
   }
 
-  if (Directory.create(folder) is .Err(error)) {
-    return Result.Err {
-      error: NativeError.Tool { message: "couldn't make {folder}: {ioMessage(error)}" };
-    };
-  }
-
-  let stem = joinPath(folder, "{processId()}-{digest}");
-  let stubs = "{stem}.ll";
-  let source = "{stem}.c";
-  let partial = "{stem}{suffix}.partial";
+  let own = compileFolder(folder, digest) |> try;
+  let stubs = joinPath(own, "stubs.ll");
+  let source = joinPath(own, "bridge.c");
+  let partial = joinPath(own, "bridge{suffix}");
 
   if (File.writeText(stubs, text) is .Err(error)) {
+    let _ = Directory.remove(own);
+
     return Result.Err {
       error: NativeError.Tool { message: "couldn't write {stubs}: {ioMessage(error)}" };
     };
   }
 
   if (File.writeText(source, runtime) is .Err(error)) {
+    let _ = Directory.remove(own);
+
     return Result.Err {
       error: NativeError.Tool { message: "couldn't write {source}: {ioMessage(error)}" };
     };
@@ -366,14 +364,14 @@ export let buildBridge(module: IrModule, plan: BridgePlan, options: BuildOptions
   }
 
   let output = command.output();
-  let _ = File.remove(stubs);
-  let _ = File.remove(source);
 
   let finished = match (output) {
     | Ok { value } => {
         value
       }
     | Err { error } => {
+        let _ = Directory.remove(own);
+
         return Result.Err {
           error: NativeError.Tool {
             message: "couldn't run `clang` ({ioMessage(error)}); an interpreted run calls C through a helper `clang` builds";
@@ -383,7 +381,7 @@ export let buildBridge(module: IrModule, plan: BridgePlan, options: BuildOptions
   };
 
   if (!finished.status.success()) {
-    let _ = File.remove(partial);
+    let _ = Directory.remove(own);
     let report = String.fromUtf8Lossy(finished.stderr);
 
     return Result.Err {
@@ -391,7 +389,10 @@ export let buildBridge(module: IrModule, plan: BridgePlan, options: BuildOptions
     };
   }
 
-  if (File.rename(partial, program) is .Err(error)) {
+  let kept = File.rename(partial, program);
+  let _ = Directory.remove(own);
+
+  if (kept is .Err(error)) {
     return Result.Err {
       error: NativeError.Tool { message: "couldn't keep {program}: {ioMessage(error)}" };
     };

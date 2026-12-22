@@ -1,7 +1,7 @@
 import ast(joinTexts);
 import driver:type_text(debugString);
 import project:packages(userCache);
-import project:packages:strings(ioMessage, joinPath, textBytes);
+import project:packages:strings(claimFolder, ioMessage, joinPath, textBytes);
 
 
 // The C runtime compiled once and kept (04 §11.02.03 "Emission and
@@ -63,6 +63,21 @@ export let processId(): String {
   return String.from("0");
 }
 
+// A folder of this call's own in the cache folder `folder`, to compile the
+// file kept under `digest` in: the result is renamed into `folder`, so no
+// other thread or process sees half of it or has its files changed. The
+// caller removes it.
+export let compileFolder(folder: str, digest: str): Result<String, NativeError> {
+  return match (claimFolder(folder, "{processId()}-{digest}")) {
+    | Ok { value } => {
+        Result.Ok { value: value }
+      }
+    | Err { error } => {
+        Result.Err { error: toolFailure("couldn't make a folder in {folder}: {ioMessage(error)}") }
+      }
+  };
+}
+
 // Where the runtime objects are kept: the `runtime` folder of the per-user
 // cache.
 let cacheFolder(): String { return joinPath(userCache(), "runtime"); }
@@ -117,8 +132,8 @@ let toolFailure(message: String): NativeError {
 
 // The object of the runtime `text` compiled with `flags`, from the cache
 // when it is there, else compiled into it; and whether this call compiled
-// it. The program compiles on one thread, so no in-process lock guards the
-// compile; the rename keeps another process from seeing half of an object.
+// it. Threads and processes that find none at once each compile it in a
+// folder of their own, and the last rename wins: the objects are the same.
 export let runtimeObject(text: str, flags: Vec<String>): Result<(String, bool), NativeError> {
   let mut hash = Fnv.new();
   let textBytesOf = textBytes(text);
@@ -139,17 +154,12 @@ export let runtimeObject(text: str, flags: Vec<String>): Result<(String, bool), 
     return Result.Ok { value: (object, false) };
   }
 
-  if (Directory.create(folder) is .Err(error)) {
-    return Result.Err { error: toolFailure("couldn't make {folder}: {ioMessage(error)}") };
-  }
-
-  // Compiled under a name of this process, then renamed: another process
-  // compiling the same object at once never sees half of it.
-  let unique = "{processId()}-{digest}";
-  let source = joinPath(folder, "struck_rt-{unique}.c");
-  let partial = joinPath(folder, "struck_rt-{unique}.o.partial");
+  let own = compileFolder(folder, digest) |> try;
+  let source = joinPath(own, "struck_rt.c");
+  let partial = joinPath(own, "struck_rt.o");
 
   if (File.writeText(source, text) is .Err(error)) {
+    let _ = Directory.remove(own);
     return Result.Err { error: toolFailure("couldn't write {source}: {ioMessage(error)}") };
   }
 
@@ -161,9 +171,10 @@ export let runtimeObject(text: str, flags: Vec<String>): Result<(String, bool), 
 
   command = command.arg("-o").arg(partial).arg(source);
   let output = command.output();
-  let removedSource = File.remove(source);
 
   if (output is .Err(error)) {
+    let _ = Directory.remove(own);
+
     return Result.Err {
       error: toolFailure("couldn't run `clang` ({ioMessage(error)}); install clang and put it on PATH");
     };
@@ -172,7 +183,7 @@ export let runtimeObject(text: str, flags: Vec<String>): Result<(String, bool), 
   let finished = Result.expect(move output, "the clang run was checked");
 
   if (!finished.status.success()) {
-    let removedPartial = File.remove(partial);
+    let _ = Directory.remove(own);
     let report = String.fromUtf8Lossy(finished.stderr);
 
     return Result.Err {
@@ -180,7 +191,10 @@ export let runtimeObject(text: str, flags: Vec<String>): Result<(String, bool), 
     };
   }
 
-  if (File.rename(partial, object) is .Err(error)) {
+  let kept = File.rename(partial, object);
+  let _ = Directory.remove(own);
+
+  if (kept is .Err(error)) {
     return Result.Err { error: toolFailure("couldn't keep {object}: {ioMessage(error)}") };
   }
 
@@ -241,7 +255,7 @@ export let cSourceDigest(source: CSource, flags: Vec<String>): Result<String, Na
 
 // The object of a package's C file compiled with `flags`, from the cache
 // when it is there, else compiled into it; renamed into place, as the
-// runtime's object is, so another process never sees half of it.
+// runtime's object is, so no other thread or process sees half of it.
 export let cSourceObject(source: CSource, flags: Vec<String>): Result<String, NativeError> {
   let digest = cSourceDigest(source, flags) |> try;
   let folder = sourcesFolder();
@@ -251,15 +265,18 @@ export let cSourceObject(source: CSource, flags: Vec<String>): Result<String, Na
     return Result.Ok { value: object };
   }
 
-  if (Directory.create(folder) is .Err(error)) {
-    return Result.Err { error: toolFailure("couldn't make {folder}: {ioMessage(error)}") };
+  let own = compileFolder(folder, digest) |> try;
+  let partial = joinPath(own, "object.o");
+  let ran = clangOn("-c", source.path, flags, partial);
+
+  if (Result.isErr(ran)) {
+    let _ = Directory.remove(own);
   }
 
-  let partial = joinPath(folder, "{processId()}-{digest}.o.partial");
-  let finished = clangOn("-c", source.path, flags, partial) |> try;
+  let finished = ran |> try;
 
   if (!finished.status.success()) {
-    let removedPartial = File.remove(partial);
+    let _ = Directory.remove(own);
     let report = String.fromUtf8Lossy(finished.stderr);
 
     return Result.Err {
@@ -267,7 +284,10 @@ export let cSourceObject(source: CSource, flags: Vec<String>): Result<String, Na
     };
   }
 
-  if (File.rename(partial, object) is .Err(error)) {
+  let kept = File.rename(partial, object);
+  let _ = Directory.remove(own);
+
+  if (kept is .Err(error)) {
     return Result.Err { error: toolFailure("couldn't keep {object}: {ioMessage(error)}") };
   }
 
