@@ -256,6 +256,22 @@ test "rejectsASpawnedClosureThatBorrowsALocal" {
   spawnedBorrow("let v: Vec<i64> = Vec.new(); let r: View<Vec<i64>> = v; let h = Thread.spawn(move () => \{ return Vec.len(r); });");
 }
 
+// A closure or a boxed `dyn Fn` that the thread's closure moves in keeps
+// its borrows (03 §10.01.04).
+test "rejectsASpawnedClosureThatMovesInABorrowingClosureOrBox" {
+  spawnedBorrow("let v: Vec<i64> = Vec.new(); let inner = () => \{ return Vec.len(v); }; let h = Thread.spawn(move () => \{ return inner(); });");
+  spawnedBorrow("let v: Vec<i64> = Vec.new(); let boxed: Box<dyn Fn() -> usize + Send> = Box.new(() => \{ return Vec.len(v); }); let h = Thread.spawn(move () => \{ return boxed(); });");
+  let pooled = checkSource("", "let main(): usize \{ let v: Vec<i64> = Vec.new(); let boxed: Box<dyn Fn() -> usize + Send> = Box.new(() => \{ return Vec.len(v); }); let pool = Executor.new(1); let task = pool.spawn(move (cancel) => \{ return boxed(); }); return Task.join(move task); }");
+  assert(countCode(pooled, "O0005") == 1);
+}
+
+test "acceptsASpawnedClosureThatMovesInAnOwningBoxOrAScopedOne" {
+  let owned = checkSource("", "let main(): usize \{ let v: Vec<i64> = Vec.new(); let boxed: Box<dyn Fn() -> usize + Send> = Box.new(move () => \{ return Vec.len(v); }); let h = Thread.spawn(move () => \{ return boxed(); }); return JoinHandle.join(move h); }");
+  assert(codes(owned) == "");
+  let scoped = checkSource("", "let main(): usize \{ let v: Vec<i64> = Vec.new(); let a = AtomicUsize.new(0); let boxed: Box<dyn Fn() -> usize + Send + Sync> = Box.new(() => \{ return Vec.len(v); }); Thread.scope((s) => \{ s.spawn(() => \{ let old = a.fetchAdd(boxed()); }); }); return a.load(); }");
+  assert(codes(scoped) == "");
+}
+
 test "rejectsTwoScopedThreadsThatWriteOneLocal" {
   let diagnostics = checkSource("", "let main(): i64 \{ let mut n: i64 = 0; Thread.scope((s) => \{ s.spawn(() => \{ n = 1; }); s.spawn(() => \{ n = 2; }); }); return n; }");
   assert(countCode(diagnostics, "O0004") == 1);
