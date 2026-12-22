@@ -1,5 +1,6 @@
 import cells(wrap);
 import focus(followPatches);
+import layout(insets, inside);
 
 
 impl<Model, Msg: Clone> Driver<Model, Msg> = {
@@ -394,14 +395,22 @@ impl<Model, Msg: Clone> Driver<Model, Msg> = {
   let laid(this): View<Laid> { return this.laid; }
   let actions(this): Slice<Action<Msg>> { return this.actions; }
   let patches(this): Slice<Patch> { return this.patches; }
+  let screen(this) { return screenText(this.tree, this.laid, this.size); }
+}
 
-  let screen(this) {
-    let mut out = String.from("size {units(this.size.width)}x{units(this.size.height)}\n\n");
-    String.push(mut out, drawn(this.tree, this.laid, this.size));
-    String.push(mut out, "\n");
-    outline(this.tree, this.laid, 0, mut out);
-    return out;
-  }
+// The screen `tree` alone shows on a screen of `size`, nothing scrolled, in
+// the format of `Driver.screen`.
+export let screenOf<Msg>(tree: Element<Msg>, size: Size): String {
+  let laid = layOut(tree, size, Vec.new());
+  return screenText(tree, laid, size);
+}
+
+let screenText<Msg>(tree: Element<Msg>, laid: Laid, size: Size): String {
+  let mut out = String.from("size {units(size.width)}x{units(size.height)}\n\n");
+  String.push(mut out, drawn(tree, laid, size));
+  String.push(mut out, "\n");
+  outline(tree, laid, 0, mut out);
+  return out;
 }
 
 // Whether `element` has `key`.
@@ -641,6 +650,12 @@ let outline<Msg>(element: Element<Msg>, laid: Laid, depth: usize, mut out: Strin
   }
 
   String.push(mut out, element.look.style.text());
+  String.push(mut out, element.look.border.text());
+
+  for (let title in element.look.titles) {
+    String.push(mut out, title.text());
+  }
+
   String.push(mut out, "\n");
 
   match (kind) {
@@ -805,15 +820,160 @@ let cellsOf(length: f32): usize {
 let draw<Msg>(element: Element<Msg>, laid: Laid, clip: Clip, width: usize, mut cells: Vec<char>): unit {
   let inner = clip.within(laid.rect);
   let kind: View<ElementKind<Msg>> = element.kind;
+  drawBorder(element.look, laid.rect, inner, width, mut cells);
 
   match (kind) {
-    | Text { text }       => { drawText(text, laid.rect, inner, width, mut cells); }
-    | Row { children }    => { drawAll(children, laid.children, inner, width, mut cells); }
-    | Column { children } => { drawAll(children, laid.children, inner, width, mut cells); }
-    | Layers { children } => { drawAll(children, laid.children, inner, width, mut cells); }
-    | Scroll { child }    => { draw(child, laid.children[0], inner, width, mut cells); }
-    | Spacer              => {}
+    | Text { text } => {
+        drawText(text, inside(laid.rect, insets(element)), inner, width, mut cells);
+      }
+    | Row { children } => {
+        drawAll(children, laid.children, inner, width, mut cells);
+      }
+    | Column { children } => {
+        drawAll(children, laid.children, inner, width, mut cells);
+      }
+    | Layers { children } => {
+        drawAll(children, laid.children, inner, width, mut cells);
+      }
+    | Scroll { child } => {
+        draw(child, laid.children[0], inner, width, mut cells);
+      }
+    | Spacer => {}
   };
+}
+
+// The characters a side of `line` is drawn with: across, down, and the
+// corners top left, top right, bottom left, bottom right.
+let glyphs(line: Line): Array<char, 6> {
+  let chars: Array<char, 6> = match (line) {
+    | None    => { [' ', ' ', ' ', ' ', ' ', ' '] }
+    | Plain   => { ['─', '│', '┌', '┐', '└', '┘'] }
+    | Rounded => { ['─', '│', '╭', '╮', '╰', '╯'] }
+    | Double  => { ['═', '║', '╔', '╗', '╚', '╝'] }
+    | Thick   => { ['━', '┃', '┏', '┓', '┗', '┛'] }
+  };
+
+  return chars;
+}
+
+// `c` at `column`, `row` when `clip` holds it.
+let put(c: char, column: i64, row: i64, clip: Clip, width: usize, mut cells: Vec<char>): unit {
+  if (clip.holds(column, row)) {
+    cells[usize.fromLossy(row) * width + usize.fromLossy(column)] = c;
+  }
+}
+
+// The border of `look` on the edges of `rect`, then its titles. A corner
+// takes the line of its top or bottom side; with that side not drawn, the
+// left or right side runs through it.
+let drawBorder(look: Look, rect: Rect, clip: Clip, width: usize, mut cells: Vec<char>): unit {
+  let border = look.border;
+
+  if (border == Border.none() || rect.width < 1.0 || rect.height < 1.0) {
+    return;
+  }
+
+  let left = i64.fromLossy(rect.x);
+  let top = i64.fromLossy(rect.y);
+  let right = left + i64.fromLossy(rect.width) - 1;
+  let bottom = top + i64.fromLossy(rect.height) - 1;
+  let topLine = glyphs(border.top);
+  let bottomLine = glyphs(border.bottom);
+  let leftLine = glyphs(border.left);
+  let rightLine = glyphs(border.right);
+  let hasTop = border.top != Line.None;
+  let hasBottom = border.bottom != Line.None;
+  let hasLeft = border.left != Line.None;
+  let hasRight = border.right != Line.None;
+
+  let mut column = left;
+
+  while (column <= right) {
+    if (hasTop) {
+      put(topLine[0], column, top, clip, width, mut cells);
+    }
+
+    if (hasBottom) {
+      put(bottomLine[0], column, bottom, clip, width, mut cells);
+    }
+
+    column = column + 1;
+  }
+
+  let mut row = top;
+
+  while (row <= bottom) {
+    if (hasLeft) {
+      put(leftLine[1], left, row, clip, width, mut cells);
+    }
+
+    if (hasRight) {
+      put(rightLine[1], right, row, clip, width, mut cells);
+    }
+
+    row = row + 1;
+  }
+
+  if (hasTop && hasLeft) {
+    put(topLine[2], left, top, clip, width, mut cells);
+  }
+
+  if (hasTop && hasRight) {
+    put(topLine[3], right, top, clip, width, mut cells);
+  }
+
+  if (hasBottom && hasLeft) {
+    put(bottomLine[4], left, bottom, clip, width, mut cells);
+  }
+
+  if (hasBottom && hasRight) {
+    put(bottomLine[5], right, bottom, clip, width, mut cells);
+  }
+
+  let mut start = left;
+  let mut end = right + 1;
+
+  if (hasLeft) {
+    start = start + 1;
+  }
+
+  if (hasRight) {
+    end = end - 1;
+  }
+
+  let room = end - start;
+
+  for (let title in look.titles) {
+    let mut line = bottom;
+    let mut shown = hasBottom;
+
+    if (title.side == Side.Top) {
+      line = top;
+      shown = hasTop;
+    }
+
+    if (shown && room > 0) {
+      let chars: Vec<char> = String.chars(title.text) |> Sequence.collect();
+      let mut length = i64.fromLossy(Vec.len(chars));
+
+      if (length > room) {
+        length = room;
+      }
+
+      let offset: i64 = match (title.align) {
+        | Start  => { 0 }
+        | Center => { (room - length) / 2 }
+        | End    => { room - length }
+      };
+
+      let mut index: i64 = 0;
+
+      while (index < length) {
+        put(chars[usize.fromLossy(index)], start + offset + index, line, clip, width, mut cells);
+        index = index + 1;
+      }
+    }
+  }
 }
 
 // `text` wrapped to `rect`'s width, from its top left cell, inside `clip`.
