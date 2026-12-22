@@ -44,28 +44,18 @@ jobs:
       - name: Build the three stages
         run: scripts/fixed-point.sh
       # Stage 2 writes the LLVM text of compiler/ for each target. The Linux
-      # ones are linked statically with the runtime, as
-      # `fixed-point.sh --from-ll` links, so they run on any Linux of their
-      # architecture, whatever its C library's version. The ARM64 link takes no
-      # --sysroot: clang finds Ubuntu's cross GCC and C library by itself, and
-      # with one it finds no GCC files.
-      - name: Write the LLVM text, and link the Linux binaries statically
+      # ones are linked statically with the runtime, so they run on any Linux
+      # of their architecture, whatever its C library's version. CI runs the
+      # same script on every pull request.
+      - name: Link the Linux binaries statically
         run: |
           set -euo pipefail
-          mkdir -p out llvm
-          for triple in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-msvc; do
-            target/fixed/stage2 build --mode release --root compiler --target "$triple" --emit ll --out "llvm/$triple.ll"
-          done
-          clang -O2 -w -static -DSTRUCK_STANDALONE llvm/x86_64-unknown-linux-gnu.ll compiler/assets/runtime/struck_rt.c \
-            -o out/struck-x86_64-unknown-linux-gnu -pthread -lm
-          clang -O2 -w -static -DSTRUCK_STANDALONE --target=aarch64-unknown-linux-gnu -fuse-ld=lld \
-            llvm/aarch64-unknown-linux-gnu.ll compiler/assets/runtime/struck_rt.c \
-            -o out/struck-aarch64-unknown-linux-gnu -pthread -lm
-          version="struck ${TAG#struck-v}"
-          [ "$(out/struck-x86_64-unknown-linux-gnu --version)" = "$version" ]
-          [ "$(qemu-aarch64 out/struck-aarch64-unknown-linux-gnu --version)" = "$version" ]
+          scripts/link-linux.sh out
+          [ "$(out/struck-x86_64-unknown-linux-gnu --version)" = "struck ${TAG#struck-v}" ]
         env:
           TAG: ${{ inputs.tag }}
+      - name: Write the LLVM text for Windows
+        run: target/fixed/stage2 build --mode release --root compiler --target x86_64-pc-windows-msvc --emit ll --out llvm/x86_64-pc-windows-msvc.ll
       # The x86-64 binary is the next pin (04 §11.01.01): it must build
       # compiler/ itself.
       - name: Check that the x86-64 binary starts the fixed point
