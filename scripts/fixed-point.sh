@@ -54,9 +54,27 @@ else
   previous="$first"
 fi
 
+# Stage 1 is built from a copy whose packages state no compiler release line
+# (their `struck` field, 05 §14.01.09): in a release that starts a new line
+# they state it, and the first compiler, of the line before, refuses them
+# (M0009). Stage 1 is of the new line, so stages 2 and 3 are built from the
+# sources as they are.
+root=compiler
+if [ "$first_stage" = 1 ]; then
+  copy="$out/first"
+  rm -rf "$copy"
+  mkdir -p "$copy"
+  cp -R compiler packages "$copy/"
+  for manifest in "$copy"/packages/*/struck.json; do
+    sed '/^  "struck": /d' "$manifest" > "$manifest.new"
+    mv "$manifest.new" "$manifest"
+  done
+  root="$copy/compiler"
+fi
+
 for stage in $(seq "$first_stage" 3); do
   start=$(date +%s)
-  "$previous" build --mode release --root compiler ${target[@]+"${target[@]}"} --out "$out/stage$stage$exe" > "$out/stage$stage.txt" 2>&1 || {
+  "$previous" build --mode release --root "$root" ${target[@]+"${target[@]}"} --out "$out/stage$stage$exe" > "$out/stage$stage.txt" 2>&1 || {
     tail -20 "$out/stage$stage.txt"
     echo "stage $stage didn't build: see $out/stage$stage.txt" >&2
     if [ "$stage" = 1 ] && [ -z "${1:-}${STRUCK:-}" ]; then
@@ -66,6 +84,7 @@ for stage in $(seq "$first_stage" 3); do
   }
   echo "stage $stage built by $previous in $(( $(date +%s) - start )) s"
   previous="$out/stage$stage$exe"
+  root=compiler
 done
 
 if cmp -s "$out/stage2$exe" "$out/stage3$exe"; then

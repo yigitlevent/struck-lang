@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.4.0](https://github.com/yigitlevent/struck-lang/compare/vscode-v0.3.0...vscode-v0.4.0) (2026-12-22)
+
+
+### ⚠ BREAKING CHANGES
+
+* releases have no Intel macOS (x86_64-apple-darwin) archive. Building from source needs a released `struck` (or any struck that builds compiler/) instead of a Rust toolchain.
+* `c ? a : b` no longer parses; write `if (c) { a } else { b }`.
+
+### Features
+
+* accept a release such as `0.6.0` in a manifest's `struck` field ([ba6186d](https://github.com/yigitlevent/struck-lang/commit/ba6186da780526304f1bc307077fc7d5770e2db1))
+* add fixed decimals, padding and part formats in string literals ([efe88a6](https://github.com/yigitlevent/struck-lang/commit/efe88a6ae03fe83999c3822310f0f5699064a32e))
+* add the net layer with IpAddress, SocketAddress and Net.lookup ([bbfc72e](https://github.com/yigitlevent/struck-lang/commit/bbfc72e7633feb56831cd1fa3329725f5c7b6ad8))
+* add the package manager ([d8439df](https://github.com/yigitlevent/struck-lang/commit/d8439df01bb26a7a286561ca6273f95f78432f90))
+* add type descriptors and field loops ([dd4f19a](https://github.com/yigitlevent/struck-lang/commit/dd4f19a45f66a8b659552d865e0559e2d354303d))
+* build and run programs for ARM64 Linux ([db46049](https://github.com/yigitlevent/struck-lang/commit/db46049fcc883b73e950475605b9c56e3fee053e))
+* build for macOS and Windows ([dd745fd](https://github.com/yigitlevent/struck-lang/commit/dd745fd4b9e405056bd4d525ef4654fd78681728))
+* build, test and release struck without Rust ([b475ef4](https://github.com/yigitlevent/struck-lang/commit/b475ef4b74ba290aa9e1efa2a52432d58fcbb401))
+* child processes, a release in `struck`, and union-method fixes ([a1a5fa7](https://github.com/yigitlevent/struck-lang/commit/a1a5fa7d3fa22df46a454dee9c3a7ffa4816c74a))
+* else if chains replace the ?: conditional ([facb957](https://github.com/yigitlevent/struck-lang/commit/facb957c775284a10c1a070c05ea39e6ad34cf25))
+* let a package link C code through its manifest ([05ea380](https://github.com/yigitlevent/struck-lang/commit/05ea380ea921073cf693a02ef41747292a74847e))
+* read and write JSON ([40a5577](https://github.com/yigitlevent/struck-lang/commit/40a55779888d634b6468f05c31ff706c8fbd029f))
+* run every test with the Struck compiler; faster check, editor and builds ([92a3fb1](https://github.com/yigitlevent/struck-lang/commit/92a3fb17e618b817ef9d8ae087d9fdec60cc58d5))
+* run the project again on each save with struck run --interpreted --watch ([22abc5d](https://github.com/yigitlevent/struck-lang/commit/22abc5defaf37c7a1c55c7cd8bc8c37b3f1c1d8f))
+
+
+### Bug fixes
+
+* a union that holds itself through a `Vec` of records now builds ([40a5577](https://github.com/yigitlevent/struck-lang/commit/40a55779888d634b6468f05c31ff706c8fbd029f))
+* str methods on a parameter given a String run in the interpreter ([bbfc72e](https://github.com/yigitlevent/struck-lang/commit/bbfc72e7633feb56831cd1fa3329725f5c7b6ad8))
+* the native backend compares arrays element by element ([bbfc72e](https://github.com/yigitlevent/struck-lang/commit/bbfc72e7633feb56831cd1fa3329725f5c7b6ad8))
+
 ## [0.3.0](https://github.com/yigitlevent/struck-lang/compare/vscode-v0.2.0...vscode-v0.3.0) (2026-12-14)
 
 
