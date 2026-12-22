@@ -28,12 +28,6 @@ Packages the Struck project maintains outside the standard library: a project na
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | <a id="row-156"></a>156 | SQLite | — | The package `sqlite` over the SQLite C library, whose single source file is built with the package: open, prepared statements, typed parameters and columns, transactions, errors as a `Result`. The SQLite source is built through the manifest's `c_sources` ([05 §14.01.08](../design/05-tooling/14.01-command-line-interface/14.01.08-the-project-manifest.md#linking-c-code)). | 1–2 weeks | Medium | High | A database in a file, with nothing to install. |
 
-## Command-line packages
-
-| # | Item | Preq. | Work | Estimate | Complexity | Impact | Why it matters |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| <a id="row-173"></a>173 | Terminal | — | The package `terminal`: colors and styles with a check that the output is a terminal, cursor movement, clearing, raw key input without a line wait, the window's size and its changes, progress bars and spinners. Mouse events, and widgets: a box, a paragraph, a table and a layout that splits the window. | 1 week | Medium | Medium | Command-line tools with color, prompts and progress. |
-
 ## Graphics and interface packages
 
 | # | Item | Preq. | Work | Estimate | Complexity | Impact | Why it matters |
