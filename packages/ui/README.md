@@ -66,7 +66,7 @@ A message given to `onClick` is bound to a typed local first: a variant value ty
 - **The wheel** scrolls the deepest scroll under the pointer, from 0 to as far as its content is longer than it. The offset is kept by the scroll's key, or by its path when it has none. Only the vertical wheel scrolls.
 - **A resize** lays the tree out again at the new size; the root fills the screen.
 
-`KeyPress` is not `Copy`, and a tick and a resize reach their handler in `Tick` and `Resized` rather than as a `Duration` and a `Size`: a `Copy` type as a handler's parameter doesn't match ([#114](https://github.com/yigitlevent/struck-lang/issues/114)).
+`KeyPress` is not `Copy`, and a tick and a resize reach their handler in `Tick` and `Resized` rather than as a `Duration` and a `Size`: a `Copy` type as a handler's parameter doesn't match ([#116](https://github.com/yigitlevent/struck-lang/issues/116)).
 
 `snapshots/` is a test project beside the package: the texts it pins are what every backend is checked against.
 

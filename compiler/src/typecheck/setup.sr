@@ -174,7 +174,55 @@ impl TypeChecker = {
     this.validateTypeDeclarations(project);
     this.collectUnionCodes(project);
     this.checkInfiniteSize(project);
+    // A field's `dyn Fn` reads a parameter by value when its type is `Copy`
+    // (02 §06.01.06 "Modes"), so which types are `Copy` is known before the
+    // fields are, and a nominal type's base before that (01 §05.07).
+    this.declareNominalBases(project);
+    this.declareCopyFacts(project);
     this.checkFieldTypes(project);
+  }
+
+  // The base of each nominal type. `checkFieldTypes` converts it again and
+  // reports what is wrong with it.
+  let declareNominalBases(mut this, project: ResolvedProject): unit {
+    let reported = Vec.len(this.output.diagnostics);
+    let mut nominals: Vec<(SymbolKey, usize, TypeDeclaration)> = Vec.new();
+
+    for (let entry in OrderedMap.entries(this.declarations.typeDefinitions)) {
+      let (entryModule, entryDeclaration) = entry.value.clone();
+      let definition: View<TypeDefinition> = entryDeclaration.definition;
+
+      if (definition is .Nominal { ty: _ }) {
+        Vec.push(mut nominals, (entry.key.clone(), entryModule, entryDeclaration));
+      }
+    }
+
+    for (let found in nominals) {
+      let (key, moduleIndex, declaration) = found.clone();
+      let module = project.modules[moduleIndex];
+      let written: View<TypeDefinition> = declaration.definition;
+
+      if (written is .Nominal { ty }) {
+        let generic = this.enterGeneric(project, Generic.Symbol {
+          key: key.clone();
+        }, moduleIndex, declaration.typeParameters.clone(), false);
+
+        let base = this.declaredType(project, moduleIndex, ty.clone());
+        this.leaveGeneric(generic);
+        let mut parameters: Vec<NodeKey> = Vec.new();
+
+        for (let parameter in declaration.typeParameters) {
+          Vec.push(mut parameters, module.key(parameter.id));
+        }
+
+        let declared = this.declared();
+        OrderedMap.insert(mut declared.nominalBases, key.clone(), (parameters, base));
+      }
+    }
+
+    while (Vec.len(this.output.diagnostics) > reported) {
+      Vec.remove(mut this.output.diagnostics, Vec.len(this.output.diagnostics) - 1);
+    }
   }
 
   let convertFields(mut this, project: ResolvedProject, moduleIndex: usize, fields: Vec<FieldDeclaration>): Vec<ShapeField> {
