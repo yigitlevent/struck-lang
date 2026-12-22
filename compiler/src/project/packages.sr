@@ -149,6 +149,10 @@ export let compilerLine(): String { return releaseLine(compilerVersion()); }
 
 // Whether `name` is one no package may take: the prelude's module, the
 // builtin types' and the test modules' first segment.
+// The name source writes a package `name` with (05 §14.01.09
+// "Requirements"): each `-` as `_`, since a name in source holds no `-`.
+export let sourceName(name: str): String { return name.replace("-", "_"); }
+
 let isReservedName(name: str): bool {
   return name == preludeModule() || name == "builtin" || name == "test";
 }
@@ -214,11 +218,11 @@ export let readGraph(root: str, manifest: Manifest, lockText: Option<String>, pr
   let mut result = Packages.default();
 
   for (let dependency in manifest.dependencies) {
-    Vec.push(mut result.direct, dependency.name.clone());
+    Vec.push(mut result.direct, sourceName(dependency.name));
   }
 
   for (let dependency in manifest.devDependencies) {
-    Vec.push(mut result.directDev, dependency.name.clone());
+    Vec.push(mut result.directDev, sourceName(dependency.name));
   }
 
   let mut expected = Lock.empty();
@@ -301,8 +305,10 @@ impl PackagesReader = {
       return;
     }
 
-    if (OrderedSet.contains(this.projectModules, name.clone())) {
-      this.error("M0015", "the dependency `{name}` is named like the project's module `{name}`, so `{name}:…` would have two meanings; rename the module", dependency.keyRange.clone());
+    let source = sourceName(name);
+
+    if (OrderedSet.contains(this.projectModules, source.clone())) {
+      this.error("M0015", "the dependency `{name}` is named like the project's module `{source}`, so `{source}:…` would have two meanings; rename the module", dependency.keyRange.clone());
       return;
     }
 
@@ -314,6 +320,8 @@ impl PackagesReader = {
   // the project's requirement that leads to it.
   let visit(mut this, dependency: Dependency, base: str, via: SourceRange): unit {
     let name = dependency.name.clone();
+    // Packages are told apart by the name source writes.
+    let inSource = sourceName(name);
 
     if (Slice.contains(this.stack, name.clone())) {
       let mut cycle = this.stack.clone();
@@ -335,25 +343,30 @@ impl PackagesReader = {
     let identity = located.identity.clone();
     let mut locked = located.locked.clone();
     let mut seen = false;
-    let mut previous: Option<String> = Option.None;
+    let mut previous: Option<(String, String)> = Option.None;
 
-    if (OrderedMap.get(this.loaded, name.clone()) is .Some(loaded)) {
+    if (OrderedMap.get(this.loaded, inSource.clone()) is .Some(loaded)) {
       seen = true;
 
-      if (loaded.identity != identity) {
-        previous = Option.Some { value: loaded.identity.clone() };
+      if (loaded.identity != identity || loaded.name != name) {
+        previous = Option.Some { value: (loaded.name.clone(), loaded.identity.clone()) };
       }
     }
 
     if (seen) {
-      if (previous is .Some(other)) {
-        this.error("M0013", "two packages named `{name}` come from different sources, `{other}` and `{identity}`; a build has one package of each name", via.clone());
+      if (previous is .Some((otherName, other))) {
+        if (otherName == name) {
+          this.error("M0013", "two packages named `{name}` come from different sources, `{other}` and `{identity}`; a build has one package of each name", via.clone());
+        }
+        else {
+          this.error("M0013", "the packages `{otherName}` and `{name}` are both `{inSource}` in source; a build has one package of each name", via.clone());
+        }
       }
 
       return;
     }
 
-    if (isReservedName(name) || (Vec.len(this.stack) > 0 && OrderedSet.contains(this.projectModules, name.clone()))) {
+    if (isReservedName(inSource) || (Vec.len(this.stack) > 0 && OrderedSet.contains(this.projectModules, inSource.clone()))) {
       this.error("M0015", "a package of the graph is named `{name}`, like a module of the project or the toolchain; a package's name is its namespace, so it can't be one of these", via.clone());
       return;
     }
@@ -377,7 +390,7 @@ impl PackagesReader = {
 
           for (let found in Vec.drain(mut problems)) {
             let mut diagnostic = found;
-            diagnostic.primary.path = "{name}:{file}";
+            diagnostic.primary.path = "{inSource}:{file}";
             Vec.push(mut this.diagnostics, move diagnostic);
           }
         }
@@ -409,7 +422,7 @@ impl PackagesReader = {
       let compiler = compilerLine();
 
       if (line != compiler) {
-        this.error("M0009", "`{name}` is written for the compiler release line {line}, and this compiler ({compilerVersion()}) is of the line {compiler}", via.clone());
+        this.error("M0009", "`{name}` is inSource for the compiler release line {line}, and this compiler ({compilerVersion()}) is of the line {compiler}", via.clone());
       }
     }
 
@@ -419,7 +432,8 @@ impl PackagesReader = {
       }
     }
 
-    OrderedMap.insert(mut this.loaded, name.clone(), Loaded {
+    OrderedMap.insert(mut this.loaded, inSource.clone(), Loaded {
+      name: name.clone();
       identity: identity;
       package: Option.None;
     });
@@ -439,27 +453,33 @@ impl PackagesReader = {
 
     locked.dependencies = names.clone();
     Vec.push(mut this.locked, move locked);
+    let mut visible: Vec<String> = Vec.new();
+
+    for (let inner in names) {
+      Vec.push(mut visible, sourceName(inner));
+    }
+
     let mut modules: Vec<ModuleSource> = Vec.new();
 
-    match (packageModules(name, folder)) {
+    match (packageModules(inSource, folder)) {
       | Ok { value }  => { modules = value; }
       | Err { error } => { this.error("M0011", "`{name}` can't be read: {error}", via.clone()); }
     };
 
     let package = Package {
-      name: name.clone();
+      name: inSource.clone();
       folder: folder;
       fromPath: fromPath;
       manifest: manifest;
-      dependencies: names;
+      dependencies: visible;
       modules: modules;
     };
 
-    if (OrderedMap.getMut(mut this.loaded, name.clone()) is .Some(entry)) {
+    if (OrderedMap.getMut(mut this.loaded, inSource.clone()) is .Some(entry)) {
       entry.package = Option.Some { value: package };
     }
 
-    Vec.push(mut this.order, move name);
+    Vec.push(mut this.order, move inSource);
   }
 
   // The folder of a requirement's package, its identity and its lock entry;

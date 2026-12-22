@@ -328,6 +328,57 @@ test "rejectsAnUnqualifiedTypeOfADependency" {
   assert(pipelineCodes(folder) == "R0007");
 }
 
+// A package whose name holds a `-` (05 §14.01.09 "Requirements"): source
+// writes it with `_`.
+let dashed(folder: str): unit {
+  library(folder, "my-lib", "");
+  write(folder, "my-lib/types/thing.srd", "type Thing = \{ pub n: i32; }\n");
+  depends(folder, pathEntry("my-lib", "../my-lib"));
+  installed(folder);
+}
+
+test "acceptsADependencyWithADashWrittenWithAnUnderscore" {
+  let folder = workspace("acceptsADependencyWithADashWrittenWithAnUnderscore");
+  dashed(folder);
+  write(folder, "app/src/lib.sr", "import my_lib(Thing);\nexport let make(): my_lib:Thing \{ return Thing \{ n: 1 }; }\n");
+  assert(codes(folder) == "");
+  assert(pipelineCodes(folder) == "");
+  let project = loadApp(folder);
+  assert(project.packages.packages[0].modules[0].modulePath[0] == "my_lib");
+}
+
+test "rejectsAnUnqualifiedTypeOfADashedDependencyWithAHintThatParses" {
+  let folder = workspace("rejectsAnUnqualifiedTypeOfADashedDependencyWithAHintThatParses");
+  dashed(folder);
+  write(folder, "app/src/lib.sr", "export let make(): Thing \{ return Thing \{ n: 1 }; }\n");
+  let analysis = analyzeResolved(resolveProject(loadApp(folder)));
+  let mut hinted = false;
+
+  for (let diagnostic in analysis.diagnostics) {
+    if (diagnostic.code == "R0007" && diagnostic.message.contains("`my_lib:Thing`") && diagnostic.message.contains("`import my_lib(Thing);`")) {
+      hinted = true;
+    }
+  }
+
+  assert(hinted);
+}
+
+test "rejectsTwoPackagesWhoseNamesAreOneInSource" {
+  let folder = workspace("rejectsTwoPackagesWhoseNamesAreOneInSource");
+  library(folder, "my-lib", "");
+  library(folder, "my_lib", "");
+  depends(folder, both(pathEntry("my-lib", "../my-lib"), pathEntry("my_lib", "../my_lib")));
+  assert(codes(folder) == "M0013");
+}
+
+test "rejectsADashedKeyThatIsAModuleOfTheProject" {
+  let folder = workspace("rejectsADashedKeyThatIsAModuleOfTheProject");
+  library(folder, "my-lib", "");
+  write(folder, "app/src/my_lib.sr", "export let two(): i32 \{ return 2; }\n");
+  depends(folder, pathEntry("my-lib", "../my-lib"));
+  assert(codes(folder) == "M0015");
+}
+
 test "rejectsAnImportOfANameThatIsNotExported" {
   let folder = workspace("rejectsAnImportOfANameThatIsNotExported");
   shapes(folder);
