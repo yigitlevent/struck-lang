@@ -12,6 +12,26 @@ import project:packages(userCache);
 import project:packages:strings(ioMessage, joinPath, textBytes);
 
 
+// Whether the runtime `struck_rt.c` defines `symbol`: the interpreter runs
+// its own version of it, and the helper isn't linked with the runtime.
+let runtimeDefines(symbol: str): bool {
+  if (!symbol.startsWith("struck_")) {
+    return false;
+  }
+
+  let runtime = String.fromUtf8Lossy(Asset.bytes("runtime/struck_rt.c"));
+
+  for (let line in runtime.split("\n")) {
+    let code = !line.startsWith(" ") && !line.startsWith("/") && !line.startsWith("#");
+
+    if (code && (line.contains(" {symbol}(") || line.contains("*{symbol}("))) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 // What an interpreted run of `module` reaches C through: the C functions
 // the program imports (`imports`, from lowering) and its `export`
 // functions.
@@ -19,7 +39,7 @@ export let bridgePlan(module: IrModule, imports: OrderedMap<String, SourceRange>
   let mut called: Vec<String> = Vec.new();
 
   for (let item in module.externs) {
-    if (OrderedMap.contains(imports, item.symbol.clone()) && !item.symbol.startsWith("struck_")) {
+    if (OrderedMap.contains(imports, item.symbol.clone()) && !runtimeDefines(item.symbol)) {
       Vec.push(mut called, item.symbol.clone());
     }
   }
@@ -27,7 +47,8 @@ export let bridgePlan(module: IrModule, imports: OrderedMap<String, SourceRange>
   let mut exported: Vec<String> = Vec.new();
 
   for (let function in module.functions) {
-    if (function.abi == Abi.C && function.linkage == Linkage.Export && !function.symbol.startsWith("struck_")) {
+    // `struck_handle_row` is lowering's own (04 §12.06).
+    if (function.abi == Abi.C && function.linkage == Linkage.Export && function.symbol != "struck_handle_row") {
       Vec.push(mut exported, function.symbol.clone());
     }
   }
