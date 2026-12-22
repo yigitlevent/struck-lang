@@ -1,6 +1,6 @@
 # terminal
 
-The terminal a Struck program runs in: styled text in as much color as it shows, and the sequences that move the cursor and clear the screen. Linux.
+The terminal a Struck program runs in: styled text in as much color as it shows, the sequences that move the cursor and clear the screen, and the keys, mouse, pastes and focus changes it sends. Linux.
 
 ```sh
 struck package add https://github.com/yigitlevent/struck-lang/tree/main/packages/terminal
@@ -28,5 +28,9 @@ let main() {
 | `style.codes(depth)` | The sequence that turns the style on and anything else off |
 | `terminal:screen` `cursorTo(column, row)`, `clear()`, `clearLine()`, `hideCursor()`, `showCursor()`, `title(text)` | The sequences as text, places from 0, so a frame is built whole and written once |
 | `terminal:screen` `printable(text)` | `text` with its control characters but newlines and tabs replaced. Use it on any text that comes from outside (a file, a name, a reply), which could otherwise send the terminal a sequence |
+| `Decoder.new()`, `decoder.feed(bytes)` | The bytes a terminal sends as `Input`s. How the bytes are cut between reads never changes the inputs, and a sequence it doesn't know is dropped whole |
+| `decoder.isWaiting()`, `decoder.settle()` | Whether something unfinished waits, and what it is when nothing follows: a lone Escape byte is the Escape key only then |
+| `Input` | `Press { press }`, `Mouse { mouse }`, `Paste { text }`, `Focus { gained }` or `Resize { size }`; `input.text()` writes it on one line (`ctrl+c`, `press primary 3,4`) |
+| `KeyPress`, `Key`, `Modifiers` | A key and the modifiers held. With a key that types something, a terminal tells Control and Alt but not Shift, and sends the same bytes for Ctrl+I and Tab, and for Ctrl+M and Enter |
 
 Releases are tagged `terminal-v<version>`. Before 1.0, a new minor version may break a project that uses this package.

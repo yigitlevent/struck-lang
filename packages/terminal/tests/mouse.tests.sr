@@ -1,0 +1,132 @@
+import test_helpers(after, inputsOf, written);
+
+
+test "a press, a drag and a release" {
+  assert(inputsOf("\u{1B}[<0;4;5M\u{1B}[<32;5;5M\u{1B}[<0;5;5m")
+    == String.from("press primary 3,4 drag primary 4,4 release primary 4,4"));
+
+  assert(inputsOf("\u{1B}[<1;1;1M\u{1B}[<2;1;1M")
+    == String.from("press middle 0,0 press secondary 0,0"));
+}
+
+test "a move with no button, and the wheel, with modifiers" {
+  assert(inputsOf("\u{1B}[<35;1;2M") == String.from("move 0,1"));
+
+  assert(inputsOf("\u{1B}[<64;1;1M\u{1B}[<65;1;1M")
+    == String.from("wheel 0,-1 at 0,0 wheel 0,1 at 0,0"));
+
+  assert(inputsOf("\u{1B}[<66;1;1M\u{1B}[<67;1;1M")
+    == String.from("wheel -1,0 at 0,0 wheel 1,0 at 0,0"));
+
+  assert(inputsOf("\u{1B}[<28;1;1M") == String.from("ctrl+alt+shift+press primary 0,0"));
+}
+
+test "a column past 223, and reports that mean nothing" {
+  assert(inputsOf("\u{1B}[<0;400;300M") == String.from("press primary 399,299"));
+
+  assert(inputsOf("\u{1B}[<0;0;1Ma\u{1B}[<0;1Mb\u{1B}[<128;1;1Mc\u{1B}[<64;1;1md")
+    == String.from("a b c d"));
+}
+
+test "the focus comes and goes" {
+  assert(inputsOf("\u{1B}[I\u{1B}[O") == String.from("focus blur"));
+}
+
+test "a paste is one input, its lines ended by a newline" {
+  assert(inputsOf("\u{1B}[200~a\rb\r\nc\nd\u{1B}[201~e") == String.from("paste \"a\nb\nc\nd\" e"));
+  assert(inputsOf("\u{1B}[200~\u{1B}[201~") == String.from("paste \"\""));
+  assert(inputsOf("\u{1B}[201~a") == String.from("a"));
+}
+
+test "a sequence in a paste is text of the paste" {
+  assert(inputsOf("\u{1B}[200~x\u{1B}[Ay\u{3}\u{1B}[201~")
+    == String.from("paste \"x\u{1B}[Ay\u{3}\""));
+}
+
+test "a paste cut between reads waits for its end, and is not settled" {
+  let mut decoder = Decoder.new();
+  assert(after(mut decoder, "\u{1B}[200~one\u{1B}[20") == String.new());
+  assert(!decoder.isWaiting() && Vec.len(decoder.settle()) == 0);
+  assert(after(mut decoder, "1~two") == String.from("paste \"one\" t w o"));
+}
+
+// A byte that sequences are made of more often than any.
+let pick(mut random: Random): u8 {
+  let common: Array<u8, 24> = [
+    27,
+    27,
+    27,
+    91,
+    91,
+    79,
+    60,
+    59,
+    48,
+    49,
+    50,
+    126,
+    77,
+    109,
+    65,
+    90,
+    93,
+    80,
+    92,
+    7,
+    195,
+    169,
+    13,
+    97,
+  ];
+
+  let n = random.next();
+
+  if (n % 4 == 0) {
+    return u8.fromLossy(n / 4 % 256);
+  }
+
+  return common[usize.fromLossy(n / 4 % 24)];
+}
+
+test "any bytes, cut anywhere, give the inputs of the whole" {
+  let mut random = Random.fromSeed(41);
+
+  for (let round in 0..300) {
+    let mut bytes: Vec<u8> = Vec.new();
+    let count = usize.fromLossy(random.next() % 40);
+
+    if (random.next() % 5 == 0) {
+      let start: Array<u8, 6> = [27, 91, 50, 48, 48, 126];
+
+      for (let index in 0..6) {
+        Vec.push(mut bytes, start[index]);
+      }
+    }
+
+    for (let index in 0..count) {
+      Vec.push(mut bytes, pick(mut random));
+    }
+
+    let mut whole = Decoder.new();
+    let wanted = written(whole.feed(bytes));
+    let mut cut = Decoder.new();
+    let mut inputs: Vec<Input> = Vec.new();
+    let mut part: Vec<u8> = Vec.new();
+
+    for (let index in 0..Vec.len(bytes)) {
+      Vec.push(mut part, bytes[index]);
+
+      if (random.next() % 3 == 0) {
+        let some = cut.feed(part);
+        Vec.extend(mut inputs, move some);
+        Vec.clear(mut part);
+      }
+    }
+
+    let last = cut.feed(part);
+    Vec.extend(mut inputs, move last);
+    assert(written(inputs) == wanted);
+    assert(written(cut.settle()) == written(whole.settle()));
+    assert(!cut.isWaiting());
+  }
+}
