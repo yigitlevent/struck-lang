@@ -4,14 +4,16 @@
 // A generic body is checked once, with a type parameter `R` as a type that
 // holds no view. Where a callable gives the `R`, `f(s)` with `f: Fn(String)
 // -> R`, the value views `s` once `R` is a view, and the body may return it
-// past `s` or write `s` while it is used. So a body that calls such a
-// callable is built a second time with `R` read as a view; what that build
-// refuses and the first one accepts marks `R`. A use that gives a marked
-// parameter a type that may hold a view is O0005.
+// past `s` or write `s` while it is used. A trait's method gives such a value
+// too: an `R` of `T: Make<R>`, or the associated type `T.Out`. So a body that
+// may call one is built a second time with `R` read as a view; what that
+// build refuses and the first one accepts marks `R`. A use that gives a
+// marked type one that may hold a view is O0005.
 import ownership:build(boxArguments, buildFunction, holdsArena, nestedFunction, typeHoldsReference);
 import ownership:setup(hasReceiverParameter, implTarget, mentionedParameters);
 import project:prelude(preludeModule);
-import typecheck(displayType);
+import typecheck(displayType, methodOwner);
+import typecheck:defaults(defaultParameters);
 import typecheck:generics(substitute);
 import workers(checkThreads, inParallel);
 
@@ -51,38 +53,152 @@ let anyMayHoldView(types: Vec<Type>): bool {
   return false;
 }
 
-// Adds the type parameters a value of `ty` holds a value of.
-let heldParameters(ty: Type, mut found: OrderedSet<NodeKey>): unit {
+// The type parameter the opaque type `ty` stands on: `T` of `T` and of
+// `T.Out`.
+let rootOf(ty: Type): Option<NodeKey> {
   if (ty is Parameter { node: node, name: _, bounds: _ }) {
-    OrderedSet.insert(mut found, node);
+    return Option.Some(node);
+  }
+
+  if (ty is Projection { base: base, traitKey: _, arguments: _, associated: _ }) {
+    return rootOf(base);
+  }
+
+  return Option.None;
+}
+
+// Adds the type parameters, and the associated types of them, that a value
+// of `ty` holds a value of.
+let heldOpaque(ty: Type, mut found: Vec<Type>): unit {
+  if (Option.isSome(rootOf(ty))) {
+    Vec.push(mut found, ty.clone());
   }
 
   if (ty is Named { key: _, arguments: arguments }) {
     for (let argument in arguments) {
-      heldParameters(argument, mut found);
+      heldOpaque(argument, mut found);
     }
   }
 
   if (ty is Tuple { elements: elements }) {
     for (let element in elements) {
-      heldParameters(element, mut found);
+      heldOpaque(element, mut found);
     }
   }
 
   if (ty is Reference { mutable: _, target: target }) {
-    heldParameters(target, mut found);
+    heldOpaque(target, mut found);
   }
+}
+
+// Adds the associated types of type parameters written anywhere in `ty`.
+let projectionsIn(ty: Type, mut found: Vec<Type>): unit {
+  if (ty is Projection { base: _, traitKey: _, arguments: _, associated: _ }) {
+    if (Option.isSome(rootOf(ty))) {
+      Vec.push(mut found, ty.clone());
+    }
+  }
+
+  if (ty is Named { key: _, arguments: arguments }) {
+    for (let argument in arguments) {
+      projectionsIn(argument, mut found);
+    }
+  }
+
+  if (ty is Tuple { elements: elements }) {
+    for (let element in elements) {
+      projectionsIn(element, mut found);
+    }
+  }
+
+  if (ty is Reference { mutable: _, target: target }) {
+    projectionsIn(target, mut found);
+  }
+
+  if (ty is Function { parameters: _, result: result }) {
+    projectionsIn(result, mut found);
+  }
+}
+
+// `ty` with each associated type of `viewed`, by the parameter it stands on,
+// read as a view.
+let viewProjections(ty: Type, viewed: UnorderedMap<NodeKey, Vec<Type>>): Type {
+  if (ty is Projection { base: _, traitKey: _, arguments: _, associated: _ }) {
+    if (rootOf(ty) is .Some(root)) {
+      if (UnorderedMap.get(viewed, root) is .Some(projections)) {
+        for (let projection in projections) {
+          if (projection == ty) {
+            return Type.Reference { mutable: false; target: Box.new(ty.clone()) };
+          }
+        }
+      }
+    }
+  }
+
+  if (ty is Named { key: key, arguments: arguments }) {
+    return Type.Named { key: key.clone(); arguments: viewAll(arguments, viewed) };
+  }
+
+  if (ty is Tuple { elements: elements }) {
+    return Type.Tuple { elements: viewAll(elements, viewed) };
+  }
+
+  if (ty is Reference { mutable: mutable, target: target }) {
+    return Type.Reference { mutable: mutable; target: Box.new(viewProjections(target, viewed)) };
+  }
+
+  if (ty is Function { parameters: parameters, result: result }) {
+    return Type.Function {
+      parameters: viewAll(parameters, viewed);
+      result: Box.new(viewProjections(result, viewed));
+    };
+  }
+
+  return ty.clone();
+}
+
+let viewAll(types: Vec<Type>, viewed: UnorderedMap<NodeKey, Vec<Type>>): Vec<Type> {
+  let mut all: Vec<Type> = Vec.new();
+
+  for (let ty in types) {
+    Vec.push(mut all, viewProjections(ty, viewed));
+  }
+
+  return all;
+}
+
+// `ty` with what `viewed` names read as views.
+let asViewed(ty: Type, viewed: ViewedTypes): Type {
+  if (UnorderedMap.len(viewed.projections) == 0) {
+    return substitute(ty, viewed.parameters);
+  }
+
+  return substitute(viewProjections(ty, viewed.projections), viewed.parameters);
 }
 
 // Adds the positions in `nodes` of the parameters the callables in `ty`
 // give.
 let givenByType(ty: Type, nodes: Vec<NodeKey>, mut given: OrderedSet<usize>): unit {
-  if (ty is DynamicFunction { parameters: _, result: result, effects: _, capabilities: _ }) {
-    let mut held: OrderedSet<NodeKey> = OrderedSet.new();
-    heldParameters(result, mut held);
+  let mut held: Vec<Type> = Vec.new();
 
+  if (ty is DynamicFunction { parameters: _, result: result, effects: _, capabilities: _ }) {
+    heldOpaque(result, mut held);
+  }
+
+  if (ty is DynamicTrait { traitKey: _, arguments: arguments, associated: associated, effects: _, capabilities: _ }) {
+    for (let argument in arguments) {
+      heldOpaque(argument, mut held);
+    }
+
+    for (let pair in associated) {
+      let (_, bound) = pair.clone();
+      heldOpaque(bound, mut held);
+    }
+  }
+
+  for (let opaque in held) {
     for (let at in 0..Vec.len(nodes)) {
-      if (OrderedSet.contains(held, nodes[at])) {
+      if (rootOf(opaque) == Option.Some(nodes[at])) {
         OrderedSet.insert(mut given, at);
       }
     }
@@ -105,6 +221,18 @@ let givenByType(ty: Type, nodes: Vec<NodeKey>, mut given: OrderedSet<usize>): un
   }
 }
 
+// Adds the parameters the trait `expression` names is given: `R` of
+// `Make<R>` and of `Make<Out = R>`.
+let mentionedByTrait(project: ResolvedProject, module: ResolvedModule, expression: TypeExpression, nodes: Vec<NodeKey>, mut given: OrderedSet<usize>): unit {
+  for (let argument in expression.arguments) {
+    mentionedParameters(project.referenceIndex, module.id, argument, nodes, mut given);
+  }
+
+  for (let bound in expression.associated) {
+    mentionedParameters(project.referenceIndex, module.id, bound.ty, nodes, mut given);
+  }
+}
+
 // Adds the positions in `nodes` of the parameters a callable written in
 // `expression` gives. A user type may hold a callable, so each parameter it
 // is given counts.
@@ -118,6 +246,12 @@ let givenByWritten(project: ResolvedProject, aliases: NodeMap<Type>, module: Res
 
   if (expression.callable is .Some(callable)) {
     mentionedParameters(project.referenceIndex, module.id, callable.result, nodes, mut given);
+    return;
+  }
+
+  // A `dyn Make<R>`'s methods may give an `R`.
+  if (expression.dynamic) {
+    mentionedByTrait(project, module, expression, nodes, mut given);
     return;
   }
 
@@ -135,11 +269,14 @@ let givenByWritten(project: ResolvedProject, aliases: NodeMap<Type>, module: Res
   }
 }
 
-// Adds what the `Fn` bounds among `bounds` give.
+// Adds what the callables and the traits among `bounds` give.
 let givenByBounds(project: ResolvedProject, module: ResolvedModule, bounds: Vec<TypeExpression>, nodes: Vec<NodeKey>, mut given: OrderedSet<usize>): unit {
   for (let bound in bounds) {
     if (bound.callable is .Some(callable)) {
       mentionedParameters(project.referenceIndex, module.id, callable.result, nodes, mut given);
+    }
+    else {
+      mentionedByTrait(project, module, bound, nodes, mut given);
     }
   }
 }
@@ -208,6 +345,7 @@ let addMethod(mut bodies: Vec<GenericBody>, mut places: OrderedMap<(SymbolKey, S
       method: Option.None;
       nodes: Vec.new();
       given: OrderedSet.new();
+      projections: Vec.new();
     });
   }
 
@@ -220,6 +358,38 @@ let addMethod(mut bodies: Vec<GenericBody>, mut places: OrderedMap<(SymbolKey, S
   if (Option.isSome(method)) {
     bodies[at].declaration = declaration;
     bodies[at].method = method;
+  }
+}
+
+// Adds each default body of a trait: `Self`'s other methods may give its
+// parameters and its associated types, which are type parameters there.
+let addDefaults(mut bodies: Vec<GenericBody>, module: ResolvedModule, traitDeclaration: TraitDeclaration, place: (usize, usize)): unit {
+  let (moduleIndex, declaration) = place.clone();
+  let mut nodes: Vec<NodeKey> = Vec.new();
+  let mut given: OrderedSet<usize> = OrderedSet.new();
+
+  let parameters = defaultParameters(traitDeclaration);
+
+  for (let parameter in parameters) {
+    // `Self`, the first, is no result's type but the receiver's.
+    if (Vec.len(nodes) != 0) {
+      OrderedSet.insert(mut given, Vec.len(nodes));
+    }
+
+    Vec.push(mut nodes, module.key(parameter.id));
+  }
+
+  for (let at in 0..Vec.len(traitDeclaration.methods)) {
+    if (Option.isSome(traitDeclaration.methods[at].body)) {
+      Vec.push(mut bodies, GenericBody {
+        module: moduleIndex;
+        declaration: declaration;
+        method: Option.Some(at);
+        nodes: Vec.from([nodes.clone()]);
+        given: given.clone();
+        projections: Vec.new();
+      });
+    }
   }
 }
 
@@ -245,6 +415,7 @@ let genericBodies(project: ResolvedProject, aliases: NodeMap<Type>): Vec<Generic
             method: Option.None;
             nodes: Vec.from([nodes]);
             given: given;
+            projections: Vec.new();
           });
         }
       }
@@ -264,6 +435,9 @@ let genericBodies(project: ResolvedProject, aliases: NodeMap<Type>): Vec<Generic
             addMethod(mut bodies, mut places, (owner.clone(), method.name.clone()), move nodes, given, (moduleIndex, declarationIndex, written));
           }
         }
+      }
+      else if (kind is .Trait { declaration: traitDeclaration }) {
+        addDefaults(mut bodies, module, traitDeclaration, (moduleIndex, declarationIndex));
       }
     }
   }
@@ -286,12 +460,17 @@ let functionOf(project: ResolvedProject, body: GenericBody): Option<View<Functio
     }
   }
 
+  if (kind is .Trait { declaration: traitDeclaration }) {
+    if (body.method is .Some(at)) {
+      return Option.Some(traitDeclaration.methods[at]);
+    }
+  }
+
   return Option.None;
 }
 
-// `types` with each parameter of `viewed` read as a view, in the modules
-// `modules`.
-let viewedTypes(project: ResolvedProject, types: TypeCheckOutput, viewed: UnorderedMap<NodeKey, Type>, modules: OrderedSet<usize>): TypeCheckOutput {
+// `types` with what `viewed` names read as views, in the modules `modules`.
+let viewedTypes(project: ResolvedProject, types: TypeCheckOutput, viewed: ViewedTypes, modules: OrderedSet<usize>): TypeCheckOutput {
   let mut read = types.clone();
 
   for (let at in OrderedSet.items(modules)) {
@@ -304,7 +483,7 @@ let viewedTypes(project: ResolvedProject, types: TypeCheckOutput, viewed: Unorde
       Vec.push(mut items, TypedExpression {
         node: item.node;
         range: item.range.clone();
-        ty: substitute(item.ty, viewed);
+        ty: asViewed(item.ty, viewed);
       });
     }
 
@@ -314,7 +493,7 @@ let viewedTypes(project: ResolvedProject, types: TypeCheckOutput, viewed: Unorde
     let localTypes: View<OrderedMap<NodeKey, Type>> = localPart;
 
     for (let entry in OrderedMap.entries(localTypes)) {
-      OrderedMap.insert(mut locals, entry.key, substitute(entry.value, viewed));
+      OrderedMap.insert(mut locals, entry.key, asViewed(entry.value, viewed));
     }
 
     NodeMap.setPart(mut read.localTypes, at, Arc.new(move locals));
@@ -327,7 +506,7 @@ let viewedTypes(project: ResolvedProject, types: TypeCheckOutput, viewed: Unorde
 
       for (let pair in entry.value) {
         let (parameter, given) = pair.clone();
-        Vec.push(mut pairs, (parameter, substitute(given, viewed)));
+        Vec.push(mut pairs, (parameter, asViewed(given, viewed)));
       }
 
       OrderedMap.insert(mut uses, entry.key, move pairs);
@@ -367,68 +546,219 @@ let refusals(project: ResolvedProject, types: TypeCheckOutput, context: Ownershi
   return Refusals { found: refused; scalars: scalars };
 }
 
-// Adds the parameter of `body` at `position`, in each of its declarations,
-// read as a view.
-let addViewed(project: ResolvedProject, body: GenericBody, position: usize, mut viewed: UnorderedMap<NodeKey, Type>): unit {
-  for (let nodes in body.nodes) {
-    if (position < Vec.len(nodes)) {
-      if (NodeMap.get(project.typeParameters, nodes[position]) is .Some(info)) {
-        let parameter = Type.Parameter {
-          node: nodes[position];
-          name: info.name.clone();
-          bounds: info.bounds.clone();
-        };
+// What `body` may get from a callable or a trait, each as every one of its
+// declarations writes it.
+let candidates(project: ResolvedProject, body: GenericBody): Vec<Vec<Type>> {
+  let mut all: Vec<Vec<Type>> = Vec.new();
 
-        UnorderedMap.insert(mut viewed, nodes[position], Type.Reference {
-          mutable: false;
-          target: Box.new(move parameter);
-        });
+  for (let position in OrderedSet.items(body.given)) {
+    let mut forms: Vec<Type> = Vec.new();
+
+    for (let nodes in body.nodes) {
+      if (position < Vec.len(nodes)) {
+        Vec.push(mut forms, parameterAt(project, nodes[position]));
+      }
+    }
+
+    Vec.push(mut all, move forms);
+  }
+
+  for (let projection in body.projections) {
+    let mut forms: Vec<Type> = Vec.from([projection.clone()]);
+
+    let others = renamings(project, body, projection);
+
+    for (let other in others) {
+      Vec.push(mut forms, substitute(projection, other));
+    }
+
+    Vec.push(mut all, move forms);
+  }
+
+  return all;
+}
+
+// The type parameter declared at `node`, as a type.
+let parameterAt(project: ResolvedProject, node: NodeKey): Type {
+  if (NodeMap.get(project.typeParameters, node) is .Some(info)) {
+    return Type.Parameter { node: node; name: info.name.clone(); bounds: info.bounds.clone() };
+  }
+
+  return Type.Parameter { node: node; name: String.from("T"); bounds: Vec.new() };
+}
+
+// From the declaration of `body` that has the parameter `ty` stands on, to
+// the parameters of each other one: they agree by position.
+let renamings(project: ResolvedProject, body: GenericBody, ty: Type): Vec<UnorderedMap<NodeKey, Type>> {
+  let mut all: Vec<UnorderedMap<NodeKey, Type>> = Vec.new();
+  let .Some(root) = rootOf(ty) else { return all; };
+
+  for (let nodes in body.nodes) {
+    if (hasNode(nodes, root)) {
+      for (let others in body.nodes) {
+        if (!hasNode(others, root)) {
+          Vec.push(mut all, renaming(project, nodes, others));
+        }
+      }
+    }
+  }
+
+  return all;
+}
+
+let hasNode(nodes: Vec<NodeKey>, node: NodeKey): bool {
+  for (let known in nodes) {
+    if (known == node) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Each parameter of `nodes` as the one of `others` at its position.
+let renaming(project: ResolvedProject, nodes: Vec<NodeKey>, others: Vec<NodeKey>): UnorderedMap<NodeKey, Type> {
+  let mut map: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+
+  for (let at in 0..Vec.len(nodes)) {
+    if (at < Vec.len(others)) {
+      UnorderedMap.insert(mut map, nodes[at], parameterAt(project, others[at]));
+    }
+  }
+
+  return map;
+}
+
+// Finds the associated types of `bodies`' type parameters that the
+// expressions of their modules have.
+let addProjections(types: TypeCheckOutput, project: ResolvedProject, mut bodies: Vec<GenericBody>): unit {
+  let mut owners: OrderedMap<NodeKey, usize> = OrderedMap.new();
+  let mut modules: OrderedSet<usize> = OrderedSet.new();
+
+  for (let at in 0..Vec.len(bodies)) {
+    OrderedSet.insert(mut modules, bodies[at].module);
+
+    for (let nodes in bodies[at].nodes) {
+      for (let node in nodes) {
+        OrderedMap.insert(mut owners, node, at);
+      }
+    }
+  }
+
+  for (let module in OrderedSet.items(modules)) {
+    let part = FileVec.part(types.expressions, project.modules[module].sourcePath);
+    let items: View<Vec<TypedExpression>> = part;
+    let mut found: Vec<Type> = Vec.new();
+
+    for (let item in items) {
+      projectionsIn(item.ty, mut found);
+    }
+
+    for (let projection in found) {
+      if (rootOf(projection) is .Some(root)) {
+        if (OrderedMap.get(owners, root) is .Some(owner)) {
+          if (!hasType(bodies[owner].projections, projection)) {
+            Vec.push(mut bodies[owner].projections, projection.clone());
+          }
+        }
       }
     }
   }
 }
 
-// Marks the parameter of `body` at `position`, in each of its declarations.
-let mark(body: GenericBody, position: usize, why: OwnedParameter, mut marked: OrderedMap<NodeKey, OwnedParameter>): bool {
-  let mut changed = false;
-
-  for (let nodes in body.nodes) {
-    if (position < Vec.len(nodes) && !OrderedMap.contains(marked, nodes[position])) {
-      OrderedMap.insert(mut marked, nodes[position], why.clone());
-      changed = true;
+let hasType(types: Vec<Type>, ty: Type): bool {
+  for (let known in types) {
+    if (known == ty) {
+      return true;
     }
   }
 
-  return changed;
+  return false;
 }
 
-// Marks the parameter at `position` of each body of `round` that refuses
-// it as a view.
-let markRefused(project: ResolvedProject, types: TypeCheckOutput, mut context: OwnershipContext, bodies: Vec<GenericBody>, round: Vec<usize>, position: usize, mut marked: OrderedMap<NodeKey, OwnedParameter>): unit {
-  let mut viewed: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
-  let mut modules: OrderedSet<usize> = OrderedSet.new();
+// Marks the opaque type of `why`; whether it wasn't.
+let mark(mut marked: OrderedMap<NodeKey, Vec<OwnedParameter>>, why: OwnedParameter): bool {
+  let .Some(root) = rootOf(why.ty) else { return false; };
 
-  for (let at in round) {
-    addViewed(project, bodies[at], position, mut viewed);
-    OrderedSet.insert(mut modules, bodies[at].module);
+  if (OrderedMap.get(marked, root) is .Some(reasons)) {
+    for (let known in reasons) {
+      if (known.ty == why.ty) {
+        return false;
+      }
+    }
+  }
+
+  if (OrderedMap.getMut(mut marked, root) is .Some(reasons)) {
+    Vec.push(mut reasons, why.clone());
+    return true;
+  }
+
+  OrderedMap.insert(mut marked, root, Vec.from([why.clone()]));
+  return true;
+}
+
+// Marks the candidate at `round` of each body that refuses it as a view.
+let markRefused(project: ResolvedProject, types: TypeCheckOutput, mut context: OwnershipContext, bodies: Vec<GenericBody>, views: Vec<Vec<Vec<Type>>>, round: usize, mut marked: OrderedMap<NodeKey, Vec<OwnedParameter>>): unit {
+  let mut viewed = ViewedTypes { parameters: UnorderedMap.new(); projections: UnorderedMap.new() };
+  let mut modules: OrderedSet<usize> = OrderedSet.new();
+  let mut built: Vec<usize> = Vec.new();
+
+  for (let at in 0..Vec.len(bodies)) {
+    if (round < Vec.len(views[at])) {
+      for (let form in views[at][round]) {
+        addViewed(form, mut viewed);
+      }
+
+      OrderedSet.insert(mut modules, bodies[at].module);
+      Vec.push(mut built, at);
+    }
   }
 
   let read = viewedTypes(project, types, viewed, modules);
   let kept = Mem.replace(mut context.lookups.expressions, FileVec.sharedParts(read.expressions));
 
   // 04 §11.01.03 "Parallel checking": each body is built on its own.
-  let found = inParallel(checkThreads(), Vec.len(round), (at: usize) => {
-    return refusedView(project, read, context, bodies[round[at]]);
+  let found = inParallel(checkThreads(), Vec.len(built), (at: usize) => {
+    return refusedView(project, read, context, bodies[built[at]]);
   });
 
   context.lookups.expressions = kept;
 
-  for (let at in 0..Vec.len(round)) {
+  for (let at in 0..Vec.len(built)) {
     // A body with an error of its own says enough.
-    if (found[at] is .Some(why) && accepted(project, types, context, bodies[round[at]])) {
-      let _ = mark(bodies[round[at]], position, why, mut marked);
+    if (found[at] is .Some(refusal) && accepted(project, types, context, bodies[built[at]])) {
+      let (range, scalars) = refusal.clone();
+
+      for (let form in views[built[at]][round]) {
+        let _ = mark(mut marked, OwnedParameter {
+          ty: form.clone();
+          range: range.clone();
+          scalars: scalars.clone();
+        });
+      }
     }
   }
+}
+
+// Reads the opaque type `ty` as a view.
+let addViewed(ty: Type, mut viewed: ViewedTypes): unit {
+  let .Some(root) = rootOf(ty) else { return; };
+
+  if (ty is Parameter { node: _, name: _, bounds: _ }) {
+    UnorderedMap.insert(mut viewed.parameters, root, Type.Reference {
+      mutable: false;
+      target: Box.new(ty.clone());
+    });
+
+    return;
+  }
+
+  if (UnorderedMap.getMut(mut viewed.projections, root) is .Some(known)) {
+    Vec.push(mut known, ty.clone());
+    return;
+  }
+
+  UnorderedMap.insert(mut viewed.projections, root, Vec.from([ty.clone()]));
 }
 
 // Whether `body` is accepted with its type parameters read as such.
@@ -438,16 +768,17 @@ let accepted(project: ResolvedProject, types: TypeCheckOutput, context: Ownershi
   return Vec.len(plain.found) == 0;
 }
 
-// Why `body` refuses the parameter `read` reads as a view. `context` holds
+// Where `body` refuses what `read` reads as a view, and the scalars it can't
+// view; none for any view. `context` holds
 // the expressions of `read`.
-let refusedView(project: ResolvedProject, read: TypeCheckOutput, context: OwnershipContext, body: GenericBody): Option<OwnedParameter> {
+let refusedView(project: ResolvedProject, read: TypeCheckOutput, context: OwnershipContext, body: GenericBody): Option<(SourceRange, Vec<Type>)> {
   let function = functionOf(project, body) |> try;
   let module: View<ResolvedModule> = project.modules[body.module];
   let hasReceiver = hasReceiverParameter(function);
   let any = refusals(project, read, context, module, function, hasReceiver, Viewing.WithoutScalars);
 
   if (Vec.len(any.found) != 0) {
-    return Option.Some(OwnedParameter { range: any.found[0].clone(); scalars: Vec.new() });
+    return Option.Some((any.found[0].clone(), Vec.new()));
   }
 
   if (Vec.len(any.scalars) == 0) {
@@ -457,43 +788,43 @@ let refusedView(project: ResolvedProject, read: TypeCheckOutput, context: Owners
   let counted = refusals(project, read, context, module, function, hasReceiver, Viewing.WithScalars);
 
   if (Vec.len(counted.found) != 0) {
-    return Option.Some(OwnedParameter { range: counted.found[0].clone(); scalars: any.scalars });
+    return Option.Some((counted.found[0].clone(), any.scalars));
   }
 
   return Option.None;
 }
 
-// Marks each type parameter whose generic body lets a view it stands for
-// outlive what it views, with the place that does, and then each one given
-// to a marked parameter.
-export let ownedParameters(project: ResolvedProject, types: TypeCheckOutput, mut context: OwnershipContext): OrderedMap<NodeKey, OwnedParameter> {
-  let mut marked: OrderedMap<NodeKey, OwnedParameter> = OrderedMap.new();
-  let bodies = genericBodies(project, types.aliasExpansions);
-  // The bodies to build for each position: one parameter of a body at a
-  // time, so an error names its parameter.
-  let mut rounds: Vec<Vec<usize>> = Vec.new();
+// Marks each type parameter, or associated type of one, whose generic body
+// lets a view it stands for outlive what it views, with the place that does,
+// and then each one given to a marked one.
+export let ownedParameters(project: ResolvedProject, types: TypeCheckOutput, mut context: OwnershipContext): OrderedMap<NodeKey, Vec<OwnedParameter>> {
+  let mut marked: OrderedMap<NodeKey, Vec<OwnedParameter>> = OrderedMap.new();
+  let mut bodies = genericBodies(project, types.aliasExpansions);
+  addProjections(types, project, mut bodies);
+  // Each body's candidates. One at a time is read as a view, so an error
+  // names the one it is about.
+  let mut views: Vec<Vec<Vec<Type>>> = Vec.new();
+  let mut rounds: usize = 0;
 
-  for (let at in 0..Vec.len(bodies)) {
-    let body: View<GenericBody> = bodies[at];
+  for (let body in bodies) {
     let module: View<ResolvedModule> = project.modules[body.module];
+    let mut own: Vec<Vec<Type>> = Vec.new();
 
     if (functionOf(project, body) is .Some(function)) {
       if (!types.broken.file(module.sourcePath) && !context.lookups.skips(project, types, module.id, function.span.start)) {
-        for (let position in OrderedSet.items(body.given)) {
-          while (Vec.len(rounds) <= position) {
-            Vec.push(mut rounds, Vec.new());
-          }
-
-          Vec.push(mut rounds[position], at);
-        }
+        own = candidates(project, body);
       }
     }
+
+    if (Vec.len(own) > rounds) {
+      rounds = Vec.len(own);
+    }
+
+    Vec.push(mut views, move own);
   }
 
-  for (let position in 0..Vec.len(rounds)) {
-    if (Vec.len(rounds[position]) != 0) {
-      markRefused(project, types, mut context, bodies, rounds[position], position, mut marked);
-    }
+  for (let round in 0..rounds) {
+    markRefused(project, types, mut context, bodies, views, round, mut marked);
   }
 
   let mut changed = OrderedMap.len(marked) != 0;
@@ -502,48 +833,26 @@ export let ownedParameters(project: ResolvedProject, types: TypeCheckOutput, mut
     changed = markGivers(types, mut marked);
 
     for (let body in bodies) {
-      changed = markDeclarations(body, mut marked) || changed;
+      changed = markDeclarations(project, body, mut marked) || changed;
     }
   }
 
   return marked;
 }
 
-// Marks each parameter of `body` that one of its declarations has marked.
-let markDeclarations(body: GenericBody, mut marked: OrderedMap<NodeKey, OwnedParameter>): bool {
-  let mut changed = false;
-
-  for (let nodes in body.nodes) {
-    for (let at in 0..Vec.len(nodes)) {
-      let mut found: Option<OwnedParameter> = Option.None;
-
-      if (OrderedMap.get(marked, nodes[at]) is .Some(why)) {
-        found = Option.Some(why.clone());
-      }
-
-      if (found is .Some(why)) {
-        changed = mark(body, at, why, mut marked) || changed;
-      }
-    }
+// Marks what each of `body`'s declarations has marked in the others.
+let markDeclarations(project: ResolvedProject, body: GenericBody, mut marked: OrderedMap<NodeKey, Vec<OwnedParameter>>): bool {
+  if (Vec.len(body.nodes) < 2) {
+    return false;
   }
 
-  return changed;
-}
+  let mut found: Vec<OwnedParameter> = Vec.new();
 
-// Marks each type parameter given to a marked one, whether there was one.
-let markGivers(types: TypeCheckOutput, mut marked: OrderedMap<NodeKey, OwnedParameter>): bool {
-  let mut givers: Vec<(NodeKey, OwnedParameter)> = Vec.new();
-
-  for (let entry in NodeMap.entries(types.typeArguments)) {
-    for (let pair in entry.value) {
-      let (parameter, given) = pair.clone();
-
-      if (OrderedMap.get(marked, parameter) is .Some(why)) {
-        let mut held: OrderedSet<NodeKey> = OrderedSet.new();
-        heldParameters(given, mut held);
-
-        for (let node in OrderedSet.items(held)) {
-          Vec.push(mut givers, (node.clone(), why.clone()));
+  for (let nodes in body.nodes) {
+    for (let node in nodes) {
+      if (OrderedMap.get(marked, node) is .Some(reasons)) {
+        for (let why in reasons) {
+          Vec.push(mut found, why.clone());
         }
       }
     }
@@ -551,13 +860,64 @@ let markGivers(types: TypeCheckOutput, mut marked: OrderedMap<NodeKey, OwnedPara
 
   let mut changed = false;
 
-  for (let giver in Vec.drain(mut givers)) {
-    let (node, why) = giver;
+  for (let why in found) {
+    let others = renamings(project, body, why.ty);
 
-    if (!OrderedMap.contains(marked, node)) {
-      OrderedMap.insert(mut marked, node, move why);
-      changed = true;
+    for (let other in others) {
+      let renamed = OwnedParameter {
+        ty: substitute(why.ty, other);
+        range: why.range.clone();
+        scalars: why.scalars.clone();
+      };
+
+      changed = mark(mut marked, renamed) || changed;
     }
+  }
+
+  return changed;
+}
+
+// The type arguments of a use, by parameter.
+let argumentMap(pairs: Vec<(NodeKey, Type)>): UnorderedMap<NodeKey, Type> {
+  let mut map: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+
+  for (let pair in pairs) {
+    let (parameter, given) = pair.clone();
+    UnorderedMap.insert(mut map, parameter, move given);
+  }
+
+  return map;
+}
+
+// Marks each opaque type given to a marked one, whether there was one.
+let markGivers(types: TypeCheckOutput, mut marked: OrderedMap<NodeKey, Vec<OwnedParameter>>): bool {
+  let mut givers: Vec<OwnedParameter> = Vec.new();
+
+  for (let entry in NodeMap.entries(types.typeArguments)) {
+    for (let pair in entry.value) {
+      let (parameter, _) = pair.clone();
+
+      if (OrderedMap.get(marked, parameter) is .Some(reasons)) {
+        for (let why in reasons) {
+          let mut held: Vec<Type> = Vec.new();
+          heldOpaque(types.instantiate(why.ty, argumentMap(entry.value)), mut held);
+
+          for (let ty in held) {
+            Vec.push(mut givers, OwnedParameter {
+              ty: ty.clone();
+              range: why.range.clone();
+              scalars: why.scalars.clone();
+            });
+          }
+        }
+      }
+    }
+  }
+
+  let mut changed = false;
+
+  for (let giver in givers) {
+    changed = mark(mut marked, giver) || changed;
   }
 
   return changed;
@@ -603,8 +963,8 @@ let anyRefused(why: OwnedParameter, types: Vec<Type>): bool {
   return false;
 }
 
-// O0005 for each use in `module` that gives a marked type parameter a type
-// that may hold a view.
+// O0005 for each use in `module` that gives a marked type one that may hold
+// a view, and for each impl there that takes a default body with such a type.
 export let checkOwnedParameters(project: ResolvedProject, types: TypeCheckOutput, context: OwnershipContext, module: ResolvedModule, mut diagnostics: Vec<Diagnostic>): unit {
   if (OrderedMap.len(context.ownedParameters) == 0) {
     return;
@@ -615,24 +975,97 @@ export let checkOwnedParameters(project: ResolvedProject, types: TypeCheckOutput
 
   for (let entry in OrderedMap.entries(uses)) {
     for (let pair in entry.value) {
-      let (parameter, given) = pair.clone();
+      let (parameter, _) = pair.clone();
 
-      if (OrderedMap.get(context.ownedParameters, parameter) is .Some(why) && refuses(why, given)) {
-        if (types.expressionOf(entry.key) is .Some(use) && !context.lookups.skips(project, types, module.id, use.range.startByte)) {
-          let name = match (NodeMap.get(project.typeParameters, parameter)) {
-            | Some { value: info } => { info.name.clone() }
-            | None                 => { String.from("T") }
-          };
+      if (OrderedMap.get(context.ownedParameters, parameter) is .Some(reasons)) {
+        for (let why in reasons) {
+          let given = types.instantiate(why.ty, argumentMap(entry.value));
 
-          let text = displayType(given);
-          let mut diagnostic = Diagnostic.error("O0005", "`{name}` can't be `{text}` here: the function lets a view it gets as `{name}` outlive what it views", use.range.clone());
+          if (types.expressionOf(entry.key) is .Some(use) && refuses(why, given)) {
+            reportOwned(project, types, context, module, why, given, use.range, mut diagnostics);
+          }
+        }
+      }
+    }
+  }
 
-          Vec.push(mut diagnostic.related, RelatedLocation {
-            message: "the view of `{name}` outlives what it views here";
-            range: why.range.clone();
-          });
+  let defaults = project.inheritedMethods();
 
-          Vec.push(mut diagnostics, move diagnostic);
+  for (let inherited in defaults) {
+    if (project.modules[inherited.moduleIndex].id == module.id) {
+      checkInherited(project, types, context, module, inherited, mut diagnostics);
+    }
+  }
+}
+
+let reportOwned(project: ResolvedProject, types: TypeCheckOutput, context: OwnershipContext, module: ResolvedModule, why: OwnedParameter, given: Type, range: SourceRange, mut diagnostics: Vec<Diagnostic>): unit {
+  if (context.lookups.skips(project, types, module.id, range.startByte)) {
+    return;
+  }
+
+  let name = displayType(why.ty);
+  let text = displayType(given);
+  let mut diagnostic = Diagnostic.error("O0005", "`{name}` can't be `{text}` here: the function lets a view it gets as `{name}` outlive what it views", range.clone());
+
+  Vec.push(mut diagnostic.related, RelatedLocation {
+    message: "the view of `{name}` outlives what it views here";
+    range: why.range.clone();
+  });
+
+  Vec.push(mut diagnostics, move diagnostic);
+}
+
+// Adds the type the impl of `traitKey` for `owner` gives each associated type
+// of the trait.
+let bindAssociated(types: TypeCheckOutput, owner: Option<SymbolKey>, traitKey: SymbolKey, traitModule: ResolvedModule, traitDeclaration: TraitDeclaration, mut map: UnorderedMap<NodeKey, Type>): unit {
+  for (let known in OrderedSet.items(types.implementations)) {
+    if (known.traitKey == traitKey && methodOwner(known.target) == owner) {
+      for (let associated in traitDeclaration.associatedTypes) {
+        for (let pair in known.associated) {
+          let (name, bound) = pair.clone();
+
+          if (associated.name == name) {
+            UnorderedMap.insert(mut map, traitModule.key(associated.id), move bound);
+          }
+        }
+      }
+    }
+  }
+}
+
+// `checkOwnedParameters` for a default body an impl inherits: the trait's
+// parameters are the impl's arguments, its associated types the impl's.
+let checkInherited(project: ResolvedProject, types: TypeCheckOutput, context: OwnershipContext, module: ResolvedModule, inherited: InheritedMethod, mut diagnostics: Vec<Diagnostic>): unit {
+  let kind: View<DeclarationKind> = module.ast.declarations[inherited.implIndex].kind;
+  let traitModule: View<ResolvedModule> = project.modules[inherited.traitModuleIndex];
+  let traitKind: View<DeclarationKind> = traitModule.ast.declarations[inherited.traitIndex].kind;
+  let .Impl { declaration: implementation } = kind else { return; };
+  let .Trait { declaration: traitDeclaration } = traitKind else { return; };
+  let span = traitDeclaration.methods[inherited.methodIndex].span;
+  let mut map: UnorderedMap<NodeKey, Type> = UnorderedMap.new();
+  let mut arguments: Vec<Type> = Vec.new();
+
+  if (NodeMap.get(types.implTraitArguments, module.key(implementation.target.id)) is .Some(given)) {
+    arguments = given.clone();
+  }
+
+  for (let at in 0..Vec.len(traitDeclaration.typeParameters)) {
+    if (at < Vec.len(arguments)) {
+      UnorderedMap.insert(mut map, traitModule.key(traitDeclaration.typeParameters[at].id), arguments[at].clone());
+    }
+  }
+
+  bindAssociated(types, implTarget(project, module, implementation), inherited.traitKey, traitModule, traitDeclaration, mut map);
+
+  let parameters = defaultParameters(traitDeclaration);
+
+  for (let parameter in parameters) {
+    if (OrderedMap.get(context.ownedParameters, traitModule.key(parameter.id)) is .Some(reasons)) {
+      for (let why in reasons) {
+        let given = substitute(why.ty, map);
+
+        if (why.range.path == traitModule.sourcePath && why.range.startByte >= span.start && why.range.endByte <= span.end && refuses(why, given)) {
+          reportOwned(project, types, context, module, why, given, module.source.range(implementation.target.span), mut diagnostics);
         }
       }
     }

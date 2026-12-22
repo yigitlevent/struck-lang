@@ -127,6 +127,92 @@ test "rejectsAViewGivenThroughAnotherGeneric" {
   assert(givenAView(through) == "O0005");
 }
 
+// The codes of a program with a trait whose method's result is an associated
+// type, one whose is a parameter, and one whose is a view.
+let givenATrait(source: str): String {
+  let types = "@dyn trait Pick = \{ let pick(this, s: String): View<String>; } trait Make = \{ type Out; let make(this, s: String): Self.Out; } trait Give<R> = \{ let give(this, s: String): R; } type M = \{ v: String; } type N = \{ v: String; } impl M = \{ when Pick; when Make \{ type Out = View<String>; } when Give<View<String>>; } impl N = \{ when Make \{ type Out = usize; } }";
+  let bodies = "impl M = \{ when Pick \{ let pick(this, s) \{ return s; } } when Make \{ let make(this, s) \{ return s; } } when Give<View<String>> \{ let give(this, s) \{ return s; } } } impl N = \{ when Make \{ let make(this, s) \{ return String.len(s); } } } let text(): String \{ return String.from(\"a\"); } let m(): M \{ return M \{ v: text() }; }";
+  return checkCodes(types, "{bodies} {source}");
+}
+
+// 02 §06.01.01 rules 2 and 3: a trait's method has no body to read, so its
+// result views the receiver and every argument.
+test "rejectsATraitMethodsViewThatOutlivesWhatItViews" {
+  let bodies: Array<str, 7> = [
+    "let apply<T: Pick>(t: T): View<String> \{ let s = text(); return t.pick(s); }",
+    "let apply(t: dyn Pick): View<String> \{ let s = text(); return t.pick(s); }",
+    "let apply<T: Pick>(move t: T, s: String): View<String> \{ let r = t.pick(s); return r; }",
+    "let apply<T: Make>(t: T): T.Out \{ let s = text(); return t.make(s); } let main() \{ let a = m(); let r = apply(a); }",
+    "let apply<T: Make>(t: T): T.Out \{ let s = text(); let r = t.make(s); return r; } let outer<U: Make>(u: U): U.Out \{ return apply(u); } let main() \{ let a = m(); let r = outer(a); }",
+    "let apply<R, T: Give<R>>(t: T): R \{ let s = text(); return t.give(s); } let main() \{ let a = m(); let r: View<String> = apply(a); }",
+    "let apply<T: Make>(t: T, mut s: String): T.Out \{ let r = t.make(s); s = text(); return r; } let main() \{ let a = m(); let mut b = text(); let r = apply(a, mut b); }",
+  ];
+
+  for (let body in bodies) {
+    assert(givenATrait(body) == "O0005");
+  }
+
+  assert(givenATrait("let moved<T: Pick>(move t: T, s: String): usize \{ let r = t.pick(s); let gone = t; return String.len(r); }")
+    == "O0004");
+}
+
+test "acceptsATraitMethodsViewWhileWhatItViewsLives" {
+  let bodies: Array<str, 4> = [
+    "let apply<T: Pick>(t: T, s: String): View<String> \{ let r = t.pick(s); return r; } let main() \{ let a = m(); let b = text(); let n = String.len(apply(a, b)); }",
+    "let apply<T: Make>(t: T, s: String): T.Out \{ return t.make(s); } let main() \{ let a = m(); let b = text(); let r = apply(a, b); let n = String.len(r); }",
+    "let apply<T: Make>(t: T): T.Out \{ let s = text(); return t.make(s); } let main() \{ let a = N \{ v: text() }; let r = apply(a); }",
+    "let used<T: Pick>(move t: T, s: String): usize \{ let n = String.len(t.pick(s)); let gone = t; return n; }",
+  ];
+
+  for (let body in bodies) {
+    assert(givenATrait(body) == "");
+  }
+}
+
+// 02 §06.01.01 rule 2: a method called through a type that reads through to
+// its value, or on one variant of its union, has a body to read.
+test "acceptsAMethodsViewOfItsReceiverPastALocalArgument" {
+  let types = "type Book = \{ title: String; } impl Book = \{ let find(this, key: str): str; } type Shape = | Circle \{ title: String; } | Dot; impl Shape = \{ let find(this, key: str): str; }";
+  let bodies = "impl Book = \{ let find(this, key: str): str \{ return this.title; } } impl Shape = \{ let find(this, key: str): str \{ return match (this) \{ | Circle \{ title } => \{ title } | Dot => \{ \"\" } }; } }";
+
+  let receivers: Array<str, 6> = [
+    "Book",
+    "Box<Book>",
+    "Rc<Book>",
+    "Rc<Box<Book>>",
+    "Shape",
+    "Shape.Circle",
+  ];
+
+  for (let receiver in receivers) {
+    let look = "let look(b: {receiver}): str \{ let key = String.from(\"a\"); return b.find(key); }";
+    assert(checkCodes(types, "{bodies} {look}") == "");
+  }
+}
+
+// 02 §06.04.03 rule 5: a guard is declared `from` its lock.
+test "rejectsMovingALockInAnArcWhileItsGuardLives" {
+  let types = "type Flag = \{ value: i32; }";
+  let source = "let eat(move m: Arc<Mutex<Flag>>): unit \{} let main(): i32 \{ let m = Arc.new(Mutex.new(Flag \{ value: 1 })); let g = m.lock(); BODY }";
+  assert(checkCodes(types, source.replace("BODY", "eat(move m); return g.value;")) == "O0004");
+
+  assert(checkCodes(types, source.replace("BODY", "let v = g.value; eat(move m); return v;"))
+    == "");
+}
+
+// A default body is checked in the trait, and refused where an impl takes it
+// with a view.
+test "rejectsADefaultBodyThatOutlivesTheViewItGets" {
+  let types = "trait Make = \{ type Out; let make(this, s: String): Self.Out; @effects(alloc) let once(this): Self.Out \{ let s = String.from(\"a\"); return this.make(s); } } type M = \{ v: i32; } ";
+  let bodies = "impl M = \{ when Make \{ let make(this, s) \{ return OUT; } } }";
+
+  assert(checkCodes("{types} impl M = \{ when Make \{ type Out = View<String>; } }", bodies.replace("OUT", "s"))
+    == "O0005");
+
+  assert(checkCodes("{types} impl M = \{ when Make \{ type Out = usize; } }", bodies.replace("OUT", "String.len(s)"))
+    == "");
+}
+
 test "acceptsAViewForAResultThatEndsWithWhatItViews" {
   let bodies: Array<str, 5> = [
     // The result views a parameter, which the caller lends.

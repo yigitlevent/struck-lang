@@ -1,10 +1,10 @@
 // Places: the place an expression names, the checks on reading, writing
 // and indexing it, and access to private fields.
-import ownership(methodTypeKey, namedTypeKey);
+import ownership(namedTypeKey);
 import ownership:build(bothSides, isViewType, ownershipSide, typeAt);
 import project(mirroredModule);
 import project:packages:strings(joinStrings);
-import typecheck(isPreludeType, methodOwner, readThrough, readThroughEntry, unwrapReferenceType);
+import typecheck(isPreludeType, methodOwner, methodOwnerFor, readThrough, readThroughEntry, unwrapPointerType, unwrapReferenceType);
 import typecheck:infer(sequenceElement);
 import typecheck:tables(tableView);
 
@@ -467,7 +467,7 @@ impl CfgBuilder = {
       return Option.Some { value: mode };
     }
 
-    let .Some { value: key } = this.methodOwnerOf(context, project, types, receiver) else {
+    let .Some { value: key } = this.methodOwnerOf(context, types, receiver, method) else {
       return Option.None;
     };
 
@@ -478,14 +478,23 @@ impl CfgBuilder = {
     return Option.None;
   }
 
-  // The type whose impl holds `receiver.method(…)`: the receiver's type,
-  // or `str` for a `String` the checker read as its text (02 §07.06.15).
-  let methodOwnerOf(this, context: OwnershipContext, project: ResolvedProject, types: TypeCheckOutput, receiver: Expression): Option<SymbolKey> {
+  // The type whose body `receiver.name(…)` runs, as the checker looks it up:
+  // past the types that read through to their value and have no method `name`
+  // (02 §06.04), from a variant to its union (06 §15.06), and `str` for a
+  // `String` read as its text (02 §07.06.15).
+  let methodOwnerOf(this, context: OwnershipContext, types: TypeCheckOutput, receiver: Expression, name: str): Option<SymbolKey> {
     if (NodeSet.contains(types.textReceivers, this.key(receiver.id))) {
       return methodOwner(Type.Str);
     }
 
-    return methodTypeKey(this.ty(context, receiver));
+    let .Some(found) = this.ty(context, receiver) else { return Option.None; };
+
+    let declares = (key: SymbolKey, method: str) => {
+      return OrderedMap.contains(context.receiverModes, (key.clone(), String.from(method)));
+    };
+
+    let held = unwrapPointerType(found.clone(), (key: SymbolKey) => declares(key, name));
+    return methodOwnerFor(held, name, declares);
   }
 
   // Writes `target`: checks the write against the live loans, then

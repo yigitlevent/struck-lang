@@ -12,7 +12,6 @@ import progress(phaseOwnership);
 import project:known(knownTable);
 import project:prelude(preludeModule);
 import resolver:destructors(destructorMap);
-import typecheck(methodOwner);
 import workers(checkThreads, inParallel);
 
 
@@ -265,21 +264,6 @@ let namedKeyOf(ty: Type): Option<SymbolKey> {
   }
 
   return Option.None;
-}
-
-// The type whose impl holds a method called on a value of `ty`, through one
-// reference: a record type, or a primitive such as `str`, whose methods the
-// prelude declares (02 §07.06.15).
-export let methodTypeKey(ty: Option<View<Type>>): Option<SymbolKey> {
-  let .Some { value: found } = ty else { return Option.None; };
-
-  let owned: Type = found.clone();
-
-  if (owned is .Reference { mutable: _, target: target }) {
-    return methodOwner(target);
-  }
-
-  return methodOwner(owned);
 }
 
 // The function a candidate names.
@@ -686,7 +670,7 @@ let sameSources(before: OrderedMap<SymbolKey, Vec<usize>>, now: OrderedMap<Symbo
 
 // Whether the marked type parameters are the kept ones, their ranges moved
 // by `shifts`.
-let sameOwned(before: OrderedMap<NodeKey, OwnedParameter>, now: OrderedMap<NodeKey, OwnedParameter>, shifts: EditShifts): bool {
+let sameOwned(before: OrderedMap<NodeKey, Vec<OwnedParameter>>, now: OrderedMap<NodeKey, Vec<OwnedParameter>>, shifts: EditShifts): bool {
   if (OrderedMap.len(before) != OrderedMap.len(now)) {
     return false;
   }
@@ -694,8 +678,16 @@ let sameOwned(before: OrderedMap<NodeKey, OwnedParameter>, now: OrderedMap<NodeK
   for (let entry in OrderedMap.entries(before)) {
     let .Some(found) = OrderedMap.get(now, entry.key) else { return false; };
 
-    if (shifts.range(entry.value.range) != found.range || entry.value.scalars != found.scalars) {
+    if (Vec.len(entry.value) != Vec.len(found)) {
       return false;
+    }
+
+    for (let at in 0..Vec.len(found)) {
+      let kept: View<OwnedParameter> = entry.value[at];
+
+      if (kept.ty != found[at].ty || kept.scalars != found[at].scalars || shifts.range(kept.range) != found[at].range) {
+        return false;
+      }
     }
   }
 
