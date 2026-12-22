@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # One CI job's part of the tests of `compiler/`, run natively.
 #
-#   scripts/ci-tests.sh 2/7            # job 2 of 7
-#   scripts/ci-tests.sh --print 2/7    # the command it runs
+#   scripts/ci-tests.sh 2/9            # job 2 of 9
+#   scripts/ci-tests.sh --print 2/9    # the command it runs
 #
 # The files of `alone` take most of the suite's time, so each has a job of its
 # own: the first jobs. The jobs after them share every other test file with
@@ -17,6 +17,8 @@ alone=(
   tests/docs/examples.tests.sr
   tests/interp/conformance_runs.sweep.tests.sr
   tests/lower_sweeps.sweep.tests.sr
+  tests/native/targets_sweeps.sweep.tests.sr
+  tests/native/try_operator_sweeps.sweep.tests.sr
 )
 
 print=

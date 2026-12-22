@@ -47,7 +47,7 @@ target/fixed/stage2 fmt --check --root compiler
 target/fixed/stage2 test --native --root compiler
 ```
 
-CI splits the tests over seven jobs with `scripts/ci-tests.sh`. To run one job's part here, take its number from the job's name: `Test compiler/ (2)` is `scripts/ci-tests.sh 2/7`.
+CI splits the tests over nine jobs with `scripts/ci-tests.sh`. To run one job's part here, take its number from the job's name: `Test compiler/ (2)` is `scripts/ci-tests.sh 2/9`.
 
 For the VS Code extension, run `npm run typecheck` and `npm run build` in `editors/vscode/`.
 
