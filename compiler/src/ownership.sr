@@ -4,6 +4,7 @@
 // reference that holds it is still used.
 import ownership:borrow_ops(normalizeFacts, placeInfo);
 import ownership:build(buildFunction, nestedFunction);
+import ownership:generic_views(checkOwnedParameters, ownedParameters);
 import ownership:method_fields(methodFields);
 import ownership:parallels(checkParallelLoops);
 import ownership:setup(declaredReceiverModes, declaredResultSources, genericSignatures, hasReceiverParameter, inferredSourceCandidates, recordFieldMap, writtenType);
@@ -155,6 +156,7 @@ impl OwnershipContext = {
       functionSources: functionSources;
       methodSources: methodSources;
       methodFields: OrderedMap.new();
+      ownedParameters: OrderedMap.new();
       lookups: lookups;
       catalog: knownTable();
     };
@@ -304,7 +306,7 @@ let candidateFunction(project: ResolvedProject, candidate: SourceCandidate): Vie
 let candidateSources(project: ResolvedProject, types: TypeCheckOutput, context: OwnershipContext, candidate: SourceCandidate): Vec<usize> {
   let module: View<ResolvedModule> = project.modules[candidate.moduleIndex];
   let function = candidateFunction(project, candidate);
-  let built = buildFunction(project, types, context, module, function, candidate.hasReceiver);
+  let built = buildFunction(project, types, context, module, function, candidate.hasReceiver, Viewing.Off);
   let mut sources: Vec<usize> = Vec.new();
   let mut index: usize = 0;
 
@@ -428,7 +430,7 @@ let checkFunction(project: ResolvedProject, types: TypeCheckOutput, context: Own
     Vec.extend(mut run.parallelLoops, move accepted);
   }
 
-  let mut lowered = buildFunction(project, types, context, module, function, hasReceiver);
+  let mut lowered = buildFunction(project, types, context, module, function, hasReceiver, Viewing.Off);
   Vec.extend(mut run.diagnostics, Mem.replace(mut lowered.diagnostics, Vec.new()));
 
   for (let key in OrderedSet.items(lowered.calledOnce)) {
@@ -682,6 +684,24 @@ let sameSources(before: OrderedMap<SymbolKey, Vec<usize>>, now: OrderedMap<Symbo
   return true;
 }
 
+// Whether the marked type parameters are the kept ones, their ranges moved
+// by `shifts`.
+let sameOwned(before: OrderedMap<NodeKey, OwnedParameter>, now: OrderedMap<NodeKey, OwnedParameter>, shifts: EditShifts): bool {
+  if (OrderedMap.len(before) != OrderedMap.len(now)) {
+    return false;
+  }
+
+  for (let entry in OrderedMap.entries(before)) {
+    let .Some(found) = OrderedMap.get(now, entry.key) else { return false; };
+
+    if (shifts.range(entry.value.range) != found.range || entry.value.scalars != found.scalars) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 // Whether `before`, its ranges moved by `shifts`, is `now`: entry by entry.
 let sameUse(before: FieldUse, now: FieldUse, shifts: EditShifts): bool {
   return
@@ -829,6 +849,8 @@ export let analyzeSafetyReusing(project: ResolvedProject, types: TypeCheckOutput
 
   let fields = methodFields(context, project, types);
   context.methodFields = fields;
+  let owned = ownedParameters(project, types, mut context);
+  context.ownedParameters = owned;
 
   // 04 §11.01.03 "Parallel checking": each module is checked on its own, and
   // what it found joins in the modules' order.
@@ -845,7 +867,7 @@ export let analyzeSafetyReusing(project: ResolvedProject, types: TypeCheckOutput
   if (reuse is .Some(given)) {
     let held: View<SafetyRuns> = given.runs;
 
-    if (Vec.len(held.runs) == count && sameSources(held.sources, sources)) {
+    if (Vec.len(held.runs) == count && sameSources(held.sources, sources) && sameOwned(held.owned, context.ownedParameters, given.shifts)) {
       // A method whose field uses changed, ranges too, is checked again in
       // every module that names it.
       let changed = changedMethods(held.fields, context.methodFields, given.shifts);
@@ -874,6 +896,7 @@ export let analyzeSafetyReusing(project: ResolvedProject, types: TypeCheckOutput
 
     if (!types.broken.file(module.sourcePath)) {
       checkModule(project, types, context, mut one, module);
+      checkOwnedParameters(project, types, context, module, mut one.diagnostics);
     }
 
     normalizeFacts(mut one.facts, 1);
@@ -916,6 +939,7 @@ export let analyzeSafetyReusing(project: ResolvedProject, types: TypeCheckOutput
     Option.Some(Arc.new(SafetyRuns {
       sources: sources.clone();
       fields: context.methodFields.clone();
+      owned: context.ownedParameters.clone();
       runs: runs;
     }))
   }

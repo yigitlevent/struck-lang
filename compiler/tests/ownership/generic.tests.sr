@@ -97,6 +97,53 @@ test "rejectsWritingWhatACallbackResultViews" {
   }
 }
 
+// The codes of a program that gives a generic body `pick` or `keep`, each a
+// function whose result views its argument.
+let givenAView(source: str): String {
+  let pick = "let pick(s: String): View<String> \{ return s; } let some(s: String): Option<View<String>> \{ return Option.Some(s); } let keep(s: String): Box<dyn Fn() -> usize> \{ return Box.new(() => String.len(s)); } let make(): String \{ return String.from(\"a\"); }";
+  return checkCodes("", "{pick} {source}");
+}
+
+// 02 §06.01.01 "3. Generic results": a body that lets what a callable gives
+// outlive the argument it was given can't be used with a view.
+test "rejectsAViewForAResultThatOutlivesWhatTheCallableWasGiven" {
+  let bodies: Array<str, 6> = [
+    "let apply<R>(f: Box<dyn Fn(String) -> R>): R \{ let s = make(); return f(s); } let main() \{ let f: Box<dyn Fn(String) -> View<String>> = Box.new(pick); let r = apply(f); }",
+    "let apply<R, F: Fn(String) -> R>(f: F): R \{ let s = make(); let r = f(s); return r; } let main() \{ let r = apply(pick); }",
+    "let apply<R, F: Fn(String) -> R>(f: F): R \{ let s = make(); return f(s); } let main() \{ let r = apply(some); }",
+    "let apply<R, F: Fn(String) -> R>(f: F): R \{ let s = make(); return f(s); } let main() \{ let r = apply(keep); }",
+    "let apply<R, F: Fn(String) -> R>(f: F, mut s: String): R \{ let r = f(s); s = make(); return r; } let main() \{ let mut a = make(); let r = apply(pick, mut a); }",
+    "let apply<R, F: Fn(String) -> R>(f: F, mut out: Vec<R>): unit \{ let s = make(); Vec.push(mut out, f(s)); } let main() \{ let mut out: Vec<View<String>> = Vec.new(); apply(pick, mut out); }",
+  ];
+
+  for (let body in bodies) {
+    assert(givenAView(body) == "O0005");
+  }
+}
+
+// The generic between is no way around it, and neither is a method.
+test "rejectsAViewGivenThroughAnotherGeneric" {
+  let through = "let apply<R, F: Fn(String) -> R>(f: F): R \{ let s = make(); return f(s); } let outer<Q, G: Fn(String) -> Q>(g: G): Q \{ return apply(g); } let main() \{ let r = outer(pick); }";
+  assert(givenAView(through) == "O0005");
+}
+
+test "acceptsAViewForAResultThatEndsWithWhatItViews" {
+  let bodies: Array<str, 5> = [
+    // The result views a parameter, which the caller lends.
+    "let over<R, F: Fn(String) -> R>(f: F, s: String): R \{ let r = f(s); return r; } let main() \{ let a = make(); let r = over(pick, a); let n = String.len(r); }",
+    "let each<R, F: Fn(String) -> R>(f: F, xs: Vec<String>): Vec<R> \{ let mut out: Vec<R> = Vec.new(); for (let x in xs) \{ Vec.push(mut out, f(x)); } return out; } let main() \{ let a = Vec.from([make()]); let r = each(pick, a); let n = Vec.len(r); }",
+    // Nothing it is given is a view's to view.
+    "let apply<R, F: Fn(String) -> R>(f: F): R \{ let s = make(); return f(s); } let size(s: String): usize \{ return String.len(s); } let main() \{ let r = apply(size); }",
+    "let run<R, F: Fn() -> R>(f: F): R \{ return f(); } let main() \{ let r = run(() => \"a\"); print(r); }",
+    // A count beside it isn't a view of a `String`.
+    "let step<T, F: Fn(Vec<String>, mut usize) -> Option<T>>(xs: Vec<String>, f: F): Option<T> \{ let mut at: usize = 0; return f(xs, mut at); } let main() \{ let a = Vec.from([make()]); let r = step(a, (xs: Vec<String>, mut i: usize) => Vec.get(xs, i)); let n = Option.isSome(r); }",
+  ];
+
+  for (let body in bodies) {
+    assert(givenAView(body) == "");
+  }
+}
+
 test "acceptsAGenericResultAfterItsLastUseOrWithoutReferences" {
   let generic = "let id<T>(move x: T): T \{ return x; }let first<T, U>(move x: T, move y: U): T \{ return x; }";
 
